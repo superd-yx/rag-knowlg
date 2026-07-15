@@ -1,0 +1,201 @@
+"""
+Pydantic 请求/响应模式
+"""
+from pydantic import BaseModel, Field
+from typing import Optional, List, Any
+from datetime import datetime
+from uuid import UUID
+
+
+# ========== 认证 ==========
+class UserCreate(BaseModel):
+    username: str = Field(..., min_length=3, max_length=100)
+    password: str = Field(..., min_length=6, max_length=100)
+    email: Optional[str] = None
+    role: str = Field(default="viewer")
+
+
+class UserLogin(BaseModel):
+    username: str
+    password: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: str = "bearer"
+    user: dict
+
+
+class RefreshTokenRequest(BaseModel):
+    refresh_token: str
+
+
+class UserResponse(BaseModel):
+    id: UUID
+    username: str
+    email: Optional[str]
+    role: str
+    status: str
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+# ========== 知识库 ==========
+class KnowledgeBaseCreate(BaseModel):
+    name: str = Field(..., max_length=200)
+    description: Optional[str] = None
+    category: Optional[str] = None
+    chunk_strategy: str = "default"
+    embedding_model: str = "BGE-M3"
+
+
+class KnowledgeBaseUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    category: Optional[str] = None
+    chunk_strategy: Optional[str] = None
+    status: Optional[str] = None
+
+
+class KnowledgeBaseResponse(BaseModel):
+    id: UUID
+    name: str
+    description: Optional[str]
+    category: Optional[str]
+    chunk_strategy: str
+    status: str
+    doc_count: int
+    chunk_count: int
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class KnowledgeItemCreate(BaseModel):
+    kb_id: UUID
+    title: str = Field(..., max_length=500)
+    content: Optional[str] = None
+    content_type: Optional[str] = None
+    tags: List[str] = []
+    extra_meta: dict = {}
+
+
+class KnowledgeItemUpdate(BaseModel):
+    title: Optional[str] = None
+    content: Optional[str] = None
+    tags: Optional[List[str]] = None
+    extra_meta: Optional[dict] = None
+
+
+class KnowledgeItemResponse(BaseModel):
+    id: UUID
+    kb_id: UUID
+    title: str
+    content: Optional[str]
+    content_type: Optional[str]
+    file_type: Optional[str]
+    file_size: Optional[int]
+    tags: List[Any]
+    status: str
+    version: int
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class QAPairResponse(BaseModel):
+    id: UUID
+    knowledge_id: UUID
+    question: str
+    answer: str
+    qa_type: Optional[str]
+    quality_score: Optional[float]
+    status: str
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+# ========== 对话 ==========
+class ChatSessionCreate(BaseModel):
+    title: Optional[str] = None
+
+
+class ChatMessageRequest(BaseModel):
+    content: str
+    attachments: List[str] = []
+
+
+class ChatMessageResponse(BaseModel):
+    id: UUID
+    session_id: UUID
+    role: str
+    content: str
+    sources: List[Any]
+    intent: Optional[str]
+    tokens_used: Optional[int]
+    latency_ms: Optional[int]
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ChatSessionResponse(BaseModel):
+    id: UUID
+    title: Optional[str]
+    status: str
+    message_count: int
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ChatFeedbackCreate(BaseModel):
+    message_id: UUID
+    rating: Optional[int] = Field(None, ge=1, le=5)
+    is_helpful: Optional[bool] = None
+    correction: Optional[str] = None
+    comment: Optional[str] = None
+
+
+# ========== 审批 ==========
+class ApprovalRequestResponse(BaseModel):
+    id: UUID
+    workflow_id: UUID
+    knowledge_id: UUID
+    submitter_id: UUID
+    status: str
+    current_step: int
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class ApprovalActionRequest(BaseModel):
+    comment: Optional[str] = None
+
+
+# ========== 通用 ==========
+class PaginatedResponse(BaseModel):
+    items: List[Any]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class ApiResponse(BaseModel):
+    success: bool = True
+    message: str = "ok"
+    data: Any = None

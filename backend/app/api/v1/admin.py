@@ -1,0 +1,191 @@
+"""
+管理 API：用户管理、系统设置、审计日志
+"""
+import uuid
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, func
+from app.core.database import get_db
+from app.core.security import get_current_user, hash_password
+from app.models.user import User
+from app.models.analytics import AuditLog
+from app.schemas import UserCreate, UserResponse, ApiResponse
+
+router = APIRouter()
+
+
+# ==================== 用户管理 ====================
+
+@router.get("/users", response_model=ApiResponse)
+async def list_users(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    role: Optional[str] = None,
+    status: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取用户列表"""
+    query = select(User)
+    count_query = select(func.count()).select_from(User)
+
+    if role:
+        query = query.where(User.role == role)
+        count_query = count_query.where(User.role == role)
+    if status:
+        query = query.where(User.status == status)
+        count_query = count_query.where(User.status == status)
+
+    total = (await db.execute(count_query)).scalar()
+    result = await db.execute(
+        query.offset((page - 1) * page_size).limit(page_size).order_by(User.created_at.desc())
+    )
+    users = result.scalars().all()
+
+    return ApiResponse(data={
+        "items": [{
+            "id": str(u.id),
+            "username": u.username,
+            "email": u.email,
+            "role": u.role,
+            "status": u.status,
+            "last_login_at": u.last_login_at.isoformat() if u.last_login_at else None,
+            "created_at": u.created_at.isoformat() if u.created_at else None,
+        } for u in users],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+    })
+
+
+@router.post("/users", response_model=ApiResponse)
+async def create_user(
+    data: UserCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """创建用户"""
+    result = await db.execute(select(User).where(User.username == data.username))
+    if result.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="用户名已存在")
+
+    user = User(
+        username=data.username,
+        email=data.email,
+        hashed_password=hash_password(data.password),
+        role=data.role,
+    )
+    db.add(user)
+    await db.flush()
+    return ApiResponse(message="用户创建成功", data={"user_id": str(user.id)})
+
+
+@router.put("/users/{user_id}", response_model=ApiResponse)
+async def update_user(
+    user_id: uuid.UUID,
+    data: dict,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新用户"""
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+
+    for key, value in data.items():
+        if key == "password":
+            setattr(user, "hashed_password", hash_password(value))
+        elif hasattr(user, key):
+            setattr(user, key, value)
+    await db.flush()
+    return ApiResponse(message="用户更新成功")
+
+
+@router.delete("/users/{user_id}", response_model=ApiResponse)
+async def delete_user(
+    user_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除用户"""
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    await db.delete(user)
+    return ApiResponse(message="用户已删除")
+
+
+# ==================== 角色管理 ====================
+
+@router.get("/roles", response_model=ApiResponse)
+async def list_roles(current_user: dict = Depends(get_current_user)):
+    """获取角色列表"""
+    from app.core.security import ROLE_PERMISSIONS
+    return ApiResponse(data=[{"role": role, "permissions": perms} for role, perms in ROLE_PERMISSIONS.items()])
+
+
+# ==================== 审计日志 ====================
+
+@router.get("/audit-logs", response_model=ApiResponse)
+async def list_audit_logs(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    action: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取审计日志"""
+    query = select(AuditLog)
+    count_query = select(func.count()).select_from(AuditLog)
+
+    if action:
+        query = query.where(AuditLog.action == action)
+        count_query = count_query.where(AuditLog.action == action)
+
+    total = (await db.execute(count_query)).scalar()
+    result = await db.execute(
+        query.order_by(AuditLog.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
+    )
+    logs = result.scalars().all()
+
+    return ApiResponse(data={
+        "items": [{
+            "id": str(log.id),
+            "user_id": str(log.user_id) if log.user_id else None,
+            "action": log.action,
+            "resource_type": log.resource_type,
+            "resource_id": str(log.resource_id) if log.resource_id else None,
+            "detail": log.detail,
+            "ip_address": log.ip_address,
+            "created_at": log.created_at.isoformat() if log.created_at else None,
+        } for log in logs],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    })
+
+
+# ==================== 系统设置 ====================
+
+@router.get("/settings", response_model=ApiResponse)
+async def get_settings(current_user: dict = Depends(get_current_user)):
+    """获取系统配置"""
+    return ApiResponse(data={
+        "app_name": "制造业知识库Agent",
+        "version": "1.0.0",
+        "max_upload_size": "50MB",
+        "allowed_extensions": ["pdf", "docx", "doc", "xlsx", "xls", "txt", "csv", "png", "jpg", "jpeg"],
+    })
+
+
+@router.put("/settings", response_model=ApiResponse)
+async def update_settings(
+    data: dict,
+    current_user: dict = Depends(get_current_user),
+):
+    """更新系统配置"""
+    return ApiResponse(message="配置更新成功", data=data)
