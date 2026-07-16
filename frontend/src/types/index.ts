@@ -6,6 +6,8 @@ export interface User {
   email: string;
   role: string;
   status: string;
+  display_name?: string;
+  avatar?: string;
   created_at: string;
 }
 
@@ -18,6 +20,7 @@ export interface KnowledgeBase {
   status: string;
   doc_count: number;
   chunk_count: number;
+  created_by_name?: string;
   created_at: string;
 }
 
@@ -32,7 +35,11 @@ export interface KnowledgeItem {
   tags: string[];
   status: string;
   version: number;
+  created_by_name?: string;
+  updated_by_name?: string;
+  approved_by_name?: string;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface ChatSession {
@@ -62,6 +69,21 @@ export interface ApprovalRequest {
   submitter_id: string;
   status: string;
   current_step: number;
+  submitter_name?: string;
+  knowledge_title?: string;
+  current_step_name?: string;
+  created_at: string;
+}
+
+export interface QAPair {
+  id: string;
+  knowledge_id: string;
+  question: string;
+  answer: string;
+  qa_type: string;
+  quality_score: number;
+  status: string;
+  ask_count: number;
   created_at: string;
 }
 
@@ -83,4 +105,11 @@ export interface PaginatedData<T> {
   page: number;
   page_size: number;
   total_pages: number;
+}
+
+export interface HotQuestion {
+  id: string;
+  question: string;
+  category?: string;
+  sort_order: number;
 }

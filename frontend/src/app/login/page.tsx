@@ -46,10 +46,10 @@ export default function LoginPage() {
         </div>
         <Form name="login" onFinish={onFinish} size="large">
           <Form.Item name="username" rules={[{ required: true, message: '请输入用户名' }]}>
-            <Input prefix={<UserOutlined />} placeholder="用户名…" autocomplete="username" />
+            <Input prefix={<UserOutlined />} placeholder="用户名…" autoComplete="username" />
           </Form.Item>
           <Form.Item name="password" rules={[{ required: true, message: '请输入密码' }]}>
-            <Input.Password prefix={<LockOutlined />} placeholder="密码…" autocomplete="current-password" />
+            <Input.Password prefix={<LockOutlined />} placeholder="密码…" autoComplete="current-password" />
           </Form.Item>
           <Form.Item>
             <Button type="primary" htmlType="submit" loading={loading} block>

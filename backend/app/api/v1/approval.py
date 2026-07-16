@@ -6,10 +6,12 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
+from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalRecord
 from app.models.knowledge import KnowledgeItem
+from app.models.user import User
 from app.schemas import ApprovalRequestResponse, ApprovalActionRequest, ApiResponse
 
 router = APIRouter()
@@ -23,17 +25,60 @@ async def list_pending_approvals(
     db: AsyncSession = Depends(get_db),
 ):
     """获取待审批列表"""
-    query = select(ApprovalRequest).where(ApprovalRequest.status == "pending")
+    submitter = aliased(User)
+
+    query = select(
+        ApprovalRequest,
+        submitter.username.label("submitter_username"),
+        submitter.display_name.label("submitter_display"),
+        KnowledgeItem.title.label("knowledge_title"),
+        ApprovalWorkflow.steps.label("workflow_steps"),
+        ApprovalWorkflow.name.label("workflow_name"),
+    ).join(
+        submitter, ApprovalRequest.submitter_id == submitter.id
+    ).join(
+        KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
+    ).join(
+        ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
+    ).where(ApprovalRequest.status == "pending")
+
     count_query = select(func.count()).select_from(ApprovalRequest).where(ApprovalRequest.status == "pending")
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
         query.offset((page - 1) * page_size).limit(page_size).order_by(ApprovalRequest.created_at.desc())
     )
-    requests = result.scalars().all()
+    rows = result.all()
+
+    items = []
+    for row in rows:
+        req = row[0]
+        submitter_name = f"{row.submitter_display} {row.submitter_username}" if row.submitter_display else row.submitter_username
+        knowledge_title = row.knowledge_title
+
+        # 获取当前步骤名称
+        steps = row.workflow_steps or []
+        if req.current_step < len(steps):
+            step_name = steps[req.current_step].get("name", f"步骤{req.current_step}")
+        else:
+            step_name = "已完成"
+
+        items.append({
+            "id": str(req.id),
+            "workflow_id": str(req.workflow_id),
+            "knowledge_id": str(req.knowledge_id),
+            "submitter_id": str(req.submitter_id),
+            "status": req.status,
+            "current_step": req.current_step,
+            "submitter_name": submitter_name,
+            "knowledge_title": knowledge_title,
+            "current_step_name": step_name,
+            "created_at": req.created_at.isoformat() if req.created_at else None,
+            "updated_at": req.updated_at.isoformat() if req.updated_at else None,
+        })
 
     return ApiResponse(data={
-        "items": [ApprovalRequestResponse.model_validate(r).model_dump(mode="json") for r in requests],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -50,17 +95,60 @@ async def list_approval_history(
 ):
     """获取审批历史"""
     user_id = uuid.UUID(current_user["user_id"])
-    query = select(ApprovalRequest).where(ApprovalRequest.submitter_id == user_id)
+    submitter = aliased(User)
+
+    query = select(
+        ApprovalRequest,
+        submitter.username.label("submitter_username"),
+        submitter.display_name.label("submitter_display"),
+        KnowledgeItem.title.label("knowledge_title"),
+        ApprovalWorkflow.steps.label("workflow_steps"),
+        ApprovalWorkflow.name.label("workflow_name"),
+    ).join(
+        submitter, ApprovalRequest.submitter_id == submitter.id
+    ).join(
+        KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
+    ).join(
+        ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
+    ).where(ApprovalRequest.submitter_id == user_id)
+
     count_query = select(func.count()).select_from(ApprovalRequest).where(ApprovalRequest.submitter_id == user_id)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
         query.offset((page - 1) * page_size).limit(page_size).order_by(ApprovalRequest.created_at.desc())
     )
-    requests = result.scalars().all()
+    rows = result.all()
+
+    items = []
+    for row in rows:
+        req = row[0]
+        submitter_name = f"{row.submitter_display} {row.submitter_username}" if row.submitter_display else row.submitter_username
+        knowledge_title = row.knowledge_title
+
+        # 获取当前步骤名称
+        steps = row.workflow_steps or []
+        if req.current_step < len(steps):
+            step_name = steps[req.current_step].get("name", f"步骤{req.current_step}")
+        else:
+            step_name = "已完成"
+
+        items.append({
+            "id": str(req.id),
+            "workflow_id": str(req.workflow_id),
+            "knowledge_id": str(req.knowledge_id),
+            "submitter_id": str(req.submitter_id),
+            "status": req.status,
+            "current_step": req.current_step,
+            "submitter_name": submitter_name,
+            "knowledge_title": knowledge_title,
+            "current_step_name": step_name,
+            "created_at": req.created_at.isoformat() if req.created_at else None,
+            "updated_at": req.updated_at.isoformat() if req.updated_at else None,
+        })
 
     return ApiResponse(data={
-        "items": [ApprovalRequestResponse.model_validate(r).model_dump(mode="json") for r in requests],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -102,6 +190,7 @@ async def approve_request(
     item = item_result.scalar_one_or_none()
     if item:
         item.status = "approved"
+        item.approved_by = uuid.UUID(current_user["user_id"])
 
     await db.flush()
     return ApiResponse(message="审批已通过")

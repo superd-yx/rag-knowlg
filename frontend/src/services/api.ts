@@ -52,12 +52,23 @@ export const clearToken = () => {
 export const authApi = {
   login: (username: string, password: string) =>
     api.post('/auth/login', { username, password }),
-  register: (data: { username: string; password: string; email?: string; role?: string }) =>
+  register: (data: { username: string; password: string; email?: string; role?: string; display_name?: string }) =>
     api.post('/auth/register', data),
   refreshToken: (refreshToken: string) =>
     api.post('/auth/refresh', { refresh_token: refreshToken }),
   getMe: () => api.get('/auth/me'),
   logout: () => api.post('/auth/logout'),
+  changePassword: (data: { old_password: string; new_password: string }) =>
+    api.put('/auth/me/password', data),
+  updateProfile: (data: { display_name?: string; email?: string }) =>
+    api.put('/auth/me/profile', data),
+  uploadAvatar: (file: File) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    return api.post('/auth/me/avatar', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+  },
 };
 
 // ========== 知识库 ==========
@@ -81,6 +92,16 @@ export const knowledgeApi = {
   deleteItem: (id: string) => api.delete(`/knowledge/items/${id}`),
   generateQAPairs: (itemId: string) => api.post(`/knowledge/items/${itemId}/qa-pairs/generate`),
   listQAPairs: (params?: any) => api.get('/knowledge/qa-pairs', { params }),
+  createQAPair: (data: { knowledge_id: string; question: string; answer: string; qa_type?: string }) =>
+    api.post('/knowledge/qa-pairs', data),
+  batchImportQAPairs: (data: { knowledge_id: string; pairs: any[] }) =>
+    api.post('/knowledge/qa-pairs/batch', data),
+  updateQAPair: (id: string, data: any) =>
+    api.put(`/knowledge/qa-pairs/${id}`, data),
+  deleteQAPair: (id: string) =>
+    api.delete(`/knowledge/qa-pairs/${id}`),
+  searchQAPairs: (keyword: string, params?: any) =>
+    api.get('/knowledge/qa-pairs/search', { params: { keyword, ...params } }),
   search: (keyword: string, params?: any) => api.post('/knowledge/search', null, { params: { keyword, ...params } }),
 };
 
@@ -90,6 +111,9 @@ export const chatApi = {
   listSessions: (params?: any) => api.get('/chat/sessions', { params }),
   getSession: (id: string) => api.get(`/chat/sessions/${id}`),
   deleteSession: (id: string) => api.delete(`/chat/sessions/${id}`),
+  renameSession: (id: string, title: string) =>
+    api.put(`/chat/sessions/${id}`, { title }),
+  getHotQuestions: () => api.get('/chat/hot-questions'),
   getChatStreamUrl: (sessionId: string) => `${API_BASE}/api/v1/chat/sessions/${sessionId}/messages`,
   submitFeedback: (data: any) => api.post('/chat/feedback', data),
 };

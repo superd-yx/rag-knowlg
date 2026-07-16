@@ -14,7 +14,7 @@ from app.core.security import hash_password
 from app.models.user import User, Tenant
 from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk
 from app.models.approval import ApprovalWorkflow, ApprovalRequest
-from app.models.chat import ChatSession, ChatMessage
+from app.models.chat import ChatSession, ChatMessage, HotQuestion
 from app.models.analytics import AuditLog
 import uuid
 from datetime import datetime, timezone
@@ -287,6 +287,7 @@ async def seed_data():
             id=admin_id,
             tenant_id=tenant_id,
             username="admin",
+            display_name="系统管理员",
             email="admin@manufacturing.com",
             hashed_password=hash_password("admin123"),
             role="super_admin",
@@ -294,6 +295,35 @@ async def seed_data():
         )
         db.add(admin)
         print("  创建管理员: admin / admin123")
+
+        # 创建测试用户
+        test_users_data = [
+            {"username": "z00001", "display_name": "张三", "role": "knowledge_manager", "email": "zhangsan@manufacturing.com"},
+            {"username": "z00002", "display_name": "李四", "role": "approver", "email": "lisi@manufacturing.com"},
+            {"username": "z00003", "display_name": "王五", "role": "editor", "email": "wangwu@manufacturing.com"},
+        ]
+
+        test_user_ids = []
+        for user_data in test_users_data:
+            existing = await db.execute(select(User).where(User.username == user_data["username"]))
+            if existing.scalar_one_or_none():
+                test_user_ids.append((await db.execute(select(User).where(User.username == user_data["username"]))).scalar_one().id)
+                continue
+
+            test_user = User(
+                tenant_id=tenant.id,
+                username=user_data["username"],
+                display_name=user_data["display_name"],
+                email=user_data["email"],
+                hashed_password=hash_password("123456"),
+                role=user_data["role"],
+                status="active",
+            )
+            db.add(test_user)
+            await db.flush()
+            test_user_ids.append(test_user.id)
+
+        print(f"测试用户: {len(test_user_ids)} 个 (z00001/z00002/z00003, 密码: 123456)")
 
         # 3. 创建知识库
         kb = KnowledgeBase(
@@ -307,6 +337,7 @@ async def seed_data():
             status="active",
             doc_count=0,
             chunk_count=0,
+            created_by=admin_id,
         )
         db.add(kb)
         print("  创建知识库: 数控机床维护知识库")
@@ -370,7 +401,7 @@ async def seed_data():
             approval_req = ApprovalRequest(
                 workflow_id=workflow_id,
                 knowledge_id=first_item.id,
-                submitter_id=admin_id,
+                submitter_id=test_user_ids[0] if test_user_ids else admin_id,
                 status="pending",
                 current_step=0,
                 auto_check_result={"passed": True, "issues": [], "warnings": [], "score": 1.0},
@@ -378,9 +409,34 @@ async def seed_data():
             db.add(approval_req)
             print("  创建审批请求: 1条待审批")
 
+        # 创建热门问题
+        hot_questions_data = [
+            {"question": "CNC数控机床日常维护要点有哪些？", "category": "设备维护", "sort_order": 0, "role_scope": []},
+            {"question": "SMT贴片机常见故障如何排查？", "category": "故障诊断", "sort_order": 1, "role_scope": []},
+            {"question": "注塑成型工艺参数如何设置？", "category": "工艺参数", "sort_order": 2, "role_scope": []},
+            {"question": "设备故障诊断的标准流程是什么？", "category": "故障诊断", "sort_order": 3, "role_scope": []},
+            {"question": "制造业安全生产规范有哪些要求？", "category": "安全管理", "sort_order": 4, "role_scope": []},
+            {"question": "如何提高生产线效率？", "category": "生产优化", "sort_order": 5, "role_scope": []},
+        ]
+
+        for hq_data in hot_questions_data:
+            hq = HotQuestion(
+                tenant_id=tenant.id,
+                question=hq_data["question"],
+                category=hq_data["category"],
+                sort_order=hq_data["sort_order"],
+                role_scope=hq_data["role_scope"],
+                status="active",
+            )
+            db.add(hq)
+
+        await db.flush()
+        print(f"热门问题: {len(hot_questions_data)} 条")
+
         await db.commit()
         print("\n种子数据初始化完成！")
         print(f"  管理员: admin / admin123")
+        print(f"  测试用户: z00001 / z00002 / z00003 (密码: 123456)")
         print(f"  知识库: {kb.name}")
         print(f"  知识条目: {len(MANUFACTURING_KNOWLEDGE)} 条")
         print(f"  审批工作流: 1 条")

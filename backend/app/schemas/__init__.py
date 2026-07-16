@@ -13,6 +13,7 @@ class UserCreate(BaseModel):
     password: str = Field(..., min_length=6, max_length=100)
     email: Optional[str] = None
     role: str = Field(default="viewer")
+    display_name: Optional[str] = None
 
 
 class UserLogin(BaseModel):
@@ -37,10 +38,22 @@ class UserResponse(BaseModel):
     email: Optional[str]
     role: str
     status: str
+    display_name: Optional[str] = None
+    avatar: Optional[str] = None
     created_at: datetime
 
     class Config:
         from_attributes = True
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str = Field(..., min_length=6, max_length=100)
+
+
+class UpdateProfileRequest(BaseModel):
+    display_name: Optional[str] = None
+    email: Optional[str] = None
 
 
 # ========== 知识库 ==========
@@ -69,6 +82,7 @@ class KnowledgeBaseResponse(BaseModel):
     status: str
     doc_count: int
     chunk_count: int
+    created_by_name: Optional[str] = None
     created_at: datetime
 
     class Config:
@@ -102,7 +116,11 @@ class KnowledgeItemResponse(BaseModel):
     tags: List[Any]
     status: str
     version: int
+    created_by_name: Optional[str] = None
+    updated_by_name: Optional[str] = None
+    approved_by_name: Optional[str] = None
     created_at: datetime
+    updated_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -116,15 +134,39 @@ class QAPairResponse(BaseModel):
     qa_type: Optional[str]
     quality_score: Optional[float]
     status: str
+    ask_count: int = 0
     created_at: datetime
 
     class Config:
         from_attributes = True
 
 
+class QAPairCreate(BaseModel):
+    knowledge_id: UUID
+    question: str
+    answer: str
+    qa_type: Optional[str] = None
+
+
+class QAPairBatchImport(BaseModel):
+    knowledge_id: UUID
+    pairs: List[QAPairCreate]
+
+
+class QAPairUpdate(BaseModel):
+    question: Optional[str] = None
+    answer: Optional[str] = None
+    qa_type: Optional[str] = None
+    status: Optional[str] = None
+
+
 # ========== 对话 ==========
 class ChatSessionCreate(BaseModel):
     title: Optional[str] = None
+
+
+class ChatSessionUpdate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=500)
 
 
 class ChatMessageRequest(BaseModel):
@@ -167,6 +209,16 @@ class ChatFeedbackCreate(BaseModel):
     comment: Optional[str] = None
 
 
+class HotQuestionResponse(BaseModel):
+    id: UUID
+    question: str
+    category: Optional[str] = None
+    sort_order: int = 0
+
+    class Config:
+        from_attributes = True
+
+
 # ========== 审批 ==========
 class ApprovalRequestResponse(BaseModel):
     id: UUID
@@ -175,6 +227,9 @@ class ApprovalRequestResponse(BaseModel):
     submitter_id: UUID
     status: str
     current_step: int
+    submitter_name: Optional[str] = None
+    knowledge_title: Optional[str] = None
+    current_step_name: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 

@@ -6,6 +6,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
+from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk, QAPair
@@ -13,7 +14,8 @@ from app.models.user import User
 from app.schemas import (
     KnowledgeBaseCreate, KnowledgeBaseUpdate, KnowledgeBaseResponse,
     KnowledgeItemCreate, KnowledgeItemUpdate, KnowledgeItemResponse,
-    QAPairResponse, ApiResponse, PaginatedResponse
+    QAPairResponse, QAPairCreate, QAPairBatchImport, QAPairUpdate,
+    ApiResponse, PaginatedResponse
 )
 
 router = APIRouter()
@@ -30,7 +32,12 @@ async def list_knowledge_bases(
     db: AsyncSession = Depends(get_db),
 ):
     """获取知识库列表"""
-    query = select(KnowledgeBase)
+    creator = aliased(User)
+    query = select(
+        KnowledgeBase,
+        creator.username.label("created_by_username"),
+        creator.display_name.label("created_by_display"),
+    ).outerjoin(creator, KnowledgeBase.created_by == creator.id)
     if status:
         query = query.where(KnowledgeBase.status == status)
 
@@ -40,10 +47,27 @@ async def list_knowledge_bases(
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(KnowledgeBase.created_at.desc()))
-    bases = result.scalars().all()
+    rows = result.all()
+
+    items = []
+    for row in rows:
+        kb = row[0]
+        created_by_name = f"{row.created_by_display} {row.created_by_username}" if row.created_by_display else (row.created_by_username or None)
+        items.append({
+            "id": str(kb.id),
+            "name": kb.name,
+            "description": kb.description,
+            "category": kb.category,
+            "chunk_strategy": kb.chunk_strategy,
+            "status": kb.status,
+            "doc_count": kb.doc_count,
+            "chunk_count": kb.chunk_count,
+            "created_by_name": created_by_name,
+            "created_at": kb.created_at.isoformat() if kb.created_at else None,
+        })
 
     return ApiResponse(data={
-        "items": [KnowledgeBaseResponse.model_validate(b).model_dump(mode="json") for b in bases],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -59,11 +83,13 @@ async def create_knowledge_base(
 ):
     """创建知识库"""
     kb = KnowledgeBase(
+        tenant_id=uuid.UUID(current_user["tenant_id"]),
         name=data.name,
         description=data.description,
         category=data.category,
         chunk_strategy=data.chunk_strategy,
         embedding_model=data.embedding_model,
+        created_by=uuid.UUID(current_user["user_id"]),
     )
     db.add(kb)
     await db.flush()
@@ -131,7 +157,22 @@ async def list_knowledge_items(
     db: AsyncSession = Depends(get_db),
 ):
     """获取知识条目列表"""
-    query = select(KnowledgeItem)
+    creator = aliased(User)
+    updater = aliased(User)
+    approver = aliased(User)
+
+    query = select(
+        KnowledgeItem,
+        creator.username.label("created_by_username"),
+        creator.display_name.label("created_by_display"),
+        updater.username.label("updated_by_username"),
+        updater.display_name.label("updated_by_display"),
+        approver.username.label("approved_by_username"),
+        approver.display_name.label("approved_by_display"),
+    ).outerjoin(creator, KnowledgeItem.created_by == creator.id
+    ).outerjoin(updater, KnowledgeItem.updated_by == updater.id
+    ).outerjoin(approver, KnowledgeItem.approved_by == approver.id)
+
     count_base = select(func.count()).select_from(KnowledgeItem)
     if kb_id:
         query = query.where(KnowledgeItem.kb_id == kb_id)
@@ -142,10 +183,35 @@ async def list_knowledge_items(
 
     total = (await db.execute(count_base)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(KnowledgeItem.created_at.desc()))
-    items = result.scalars().all()
+    rows = result.all()
+
+    items = []
+    for row in rows:
+        item = row[0]
+        created_by_name = f"{row.created_by_display} {row.created_by_username}" if row.created_by_display else (row.created_by_username or None)
+        updated_by_name = f"{row.updated_by_display} {row.updated_by_username}" if row.updated_by_display else (row.updated_by_username or None)
+        approved_by_name = f"{row.approved_by_display} {row.approved_by_username}" if row.approved_by_display else (row.approved_by_username or None)
+
+        items.append({
+            "id": str(item.id),
+            "kb_id": str(item.kb_id),
+            "title": item.title,
+            "content": item.content,
+            "content_type": item.content_type,
+            "file_type": item.file_type,
+            "file_size": item.file_size,
+            "tags": item.tags or [],
+            "status": item.status,
+            "version": item.version,
+            "created_by_name": created_by_name,
+            "updated_by_name": updated_by_name,
+            "approved_by_name": approved_by_name,
+            "created_at": item.created_at.isoformat() if item.created_at else None,
+            "updated_at": item.updated_at.isoformat() if item.updated_at else None,
+        })
 
     return ApiResponse(data={
-        "items": [KnowledgeItemResponse.model_validate(i).model_dump(mode="json") for i in items],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -212,6 +278,7 @@ async def update_knowledge_item(
     for key, value in update_data.items():
         setattr(item, key, value)
     item.version += 1
+    item.updated_by = uuid.UUID(current_user["user_id"])
     await db.flush()
     return ApiResponse(message="知识条目更新成功")
 
@@ -352,24 +419,154 @@ async def generate_qa_pairs(
     )
     chunks = chunks_result.scalars().all()
 
-    # 简单问答对生成（基于内容拆分）
+    # 使用QAGenerator生成高质量问答对
+    from app.rag.qa_generator import qa_generator
     generated_count = 0
     for chunk in chunks:
-        # 基于切片内容生成简单问答对
-        qa = QAPair(
-            knowledge_id=item_id,
-            question=f"关于 {item.title} 的内容摘要",
-            answer=chunk.content[:500],
-            qa_type="factual",
-            quality_score=0.7,
-            source_chunk_id=chunk.id,
-            status="pending_review",
-        )
-        db.add(qa)
-        generated_count += 1
+        metadata = {"title": item.title}
+        pairs = await qa_generator.generate_qa_pairs(chunk.content, metadata)
+        for pair in pairs:
+            qa = QAPair(
+                knowledge_id=item_id,
+                question=pair["question"],
+                answer=pair["answer"],
+                qa_type=pair.get("qa_type", "factual"),
+                quality_score=pair.get("quality_score", 0.7),
+                source_chunk_id=chunk.id,
+                status="pending_review",
+            )
+            db.add(qa)
+            generated_count += 1
 
     await db.flush()
     return ApiResponse(message=f"已生成 {generated_count} 个问答对", data={"generated_count": generated_count})
+
+
+@router.post("/qa-pairs", response_model=ApiResponse)
+async def create_qa_pair(
+    data: QAPairCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """手动创建问答对"""
+    # 验证知识条目存在
+    result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == data.knowledge_id))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+
+    qa = QAPair(
+        knowledge_id=data.knowledge_id,
+        question=data.question,
+        answer=data.answer,
+        qa_type=data.qa_type or "manual",
+        quality_score=0.8,
+        status="approved",
+    )
+    db.add(qa)
+    await db.flush()
+    return ApiResponse(message="问答对创建成功", data={"id": str(qa.id)})
+
+
+@router.post("/qa-pairs/batch", response_model=ApiResponse)
+async def batch_import_qa_pairs(
+    data: QAPairBatchImport,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """批量导入问答对"""
+    result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == data.knowledge_id))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+
+    count = 0
+    for pair in data.pairs:
+        qa = QAPair(
+            knowledge_id=data.knowledge_id,
+            question=pair.question,
+            answer=pair.answer,
+            qa_type=pair.qa_type or "manual",
+            quality_score=0.8,
+            status="approved",
+        )
+        db.add(qa)
+        count += 1
+
+    await db.flush()
+    return ApiResponse(message=f"成功导入 {count} 个问答对", data={"imported_count": count})
+
+
+@router.put("/qa-pairs/{qa_id}", response_model=ApiResponse)
+async def update_qa_pair(
+    qa_id: uuid.UUID,
+    data: QAPairUpdate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新问答对"""
+    result = await db.execute(select(QAPair).where(QAPair.id == qa_id))
+    qa = result.scalar_one_or_none()
+    if not qa:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+
+    if data.question is not None:
+        qa.question = data.question
+    if data.answer is not None:
+        qa.answer = data.answer
+    if data.qa_type is not None:
+        qa.qa_type = data.qa_type
+    if data.status is not None:
+        qa.status = data.status
+
+    await db.commit()
+    return ApiResponse(message="问答对更新成功")
+
+
+@router.delete("/qa-pairs/{qa_id}", response_model=ApiResponse)
+async def delete_qa_pair(
+    qa_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除问答对"""
+    result = await db.execute(select(QAPair).where(QAPair.id == qa_id))
+    qa = result.scalar_one_or_none()
+    if not qa:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+
+    await db.delete(qa)
+    await db.commit()
+    return ApiResponse(message="问答对删除成功")
+
+
+@router.get("/qa-pairs/search", response_model=ApiResponse)
+async def search_qa_pairs(
+    keyword: str = Query(..., min_length=1),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """搜索问答对"""
+    query = select(QAPair).where(
+        (QAPair.question.ilike(f"%{keyword}%")) | (QAPair.answer.ilike(f"%{keyword}%"))
+    )
+    count_base = select(func.count()).select_from(QAPair).where(
+        (QAPair.question.ilike(f"%{keyword}%")) | (QAPair.answer.ilike(f"%{keyword}%"))
+    )
+
+    total = (await db.execute(count_base)).scalar()
+    result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(QAPair.ask_count.desc()))
+    pairs = result.scalars().all()
+
+    return ApiResponse(data={
+        "items": [QAPairResponse.model_validate(p).model_dump(mode="json") for p in pairs],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+    })
 
 
 @router.post("/search", response_model=ApiResponse)

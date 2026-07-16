@@ -14,7 +14,13 @@ export default function RegisterPage() {
   const onFinish = async (values: any) => {
     setLoading(true);
     try {
-      await authApi.register(values);
+      await authApi.register({
+        username: values.username,
+        password: values.password,
+        email: values.email,
+        role: values.role,
+        display_name: values.display_name,
+      });
       message.success('注册成功，请登录');
       router.push('/login');
     } catch (err: any) {
@@ -39,14 +45,20 @@ export default function RegisterPage() {
           <Text type="secondary">制造业知识库 Agent 系统</Text>
         </div>
         <Form name="register" onFinish={onFinish} size="large">
+          <Form.Item
+            label="员工姓名"
+            name="display_name"
+          >
+            <Input placeholder="请输入员工姓名" autoComplete="name" />
+          </Form.Item>
           <Form.Item name="username" rules={[{ required: true, message: '请输入用户名' }]}>
-            <Input prefix={<UserOutlined />} placeholder="用户名…" autocomplete="username" />
+            <Input prefix={<UserOutlined />} placeholder="用户名…" autoComplete="username" />
           </Form.Item>
           <Form.Item name="email" rules={[{ type: 'email', message: '请输入有效邮箱' }]}>
-            <Input prefix={<MailOutlined />} placeholder="邮箱（选填）…" type="email" autocomplete="email" />
+            <Input prefix={<MailOutlined />} placeholder="邮箱（选填）…" type="email" autoComplete="email" />
           </Form.Item>
           <Form.Item name="password" rules={[{ required: true, min: 6, message: '密码至少6位' }]}>
-            <Input.Password prefix={<LockOutlined />} placeholder="密码…" autocomplete="new-password" />
+            <Input.Password prefix={<LockOutlined />} placeholder="密码…" autoComplete="new-password" />
           </Form.Item>
           <Form.Item name="role" initialValue="viewer">
             <Select

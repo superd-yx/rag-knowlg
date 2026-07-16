@@ -1,9 +1,10 @@
 'use client';
 import React, { useEffect, useState } from 'react';
-import { Layout, Menu, Button, Avatar, Dropdown, Typography, theme } from 'antd';
+import { Layout, Menu, Button, Avatar, Dropdown, Typography, theme, Modal, Form, Input, Upload, Descriptions, message } from 'antd';
 import {
   MessageOutlined, BookOutlined, AuditOutlined, DashboardOutlined,
   UserOutlined, SettingOutlined, LogoutOutlined, MenuFoldOutlined, MenuUnfoldOutlined,
+  KeyOutlined, UploadOutlined,
 } from '@ant-design/icons';
 import { useRouter, usePathname } from 'next/navigation';
 import { useAuthStore } from '@/stores';
@@ -22,10 +23,14 @@ const menuItems = [
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const router = useRouter();
   const pathname = usePathname();
   const { user, setUser, logout: storeLogout } = useAuthStore();
   const { token: themeToken } = theme.useToken();
+  const [passwordForm] = Form.useForm();
+  const [passwordLoading, setPasswordLoading] = useState(false);
 
   useEffect(() => {
     const token = localStorage.getItem('access_token');
@@ -48,8 +53,42 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     router.push('/login');
   };
 
+  const handleAvatarUpload = async (file: File) => {
+    try {
+      const res = await authApi.uploadAvatar(file);
+      const newAvatar = res.data.data.avatar;
+      if (user) {
+        setUser({ ...user, avatar: newAvatar });
+      }
+      message.success('头像上传成功');
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '头像上传失败');
+    }
+  };
+
+  const handlePasswordChange = async () => {
+    try {
+      const values = await passwordForm.validateFields();
+      setPasswordLoading(true);
+      await authApi.changePassword({
+        old_password: values.old_password,
+        new_password: values.new_password,
+      });
+      message.success('密码修改成功');
+      setPasswordModalOpen(false);
+      passwordForm.resetFields();
+    } catch (err: any) {
+      if (err.response?.data?.detail) {
+        message.error(err.response.data.detail);
+      }
+    } finally {
+      setPasswordLoading(false);
+    }
+  };
+
   const userMenuItems = [
-    { key: 'profile', label: '个人信息', icon: <UserOutlined /> },
+    { key: 'profile', label: '个人信息', icon: <UserOutlined />, onClick: () => setProfileModalOpen(true) },
+    { key: 'password', label: '修改密码', icon: <KeyOutlined />, onClick: () => setPasswordModalOpen(true) },
     { key: 'logout', label: '退出登录', icon: <LogoutOutlined />, danger: true, onClick: handleLogout },
   ];
 
@@ -89,8 +128,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               aria-label="用户菜单"
               style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, background: 'none', border: 'none', padding: 0 }}
             >
-              <Avatar icon={<UserOutlined />} />
-              <Text>{user?.username || '用户'}</Text>
+              <Avatar src={user?.avatar || undefined} icon={<UserOutlined />} />
+              <Text>{user?.display_name || user?.username || '用户'}</Text>
             </button>
           </Dropdown>
         </Header>
@@ -99,6 +138,64 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           {children}
         </Content>
       </Layout>
+      {/* 个人信息 Modal */}
+      <Modal
+        title="个人信息"
+        open={profileModalOpen}
+        onCancel={() => setProfileModalOpen(false)}
+        footer={null}
+      >
+        <div style={{ marginBottom: 24, textAlign: 'center' }}>
+          <Avatar size={80} src={user?.avatar || undefined} icon={<UserOutlined />} />
+          <div style={{ marginTop: 12 }}>
+            <Upload
+              showUploadList={false}
+              beforeUpload={(file) => {
+                handleAvatarUpload(file);
+                return false;
+              }}
+              accept="image/jpeg,image/png,image/gif,image/webp"
+            >
+              <Button size="small" icon={<UploadOutlined />}>更换头像</Button>
+            </Upload>
+          </div>
+        </div>
+        <Descriptions column={1} size="small">
+          <Descriptions.Item label="工号">{user?.username}</Descriptions.Item>
+          <Descriptions.Item label="姓名">{user?.display_name || '-'}</Descriptions.Item>
+          <Descriptions.Item label="邮箱">{user?.email || '-'}</Descriptions.Item>
+          <Descriptions.Item label="角色">{user?.role}</Descriptions.Item>
+        </Descriptions>
+      </Modal>
+
+      {/* 修改密码 Modal */}
+      <Modal
+        title="修改密码"
+        open={passwordModalOpen}
+        onCancel={() => setPasswordModalOpen(false)}
+        onOk={handlePasswordChange}
+        confirmLoading={passwordLoading}
+      >
+        <Form form={passwordForm} layout="vertical">
+          <Form.Item label="原密码" name="old_password" rules={[{ required: true, message: '请输入原密码' }]}>
+            <Input.Password />
+          </Form.Item>
+          <Form.Item label="新密码" name="new_password" rules={[{ required: true, message: '请输入新密码' }, { min: 6, message: '密码至少6位' }]}>
+            <Input.Password />
+          </Form.Item>
+          <Form.Item label="确认新密码" name="confirm_password" rules={[
+            { required: true, message: '请确认新密码' },
+            ({ getFieldValue }) => ({
+              validator(_, value) {
+                if (!value || getFieldValue('new_password') === value) return Promise.resolve();
+                return Promise.reject(new Error('两次密码不一致'));
+              },
+            }),
+          ]}>
+            <Input.Password />
+          </Form.Item>
+        </Form>
+      </Modal>
     </Layout>
   );
 }

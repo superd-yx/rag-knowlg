@@ -10,10 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from app.core.database import get_db
 from app.core.security import get_current_user
-from app.models.chat import ChatSession, ChatMessage, ChatFeedback
+from app.models.chat import ChatSession, ChatMessage, ChatFeedback, HotQuestion
+from app.models.knowledge import QAPair
 from app.schemas import (
     ChatSessionCreate, ChatMessageRequest, ChatSessionResponse,
-    ChatMessageResponse, ChatFeedbackCreate, ApiResponse
+    ChatMessageResponse, ChatFeedbackCreate, ChatSessionUpdate, ApiResponse
 )
 from app.core.logging import logger
 
@@ -104,6 +105,29 @@ async def delete_session(
     return ApiResponse(message="会话已删除")
 
 
+@router.put("/sessions/{session_id}", response_model=ApiResponse)
+async def rename_session(
+    session_id: uuid.UUID,
+    data: ChatSessionUpdate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """重命名会话"""
+    result = await db.execute(
+        select(ChatSession).where(
+            ChatSession.id == session_id,
+            ChatSession.user_id == uuid.UUID(current_user["user_id"]),
+        )
+    )
+    session = result.scalar_one_or_none()
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    session.title = data.title
+    await db.commit()
+    return ApiResponse(message="会话重命名成功", data={"title": session.title})
+
+
 # ==================== 消息发送 ====================
 
 @router.post("/sessions/{session_id}/messages")
@@ -127,6 +151,9 @@ async def send_message(
     )
     db.add(user_msg)
     session.message_count = (session.message_count or 0) + 1
+    # 首条消息自动命名会话
+    if session.message_count == 1:
+        session.title = data.content[:50]
     await db.flush()
 
     # 构建对话历史
@@ -153,7 +180,7 @@ async def send_message(
         await asyncio.sleep(0.3)
 
         # 生成回答（模拟流式输出）
-        sources = [{"title": d["title"], "chunk_id": d["id"], "relevance_score": d["score"]} for d in retrieved_docs]
+        sources = [{"title": d["title"], "chunk_id": d["id"], "content": d.get("content", ""), "chunk_index": d.get("chunk_index"), "relevance_score": d["score"], "source": d.get("source", "document")} for d in retrieved_docs]
 
         response_text = await generate_response(data.content, retrieved_docs, history)
         tokens = list(response_text)
@@ -229,28 +256,101 @@ async def get_chat_history(
     })
 
 
+# ==================== 热门问题 ====================
+
+@router.get("/hot-questions", response_model=ApiResponse)
+async def get_hot_questions(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取热门问题（按角色权限过滤）"""
+    # 先从数据库查询
+    result = await db.execute(
+        select(HotQuestion)
+        .where(HotQuestion.status == "active")
+        .order_by(HotQuestion.sort_order)
+        .limit(6)
+    )
+    questions = result.scalars().all()
+
+    # 按角色过滤
+    user_role = current_user.get("role", "viewer")
+    filtered = []
+    for q in questions:
+        # role_scope 为空列表表示所有角色可见
+        if not q.role_scope or user_role in q.role_scope:
+            filtered.append({
+                "id": str(q.id),
+                "question": q.question,
+                "category": q.category,
+                "sort_order": q.sort_order,
+            })
+
+    # 若数据库无数据，返回默认制造业热门问题
+    if not filtered:
+        defaults = [
+            "CNC数控机床日常维护要点有哪些？",
+            "SMT贴片机常见故障如何排查？",
+            "注塑成型工艺参数如何设置？",
+            "设备故障诊断的标准流程是什么？",
+            "制造业安全生产规范有哪些要求？",
+            "如何提高生产线效率？",
+        ]
+        filtered = [
+            {"id": f"default-{i}", "question": q, "category": "制造业通用", "sort_order": i}
+            for i, q in enumerate(defaults)
+        ]
+
+    return ApiResponse(data={"items": filtered[:6]})
+
+
 # ==================== RAG 辅助函数 ====================
 
 async def retrieve_relevant_docs(query: str, db: AsyncSession) -> list:
-    """检索相关文档（简化版关键词匹配）"""
+    """检索相关文档（关键词匹配 + 问答对）"""
     from app.models.knowledge import KnowledgeItem, DocumentChunk
+    # 检索文档切片
     result = await db.execute(
-        select(DocumentChunk).where(DocumentChunk.content.ilike(f"%{query[:20]}%")).limit(5)
+        select(DocumentChunk, KnowledgeItem)
+        .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
+        .where(DocumentChunk.content.ilike(f"%{query[:20]}%"))
+        .limit(5)
     )
-    chunks = result.scalars().all()
+    rows = result.all()
 
-    if not chunks:
-        result = await db.execute(select(DocumentChunk).limit(3))
-        chunks = result.scalars().all()
+    if not rows:
+        result = await db.execute(
+            select(DocumentChunk, KnowledgeItem)
+            .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
+            .limit(3)
+        )
+        rows = result.all()
 
     docs = []
-    for chunk in chunks[:5]:
+    for chunk, item in rows[:5]:
         docs.append({
             "id": str(chunk.id),
-            "title": f"文档片段 #{chunk.chunk_index}",
-            "content": chunk.content[:200],
-            "score": 0.8,
+            "title": item.title,
+            "chunk_index": chunk.chunk_index,
+            "content": chunk.content,
+            "score": 0.85,
+            "source": "document",
         })
+    # 匹配问答对
+    qa_result = await db.execute(
+        select(QAPair).where(QAPair.question.ilike(f"%{query[:30]}%")).limit(3)
+    )
+    qa_pairs = qa_result.scalars().all()
+    for qa in qa_pairs:
+        qa.ask_count += 1
+        docs.append({
+            "id": str(qa.id),
+            "title": qa.question,
+            "content": qa.answer,
+            "score": 0.9,
+            "source": "qa_pair",
+        })
+    await db.flush()
     return docs
 
 

@@ -21,6 +21,7 @@ class KnowledgeBase(Base):
     status: Mapped[str] = mapped_column(String(20), default="active")
     doc_count: Mapped[int] = mapped_column(Integer, default=0)
     chunk_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     items: Mapped[list["KnowledgeItem"]] = relationship(back_populates="knowledge_base")
@@ -42,7 +43,10 @@ class KnowledgeItem(Base):
     status: Mapped[str] = mapped_column(String(20), default="draft")
     version: Mapped[int] = mapped_column(Integer, default=1)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    updated_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    approved_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
     knowledge_base: Mapped["KnowledgeBase"] = relationship(back_populates="items")
     chunks: Mapped[list["DocumentChunk"]] = relationship(back_populates="knowledge_item")
@@ -75,6 +79,7 @@ class QAPair(Base):
     quality_score: Mapped[float] = mapped_column(Float, nullable=True)
     source_chunk_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("document_chunks.id"), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="pending_review")
+    ask_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     knowledge_item: Mapped["KnowledgeItem"] = relationship(back_populates="qa_pairs")
