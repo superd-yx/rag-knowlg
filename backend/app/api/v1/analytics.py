@@ -43,6 +43,38 @@ async def get_overview(
     # 用户统计
     user_count = (await db.execute(select(func.count()).select_from(User))).scalar()
 
+    # 质量指标
+    total_messages = (await db.execute(
+        select(func.count()).select_from(ChatMessage)
+    )).scalar() or 0
+
+    # 召回率 = 有反馈且评分>=4的消息数 / 总消息数
+    rated_messages = (await db.execute(
+        select(func.count()).select_from(ChatFeedback).where(ChatFeedback.rating >= 4)
+    )).scalar() or 0
+    recall_rate = round(rated_messages / total_messages, 4) if total_messages > 0 else 0
+
+    # 准确率 = 有帮助反馈数 / 总反馈数
+    total_feedback = (await db.execute(
+        select(func.count()).select_from(ChatFeedback)
+    )).scalar() or 0
+    helpful_feedback = (await db.execute(
+        select(func.count()).select_from(ChatFeedback).where(ChatFeedback.is_helpful == True)
+    )).scalar() or 0
+    accuracy_rate = round(helpful_feedback / total_feedback, 4) if total_feedback > 0 else 0
+
+    # 平均回复耗时（仅 assistant 角色消息）
+    avg_latency = (await db.execute(
+        select(func.avg(ChatMessage.latency_ms)).where(
+            ChatMessage.role == "assistant",
+            ChatMessage.latency_ms.isnot(None)
+        )
+    )).scalar()
+    avg_latency = round(avg_latency, 2) if avg_latency else 0
+
+    # 平均首token时间（暂用 latency_ms/2 估算）
+    avg_ttft = round(avg_latency / 2, 2) if avg_latency > 0 else 0
+
     return ApiResponse(data={
         "knowledge": {
             "total_bases": kb_count,
@@ -55,6 +87,12 @@ async def get_overview(
         },
         "users": {
             "total_users": user_count,
+        },
+        "quality": {
+            "recall_rate": recall_rate,
+            "accuracy_rate": accuracy_rate,
+            "avg_latency_ms": avg_latency,
+            "avg_ttft_ms": avg_ttft,
         },
     })
 

@@ -10,6 +10,7 @@ from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk, QAPair
+from app.models.approval import ApprovalWorkflow, ApprovalRequest
 from app.models.user import User
 from app.schemas import (
     KnowledgeBaseCreate, KnowledgeBaseUpdate, KnowledgeBaseResponse,
@@ -338,10 +339,23 @@ async def upload_document(
         file_path=file.filename,
         file_size=len(content_bytes),
         created_by=uuid.UUID(current_user["user_id"]),
-        status="draft",
+        status="pending_review",
     )
     db.add(item)
     await db.flush()
+
+    # 自动创建审批请求
+    wf_result = await db.execute(select(ApprovalWorkflow).limit(1))
+    workflow = wf_result.scalar_one_or_none()
+    if workflow:
+        approval_req = ApprovalRequest(
+            workflow_id=workflow.id,
+            knowledge_id=item.id,
+            submitter_id=uuid.UUID(current_user["user_id"]),
+            status="pending",
+            current_step=1,
+        )
+        db.add(approval_req)
 
     # 切片处理
     chunks = chunk_document(text_content, kb.chunk_strategy)
@@ -373,6 +387,7 @@ async def upload_document(
 @router.get("/qa-pairs", response_model=ApiResponse)
 async def list_qa_pairs(
     knowledge_id: Optional[uuid.UUID] = None,
+    kb_id: Optional[uuid.UUID] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
@@ -384,6 +399,9 @@ async def list_qa_pairs(
     if knowledge_id:
         query = query.where(QAPair.knowledge_id == knowledge_id)
         count_base = count_base.where(QAPair.knowledge_id == knowledge_id)
+    if kb_id:
+        query = query.join(KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id).where(KnowledgeItem.kb_id == kb_id)
+        count_base = count_base.join(KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id).where(KnowledgeItem.kb_id == kb_id)
 
     total = (await db.execute(count_base)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(QAPair.created_at.desc()))
@@ -430,7 +448,7 @@ async def generate_qa_pairs(
                 knowledge_id=item_id,
                 question=pair["question"],
                 answer=pair["answer"],
-                qa_type=pair.get("qa_type", "factual"),
+                qa_type='auto',
                 quality_score=pair.get("quality_score", 0.7),
                 source_chunk_id=chunk.id,
                 status="pending_review",
@@ -461,7 +479,7 @@ async def create_qa_pair(
         answer=data.answer,
         qa_type=data.qa_type or "manual",
         quality_score=0.8,
-        status="approved",
+        status="pending_review",
     )
     db.add(qa)
     await db.flush()
@@ -486,9 +504,9 @@ async def batch_import_qa_pairs(
             knowledge_id=data.knowledge_id,
             question=pair.question,
             answer=pair.answer,
-            qa_type=pair.qa_type or "manual",
+            qa_type='manual',
             quality_score=0.8,
-            status="approved",
+            status="pending_review",
         )
         db.add(qa)
         count += 1
@@ -538,6 +556,24 @@ async def delete_qa_pair(
     await db.delete(qa)
     await db.commit()
     return ApiResponse(message="问答对删除成功")
+
+
+@router.post("/qa-pairs/batch-delete", response_model=ApiResponse)
+async def batch_delete_qa_pairs(
+    data: dict,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """批量删除问答对"""
+    ids = data.get("ids", [])
+    if not ids:
+        raise HTTPException(status_code=400, detail="请提供要删除的问答对ID列表")
+    result = await db.execute(select(QAPair).where(QAPair.id.in_([uuid.UUID(i) for i in ids])))
+    pairs = result.scalars().all()
+    for pair in pairs:
+        await db.delete(pair)
+    await db.commit()
+    return ApiResponse(message=f"成功删除 {len(pairs)} 个问答对", data={"deleted_count": len(pairs)})
 
 
 @router.get("/qa-pairs/search", response_model=ApiResponse)

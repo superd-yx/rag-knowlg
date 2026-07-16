@@ -91,6 +91,12 @@ export interface AnalyticsOverview {
   knowledge: { total_bases: number; total_items: number; pending_review: number };
   chat: { total_sessions: number; today_messages: number };
   users: { total_users: number };
+  quality?: {
+    recall_rate: number;
+    accuracy_rate: number;
+    avg_latency_ms: number;
+    avg_ttft_ms: number;
+  };
 }
 
 export interface ApiResponse<T = any> {

@@ -20,6 +20,9 @@ export default function QAPairsTab() {
   const [bases, setBases] = useState<KnowledgeBase[]>([]);
   const [newItemModalOpen, setNewItemModalOpen] = useState(false);
   const [newItemLoading, setNewItemLoading] = useState(false);
+  const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
+  const [selectedBaseId, setSelectedBaseId] = useState<string | undefined>(undefined);
+  const [selectedItemId, setSelectedItemId] = useState<string | undefined>(undefined);
   const [form] = Form.useForm();
   const [editForm] = Form.useForm();
   const [newItemForm] = Form.useForm();
@@ -28,6 +31,7 @@ export default function QAPairsTab() {
   useEffect(() => {
     loadQAPairs();
     loadItems();
+    loadBases();
   }, []);
 
   const loadQAPairs = async (searchKeyword?: string) => {
@@ -37,7 +41,10 @@ export default function QAPairsTab() {
       if (searchKeyword && searchKeyword.trim()) {
         res = await knowledgeApi.searchQAPairs(searchKeyword.trim());
       } else {
-        res = await knowledgeApi.listQAPairs({ page_size: 50 });
+        const params: any = { page_size: 50 };
+        if (selectedBaseId) params.kb_id = selectedBaseId;
+        if (selectedItemId) params.knowledge_id = selectedItemId;
+        res = await knowledgeApi.listQAPairs(params);
       }
       setQaPairs(res.data.data.items || []);
     } catch (err) {
@@ -144,10 +151,31 @@ export default function QAPairsTab() {
     try {
       await knowledgeApi.deleteQAPair(id);
       message.success('问答对删除成功');
+      setSelectedRowKeys(prev => prev.filter(k => k !== id));
       loadQAPairs(keyword);
     } catch (err) {
       message.error('删除失败');
     }
+  };
+
+  const handleBatchDelete = async () => {
+    try {
+      await knowledgeApi.batchDeleteQAPairs(selectedRowKeys);
+      message.success(`成功删除 ${selectedRowKeys.length} 个问答对`);
+      setSelectedRowKeys([]);
+      loadQAPairs(keyword);
+    } catch (err) {
+      message.error('批量删除失败');
+    }
+  };
+
+  const filteredItems = selectedBaseId
+    ? items.filter(item => item.kb_id === selectedBaseId)
+    : items;
+
+  const handleBaseChange = (val: string | undefined) => {
+    setSelectedBaseId(val);
+    setSelectedItemId(undefined);
   };
 
   const handleGenerate = async () => {
@@ -251,7 +279,11 @@ export default function QAPairsTab() {
       dataIndex: 'qa_type',
       key: 'qa_type',
       width: 100,
-      render: (text: string) => text ? <Tag>{text}</Tag> : '-',
+      render: (text: string) => {
+        if (text === 'manual') return <Tag>手动</Tag>;
+        if (text === 'auto') return <Tag color="blue">自动</Tag>;
+        return text ? <Tag>{text}</Tag> : '-';
+      },
     },
     {
       title: '状态',
@@ -259,12 +291,10 @@ export default function QAPairsTab() {
       key: 'status',
       width: 100,
       render: (text: string) => {
-        const colors: Record<string, string> = {
-          approved: 'success',
-          pending_review: 'processing',
-          rejected: 'error',
-        };
-        return <Tag color={colors[text] || 'default'}>{text}</Tag>;
+        if (text === 'pending_review') return <Tag color="orange">待审核</Tag>;
+        if (text === 'approved') return <Tag color="green">已审核</Tag>;
+        if (text === 'rejected') return <Tag color="red">已驳回</Tag>;
+        return <Tag>{text}</Tag>;
       },
     },
     {
@@ -300,6 +330,24 @@ export default function QAPairsTab() {
   return (
     <div style={{ overscrollBehavior: 'contain' }}>
       <Card>
+        <Space style={{ marginBottom: 12 }} wrap>
+          <Select
+            placeholder="选择知识库"
+            allowClear
+            style={{ width: 200 }}
+            value={selectedBaseId}
+            onChange={handleBaseChange}
+            options={bases.map(b => ({ label: b.name, value: b.id }))}
+          />
+          <Select
+            placeholder="选择知识条目"
+            allowClear
+            style={{ width: 200 }}
+            value={selectedItemId}
+            onChange={(val) => { setSelectedItemId(val); }}
+            options={filteredItems.map(i => ({ label: i.title, value: i.id }))}
+          />
+        </Space>
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16, flexWrap: 'wrap', gap: 8 }}>
           <Space>
             <Input
@@ -314,6 +362,11 @@ export default function QAPairsTab() {
             <Button onClick={handleSearch}>搜索</Button>
           </Space>
           <Space wrap>
+            {selectedRowKeys.length > 0 && (
+              <Popconfirm title={`确定删除选中的 ${selectedRowKeys.length} 个问答对？`} onConfirm={handleBatchDelete}>
+                <Button danger>批量删除 ({selectedRowKeys.length})</Button>
+              </Popconfirm>
+            )}
             <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setAddModalOpen(true); }}>新增问答对</Button>
             <Button icon={<UploadOutlined />} onClick={() => { form.resetFields(); setImportModalOpen(true); }}>批量导入</Button>
             <Button icon={<ThunderboltOutlined />} onClick={() => { form.resetFields(); setGenerateModalOpen(true); }}>智能生成</Button>
@@ -325,6 +378,10 @@ export default function QAPairsTab() {
           dataSource={qaPairs}
           rowKey="id"
           loading={loading}
+          rowSelection={{
+            selectedRowKeys,
+            onChange: (keys) => setSelectedRowKeys(keys as string[]),
+          }}
           pagination={{
             pageSize: 10,
             showSizeChanger: true,

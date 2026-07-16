@@ -100,6 +100,7 @@ export const knowledgeApi = {
     api.put(`/knowledge/qa-pairs/${id}`, data),
   deleteQAPair: (id: string) =>
     api.delete(`/knowledge/qa-pairs/${id}`),
+  batchDeleteQAPairs: (ids: string[]) => api.post('/knowledge/qa-pairs/batch-delete', { ids }),
   searchQAPairs: (keyword: string, params?: any) =>
     api.get('/knowledge/qa-pairs/search', { params: { keyword, ...params } }),
   search: (keyword: string, params?: any) => api.post('/knowledge/search', null, { params: { keyword, ...params } }),

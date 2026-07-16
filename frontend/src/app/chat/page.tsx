@@ -287,7 +287,7 @@ export default function ChatPage() {
                     <Text ellipsis style={{ flex: 1 }} title={item.title || '新对话'}>
                       {item.title || '新对话'}
                     </Text>
-                    <div className="session-actions" style={{ display: 'none', gap: 4, marginLeft: 8 }}>
+                    <div className="session-actions" style={{ display: 'flex', gap: 4, marginLeft: 8 }}>
                       <Button
                         type="text"
                         size="small"
@@ -350,6 +350,25 @@ export default function ChatPage() {
                 </div>
               </div>
             )}
+            <div style={{ width: '100%', maxWidth: 640, marginTop: 24 }}>
+              <Space.Compact style={{ width: '100%' }}>
+                <Upload
+                  showUploadList={false}
+                  beforeUpload={handleFileUpload}
+                  accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg,.gif,.webp"
+                  multiple
+                >
+                  <Button icon={<PaperClipOutlined />} size="large" />
+                </Upload>
+                <Input.Search
+                  placeholder="您的问题，按 Enter 发送…"
+                  enterButton={<SendOutlined />}
+                  size="large"
+                  onSearch={(value) => value.trim() && handleHotQuestion(value.trim())}
+                  disabled={loading}
+                />
+              </Space.Compact>
+            </div>
           </div>
         ) : (
           <>
@@ -472,11 +491,6 @@ export default function ChatPage() {
         )}
       </Drawer>
 
-      <style jsx>{`
-        .session-item:hover .session-actions {
-          display: flex !important;
-        }
-      `}</style>
-    </div>
+      </div>
   );
 }
