@@ -3,7 +3,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs, Steps, Spin } from 'antd';
 import { CheckOutlined, CloseOutlined } from '@ant-design/icons';
 import { approvalApi, analyticsApi, knowledgeApi } from '@/services/api';
-import { ApprovalRequest, VersionDiff } from '@/types';
+import { ApprovalRequest, VersionDiff, QAPair } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import ApprovalTable from '@/components/approval/ApprovalTable';
 import ApproveModal from '@/components/approval/ApproveModal';
@@ -20,6 +20,9 @@ export default function ApprovalPage() {
   const [currentRequest, setCurrentRequest] = useState<ApprovalRequest | null>(null);
   const [approveDiffData, setApproveDiffData] = useState<VersionDiff | null>(null);
   const [approveDiffLoading, setApproveDiffLoading] = useState(false);
+  // Phase D: QA 对批量审批明细
+  const [qaPairsList, setQaPairsList] = useState<QAPair[]>([]);
+  const [qaPairsLoading, setQaPairsLoading] = useState(false);
 
   useEffect(() => {
     loadPending();
@@ -68,14 +71,32 @@ export default function ApprovalPage() {
     }
   };
 
+  // Phase D: 打开 Modal 时加载 QA 对明细（仅 qa_pairs 类型）
+  const loadQaPairs = async (req: ApprovalRequest) => {
+    setQaPairsList([]);
+    setQaPairsLoading(true);
+    try {
+      const res = await approvalApi.listRequestQAPairs(req.id);
+      setQaPairsList(res.data.data.items || []);
+    } catch {
+      // 加载失败不阻塞审批
+    } finally {
+      setQaPairsLoading(false);
+    }
+  };
+
   const handleAction = (record: ApprovalRequest, action: 'approve' | 'reject') => {
     setCurrentId(record.id);
     setCurrentRequest(record);
     setCurrentAction(action);
     setComment('');
     setApproveDiffData(null);
+    setQaPairsList([]);
     setModalOpen(true);
-    if (action === 'approve') {
+    // Phase D: 根据类型加载不同明细
+    if (record.request_type === 'qa_pairs') {
+      loadQaPairs(record);
+    } else if (action === 'approve') {
       loadApproveDiff(record);
     }
   };
@@ -148,6 +169,8 @@ export default function ApprovalPage() {
         diffLoading={approveDiffLoading}
         stepsItems={stepsItems}
         currentStepIndex={currentStepIndex}
+        qaPairs={qaPairsList}
+        qaPairsLoading={qaPairsLoading}
       />
     </div>
   );

@@ -1,8 +1,8 @@
 'use client';
 import React from 'react';
-import { Drawer, Tag, Typography } from 'antd';
+import { Drawer, Tag, Typography, Divider } from 'antd';
 
-const { Text } = Typography;
+const { Text, Paragraph } = Typography;
 
 export interface SourceItem {
   title: string;
@@ -10,6 +10,8 @@ export interface SourceItem {
   content?: string;
   chunk_index?: number;
   relevance_score?: number;
+  start_line?: number;
+  end_line?: number;
   source?: string;
 }
 
@@ -21,9 +23,19 @@ export interface SourceDrawerProps {
 
 /**
  * 引用来源抽屉
- * 从 chat/page.tsx 提取，保持原有 UI 与行为不变。
+ *
+ * Phase B 改动：
+ * - SourceItem 新增 start_line / end_line 字段
+ * - 渲染文档行号区间 Tag
+ * - 相关度百分比显示（保留并强化）
+ * - 底部说明文字动态包含行号区间
  */
 export default function SourceDrawer({ open, source, onClose }: SourceDrawerProps) {
+  const relevancePct = source?.relevance_score != null
+    ? Math.round((source.relevance_score || 0) * 100)
+    : null;
+  const hasLineRange = source?.start_line != null && source?.end_line != null;
+
   return (
     <Drawer
       title="参考来源详情"
@@ -37,13 +49,27 @@ export default function SourceDrawer({ open, source, onClose }: SourceDrawerProp
           <div style={{ marginBottom: 16 }}>
             <Text strong style={{ fontSize: 15 }}>{source.title}</Text>
           </div>
-          {source.chunk_index != null && (
-            <div style={{ marginBottom: 12 }}>
+
+          {/* 元信息 Tag 区 */}
+          <div style={{ marginBottom: 12, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {source.chunk_index != null && (
               <Tag color="orange">文档片段 #{source.chunk_index + 1}</Tag>
-              <Tag color="blue">相关度: {Math.round((source.relevance_score || 0) * 100)}%</Tag>
-              {source.source === 'qa_pair' && <Tag color="green">问答对</Tag>}
-            </div>
-          )}
+            )}
+            {relevancePct != null && (
+              <Tag color={relevancePct >= 70 ? 'green' : relevancePct >= 40 ? 'blue' : 'default'}>
+                文档相关度: {relevancePct}%
+              </Tag>
+            )}
+            {hasLineRange && (
+              <Tag color="cyan">文档位置: 第 {source.start_line}-{source.end_line} 行</Tag>
+            )}
+            {source.source === 'qa_pair' && <Tag color="purple">问答对</Tag>}
+            {source.source === 'document' && <Tag color="geekblue">知识文档</Tag>}
+          </div>
+
+          <Divider style={{ margin: '12px 0' }} />
+
+          {/* 内容区 */}
           <div style={{
             padding: 16,
             background: '#fffbe6',
@@ -55,11 +81,14 @@ export default function SourceDrawer({ open, source, onClose }: SourceDrawerProp
               {source.content || '暂无内容'}
             </Text>
           </div>
+
+          {/* 说明区 */}
           <div style={{ marginTop: 16, padding: 12, background: '#f6f8fa', borderRadius: 8 }}>
-            <Text type="secondary" style={{ fontSize: 12 }}>
+            <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
               该片段来自知识库文档，红色左边框标注表示此内容为 AI 回答的引用来源。
-              片段内容来自文档切片，可能是原始文档的一部分。
-            </Text>
+              {hasLineRange && <>片段位于原文档第 <Text strong>{source.start_line}</Text>-<Text strong>{source.end_line}</Text> 行。</>}
+              {relevancePct != null && <>经检索重排计算，该片段与用户问题的相关度为 <Text strong>{relevancePct}%</Text>。</>}
+            </Paragraph>
           </div>
         </div>
       )}

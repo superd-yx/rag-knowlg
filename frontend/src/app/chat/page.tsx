@@ -150,6 +150,8 @@ export default function ChatPage() {
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();
       let assistantContent = '';
+      // Phase B.5: SSE 缓冲解析，按 \n\n 分割完整事件，避免跨 chunk 的 data 行漏解析
+      let sseBuffer = '';
 
       addMessage({ id: 'temp-assistant-' + Date.now(), session_id: sessionId, role: 'assistant', content: '', sources: [], intent: '', tokens_used: 0, created_at: new Date().toISOString() });
 
@@ -157,28 +159,59 @@ export default function ChatPage() {
         const { done, value } = await reader.read();
         if (done) break;
 
-        const chunk = decoder.decode(value);
-        const lines = chunk.split('\n');
+        sseBuffer += decoder.decode(value, { stream: true });
+        // SSE 事件以空行(\n\n)分隔
+        const events = sseBuffer.split('\n\n');
+        // 最后一段可能不完整，保留到下次拼接
+        sseBuffer = events.pop() || '';
 
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            try {
-              const data = JSON.parse(line.slice(6));
-              if (data.content) {
-                assistantContent += data.content;
-                updateLastMessage(assistantContent);
-              }
-              if (data.sources) {
-                const currentMessages = useChatStore.getState().messages;
-                const updated = [...currentMessages];
-                const last = updated[updated.length - 1];
-                if (last && last.role === 'assistant') {
-                  updated[updated.length - 1] = { ...last, sources: data.sources };
-                }
-                setMessages(updated);
-              }
-            } catch {}
+        for (const evt of events) {
+          if (!evt.trim()) continue;
+          let eventType = '';
+          let dataStr = '';
+          for (const line of evt.split('\n')) {
+            if (line.startsWith('event: ')) {
+              eventType = line.slice(7).trim();
+            } else if (line.startsWith('data: ')) {
+              dataStr += line.slice(6);
+            }
           }
+          if (!dataStr) continue;
+          try {
+            const data = JSON.parse(dataStr);
+            if (eventType === 'token' && data.content) {
+              assistantContent += data.content;
+              updateLastMessage(assistantContent);
+            } else if (eventType === 'done') {
+              // Phase B.2: 用真实 message_id 回写最后一条 assistant 消息
+              const currentMessages = useChatStore.getState().messages;
+              const updated = [...currentMessages];
+              const last = updated[updated.length - 1];
+              if (last && last.role === 'assistant') {
+                updated[updated.length - 1] = {
+                  ...last,
+                  id: data.message_id || last.id,
+                  sources: data.sources || last.sources,
+                  tokens_used: data.tokens_used ?? last.tokens_used,
+                };
+              }
+              setMessages(updated);
+            } else if (eventType === 'retrieving' || eventType === 'thinking') {
+              // 阶段提示事件，可扩展为 UI 提示
+            } else if (data.content) {
+              // 兼容无 event 类型的 data
+              assistantContent += data.content;
+              updateLastMessage(assistantContent);
+            } else if (data.sources) {
+              const currentMessages = useChatStore.getState().messages;
+              const updated = [...currentMessages];
+              const last = updated[updated.length - 1];
+              if (last && last.role === 'assistant') {
+                updated[updated.length - 1] = { ...last, sources: data.sources };
+              }
+              setMessages(updated);
+            }
+          } catch {}
         }
       }
 
@@ -293,7 +326,11 @@ export default function ChatPage() {
                   accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg,.gif,.webp"
                   multiple
                 >
-                  <Button icon={<PaperClipOutlined />} size="large" />
+                  <Button
+                    icon={<PaperClipOutlined />}
+                    size="large"
+                    style={{ height: 40, borderRadius: '6px 0 0 6px' }}
+                  />
                 </Upload>
                 <Input.Search
                   placeholder="您的问题，按 Enter 发送…"
@@ -301,6 +338,7 @@ export default function ChatPage() {
                   size="large"
                   onSearch={(value) => value.trim() && handleHotQuestion(value.trim())}
                   disabled={loading}
+                  style={{ height: 40 }}
                 />
               </Space.Compact>
             </div>
@@ -326,14 +364,17 @@ export default function ChatPage() {
               </div>
             )}
             <div style={{ padding: '12px 16px', borderTop: '1px solid #f0f0f0' }}>
-              <Space.Compact style={{ width: '100%' }}>
+              <Space.Compact style={{ width: '100%', alignItems: 'stretch' }}>
                 <Upload
                   showUploadList={false}
                   beforeUpload={handleFileUpload}
                   accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg,.gif,.webp"
                   multiple
                 >
-                  <Button icon={<PaperClipOutlined />} style={{ height: 'auto' }} />
+                  <Button
+                    icon={<PaperClipOutlined />}
+                    style={{ height: 40, borderRadius: '6px 0 0 6px' }}
+                  />
                 </Upload>
                 <TextArea
                   value={inputValue}
@@ -343,9 +384,9 @@ export default function ChatPage() {
                   autoSize={{ minRows: 1, maxRows: 4 }}
                   disabled={loading}
                   autoComplete="off"
-                  style={{ flex: 1 }}
+                  style={{ flex: 1, minHeight: 40, resize: 'none' }}
                 />
-                <Button type="primary" icon={<SendOutlined />} onClick={handleSend} loading={loading} />
+                <Button type="primary" icon={<SendOutlined />} onClick={handleSend} loading={loading} style={{ height: 40 }} />
               </Space.Compact>
             </div>
           </>

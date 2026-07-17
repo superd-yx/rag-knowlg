@@ -169,6 +169,8 @@ export const approvalApi = {
   reject: (id: string, comment?: string) => api.post(`/approval/${id}/reject`, { comment }),
   submitForApproval: (knowledgeId: string) => api.post(`/approval/submit/${knowledgeId}`),
   listWorkflows: () => api.get('/approval/workflows'),
+  // Phase D: 获取审批请求关联的 QA 对明细（用于批量审批 Modal 展示）
+  listRequestQAPairs: (requestId: string) => api.get(`/approval/${requestId}/qa-pairs`),
 };
 
 // ========== 数据分析 ==========

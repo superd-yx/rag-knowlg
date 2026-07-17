@@ -76,6 +76,8 @@ export interface ApprovalRequest {
   current_step_name?: string;
   workflow_steps?: any[];
   workflow_name?: string;
+  request_type?: string;  // 'knowledge_item' | 'qa_pairs'
+  qa_count?: number;      // 关联 QA 对数量（仅 qa_pairs 类型）
   created_at: string;
   updated_at?: string;
 }
@@ -116,6 +118,7 @@ export interface QAPair {
   quality_score: number;
   status: string;
   ask_count: number;
+  approval_request_id?: string;
   created_at: string;
 }
 

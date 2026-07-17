@@ -21,8 +21,16 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
   };
 
   const columns: any[] = [
-    { title: '知识条目', dataIndex: 'knowledge_title', key: 'knowledge_title', width: 200, ellipsis: true,
+    // Phase D: 新增"类型"列，区分知识条目审批 / QA 对批量审批
+    { title: '类型', dataIndex: 'request_type', key: 'request_type', width: 110,
+      render: (t: string) => t === 'qa_pairs'
+        ? <Tag color="purple">QA对批量</Tag>
+        : <Tag color="blue">知识条目</Tag> },
+    { title: '知识条目/QA对所属', dataIndex: 'knowledge_title', key: 'knowledge_title', width: 200, ellipsis: true,
       render: (text: string, record: any) => text || (record.knowledge_id ? record.knowledge_id.substring(0, 8) + '...' : '-') },
+    // Phase D: 新增"QA数量"列，仅 qa_pairs 类型有值
+    { title: 'QA数量', dataIndex: 'qa_count', key: 'qa_count', width: 90,
+      render: (v: number) => v != null ? v : '-' },
     { title: '提交人', dataIndex: 'submitter_name', key: 'submitter_name', width: 140,
       render: (text: string, record: any) => text || (record.submitter_id ? record.submitter_id.substring(0, 8) + '...' : '-') },
     { title: '状态', dataIndex: 'status', key: 'status', width: 100,
