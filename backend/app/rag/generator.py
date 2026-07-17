@@ -40,19 +40,19 @@ class ResponseGenerator:
             return
         try:
             base_url = self.base_url or "http://localhost:11434/v1"
-            model_kwargs: Dict[str, Any] = {}
+            # seed 必须作为顶层参数传入，不能放在 model_kwargs 里（LangChain 校验限制）
+            init_kwargs: Dict[str, Any] = {
+                "model": self.model,
+                "api_key": self.api_key,
+                "base_url": base_url,
+                "temperature": settings.LLM_TEMPERATURE,
+                "max_tokens": settings.LLM_MAX_TOKENS,
+                "streaming": True,
+                "timeout": settings.LLM_REQUEST_TIMEOUT,
+            }
             if settings.LLM_SEED is not None:
-                model_kwargs["seed"] = settings.LLM_SEED
-            self._llm = ChatOpenAI(
-                model=self.model,
-                api_key=self.api_key,
-                base_url=base_url,
-                temperature=settings.LLM_TEMPERATURE,
-                max_tokens=settings.LLM_MAX_TOKENS,
-                streaming=True,
-                timeout=settings.LLM_REQUEST_TIMEOUT,
-                model_kwargs=model_kwargs,
-            )
+                init_kwargs["seed"] = settings.LLM_SEED
+            self._llm = ChatOpenAI(**init_kwargs)
             logger.info(f"LLM 客户端初始化: model={self.model}, base_url={base_url}, temp={settings.LLM_TEMPERATURE}")
         except Exception as e:
             logger.warning(f"LLM 客户端初始化失败: {e}")
