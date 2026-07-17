@@ -26,6 +26,7 @@ elasticsearch==8.14.0
 # 认证
 python-jose[cryptography]==3.3.0
 passlib[bcrypt]==1.7.4
+bcrypt==4.0.1  # 固定: passlib 1.7.4 与 bcrypt>=4.1 不兼容 (detect_wrap_bug 自检 ValueError)
 python-multipart==0.0.9
 
 # 数据验证
@@ -36,7 +37,9 @@ pydantic-settings==2.5.0
 langchain==0.3.0
 langchain-openai==0.2.0
 langchain-community==0.3.0
-sentence-transformers==3.0.0
+# sentence-transformers 暂不安装 (依赖 torch 526MB, 网络不稳定)
+# embedding.py 已有降级逻辑: 加载失败时返回零向量, 不影响启动与安全验证
+# 生产启用 RAG 向量检索时再安装: pip install sentence-transformers==3.0.0
 huggingface-hub==0.25.0
 
 # 文档处理
@@ -52,4 +55,4 @@ aiofiles==24.1.0
 # 工具
 python-dotenv==1.0.0
 loguru==0.7.0
-tenacity==9.0.0
+tenacity>=8.1.0,<9.0.0

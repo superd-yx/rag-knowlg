@@ -1,7 +1,7 @@
 // API 服务层
 import axios, { AxiosInstance } from 'axios';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000';
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || '';
 
 let authToken: string | null = null;
 

@@ -4,13 +4,15 @@
 import os
 import uuid
 import aiofiles
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.core.database import get_db
 from app.core.security import (
     hash_password, verify_password, create_access_token,
-    create_refresh_token, decode_token, get_current_user
+    create_refresh_token, decode_token, get_current_user,
+    validate_password_strength, check_account_lockout,
+    record_login_failure, clear_login_failures, blacklist_token,
 )
 from app.models.user import User, Tenant
 from app.schemas import (
@@ -28,6 +30,8 @@ async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
     if result.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="用户名已存在")
 
+    validate_password_strength(user_data.password)  # S-9: 密码强度校验
+
     user = User(
         username=user_data.username,
         hashed_password=hash_password(user_data.password),
@@ -43,18 +47,26 @@ async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
 @router.post("/login", response_model=ApiResponse)
 async def login(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
     """用户登录"""
+    # S-9: 登录前检查账号是否已被锁定
+    await check_account_lockout(login_data.username)
+
     result = await db.execute(select(User).where(User.username == login_data.username))
     user = result.scalar_one_or_none()
 
     if not user or not verify_password(login_data.password, user.hashed_password):
+        # S-9: 密码错误时记录失败次数
+        await record_login_failure(login_data.username)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
     if user.status != "active":
         raise HTTPException(status_code=403, detail="账号已被禁用")
 
-    # 更新最后登录时间
-    from datetime import datetime, timezone
-    user.last_login_at = datetime.now(timezone.utc)
+    # S-9: 登录成功后清除失败计数
+    await clear_login_failures(login_data.username)
+
+    # 更新最后登录时间 (数据库字段为 TIMESTAMP WITHOUT TIME ZONE, 须用 naive datetime)
+    from datetime import datetime
+    user.last_login_at = datetime.utcnow()
 
     token_data = {"sub": str(user.id), "tenant_id": str(user.tenant_id) if user.tenant_id else None, "role": user.role}
     access_token = create_access_token(token_data)
@@ -130,6 +142,8 @@ async def change_password(
     if not user.hashed_password or not verify_password(data.old_password, user.hashed_password):
         raise HTTPException(status_code=400, detail="原密码不正确")
 
+    validate_password_strength(data.new_password)  # S-9: 新密码强度校验
+
     user.hashed_password = hash_password(data.new_password)
     await db.commit()
     return ApiResponse(message="密码修改成功")
@@ -179,7 +193,8 @@ async def upload_avatar(
     # 保存文件
     upload_dir = "data/avatars"
     os.makedirs(upload_dir, exist_ok=True)
-    file_ext = file.filename.rsplit(".", 1)[-1] if "." in file.filename else "png"
+    EXT_BY_CONTENT_TYPE = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
+    file_ext = EXT_BY_CONTENT_TYPE.get(file.content_type, "png")  # S-13: 扩展名由 content_type 决定，忽略用户 filename
     file_path = f"{upload_dir}/{current_user['user_id']}.{file_ext}"
 
     async with aiofiles.open(file_path, "wb") as f:
@@ -196,6 +211,11 @@ async def upload_avatar(
 
 
 @router.post("/logout")
-async def logout(current_user: dict = Depends(get_current_user)):
-    """登出（客户端清除 token 即可）"""
+async def logout(request: Request, current_user: dict = Depends(get_current_user)):
+    """登出：将当前 access token 加入黑名单使其失效 (S-10)"""
+    token = request.headers.get("Authorization", "").replace("Bearer ", "")
+    payload = decode_token(token) if token else {}
+    jti = payload.get("jti")
+    exp = payload.get("exp")
+    await blacklist_token(jti, exp)  # S-10: 注销令牌加入黑名单
     return ApiResponse(message="已登出")

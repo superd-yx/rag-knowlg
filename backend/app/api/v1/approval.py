@@ -10,11 +10,30 @@ from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalRecord
-from app.models.knowledge import KnowledgeItem
+from app.models.knowledge import KnowledgeItem, KnowledgeBase
 from app.models.user import User
 from app.schemas import ApprovalRequestResponse, ApprovalActionRequest, ApiResponse
 
 router = APIRouter()
+
+
+def _check_tenant_access(resource_tenant_id, current_user):
+    """S-5: 租户归属校验，越权返回 404（不泄露存在性）"""
+    if current_user.get("role") == "super_admin":
+        return
+    user_tenant = current_user.get("tenant_id")
+    if user_tenant is None or str(resource_tenant_id) != str(user_tenant):
+        raise HTTPException(status_code=404, detail="资源不存在")
+
+
+def _user_tenant_filter(current_user):
+    """S-5: 获取当前用户的租户 UUID；非 super_admin 且无租户时返回 None（用于过滤空集）"""
+    if current_user.get("role") == "super_admin":
+        return None
+    user_tenant = current_user.get("tenant_id")
+    if user_tenant is None:
+        return None
+    return uuid.UUID(user_tenant)
 
 
 @router.get("/pending", response_model=ApiResponse)
@@ -43,6 +62,17 @@ async def list_pending_approvals(
     ).where(ApprovalRequest.status == "pending")
 
     count_query = select(func.count()).select_from(ApprovalRequest).where(ApprovalRequest.status == "pending")
+
+    # S-5: 非超管仅查看本租户提交的审批
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(submitter.tenant_id == user_tenant)
+        count_query = count_query.join(submitter, ApprovalRequest.submitter_id == submitter.id).where(
+            submitter.tenant_id == user_tenant
+        )
+    elif current_user.get("role") != "super_admin":
+        query = query.where(False)
+        count_query = count_query.where(False)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
@@ -94,7 +124,6 @@ async def list_approval_history(
     db: AsyncSession = Depends(get_db),
 ):
     """获取审批历史"""
-    user_id = uuid.UUID(current_user["user_id"])
     submitter = aliased(User)
 
     query = select(
@@ -110,9 +139,15 @@ async def list_approval_history(
         KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
     ).join(
         ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
-    ).where(ApprovalRequest.submitter_id == user_id)
+    )
 
-    count_query = select(func.count()).select_from(ApprovalRequest).where(ApprovalRequest.submitter_id == user_id)
+    count_query = select(func.count()).select_from(ApprovalRequest)
+
+    # S-5: 非超管仅查看本人提交的审批历史（保留原有 user_id 过滤，已防止跨租户越权）
+    if current_user.get("role") != "super_admin":
+        user_id = uuid.UUID(current_user["user_id"])
+        query = query.where(ApprovalRequest.submitter_id == user_id)
+        count_query = count_query.where(ApprovalRequest.submitter_id == user_id)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
@@ -171,6 +206,17 @@ async def approve_request(
     if approval_req.status != "pending":
         raise HTTPException(status_code=400, detail="该审批已处理")
 
+    # S-5: 校验审批请求对应知识条目所属知识库的租户归属
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
     # 更新审批状态
     approval_req.status = "approved"
     approval_req.current_step += 1
@@ -186,11 +232,8 @@ async def approve_request(
     db.add(record)
 
     # 更新知识条目状态
-    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
-    item = item_result.scalar_one_or_none()
-    if item:
-        item.status = "approved"
-        item.approved_by = uuid.UUID(current_user["user_id"])
+    item.status = "approved"
+    item.approved_by = uuid.UUID(current_user["user_id"])
 
     await db.flush()
     return ApiResponse(message="审批已通过")
@@ -211,6 +254,17 @@ async def reject_request(
     if approval_req.status != "pending":
         raise HTTPException(status_code=400, detail="该审批已处理")
 
+    # S-5: 校验审批请求对应知识条目所属知识库的租户归属
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
     approval_req.status = "rejected"
 
     record = ApprovalRecord(
@@ -223,10 +277,7 @@ async def reject_request(
     db.add(record)
 
     # 更新知识条目状态
-    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
-    item = item_result.scalar_one_or_none()
-    if item:
-        item.status = "rejected"
+    item.status = "rejected"
 
     await db.flush()
     return ApiResponse(message="审批已驳回")
@@ -238,7 +289,14 @@ async def list_workflows(
     db: AsyncSession = Depends(get_db),
 ):
     """获取审批流配置"""
-    result = await db.execute(select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active"))
+    query = select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active")
+    # S-5: 非超管仅查看本租户审批流
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(ApprovalWorkflow.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        query = query.where(False)
+    result = await db.execute(query)
     workflows = result.scalars().all()
     return ApiResponse(data=[{"id": str(w.id), "name": w.name, "steps": w.steps, "auto_rules": w.auto_rules} for w in workflows])
 
@@ -255,6 +313,12 @@ async def submit_for_approval(
     item = item_result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
 
     if item.status not in ("draft", "rejected"):
         raise HTTPException(status_code=400, detail="当前状态不允许提交审批")

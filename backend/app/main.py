@@ -7,10 +7,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.core.database import init_db
 from app.core.logging import logger
+from app.middleware.rate_limit import RateLimitMiddleware
+from app.middleware.audit_middleware import AuditMiddleware
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.core.secrets_check import validate_secrets
+    validate_secrets()  # S-2: 启动密钥校验
     logger.info(f"启动 {settings.APP_NAME}...")
     await init_db()
     logger.info("数据库初始化完成")
@@ -23,14 +27,28 @@ app = FastAPI(
     description="制造业知识库 Agent 系统 API",
     version="1.0.0",
     lifespan=lifespan,
+    docs_url="/docs" if settings.DEBUG else None,         # S-8: 生产关闭文档
+    redoc_url="/redoc" if settings.DEBUG else None,
+    openapi_url="/openapi.json" if settings.DEBUG else None,
 )
 
+# S-1: 禁止 allow_origins=["*"] 与 allow_credentials=True 共存
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=settings.CORS_ALLOWED_ORIGINS,  # 白名单，不再用 ["*"]
+    allow_credentials=bool(settings.CORS_ALLOWED_ORIGINS),  # 仅白名单非空时允许凭证
     allow_methods=["*"],
     allow_headers=["*"],
+)
+
+# S-4: 中间件按 LIFO 执行 (后添加=外层)。先加 Audit, 再加 RateLimit,
+# 使 RateLimit 位于最外层, 被限流请求不再进入审计。
+app.add_middleware(AuditMiddleware)
+app.add_middleware(
+    RateLimitMiddleware,
+    rate=settings.RATE_LIMIT_GLOBAL,
+    per_seconds=60,
+    path_limits={"/api/v1/auth/login": (settings.RATE_LIMIT_LOGIN, 60)},
 )
 
 

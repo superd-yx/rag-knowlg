@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from app.core.database import get_db
-from app.core.security import get_current_user, hash_password
+from app.core.security import get_current_user, hash_password, PermissionChecker
 from app.models.user import User
 from app.models.analytics import AuditLog
 from app.schemas import UserCreate, UserResponse, ApiResponse
@@ -23,7 +23,7 @@ async def list_users(
     page_size: int = Query(20, ge=1, le=100),
     role: Optional[str] = None,
     status: Optional[str] = None,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
     """获取用户列表"""
@@ -63,7 +63,7 @@ async def list_users(
 @router.post("/users", response_model=ApiResponse)
 async def create_user(
     data: UserCreate,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
     """创建用户"""
@@ -86,7 +86,7 @@ async def create_user(
 async def update_user(
     user_id: uuid.UUID,
     data: dict,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
     """更新用户"""
@@ -107,7 +107,7 @@ async def update_user(
 @router.delete("/users/{user_id}", response_model=ApiResponse)
 async def delete_user(
     user_id: uuid.UUID,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
     """删除用户"""
@@ -122,7 +122,7 @@ async def delete_user(
 # ==================== 角色管理 ====================
 
 @router.get("/roles", response_model=ApiResponse)
-async def list_roles(current_user: dict = Depends(get_current_user)):
+async def list_roles(current_user: dict = Depends(PermissionChecker(["user:manage"]))):  # S-3: 管理接口强制授权
     """获取角色列表"""
     from app.core.security import ROLE_PERMISSIONS
     return ApiResponse(data=[{"role": role, "permissions": perms} for role, perms in ROLE_PERMISSIONS.items()])
@@ -135,7 +135,7 @@ async def list_audit_logs(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
     action: Optional[str] = None,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(PermissionChecker(["audit:view"])),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
     """获取审计日志"""
@@ -172,7 +172,7 @@ async def list_audit_logs(
 # ==================== 系统设置 ====================
 
 @router.get("/settings", response_model=ApiResponse)
-async def get_settings(current_user: dict = Depends(get_current_user)):
+async def get_settings(current_user: dict = Depends(PermissionChecker(["system:config"]))):  # S-3: 管理接口强制授权
     """获取系统配置"""
     return ApiResponse(data={
         "app_name": "制造业知识库Agent",
@@ -185,7 +185,7 @@ async def get_settings(current_user: dict = Depends(get_current_user)):
 @router.put("/settings", response_model=ApiResponse)
 async def update_settings(
     data: dict,
-    current_user: dict = Depends(get_current_user),
+    current_user: dict = Depends(PermissionChecker(["system:config"])),  # S-3: 管理接口强制授权
 ):
     """更新系统配置"""
     return ApiResponse(message="配置更新成功", data=data)

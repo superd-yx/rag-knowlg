@@ -22,6 +22,25 @@ from app.schemas import (
 router = APIRouter()
 
 
+def _check_tenant_access(resource_tenant_id, current_user):
+    """S-5: 租户归属校验，越权返回 404（不泄露存在性）"""
+    if current_user.get("role") == "super_admin":
+        return
+    user_tenant = current_user.get("tenant_id")
+    if user_tenant is None or str(resource_tenant_id) != str(user_tenant):
+        raise HTTPException(status_code=404, detail="资源不存在")
+
+
+def _user_tenant_filter(current_user):
+    """S-5: 获取当前用户的租户 UUID；非 super_admin 且无租户时返回 None（用于过滤空集）"""
+    if current_user.get("role") == "super_admin":
+        return None
+    user_tenant = current_user.get("tenant_id")
+    if user_tenant is None:
+        return None
+    return uuid.UUID(user_tenant)
+
+
 # ==================== 知识库 CRUD ====================
 
 @router.get("/bases", response_model=ApiResponse)
@@ -45,6 +64,16 @@ async def list_knowledge_bases(
     count_query = select(func.count()).select_from(KnowledgeBase)
     if status:
         count_query = count_query.where(KnowledgeBase.status == status)
+
+    # S-5: 非超管只能查看本租户知识库
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+        count_query = count_query.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        # 无租户的非超管返回空集
+        query = query.where(False)
+        count_query = count_query.where(False)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(KnowledgeBase.created_at.desc()))
@@ -83,6 +112,9 @@ async def create_knowledge_base(
     db: AsyncSession = Depends(get_db),
 ):
     """创建知识库"""
+    # S-5: 必须有所属租户
+    if not current_user.get("tenant_id"):
+        raise HTTPException(status_code=403, detail="当前用户无所属租户，无法创建知识库")
     kb = KnowledgeBase(
         tenant_id=uuid.UUID(current_user["tenant_id"]),
         name=data.name,
@@ -108,6 +140,8 @@ async def get_knowledge_base(
     kb = result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
+    # S-5: 租户归属校验
+    _check_tenant_access(kb.tenant_id, current_user)
     return ApiResponse(data=KnowledgeBaseResponse.model_validate(kb).model_dump(mode="json"))
 
 
@@ -123,6 +157,8 @@ async def update_knowledge_base(
     kb = result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
+    # S-5: 租户归属校验
+    _check_tenant_access(kb.tenant_id, current_user)
 
     update_data = data.model_dump(exclude_unset=True)
     for key, value in update_data.items():
@@ -142,6 +178,8 @@ async def delete_knowledge_base(
     kb = result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
+    # S-5: 租户归属校验
+    _check_tenant_access(kb.tenant_id, current_user)
     await db.delete(kb)
     return ApiResponse(message="知识库已删除")
 
@@ -172,15 +210,27 @@ async def list_knowledge_items(
         approver.display_name.label("approved_by_display"),
     ).outerjoin(creator, KnowledgeItem.created_by == creator.id
     ).outerjoin(updater, KnowledgeItem.updated_by == updater.id
-    ).outerjoin(approver, KnowledgeItem.approved_by == approver.id)
+    ).outerjoin(approver, KnowledgeItem.approved_by == approver.id
+    ).join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
 
-    count_base = select(func.count()).select_from(KnowledgeItem)
+    count_base = select(func.count()).select_from(KnowledgeItem).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
     if kb_id:
         query = query.where(KnowledgeItem.kb_id == kb_id)
         count_base = count_base.where(KnowledgeItem.kb_id == kb_id)
     if status:
         query = query.where(KnowledgeItem.status == status)
         count_base = count_base.where(KnowledgeItem.status == status)
+
+    # S-5: 非超管仅查看本租户知识条目
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+        count_base = count_base.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        query = query.where(False)
+        count_base = count_base.where(False)
 
     total = (await db.execute(count_base)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(KnowledgeItem.created_at.desc()))
@@ -227,6 +277,13 @@ async def create_knowledge_item(
     db: AsyncSession = Depends(get_db),
 ):
     """创建知识条目（手动录入）"""
+    # S-5: 先校验目标知识库的租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == data.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识库不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
     item = KnowledgeItem(
         kb_id=data.kb_id,
         title=data.title,
@@ -240,10 +297,7 @@ async def create_knowledge_item(
     await db.flush()
 
     # 更新知识库文档计数
-    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == data.kb_id))
-    kb = kb_result.scalar_one_or_none()
-    if kb:
-        kb.doc_count = (kb.doc_count or 0) + 1
+    kb.doc_count = (kb.doc_count or 0) + 1
 
     return ApiResponse(message="知识条目创建成功", data={"id": str(item.id)})
 
@@ -259,6 +313,12 @@ async def get_knowledge_item(
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
     return ApiResponse(data=KnowledgeItemResponse.model_validate(item).model_dump(mode="json"))
 
 
@@ -274,6 +334,12 @@ async def update_knowledge_item(
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
 
     update_data = data.model_dump(exclude_unset=True)
     for key, value in update_data.items():
@@ -295,6 +361,12 @@ async def delete_knowledge_item(
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
     await db.delete(item)
     return ApiResponse(message="知识条目已删除")
 
@@ -314,6 +386,8 @@ async def upload_document(
     kb = kb_result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
+    # S-5: 租户归属校验
+    _check_tenant_access(kb.tenant_id, current_user)
 
     # 验证文件扩展名
     from app.core.config import settings
@@ -394,14 +468,31 @@ async def list_qa_pairs(
     db: AsyncSession = Depends(get_db),
 ):
     """获取问答对列表"""
-    query = select(QAPair)
-    count_base = select(func.count()).select_from(QAPair)
+    query = select(QAPair).join(
+        KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
+    count_base = select(func.count()).select_from(QAPair).join(
+        KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
     if knowledge_id:
         query = query.where(QAPair.knowledge_id == knowledge_id)
         count_base = count_base.where(QAPair.knowledge_id == knowledge_id)
     if kb_id:
-        query = query.join(KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id).where(KnowledgeItem.kb_id == kb_id)
-        count_base = count_base.join(KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id).where(KnowledgeItem.kb_id == kb_id)
+        query = query.where(KnowledgeItem.kb_id == kb_id)
+        count_base = count_base.where(KnowledgeItem.kb_id == kb_id)
+
+    # S-5: 非超管仅查看本租户问答对
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+        count_base = count_base.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        query = query.where(False)
+        count_base = count_base.where(False)
 
     total = (await db.execute(count_base)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(QAPair.created_at.desc()))
@@ -427,6 +518,12 @@ async def generate_qa_pairs(
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
 
     if not item.content:
         raise HTTPException(status_code=400, detail="知识条目内容为空")
@@ -472,6 +569,12 @@ async def create_qa_pair(
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
 
     qa = QAPair(
         knowledge_id=data.knowledge_id,
@@ -497,6 +600,12 @@ async def batch_import_qa_pairs(
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
 
     count = 0
     for pair in data.pairs:
@@ -527,6 +636,16 @@ async def update_qa_pair(
     qa = result.scalar_one_or_none()
     if not qa:
         raise HTTPException(status_code=404, detail="问答对不存在")
+    # S-5: 通过所属知识条目→知识库校验租户归属
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == qa.knowledge_id))
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
 
     if data.question is not None:
         qa.question = data.question
@@ -552,6 +671,16 @@ async def delete_qa_pair(
     qa = result.scalar_one_or_none()
     if not qa:
         raise HTTPException(status_code=404, detail="问答对不存在")
+    # S-5: 通过所属知识条目→知识库校验租户归属
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == qa.knowledge_id))
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
 
     await db.delete(qa)
     await db.commit()
@@ -568,7 +697,19 @@ async def batch_delete_qa_pairs(
     ids = data.get("ids", [])
     if not ids:
         raise HTTPException(status_code=400, detail="请提供要删除的问答对ID列表")
-    result = await db.execute(select(QAPair).where(QAPair.id.in_([uuid.UUID(i) for i in ids])))
+    # S-5: 通过知识条目→知识库过滤本租户的问答对
+    query = select(QAPair).where(QAPair.id.in_([uuid.UUID(i) for i in ids])).join(
+        KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        # 非超管无租户：禁止删除任何记录
+        return ApiResponse(message="成功删除 0 个问答对", data={"deleted_count": 0})
+    result = await db.execute(query)
     pairs = result.scalars().all()
     for pair in pairs:
         await db.delete(pair)
@@ -587,10 +728,27 @@ async def search_qa_pairs(
     """搜索问答对"""
     query = select(QAPair).where(
         (QAPair.question.ilike(f"%{keyword}%")) | (QAPair.answer.ilike(f"%{keyword}%"))
+    ).join(
+        KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
     )
     count_base = select(func.count()).select_from(QAPair).where(
         (QAPair.question.ilike(f"%{keyword}%")) | (QAPair.answer.ilike(f"%{keyword}%"))
+    ).join(
+        KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
     )
+
+    # S-5: 非超管仅搜索本租户问答对
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+        count_base = count_base.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        query = query.where(False)
+        count_base = count_base.where(False)
 
     total = (await db.execute(count_base)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(QAPair.ask_count.desc()))
@@ -617,9 +775,18 @@ async def search_knowledge(
     """知识搜索（关键词）"""
     query = select(KnowledgeItem).where(
         KnowledgeItem.title.ilike(f"%{keyword}%") | KnowledgeItem.content.ilike(f"%{keyword}%")
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
     )
     if kb_id:
         query = query.where(KnowledgeItem.kb_id == kb_id)
+
+    # S-5: 非超管仅搜索本租户知识条目
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        query = query.where(False)
 
     total = (await db.execute(select(func.count()).select_from(query.subquery()))).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size))

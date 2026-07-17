@@ -21,6 +21,14 @@ from app.core.logging import logger
 router = APIRouter()
 
 
+def _check_session_owner(session, current_user):
+    """S-5: 会话归属校验，越权返回 404（不泄露存在性）"""
+    if current_user.get("role") == "super_admin":
+        return
+    if session.user_id != uuid.UUID(current_user["user_id"]):
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+
 # ==================== 会话管理 ====================
 
 @router.post("/sessions", response_model=ApiResponse)
@@ -78,6 +86,8 @@ async def get_session(
     session = result.scalar_one_or_none()
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
+    # S-5: 会话归属校验
+    _check_session_owner(session, current_user)
 
     messages_result = await db.execute(
         select(ChatMessage).where(ChatMessage.session_id == session_id).order_by(ChatMessage.created_at)
@@ -101,6 +111,8 @@ async def delete_session(
     session = result.scalar_one_or_none()
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
+    # S-5: 会话归属校验
+    _check_session_owner(session, current_user)
     await db.delete(session)
     return ApiResponse(message="会话已删除")
 
@@ -114,14 +126,13 @@ async def rename_session(
 ):
     """重命名会话"""
     result = await db.execute(
-        select(ChatSession).where(
-            ChatSession.id == session_id,
-            ChatSession.user_id == uuid.UUID(current_user["user_id"]),
-        )
+        select(ChatSession).where(ChatSession.id == session_id)
     )
     session = result.scalar_one_or_none()
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
+    # S-5: 会话归属校验
+    _check_session_owner(session, current_user)
 
     session.title = data.title
     await db.commit()
@@ -142,6 +153,8 @@ async def send_message(
     session = result.scalar_one_or_none()
     if not session:
         raise HTTPException(status_code=404, detail="会话不存在")
+    # S-5: 会话归属校验
+    _check_session_owner(session, current_user)
 
     # 保存用户消息
     user_msg = ChatMessage(
@@ -216,6 +229,17 @@ async def submit_feedback(
     db: AsyncSession = Depends(get_db),
 ):
     """提交对话反馈"""
+    # S-5: 校验反馈目标消息所属会话归属当前用户
+    msg_result = await db.execute(select(ChatMessage).where(ChatMessage.id == data.message_id))
+    msg = msg_result.scalar_one_or_none()
+    if not msg:
+        raise HTTPException(status_code=404, detail="消息不存在")
+    sess_result = await db.execute(select(ChatSession).where(ChatSession.id == msg.session_id))
+    sess = sess_result.scalar_one_or_none()
+    if not sess:
+        raise HTTPException(status_code=404, detail="消息不存在")
+    _check_session_owner(sess, current_user)
+
     feedback = ChatFeedback(
         message_id=data.message_id,
         user_id=uuid.UUID(current_user["user_id"]),

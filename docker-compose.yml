@@ -1,26 +1,37 @@
+# 企业级生产部署 docker-compose (单实例) - 对齐 design doc 7.1
+# 安全: 内部服务端口不暴露宿主 (S-7), Elasticsearch 启用认证 (S-6),
+# 凭证全部环境变量注入, 仅 nginx 暴露 80。
+# 启动前请复制 .env.example 为 .env 并替换所有 [必填] 项。
 version: '3.8'
 
 services:
+  # ============================================================
+  # 数据层 - PostgreSQL (pgvector)
+  # 内部网络访问, 不对宿主暴露端口 (S-7)
+  # ============================================================
   postgres:
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_DB: rag_knowlg
       POSTGRES_USER: rag_user
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-rag_password}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U rag_user -d rag_knowlg"]
       interval: 10s
       timeout: 5s
       retries: 5
+    mem_limit: 512m
+    restart: unless-stopped
 
+  # ============================================================
+  # 缓存/消息 - Redis
+  # 内部网络访问, 不对宿主暴露端口 (S-7); 无认证, 依赖网络隔离
+  # ============================================================
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
+    command: ["redis-server"]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -28,22 +39,13 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    mem_limit: 128m
+    restart: unless-stopped
 
-  milvus:
-    image: milvusdb/milvus:v2.4.0
-    command: ["milvus", "run", "standalone"]
-    environment:
-      ETCD_ENDPOINTS: etcd:2379
-      MINIO_ADDRESS: minio:9000
-    ports:
-      - "19530:19530"
-      - "9091:9091"
-    volumes:
-      - milvus_data:/var/lib/milvus
-    depends_on:
-      - etcd
-      - minio
-
+  # ============================================================
+  # etcd - Milvus 元数据存储
+  # 内部网络访问, 不对宿主暴露端口 (S-7)
+  # ============================================================
   etcd:
     image: quay.io/coreos/etcd:v3.5.5
     environment:
@@ -54,95 +56,208 @@ services:
     volumes:
       - etcd_data:/etcd
     command: etcd -advertise-client-urls=http://127.0.0.1:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    mem_limit: 256m
+    restart: unless-stopped
 
+  # ============================================================
+  # 对象存储 - MinIO
+  # 内部网络访问, 不对宿主暴露端口 (S-7); 凭证由环境变量注入
+  # ============================================================
   minio:
     image: minio/minio:latest
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
-    ports:
-      - "9000:9000"
-      - "9001:9001"
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY}
     volumes:
       - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    mem_limit: 256m
+    restart: unless-stopped
 
+  # ============================================================
+  # 向量数据库 - Milvus (standalone)
+  # 内部网络访问, 不对宿主暴露端口 (S-7)
+  # ============================================================
+  milvus:
+    image: milvusdb/milvus:v2.4.0
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MINIO_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY}
+      MINIO_USE_SSL: "false"
+    volumes:
+      - milvus_data:/var/lib/milvus
+    depends_on:
+      etcd:
+        condition: service_started
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      timeout: 20s
+      start_period: 90s
+      retries: 3
+    mem_limit: 1.2g
+    restart: unless-stopped
+
+  # ============================================================
+  # 搜索引擎 - Elasticsearch (S-6: 启用安全认证)
+  # 单节点模式, 启用 xpack 安全, 凭证由环境变量注入
+  # 内部网络访问, 不对宿主暴露端口 (S-7)
+  # ============================================================
   elasticsearch:
     image: elasticsearch:8.12.0
     environment:
       - discovery.type=single-node
-      - xpack.security.enabled=false
-      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
-    ports:
-      - "9200:9200"
+      - xpack.security.enabled=true
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - ES_JAVA_OPTS=-Xms384m -Xmx384m
+      - xpack.security.transport.ssl.enabled=false
     volumes:
       - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -u elastic:${ELASTIC_PASSWORD} -f http://localhost:9200 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    mem_limit: 768m
+    restart: unless-stopped
 
+  # ============================================================
+  # 应用后端 - FastAPI
+  # 不对宿主暴露端口, 仅通过 nginx 反向代理访问 (S-7)
+  # entrypoint.sh 由 Task 9 创建, 执行 alembic upgrade + seed + uvicorn
+  # ============================================================
   backend:
     build: ./backend
-    ports:
-      - "8000:8000"
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+asyncpg://rag_user:${DB_PASSWORD:-rag_password}@postgres:5432/rag_knowlg
-      REDIS_URL: redis://redis:6379/0
-      MILVUS_HOST: milvus
-      MINIO_ENDPOINT: minio:9000
-      ELASTICSEARCH_URL: http://elasticsearch:9200
+      - DATABASE_URL=postgresql+asyncpg://rag_user:${DB_PASSWORD}@postgres:5432/rag_knowlg
+      - DB_PASSWORD=${DB_PASSWORD}
+      - REDIS_URL=redis://redis:6379/0
+      - MILVUS_HOST=milvus
+      - MILVUS_PORT=19530
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY}
+      - ELASTICSEARCH_URL=http://elastic:${ELASTIC_PASSWORD}@elasticsearch:9200
+      - ES_USER=elastic
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS}
+      - DEBUG=${DEBUG:-false}
+      - LLM_API_KEY=${LLM_API_KEY:-}
+    entrypoint: ["/bin/sh", "/app/entrypoint.sh"]
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       milvus:
-        condition: service_started
+        condition: service_healthy
       minio:
-        condition: service_started
+        condition: service_healthy
       elasticsearch:
-        condition: service_started
+        condition: service_healthy
+    mem_limit: 512m
     restart: unless-stopped
 
+  # ============================================================
+  # Celery Worker - 异步任务处理 (文档/嵌入/分析队列)
+  # 不对宿主暴露端口 (S-7)
+  # ============================================================
   celery-worker:
     build: ./backend
-    command: celery -A app.workers.celery_app worker -l info -Q document,embedding,analytics --concurrency=4
+    command: celery -A app.workers.celery_app worker -l info -Q document,embedding,analytics --concurrency=2
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+asyncpg://rag_user:${DB_PASSWORD:-rag_password}@postgres:5432/rag_knowlg
-      REDIS_URL: redis://redis:6379/0
+      - DATABASE_URL=postgresql+asyncpg://rag_user:${DB_PASSWORD}@postgres:5432/rag_knowlg
+      - DB_PASSWORD=${DB_PASSWORD}
+      - REDIS_URL=redis://redis:6379/0
+      - MILVUS_HOST=milvus
+      - MINIO_ENDPOINT=minio:9000
+      - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY}
+      - MINIO_SECRET_KEY=${MINIO_SECRET_KEY}
+      - ELASTICSEARCH_URL=http://elastic:${ELASTIC_PASSWORD}@elasticsearch:9200
+      - ELASTIC_PASSWORD=${ELASTIC_PASSWORD}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
     depends_on:
-      - redis
-      - postgres
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    mem_limit: 512m
     restart: unless-stopped
 
+  # ============================================================
+  # Celery Beat - 定时任务调度
+  # 不对宿主暴露端口 (S-7)
+  # ============================================================
   celery-beat:
     build: ./backend
     command: celery -A app.workers.celery_app beat -l info
     env_file:
       - .env
     environment:
-      REDIS_URL: redis://redis:6379/0
+      - REDIS_URL=redis://redis:6379/0
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
+    mem_limit: 128m
     restart: unless-stopped
 
+  # ============================================================
+  # 前端 - Next.js (standalone 构建)
+  # 不对宿主暴露端口, 仅通过 nginx 反向代理访问 (S-7)
+  # ============================================================
   frontend:
     build: ./frontend
-    ports:
-      - "3000:3000"
-    env_file:
-      - .env
     environment:
-      NEXT_PUBLIC_API_URL: http://backend:8000
+      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-}
+      - NODE_ENV=production
     depends_on:
-      - backend
+      backend:
+        condition: service_started
+    mem_limit: 512m
     restart: unless-stopped
 
+  # ============================================================
+  # Nginx 反向代理 - 唯一对宿主暴露 80 端口 (S-7)
+  # 统一安全响应头 (S-12), SSE 透传, 路由分发前后端
+  # ============================================================
+  nginx:
+    build: ./nginx
+    ports:
+      - "80:80"
+    depends_on:
+      backend:
+        condition: service_started
+      frontend:
+        condition: service_started
+    mem_limit: 64m
+    restart: unless-stopped
+
+# ============================================================
+# 持久化数据卷
+# ============================================================
 volumes:
   postgres_data:
   redis_data:
-  milvus_data:
   etcd_data:
   minio_data:
+  milvus_data:
   es_data:

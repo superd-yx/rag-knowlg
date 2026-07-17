@@ -2,7 +2,8 @@
 应用配置管理
 """
 from pydantic_settings import BaseSettings
-from typing import Optional
+from pydantic import field_validator
+from typing import Optional, List
 
 
 class Settings(BaseSettings):
@@ -11,8 +12,38 @@ class Settings(BaseSettings):
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
 
+    # 跨域允许来源 (CORS) - 环境变量须用 JSON 数组格式, 例如: ["http://localhost","https://kb.example.com"]
+    # .env 文件中写: CORS_ALLOWED_ORIGINS=["http://localhost"]
+    CORS_ALLOWED_ORIGINS: List[str] = []
+
+    @field_validator("CORS_ALLOWED_ORIGINS", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, v):
+        """支持 JSON 数组(来自环境变量) 或 逗号分隔字符串(来自 .env 默认值) 两种格式"""
+        if isinstance(v, str):
+            v = v.strip()
+            if v.startswith("["):
+                import json
+                try:
+                    return json.loads(v)
+                except Exception:
+                    pass
+            return [origin.strip() for origin in v.split(",") if origin.strip()]
+        return v
+
+    # 登录安全策略
+    LOGIN_MAX_FAILURES: int = 5
+    LOGIN_LOCK_MINUTES: int = 15
+    PASSWORD_MIN_LENGTH: int = 8
+
+    # 速率限制 (每分钟每 IP 请求数)
+    RATE_LIMIT_GLOBAL: int = 100
+    RATE_LIMIT_LOGIN: int = 10
+
     # 数据库
     DATABASE_URL: str = "postgresql+asyncpg://rag_user:rag_password@localhost:5432/rag_knowlg"
+    # DB_PASSWORD 单独维护, 与 DATABASE_URL 中的密码须保持一致; 启动时由 secrets_check.py 校验
+    DB_PASSWORD: str = ""
 
     # Redis
     REDIS_URL: str = "redis://localhost:6379/0"
@@ -30,6 +61,8 @@ class Settings(BaseSettings):
 
     # Elasticsearch
     ELASTICSEARCH_URL: str = "http://localhost:9200"
+    ES_USER: str = "elastic"
+    ELASTIC_PASSWORD: str = ""
 
     # JWT
     JWT_SECRET_KEY: str = "change-me-in-production"

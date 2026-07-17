@@ -10,7 +10,7 @@ from uuid import UUID
 # ========== 认证 ==========
 class UserCreate(BaseModel):
     username: str = Field(..., min_length=3, max_length=100)
-    password: str = Field(..., min_length=6, max_length=100)
+    password: str = Field(..., min_length=8, max_length=100)  # S-9: 密码最小长度提升
     email: Optional[str] = None
     role: str = Field(default="viewer")
     display_name: Optional[str] = None
@@ -48,7 +48,7 @@ class UserResponse(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     old_password: str
-    new_password: str = Field(..., min_length=6, max_length=100)
+    new_password: str = Field(..., min_length=8, max_length=100)  # S-9: 密码最小长度提升
 
 
 class UpdateProfileRequest(BaseModel):
