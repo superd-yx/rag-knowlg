@@ -472,3 +472,31 @@ ROLE_PERMISSIONS = {
         "chat:use",
     ],
 }
+
+
+# 权限码 → 中文说明（用于权限矩阵展示）
+PERMISSION_LABELS = {
+    "knowledge:view": "知识条目查看",
+    "knowledge:create": "知识条目创建",
+    "knowledge:edit": "知识条目编辑",
+    "knowledge:delete": "知识条目删除",
+    "knowledge:approve": "知识审批",
+    "chat:use": "智能对话使用",
+    "chat:history:view": "对话历史查看",
+    "chat:export": "对话导出",
+    "user:manage": "用户与角色管理",
+    "system:config": "系统配置",
+    "audit:view": "审计日志查看",
+    "analytics:view": "数据看板查看",
+}
+
+# 角色码 → 中文名称
+ROLE_LABELS = {
+    "super_admin": "超级管理员",
+    "admin": "管理员",
+    "knowledge_manager": "知识管理员",
+    "approver": "审批人",
+    "editor": "编辑者",
+    "viewer": "只读用户",
+    "api_user": "API用户",
+}

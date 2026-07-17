@@ -24,15 +24,28 @@ export default function ChatPage() {
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
   const [activeSource, setActiveSource] = useState<SourceItem | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  // B2: 流式优化 — AbortController（切换/删除会话时中断旧流）+ token RAF 节流
+  const abortRef = useRef<AbortController | null>(null);
+  const tokenBufferRef = useRef<string>('');
+  const rafIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     loadSessions();
     loadHotQuestions();
   }, []);
 
+  // B2: 滚动改为 instant（smooth 在高频 token 更新时卡顿）
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [messages]);
+
+  // B2: 组件卸载时取消未完成的流 + RAF
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
+    };
+  }, []);
 
   const loadSessions = async () => {
     try {
@@ -68,6 +81,8 @@ export default function ChatPage() {
   };
 
   const handleSelectSession = (sessionId: string) => {
+    // B2: 切换会话时中断正在进行的旧流，避免 stale 写入
+    abortRef.current?.abort();
     setActiveSession(sessionId);
     loadMessages(sessionId);
   };
@@ -94,11 +109,14 @@ export default function ChatPage() {
       await chatApi.deleteSession(sessionId);
       removeSession(sessionId);
       if (activeSessionId === sessionId) {
+        // B2: 删除当前会话时中断流
+        abortRef.current?.abort();
         setMessages([]);
         setActiveSession(null);
       }
       message.success('删除成功');
     } catch (err) {
+      console.error('删除会话失败:', err);
       message.error('删除失败');
     }
   };
@@ -131,10 +149,25 @@ export default function ChatPage() {
     setAttachments([]);
     setLoading(true);
 
+    // B2: AbortController — 切换/删除会话时中断旧流
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    // B2: token RAF 节流状态
+    tokenBufferRef.current = '';
+    if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
+
     // 埋点：发送消息
     try {
       analyticsApi.trackEvent({ event_type: 'chat_send_message', event_data: { session_id: sessionId } });
     } catch {}
+
+    const flushTokenBuffer = () => {
+      rafIdRef.current = null;
+      if (tokenBufferRef.current) {
+        updateLastMessage(tokenBufferRef.current);
+      }
+    };
 
     try {
       const token = localStorage.getItem('access_token');
@@ -145,6 +178,7 @@ export default function ChatPage() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ content: fullContent, attachments: [] }),
+        signal: controller.signal,
       });
 
       const reader = response.body?.getReader();
@@ -181,8 +215,20 @@ export default function ChatPage() {
             const data = JSON.parse(dataStr);
             if (eventType === 'token' && data.content) {
               assistantContent += data.content;
-              updateLastMessage(assistantContent);
+              // B2: RAF 节流 — 合并多次 token 为一帧一次 store 更新（~60fps）
+              tokenBufferRef.current = assistantContent;
+              if (rafIdRef.current === null) {
+                rafIdRef.current = requestAnimationFrame(flushTokenBuffer);
+              }
             } else if (eventType === 'done') {
+              // B2: done 前确保最后一帧 token 已 flush
+              if (rafIdRef.current !== null) {
+                cancelAnimationFrame(rafIdRef.current);
+                rafIdRef.current = null;
+              }
+              if (tokenBufferRef.current) {
+                updateLastMessage(tokenBufferRef.current);
+              }
               // Phase B.2: 用真实 message_id 回写最后一条 assistant 消息
               const currentMessages = useChatStore.getState().messages;
               const updated = [...currentMessages];
@@ -201,7 +247,10 @@ export default function ChatPage() {
             } else if (data.content) {
               // 兼容无 event 类型的 data
               assistantContent += data.content;
-              updateLastMessage(assistantContent);
+              tokenBufferRef.current = assistantContent;
+              if (rafIdRef.current === null) {
+                rafIdRef.current = requestAnimationFrame(flushTokenBuffer);
+              }
             } else if (data.sources) {
               const currentMessages = useChatStore.getState().messages;
               const updated = [...currentMessages];
@@ -214,13 +263,23 @@ export default function ChatPage() {
           } catch {}
         }
       }
-
-      const sessionsRes = await chatApi.listSessions({ page_size: 50 });
-      setSessions(sessionsRes.data.data.items || []);
-    } catch (err) {
+    } catch (err: any) {
+      // B2: AbortError 是主动中断，不算错误
+      if (err?.name === 'AbortError') {
+        return;
+      }
       message.error('发送消息失败');
     } finally {
+      // B2: 清理 RAF
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
       setLoading(false);
+      // B2: 会话列表 refetch 改为 fire-and-forget（不阻塞 loading 关闭）
+      chatApi.listSessions({ page_size: 50 }).then((res) => {
+        setSessions(res.data.data.items || []);
+      }).catch(() => {});
     }
   };
 
@@ -319,7 +378,7 @@ export default function ChatPage() {
             </div>
             <HotQuestions questions={hotQuestions} onSelect={handleHotQuestion} />
             <div style={{ width: '100%', maxWidth: 640, marginTop: 24 }}>
-              <Space.Compact style={{ width: '100%' }}>
+              <div style={{ display: 'flex', width: '100%', gap: 0, alignItems: 'flex-end' }}>
                 <Upload
                   showUploadList={false}
                   beforeUpload={handleFileUpload}
@@ -329,18 +388,29 @@ export default function ChatPage() {
                   <Button
                     icon={<PaperClipOutlined />}
                     size="large"
-                    style={{ height: 40, borderRadius: '6px 0 0 6px' }}
+                    style={{ height: 40, borderRadius: '6px 0 0 6px', flexShrink: 0 }}
                   />
                 </Upload>
-                <Input.Search
+                <TextArea
+                  value={inputValue}
+                  onChange={(e) => setInputValue(e.target.value)}
+                  onPressEnter={(e) => { if (!e.shiftKey) { e.preventDefault(); handleSend(); } }}
                   placeholder="您的问题，按 Enter 发送…"
-                  enterButton={<SendOutlined />}
-                  size="large"
-                  onSearch={(value) => value.trim() && handleHotQuestion(value.trim())}
+                  autoSize={{ minRows: 1, maxRows: 4 }}
                   disabled={loading}
-                  style={{ height: 40 }}
+                  autoComplete="off"
+                  size="large"
+                  style={{ flex: 1, minHeight: 40, resize: 'none', borderRadius: 0 }}
                 />
-              </Space.Compact>
+                <Button
+                  type="primary"
+                  icon={<SendOutlined />}
+                  onClick={handleSend}
+                  loading={loading}
+                  size="large"
+                  style={{ height: 40, borderRadius: '0 6px 6px 0', flexShrink: 0 }}
+                />
+              </div>
             </div>
           </div>
         ) : (
@@ -364,7 +434,7 @@ export default function ChatPage() {
               </div>
             )}
             <div style={{ padding: '12px 16px', borderTop: '1px solid #f0f0f0' }}>
-              <Space.Compact style={{ width: '100%', alignItems: 'stretch' }}>
+              <div style={{ display: 'flex', width: '100%', gap: 0, alignItems: 'flex-end' }}>
                 <Upload
                   showUploadList={false}
                   beforeUpload={handleFileUpload}
@@ -373,7 +443,8 @@ export default function ChatPage() {
                 >
                   <Button
                     icon={<PaperClipOutlined />}
-                    style={{ height: 40, borderRadius: '6px 0 0 6px' }}
+                    size="large"
+                    style={{ height: 40, borderRadius: '6px 0 0 6px', flexShrink: 0 }}
                   />
                 </Upload>
                 <TextArea
@@ -384,10 +455,18 @@ export default function ChatPage() {
                   autoSize={{ minRows: 1, maxRows: 4 }}
                   disabled={loading}
                   autoComplete="off"
-                  style={{ flex: 1, minHeight: 40, resize: 'none' }}
+                  size="large"
+                  style={{ flex: 1, minHeight: 40, resize: 'none', borderRadius: 0 }}
                 />
-                <Button type="primary" icon={<SendOutlined />} onClick={handleSend} loading={loading} style={{ height: 40 }} />
-              </Space.Compact>
+                <Button
+                  type="primary"
+                  icon={<SendOutlined />}
+                  onClick={handleSend}
+                  loading={loading}
+                  size="large"
+                  style={{ height: 40, borderRadius: '0 6px 6px 0', flexShrink: 0 }}
+                />
+              </div>
             </div>
           </>
         )}

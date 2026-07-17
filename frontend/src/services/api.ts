@@ -171,6 +171,8 @@ export const approvalApi = {
   listWorkflows: () => api.get('/approval/workflows'),
   // Phase D: 获取审批请求关联的 QA 对明细（用于批量审批 Modal 展示）
   listRequestQAPairs: (requestId: string) => api.get(`/approval/${requestId}/qa-pairs`),
+  // B4: 获取审批请求关联的知识条目内容（用于审批 Modal 预览）
+  getRequestItem: (requestId: string) => api.get(`/approval/${requestId}/item`),
 };
 
 // ========== 数据分析 ==========
@@ -182,6 +184,12 @@ export const analyticsApi = {
   getUsers: (days?: number) => api.get('/analytics/users', { params: { days } }),
   trackEvent: (data: any) => api.post('/analytics/events', data),
   getEvents: (params?: any) => api.get('/analytics/events', { params }),
+  // B5: 扩展指标（真实 DB 数据）
+  getHotKnowledge: (limit?: number) => api.get('/analytics/knowledge/hot', { params: { limit } }),
+  getQualityTrend: (days?: number) => api.get('/analytics/quality/trend', { params: { days } }),
+  getMissedQuestions: (limit?: number) => api.get('/analytics/chat/missed', { params: { limit } }),
+  getLowQualityDist: () => api.get('/analytics/quality/low_dist'),
+  getNewUserTrend: (days?: number) => api.get('/analytics/users/new_trend', { params: { days } }),
 };
 
 // ========== 管理 ==========

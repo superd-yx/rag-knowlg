@@ -128,6 +128,8 @@ export interface AnalyticsOverview {
   users: { total_users: number };
   quality?: {
     recall_rate: number;
+    hit_rate: number;
+    satisfaction_rate: number;
     accuracy_rate: number;
     avg_latency_ms: number;
     avg_ttft_ms: number;

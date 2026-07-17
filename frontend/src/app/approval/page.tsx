@@ -6,7 +6,7 @@ import { approvalApi, analyticsApi, knowledgeApi } from '@/services/api';
 import { ApprovalRequest, VersionDiff, QAPair } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import ApprovalTable from '@/components/approval/ApprovalTable';
-import ApproveModal from '@/components/approval/ApproveModal';
+import ApproveModal, { KnowledgeItemPreview } from '@/components/approval/ApproveModal';
 
 export default function ApprovalPage() {
   const [pending, setPending] = useState<ApprovalRequest[]>([]);
@@ -23,6 +23,9 @@ export default function ApprovalPage() {
   // Phase D: QA 对批量审批明细
   const [qaPairsList, setQaPairsList] = useState<QAPair[]>([]);
   const [qaPairsLoading, setQaPairsLoading] = useState(false);
+  // B4: 知识条目内容预览
+  const [itemPreview, setItemPreview] = useState<KnowledgeItemPreview | null>(null);
+  const [itemLoading, setItemLoading] = useState(false);
 
   useEffect(() => {
     loadPending();
@@ -85,6 +88,20 @@ export default function ApprovalPage() {
     }
   };
 
+  // B4: 打开 Modal 时加载知识条目内容（仅 knowledge_item 类型）
+  const loadItemPreview = async (req: ApprovalRequest) => {
+    setItemPreview(null);
+    setItemLoading(true);
+    try {
+      const res = await approvalApi.getRequestItem(req.id);
+      setItemPreview(res.data.data);
+    } catch {
+      // 加载失败不阻塞审批
+    } finally {
+      setItemLoading(false);
+    }
+  };
+
   const handleAction = (record: ApprovalRequest, action: 'approve' | 'reject') => {
     setCurrentId(record.id);
     setCurrentRequest(record);
@@ -92,12 +109,17 @@ export default function ApprovalPage() {
     setComment('');
     setApproveDiffData(null);
     setQaPairsList([]);
+    setItemPreview(null);
     setModalOpen(true);
-    // Phase D: 根据类型加载不同明细
+    // 根据类型加载不同明细
     if (record.request_type === 'qa_pairs') {
       loadQaPairs(record);
-    } else if (action === 'approve') {
-      loadApproveDiff(record);
+    } else {
+      // B4: knowledge_item 类型加载条目内容（approve + reject 均显示）
+      loadItemPreview(record);
+      if (action === 'approve') {
+        loadApproveDiff(record);
+      }
     }
   };
 
@@ -171,6 +193,8 @@ export default function ApprovalPage() {
         currentStepIndex={currentStepIndex}
         qaPairs={qaPairsList}
         qaPairsLoading={qaPairsLoading}
+        itemData={itemPreview}
+        itemLoading={itemLoading}
       />
     </div>
   );

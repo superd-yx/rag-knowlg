@@ -123,9 +123,17 @@ async def delete_user(
 
 @router.get("/roles", response_model=ApiResponse)
 async def list_roles(current_user: dict = Depends(PermissionChecker(["user:manage"]))):  # S-3: 管理接口强制授权
-    """获取角色列表"""
-    from app.core.security import ROLE_PERMISSIONS
-    return ApiResponse(data=[{"role": role, "permissions": perms} for role, perms in ROLE_PERMISSIONS.items()])
+    """获取角色列表（含权限/角色中文说明）"""
+    from app.core.security import ROLE_PERMISSIONS, PERMISSION_LABELS, ROLE_LABELS
+    return ApiResponse(data=[
+        {
+            "role": role,
+            "role_label": ROLE_LABELS.get(role, role),
+            "permissions": perms,
+            "permissions_label": [PERMISSION_LABELS.get(p, p) for p in perms],
+        }
+        for role, perms in ROLE_PERMISSIONS.items()
+    ])
 
 
 # ==================== 审计日志 ====================

@@ -1,10 +1,21 @@
 'use client';
-import React from 'react';
-import { Modal, Input, Steps, Spin, Table, Tag, Typography } from 'antd';
+import React, { useState } from 'react';
+import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button } from 'antd';
 import { ApprovalRequest, VersionDiff, QAPair } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 
-const { Text } = Typography;
+const { Text, Paragraph } = Typography;
+
+export interface KnowledgeItemPreview {
+  id: string;
+  title: string;
+  content: string;
+  file_type: string | null;
+  kb_name: string | null;
+  version: number;
+  status: string;
+  tags: string[];
+}
 
 export interface ApproveModalProps {
   open: boolean;
@@ -21,6 +32,9 @@ export interface ApproveModalProps {
   // Phase D: QA 对批量审批相关
   qaPairs: QAPair[];
   qaPairsLoading: boolean;
+  // B4: 知识条目内容预览（knowledge 类型审批用）
+  itemData: KnowledgeItemPreview | null;
+  itemLoading: boolean;
 }
 
 /**
@@ -45,8 +59,11 @@ export default function ApproveModal({
   currentStepIndex,
   qaPairs,
   qaPairsLoading,
+  itemData,
+  itemLoading,
 }: ApproveModalProps) {
   const isQaPairs = request?.request_type === 'qa_pairs';
+  const [contentExpanded, setContentExpanded] = useState(false);
 
   const modalTitle = (() => {
     if (isQaPairs) {
@@ -115,6 +132,41 @@ export default function ApproveModal({
       ) : (
         <>
           <p>{action === 'approve' ? '确认通过此审批？' : '确认驳回此审批？'}</p>
+
+          {/* B4: 知识条目内容预览（approve + reject 均显示，方便审批人查看） */}
+          <div style={{ marginBottom: 16 }}>
+            <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>知识条目内容：</div>
+            {itemLoading ? (
+              <div style={{ textAlign: 'center', padding: 24 }}>
+                <Spin tip="加载条目内容…" />
+              </div>
+            ) : itemData ? (
+              <div style={{ padding: 16, background: '#fafafa', borderRadius: 4, border: '1px solid #f0f0f0' }}>
+                <div style={{ marginBottom: 8, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                  <Text strong style={{ fontSize: 14 }}>{itemData.title}</Text>
+                  {itemData.file_type && <Tag>{itemData.file_type}</Tag>}
+                  <Tag color="blue">v{itemData.version}</Tag>
+                  {itemData.kb_name && <Tag color="geekblue">{itemData.kb_name}</Tag>}
+                  <Tag color={itemData.status === 'approved' ? 'green' : 'orange'}>{itemData.status}</Tag>
+                </div>
+                <Paragraph
+                  style={{ fontSize: 13, color: '#333', marginBottom: 0, whiteSpace: 'pre-wrap' }}
+                  ellipsis={contentExpanded ? false : { rows: 8, expandable: true, symbol: '展开全部' }}
+                >
+                  {itemData.content || '(无内容)'}
+                </Paragraph>
+                {itemData.content && itemData.content.length > 500 && (
+                  <Button type="link" size="small" style={{ padding: 0, marginTop: 4 }} onClick={() => setContentExpanded(!contentExpanded)}>
+                    {contentExpanded ? '收起' : '展开全部'}
+                  </Button>
+                )}
+              </div>
+            ) : (
+              <div style={{ color: '#999', padding: 16, background: '#fafafa', borderRadius: 4 }}>
+                暂无条目内容
+              </div>
+            )}
+          </div>
 
           {/* Task 14.3: approve 时展示新旧版本 diff */}
           {action === 'approve' && (

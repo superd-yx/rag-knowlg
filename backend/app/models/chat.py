@@ -20,7 +20,9 @@ class ChatSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
-    messages: Mapped[list["ChatMessage"]] = relationship(back_populates="session")
+    messages: Mapped[list["ChatMessage"]] = relationship(
+        back_populates="session", cascade="all, delete-orphan"
+    )
 
 
 class ChatMessage(Base):
@@ -37,7 +39,9 @@ class ChatMessage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     session: Mapped["ChatSession"] = relationship(back_populates="messages")
-    feedbacks: Mapped[list["ChatFeedback"]] = relationship(back_populates="message")
+    feedbacks: Mapped[list["ChatFeedback"]] = relationship(
+        back_populates="message", cascade="all, delete-orphan"
+    )
 
 
 class ChatFeedback(Base):

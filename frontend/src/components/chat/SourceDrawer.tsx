@@ -64,7 +64,9 @@ export default function SourceDrawer({ open, source, onClose }: SourceDrawerProp
               <Tag color="cyan">文档位置: 第 {source.start_line}-{source.end_line} 行</Tag>
             )}
             {source.source === 'qa_pair' && <Tag color="purple">问答对</Tag>}
-            {source.source === 'document' && <Tag color="geekblue">知识文档</Tag>}
+            {source.source === 'vector' && <Tag color="geekblue">向量检索</Tag>}
+            {source.source === 'keyword' && <Tag color="geekblue">关键词检索</Tag>}
+            {(source.source === 'document' || (source.source !== 'vector' && source.source !== 'keyword' && source.source !== 'qa_pair')) && <Tag color="geekblue">文档检索</Tag>}
           </div>
 
           <Divider style={{ margin: '12px 0' }} />

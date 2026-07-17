@@ -254,6 +254,51 @@ async def list_request_qa_pairs(
     })
 
 
+@router.get("/{request_id}/item", response_model=ApiResponse)
+async def get_request_knowledge_item(
+    request_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取审批请求关联的知识条目完整内容（供审批人查看）"""
+    result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
+    approval_req = result.scalar_one_or_none()
+    if not approval_req:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+
+    # 查询知识条目 + 知识库名
+    item_result = await db.execute(
+        select(KnowledgeItem, KnowledgeBase.name.label("kb_name"))
+        .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+        .where(KnowledgeItem.id == approval_req.knowledge_id)
+    )
+    row = item_result.first()
+    if not row:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    item, kb_name = row
+
+    # S-5: 租户归属校验
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    return ApiResponse(data={
+        "id": str(item.id),
+        "title": item.title,
+        "content": item.content,
+        "file_type": item.file_type,
+        "kb_name": kb_name,
+        "kb_id": str(item.kb_id),
+        "version": item.version,
+        "status": item.status,
+        "tags": item.tags or [],
+        "created_at": item.created_at.isoformat() if item.created_at else None,
+        "updated_at": item.updated_at.isoformat() if item.updated_at else None,
+    })
+
+
 @router.post("/{request_id}/approve", response_model=ApiResponse)
 async def approve_request(
     request_id: uuid.UUID,

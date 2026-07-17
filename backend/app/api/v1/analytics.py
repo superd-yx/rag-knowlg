@@ -6,12 +6,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, cast, Integer
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.analytics import TrackingEvent, AuditLog
 from app.models.chat import ChatSession, ChatMessage, ChatFeedback
-from app.models.knowledge import KnowledgeBase, KnowledgeItem
+from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk
 from app.models.user import User
 from app.schemas import ApiResponse
 
@@ -88,7 +88,31 @@ async def get_overview(
         )
     )).scalar() or 0
 
-    # 召回率 = 有反馈且评分>=4的消息数 / 总消息数
+    # assistant 消息总数（命中率分母）
+    assistant_total = (await db.execute(
+        _tenant_or_empty(
+            select(func.count()).select_from(ChatMessage)
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(ChatMessage.role == "assistant"),
+            ChatSession.tenant_id, current_user
+        )
+    )).scalar() or 0
+
+    # 检索命中率 = 有引用来源(sources 非空)的 assistant 消息数 / 全部 assistant 消息数
+    hit_messages = (await db.execute(
+        _tenant_or_empty(
+            select(func.count()).select_from(ChatMessage)
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(
+                ChatMessage.role == "assistant",
+                func.json_array_length(ChatMessage.sources) > 0,
+            ),
+            ChatSession.tenant_id, current_user
+        )
+    )).scalar() or 0
+    hit_rate = round(hit_messages / assistant_total, 4) if assistant_total > 0 else 0
+
+    # 满意度 = 评分>=4 的反馈数 / 有反馈的消息数
     rated_messages = (await db.execute(
         _tenant_or_empty(
             select(func.count()).select_from(ChatFeedback)
@@ -98,7 +122,17 @@ async def get_overview(
             ChatSession.tenant_id, current_user
         )
     )).scalar() or 0
-    recall_rate = round(rated_messages / total_messages, 4) if total_messages > 0 else 0
+    total_feedback = (await db.execute(
+        _tenant_or_empty(
+            select(func.count()).select_from(ChatFeedback)
+            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id),
+            ChatSession.tenant_id, current_user
+        )
+    )).scalar() or 0
+    satisfaction_rate = round(rated_messages / total_feedback, 4) if total_feedback > 0 else 0
+    # recall_rate 保留为 satisfaction_rate 别名（向后兼容）
+    recall_rate = satisfaction_rate
 
     # 准确率 = 有帮助反馈数 / 总反馈数
     total_feedback = (await db.execute(
@@ -152,6 +186,8 @@ async def get_overview(
         },
         "quality": {
             "recall_rate": recall_rate,
+            "hit_rate": hit_rate,
+            "satisfaction_rate": satisfaction_rate,
             "accuracy_rate": accuracy_rate,
             "avg_latency_ms": avg_latency,
             "avg_ttft_ms": avg_ttft,
@@ -356,6 +392,218 @@ async def get_user_analytics(
         "active_users": active_users,
         "role_distribution": role_distribution,
     })
+
+
+# ==================== 扩展指标（真实 DB 数据） ====================
+
+@router.get("/knowledge/hot", response_model=ApiResponse)
+async def get_hot_knowledge(
+    limit: int = Query(10, ge=1, le=50),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """知识热度 TOP10：按 document_chunks 被 chat_messages.sources 引用次数排序"""
+    # 取所有 assistant 消息的 sources（JSON 数组）
+    msg_result = await db.execute(
+        _tenant_or_empty(
+            select(ChatMessage.sources)
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(
+                ChatMessage.role == "assistant",
+                func.json_array_length(ChatMessage.sources) > 0,
+            ),
+            ChatSession.tenant_id, current_user
+        )
+    )
+    # 在应用层聚合 chunk_id 引用次数（避免复杂 SQL JSON 解析）
+    chunk_counter: dict = {}
+    for (sources,) in msg_result.all():
+        if not isinstance(sources, list):
+            continue
+        for s in sources:
+            cid = s.get("chunk_id") if isinstance(s, dict) else None
+            if cid:
+                chunk_counter[cid] = chunk_counter.get(cid, 0) + 1
+
+    if not chunk_counter:
+        return ApiResponse(data={"items": [], "total": 0})
+
+    # 取 TOP N chunk_id 并回查文档标题
+    top_chunks = sorted(chunk_counter.items(), key=lambda x: x[1], reverse=True)[:limit]
+    top_ids = [cid for cid, _ in top_chunks]
+    try:
+        import uuid as _uuid
+        uuid_ids = [_uuid.UUID(str(cid)) for cid in top_ids]
+    except Exception:
+        uuid_ids = []
+
+    title_map = {}
+    if uuid_ids:
+        rows = await db.execute(
+            select(DocumentChunk.id, KnowledgeItem.title)
+            .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
+            .where(DocumentChunk.id.in_(uuid_ids))
+        )
+        title_map = {str(r[0]): r[1] for r in rows.all()}
+
+    items = [
+        {"chunk_id": cid, "title": title_map.get(cid, "未知文档"), "ref_count": cnt}
+        for cid, cnt in top_chunks
+    ]
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
+@router.get("/quality/trend", response_model=ApiResponse)
+async def get_quality_trend(
+    days: int = Query(30, ge=1, le=365),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """质量趋势：按日返回检索命中率 + 满意度"""
+    since = datetime.utcnow() - timedelta(days=days)
+
+    # 按日 assistant 消息：总数 + 命中数
+    daily_hit = await db.execute(
+        _tenant_or_empty(
+            select(
+                func.date(ChatMessage.created_at).label("date"),
+                func.count().label("total"),
+                func.sum(
+                    cast(
+                        func.json_array_length(ChatMessage.sources) > 0,
+                        Integer,
+                    )
+                ).label("hit"),
+            )
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(ChatMessage.role == "assistant", ChatMessage.created_at >= since)
+            .group_by(func.date(ChatMessage.created_at))
+            .order_by("date"),
+            ChatSession.tenant_id, current_user
+        )
+    )
+    hit_map = {str(r.date): {"total": r.total, "hit": int(r.hit or 0)} for r in daily_hit.all()}
+
+    # 按日满意度：rating>=4 / 有反馈数
+    daily_sat = await db.execute(
+        _tenant_or_empty(
+            select(
+                func.date(ChatMessage.created_at).label("date"),
+                func.count().label("feedback"),
+                func.sum(cast(ChatFeedback.rating >= 4, Integer)).label("satisfied"),
+            )
+            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(ChatMessage.created_at >= since, ChatFeedback.rating.isnot(None))
+            .group_by(func.date(ChatMessage.created_at))
+            .order_by("date"),
+            ChatSession.tenant_id, current_user
+        )
+    )
+    sat_map = {str(r.date): {"feedback": r.feedback, "satisfied": int(r.satisfied or 0)} for r in daily_sat.all()}
+
+    all_dates = sorted(set(list(hit_map.keys()) + list(sat_map.keys())))
+    items = []
+    for d in all_dates:
+        h = hit_map.get(d, {"total": 0, "hit": 0})
+        s = sat_map.get(d, {"feedback": 0, "satisfied": 0})
+        items.append({
+            "date": d,
+            "hit_rate": round(h["hit"] / h["total"], 4) if h["total"] > 0 else 0,
+            "satisfaction_rate": round(s["satisfied"] / s["feedback"], 4) if s["feedback"] > 0 else 0,
+        })
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
+@router.get("/chat/missed", response_model=ApiResponse)
+async def get_missed_questions(
+    limit: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """未命中问题 TOP20：assistant 消息 sources 为空时对应的 user 问题"""
+    # 取 sources 为空的 assistant 消息，关联同会话上一条 user 消息
+    result = await db.execute(
+        _tenant_or_empty(
+            select(ChatMessage.content, ChatMessage.session_id, ChatMessage.created_at)
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(
+                ChatMessage.role == "assistant",
+                func.json_array_length(ChatMessage.sources) == 0,
+            )
+            .order_by(ChatMessage.created_at.desc())
+            .limit(limit),
+            ChatSession.tenant_id, current_user
+        )
+    )
+    missed = result.all()
+
+    # 回查对应 user 问题（取同会话中早于 assistant 消息的最近一条 user 消息）
+    items = []
+    for content, session_id, created_at in missed:
+        user_msg = await db.execute(
+            select(ChatMessage.content)
+            .where(
+                ChatMessage.session_id == session_id,
+                ChatMessage.role == "user",
+                ChatMessage.created_at < created_at,
+            )
+            .order_by(ChatMessage.created_at.desc())
+            .limit(1)
+        )
+        question = user_msg.scalar_one_or_none()
+        items.append({
+            "question": question or "(未找到问题)",
+            "answer": content,
+            "session_id": str(session_id),
+            "created_at": created_at.isoformat() if created_at else None,
+        })
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
+@router.get("/quality/low_dist", response_model=ApiResponse)
+async def get_low_quality_distribution(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """低质量分布：按 rating 1-5 分桶"""
+    result = await db.execute(
+        _tenant_or_empty(
+            select(ChatFeedback.rating, func.count())
+            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(ChatFeedback.rating.isnot(None))
+            .group_by(ChatFeedback.rating)
+            .order_by(ChatFeedback.rating),
+            ChatSession.tenant_id, current_user
+        )
+    )
+    items = [{"rating": r[0], "count": r[1]} for r in result.all()]
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
+@router.get("/users/new_trend", response_model=ApiResponse)
+async def get_new_user_trend(
+    days: int = Query(30, ge=1, le=365),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """按日新增用户趋势"""
+    since = datetime.utcnow() - timedelta(days=days)
+    result = await db.execute(
+        _tenant_or_empty(
+            select(
+                func.date(User.created_at).label("date"),
+                func.count().label("count"),
+            )
+            .where(User.created_at >= since)
+            .group_by(func.date(User.created_at))
+            .order_by("date"),
+            User.tenant_id, current_user
+        )
+    )
+    items = [{"date": str(r.date), "count": r.count} for r in result.all()]
+    return ApiResponse(data={"items": items, "total": len(items)})
 
 
 # ==================== 埋点追踪 ====================

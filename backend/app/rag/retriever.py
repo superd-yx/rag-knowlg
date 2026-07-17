@@ -116,10 +116,12 @@ class HybridRetriever:
             if not r.get("id") and r.get("chunk_id") is not None:
                 r["id"] = str(r["chunk_id"])
 
+        # 需要回查的 chunk：content 缺失 或 title 缺失（ES 关键词结果有 content 但无 title）
         missing_ids = [
             r.get("chunk_id")
             for r in results
-            if r.get("content") is None and r.get("chunk_id") is not None
+            if (r.get("content") is None or r.get("title") is None)
+            and r.get("chunk_id") is not None
         ]
         if not missing_ids:
             return results
@@ -156,14 +158,20 @@ class HybridRetriever:
 
             for r in results:
                 cid = str(r["chunk_id"]) if r.get("chunk_id") is not None else None
-                if cid and cid in content_map and r.get("content") is None:
+                if cid and cid in content_map:
                     info = content_map[cid]
-                    r["content"] = info["content"]
-                    r.setdefault("title", info.get("title"))
-                    r.setdefault("chunk_index", info.get("chunk_index"))
-                    r.setdefault("token_count", info.get("token_count"))
+                    # 强制覆盖：确保 DB 中的 title/content 始终生效（ES 结果有 content 但无 title）
+                    if r.get("content") is None:
+                        r["content"] = info["content"]
+                    # title 始终用 DB 真实文档名（覆盖空值/缺失）
+                    if not r.get("title"):
+                        r["title"] = info.get("title")
+                    if r.get("chunk_index") is None:
+                        r["chunk_index"] = info.get("chunk_index")
+                    if r.get("token_count") is None:
+                        r["token_count"] = info.get("token_count")
         except Exception as e:
-            logger.warning(f"回查 content 失败: {e}")
+            logger.warning(f"回查 content/title 失败: {e}, chunk_ids={missing_ids}")
 
         return results
 

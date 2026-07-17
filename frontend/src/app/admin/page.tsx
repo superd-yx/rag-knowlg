@@ -5,6 +5,31 @@ import { PlusOutlined, DeleteOutlined } from '@ant-design/icons';
 import { adminApi } from '@/services/api';
 import { User } from '@/types';
 
+// B6: 角色/权限中文映射（与后端 PERMISSION_LABELS / ROLE_LABELS 一致）
+const ROLE_LABELS: Record<string, string> = {
+  super_admin: '超级管理员',
+  admin: '管理员',
+  knowledge_manager: '知识管理员',
+  approver: '审批人',
+  editor: '编辑者',
+  viewer: '只读用户',
+  api_user: 'API用户',
+};
+const PERMISSION_LABELS: Record<string, string> = {
+  'knowledge:view': '知识条目查看',
+  'knowledge:create': '知识条目创建',
+  'knowledge:edit': '知识条目编辑',
+  'knowledge:delete': '知识条目删除',
+  'knowledge:approve': '知识审批',
+  'chat:use': '智能对话使用',
+  'chat:history:view': '对话历史查看',
+  'chat:export': '对话导出',
+  'user:manage': '用户与角色管理',
+  'system:config': '系统配置',
+  'audit:view': '审计日志查看',
+  'analytics:view': '数据看板查看',
+};
+
 export default function AdminPage() {
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(false);
@@ -57,7 +82,7 @@ export default function AdminPage() {
     { title: '用户名', dataIndex: 'username', key: 'username' },
     { title: '邮箱', dataIndex: 'email', key: 'email' },
     { title: '角色', dataIndex: 'role', key: 'role',
-      render: (r: string) => <Tag>{r}</Tag> },
+      render: (r: string) => <Tag>{ROLE_LABELS[r] || r}</Tag> },
     { title: '状态', dataIndex: 'status', key: 'status',
       render: (s: string) => <Tag color={s === 'active' ? 'green' : 'red'}>{s}</Tag> },
     { title: '最后登录', dataIndex: 'last_login_at', key: 'last_login_at',
@@ -70,11 +95,21 @@ export default function AdminPage() {
   ];
 
   const roleColumns = [
-    { title: '角色', dataIndex: 'role', key: 'role' },
-    { title: '权限', dataIndex: 'permissions', key: 'permissions',
-      render: (perms: string[]) => (
-        <Space wrap>{perms.map((p) => <Tag key={p}>{p}</Tag>)}</Space>
-      ),
+    { title: '角色', dataIndex: 'role', key: 'role',
+      render: (r: string, record: any) => <Tag color="blue">{record.role_label || ROLE_LABELS[r] || r}</Tag> },
+    { title: '权限', key: 'permissions',
+      render: (_: any, record: any) => {
+        // 优先用后端返回的 permissions_label，否则本地映射
+        const labels = record.permissions_label || (record.permissions || []).map((p: string) => PERMISSION_LABELS[p] || p);
+        const codes = record.permissions || [];
+        return (
+          <Space wrap>
+            {labels.map((label: string, i: number) => (
+              <Tag key={codes[i] || label} title={codes[i] || ''}>{label}</Tag>
+            ))}
+          </Space>
+        );
+      },
     },
   ];
 
@@ -106,7 +141,7 @@ export default function AdminPage() {
             <Input.Password />
           </Form.Item>
           <Form.Item name="role" label="角色" initialValue="viewer">
-            <Select options={roles.map((r) => ({ label: r.role, value: r.role }))} />
+            <Select options={roles.map((r) => ({ label: r.role_label || ROLE_LABELS[r.role] || r.role, value: r.role }))} />
           </Form.Item>
         </Form>
       </Modal>

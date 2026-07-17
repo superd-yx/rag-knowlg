@@ -188,19 +188,25 @@ async def send_message(
 
     # 构建引用来源（供 SSE 推送与助手消息保存）
     # 使用 retriever 归一化后的 relevance_score，并透传 start_line/end_line
-    sources = [
-        {
-            "title": d.get("title") or "知识文档",
-            "chunk_id": d.get("chunk_id") or d.get("id"),
-            "content": d.get("content", ""),
-            "chunk_index": d.get("chunk_index"),
-            "relevance_score": d.get("relevance_score", d.get("score", 0.0)),
-            "start_line": d.get("start_line"),
-            "end_line": d.get("end_line"),
-            "source": d.get("source", "document"),
-        }
-        for d in retrieved_docs
-    ]
+    sources = []
+    for d in retrieved_docs:
+        title = d.get("title")
+        if not title:
+            # 标记异常：retriever 应已通过 _enrich_content 补齐 title
+            logger.warning(f"检索结果缺少 title，chunk_id={d.get('chunk_id')}")
+            title = "未知文档"
+        sources.append(
+            {
+                "title": title,
+                "chunk_id": d.get("chunk_id") or d.get("id"),
+                "content": d.get("content", ""),
+                "chunk_index": d.get("chunk_index"),
+                "relevance_score": d.get("relevance_score", d.get("score", 0.0)),
+                "start_line": d.get("start_line"),
+                "end_line": d.get("end_line"),
+                "source": d.get("source", "document"),
+            }
+        )
 
     # 流式生成回复
     async def generate_stream():
