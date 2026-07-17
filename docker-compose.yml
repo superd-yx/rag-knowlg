@@ -114,7 +114,7 @@ services:
   # 内部网络访问, 不对宿主暴露端口 (S-7)
   # ============================================================
   elasticsearch:
-    image: elasticsearch:8.12.0
+    build: ./elasticsearch
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=true
