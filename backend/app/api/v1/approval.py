@@ -103,6 +103,8 @@ async def list_pending_approvals(
             "submitter_name": submitter_name,
             "knowledge_title": knowledge_title,
             "current_step_name": step_name,
+            "workflow_steps": steps,
+            "workflow_name": row.workflow_name,
             "created_at": req.created_at.isoformat() if req.created_at else None,
             "updated_at": req.updated_at.isoformat() if req.updated_at else None,
         })
@@ -178,6 +180,8 @@ async def list_approval_history(
             "submitter_name": submitter_name,
             "knowledge_title": knowledge_title,
             "current_step_name": step_name,
+            "workflow_steps": steps,
+            "workflow_name": row.workflow_name,
             "created_at": req.created_at.isoformat() if req.created_at else None,
             "updated_at": req.updated_at.isoformat() if req.updated_at else None,
         })
@@ -198,7 +202,12 @@ async def approve_request(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """通过审批"""
+    """通过审批（Task 12: 支持多级审批流转）
+
+    - 读取 ApprovalWorkflow.steps 判断是否还有下一步
+    - 多步流转: current_step += 1, status 保持 pending, 仅记录 ApprovalRecord
+    - 最后一步（或无 workflow / steps 为空）: 置 approved, 更新 KnowledgeItem.status
+    """
     result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
     approval_req = result.scalar_one_or_none()
     if not approval_req:
@@ -217,11 +226,34 @@ async def approve_request(
         raise HTTPException(status_code=404, detail="审批请求不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
-    # 更新审批状态
-    approval_req.status = "approved"
-    approval_req.current_step += 1
+    # Task 12.1: 读取 workflow.steps 判断是否还有下一步
+    steps: list = []
+    workflow = None
+    if approval_req.workflow_id:
+        wf_result = await db.execute(
+            select(ApprovalWorkflow).where(ApprovalWorkflow.id == approval_req.workflow_id)
+        )
+        workflow = wf_result.scalar_one_or_none()
+        if workflow and workflow.steps:
+            steps = list(workflow.steps)
 
-    # 记录审批操作
+    next_step = approval_req.current_step + 1
+    # 兼容 workflow.steps 为空或 workflow 不存在的情况：单步审批直接 approved
+    is_final = (len(steps) == 0) or (next_step >= len(steps))
+
+    # Task 12.2 / 12.3: 推进 current_step；最后一步才置 approved
+    approval_req.current_step = next_step
+    if is_final:
+        approval_req.status = "approved"
+        item.status = "approved"
+        item.approved_by = uuid.UUID(current_user["user_id"])
+        msg = "审批已通过（流程完成）"
+    else:
+        # 多步流转：保持 pending 状态
+        approval_req.status = "pending"
+        msg = f"已通过当前步骤，进入下一步（步骤 {next_step + 1}/{len(steps)}）"
+
+    # 记录审批操作（step 用推进后的值，便于回溯）
     record = ApprovalRecord(
         request_id=request_id,
         approver_id=uuid.UUID(current_user["user_id"]),
@@ -231,12 +263,17 @@ async def approve_request(
     )
     db.add(record)
 
-    # 更新知识条目状态
-    item.status = "approved"
-    item.approved_by = uuid.UUID(current_user["user_id"])
-
     await db.flush()
-    return ApiResponse(message="审批已通过")
+    return ApiResponse(
+        message=msg,
+        data={
+            "request_id": str(approval_req.id),
+            "status": approval_req.status,
+            "current_step": approval_req.current_step,
+            "workflow_steps": steps,
+            "is_final": is_final,
+        },
+    )
 
 
 @router.post("/{request_id}/reject", response_model=ApiResponse)

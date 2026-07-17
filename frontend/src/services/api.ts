@@ -24,7 +24,25 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
-    if (error.response?.status === 401 && typeof window !== 'undefined') {
+    const originalConfig = error.config as any;
+    if (error.response?.status === 401 && typeof window !== 'undefined' && originalConfig && !originalConfig._retry) {
+      originalConfig._retry = true;
+      try {
+        const refreshToken = localStorage.getItem('refresh_token');
+        if (refreshToken) {
+          const res = await axios.post(`${API_BASE}/api/v1/auth/refresh`, { refresh_token: refreshToken });
+          const newToken = res.data.data.access_token;
+          authToken = newToken;
+          localStorage.setItem('access_token', newToken);
+          if (res.data.data.refresh_token) {
+            localStorage.setItem('refresh_token', res.data.data.refresh_token);
+          }
+          originalConfig.headers.Authorization = `Bearer ${newToken}`;
+          return api(originalConfig);
+        }
+      } catch (refreshError) {
+        // refresh 失败，跳登录
+      }
       localStorage.removeItem('access_token');
       localStorage.removeItem('refresh_token');
       window.location.href = '/login';
@@ -50,8 +68,12 @@ export const clearToken = () => {
 
 // ========== 认证 ==========
 export const authApi = {
-  login: (username: string, password: string) =>
-    api.post('/auth/login', { username, password }),
+  // Task 17: auth_type 支持 'local' (默认) / 'ldap'
+  login: (username: string, password: string, auth_type: 'local' | 'ldap' = 'local') =>
+    api.post('/auth/login', { username, password, auth_type }),
+  // Task 15: MFA 二步登录
+  loginWithMfa: (mfa_token: string, totp_code: string) =>
+    api.post('/auth/login/mfa', { mfa_token, totp_code }),
   register: (data: { username: string; password: string; email?: string; role?: string; display_name?: string }) =>
     api.post('/auth/register', data),
   refreshToken: (refreshToken: string) =>
@@ -69,6 +91,16 @@ export const authApi = {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
   },
+  // Task 15: MFA 管理
+  mfaSetup: () => api.post('/auth/mfa/setup'),
+  mfaVerify: (code: string) => api.post('/auth/mfa/verify', { code }),
+  mfaDisable: (code: string) => api.post('/auth/mfa/disable', { code }),
+  mfaStatus: () => api.get('/auth/mfa/status'),
+  // Task 16: SSO
+  ssoConfig: () => api.get('/auth/sso/config'),
+  ssoLoginUrl: (provider: string) => `${API_BASE}/api/v1/auth/sso/${provider}`,
+  ssoCallback: (SAMLResponse: string, RelayState?: string) =>
+    api.post('/auth/sso/callback', { SAMLResponse, RelayState }),
 };
 
 // ========== 知识库 ==========
@@ -90,6 +122,16 @@ export const knowledgeApi = {
   getItem: (id: string) => api.get(`/knowledge/items/${id}`),
   updateItem: (id: string, data: any) => api.put(`/knowledge/items/${id}`, data),
   deleteItem: (id: string) => api.delete(`/knowledge/items/${id}`),
+  // Task 13 / 14: 版本管理
+  listVersions: (itemId: string) => api.get(`/knowledge/items/${itemId}/versions`),
+  rollback: (itemId: string, version: number, changeReason?: string) =>
+    api.post(`/knowledge/items/${itemId}/rollback`, null, {
+      params: { version, change_reason: changeReason || undefined },
+    }),
+  getDiff: (itemId: string, fromVersion: string, toVersion: string) =>
+    api.get(`/knowledge/items/${itemId}/diff`, {
+      params: { from_version: fromVersion, to_version: toVersion },
+    }),
   generateQAPairs: (itemId: string) => api.post(`/knowledge/items/${itemId}/qa-pairs/generate`),
   listQAPairs: (params?: any) => api.get('/knowledge/qa-pairs', { params }),
   createQAPair: (data: { knowledge_id: string; question: string; answer: string; qa_type?: string }) =>

@@ -60,6 +60,7 @@ export interface ChatMessage {
   intent: string;
   tokens_used: number;
   created_at: string;
+  feedback?: 'like' | 'dislike' | null;
 }
 
 export interface ApprovalRequest {
@@ -72,7 +73,37 @@ export interface ApprovalRequest {
   submitter_name?: string;
   knowledge_title?: string;
   current_step_name?: string;
+  workflow_steps?: any[];
+  workflow_name?: string;
   created_at: string;
+  updated_at?: string;
+}
+
+export interface ApprovalStep {
+  name?: string;
+  role?: string;
+  [key: string]: any;
+}
+
+export interface KnowledgeVersion {
+  id: string | null;
+  item_id: string;
+  version: number;
+  title?: string;
+  content?: string;
+  tags: any[];
+  changed_by?: string | null;
+  change_reason?: string | null;
+  created_at: string;
+}
+
+export interface VersionDiff {
+  from_version: number;
+  to_version: number;
+  from_content: string | null;
+  to_content: string | null;
+  diff: string[];
+  html_diff: string;
 }
 
 export interface QAPair {

@@ -1,9 +1,12 @@
 'use client';
-import React, { useState, useEffect } from 'react';
-import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs } from 'antd';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs, Steps, Spin } from 'antd';
 import { CheckOutlined, CloseOutlined } from '@ant-design/icons';
-import { approvalApi } from '@/services/api';
-import { ApprovalRequest } from '@/types';
+import { approvalApi, analyticsApi, knowledgeApi } from '@/services/api';
+import { ApprovalRequest, VersionDiff } from '@/types';
+import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
+import ApprovalTable from '@/components/approval/ApprovalTable';
+import ApproveModal from '@/components/approval/ApproveModal';
 
 export default function ApprovalPage() {
   const [pending, setPending] = useState<ApprovalRequest[]>([]);
@@ -13,6 +16,10 @@ export default function ApprovalPage() {
   const [modalOpen, setModalOpen] = useState(false);
   const [currentAction, setCurrentAction] = useState<'approve' | 'reject' | null>(null);
   const [currentId, setCurrentId] = useState<string | null>(null);
+  // Task 12.4 / 14.3: 当前选中的审批请求 + 版本 diff
+  const [currentRequest, setCurrentRequest] = useState<ApprovalRequest | null>(null);
+  const [approveDiffData, setApproveDiffData] = useState<VersionDiff | null>(null);
+  const [approveDiffLoading, setApproveDiffLoading] = useState(false);
 
   useEffect(() => {
     loadPending();
@@ -36,11 +43,41 @@ export default function ApprovalPage() {
     } catch {}
   };
 
-  const handleAction = (id: string, action: 'approve' | 'reject') => {
-    setCurrentId(id);
+  // Task 14.3: 打开 approve Modal 时加载最新版本与上一版本的 diff
+  const loadApproveDiff = async (req: ApprovalRequest) => {
+    setApproveDiffData(null);
+    setApproveDiffLoading(true);
+    try {
+      const versionsRes = await knowledgeApi.listVersions(req.knowledge_id);
+      const versionsList = versionsRes.data.data.items || [];
+      // 需要至少 2 条记录（当前版本 + 至少一个历史版本）才能对比
+      if (versionsList.length >= 2) {
+        const current = versionsList[0]; // 当前版本在前
+        const prev = versionsList[1];    // 上一历史版本
+        const diffRes = await knowledgeApi.getDiff(
+          req.knowledge_id,
+          String(prev.version),
+          String(current.version),
+        );
+        setApproveDiffData(diffRes.data.data);
+      }
+    } catch {
+      // diff 加载失败不阻塞审批流程
+    } finally {
+      setApproveDiffLoading(false);
+    }
+  };
+
+  const handleAction = (record: ApprovalRequest, action: 'approve' | 'reject') => {
+    setCurrentId(record.id);
+    setCurrentRequest(record);
     setCurrentAction(action);
     setComment('');
+    setApproveDiffData(null);
     setModalOpen(true);
+    if (action === 'approve') {
+      loadApproveDiff(record);
+    }
   };
 
   const confirmAction = async () => {
@@ -53,6 +90,10 @@ export default function ApprovalPage() {
         await approvalApi.reject(currentId, comment);
         message.success('审批已驳回');
       }
+      // 埋点：审批操作
+      try {
+        analyticsApi.trackEvent({ event_type: 'approval_action', event_data: { request_id: currentId, action: currentAction } });
+      } catch {}
       setModalOpen(false);
       loadPending();
       loadHistory();
@@ -61,72 +102,53 @@ export default function ApprovalPage() {
     }
   };
 
-  const statusColor: Record<string, string> = {
-    pending: 'processing', approved: 'success', rejected: 'error', recalled: 'warning',
-  };
+  // Task 12.4: 计算 Steps 的当前节点
+  const stepsItems = useMemo(() => {
+    if (!currentRequest) return [];
+    const ws = currentRequest.workflow_steps || [];
+    if (ws.length === 0) {
+      // 单步审批：只展示一个"审批"节点
+      return [{ title: '审批' }];
+    }
+    return ws.map((s: any) => ({ title: s?.name || '审批步骤' }));
+  }, [currentRequest]);
 
-  const columns = [
-    { title: '知识条目', dataIndex: 'knowledge_title', key: 'knowledge_title', width: 200, ellipsis: true,
-      render: (text: string, record: any) => text || (record.knowledge_id ? record.knowledge_id.substring(0, 8) + '...' : '-') },
-    { title: '提交人', dataIndex: 'submitter_name', key: 'submitter_name', width: 140,
-      render: (text: string, record: any) => text || (record.submitter_id ? record.submitter_id.substring(0, 8) + '...' : '-') },
-    { title: '状态', dataIndex: 'status', key: 'status', width: 100,
-      render: (s: string) => <Tag color={statusColor[s] || 'default'}>{s}</Tag> },
-    { title: '当前步骤', dataIndex: 'current_step_name', key: 'current_step_name', width: 120,
-      render: (text: string) => {
-        if (!text) return '-';
-        const colors: Record<string, string> = {
-          '自动审核': 'blue',
-          '知识管理员初审': 'orange',
-          '部门主管复审': 'gold',
-          '已完成': 'green',
-        };
-        return <Tag color={colors[text] || 'default'}>{text}</Tag>;
-      } },
-    { title: '提交时间', dataIndex: 'created_at', key: 'created_at', width: 180,
-      render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
-    { title: '操作', key: 'actions', width: 160,
-      render: (_: any, record: ApprovalRequest) => record.status === 'pending' ? (
-        <Space>
-          <Button type="primary" size="small" icon={<CheckOutlined />} onClick={() => handleAction(record.id, 'approve')}>通过</Button>
-          <Button danger size="small" icon={<CloseOutlined />} onClick={() => handleAction(record.id, 'reject')}>驳回</Button>
-        </Space>
-      ) : null,
-    },
-  ];
+  const currentStepIndex = useMemo(() => {
+    if (!currentRequest) return 0;
+    const ws = currentRequest.workflow_steps || [];
+    if (ws.length === 0) return 0;
+    // current_step 超出范围时（已完成），停在最后一步
+    return Math.min(currentRequest.current_step, ws.length - 1);
+  }, [currentRequest]);
 
   return (
     <div>
       <Tabs defaultActiveKey="pending">
         <Tabs.TabPane tab={`待审批 (${pending.length})`} key="pending">
           <Card>
-            <Table columns={columns} dataSource={pending} rowKey="id" loading={loading}
-              pagination={{ pageSize: 20 }} />
+            <ApprovalTable dataSource={pending} loading={loading} showActions onAction={handleAction} />
           </Card>
         </Tabs.TabPane>
         <Tabs.TabPane tab="审批历史" key="history">
           <Card>
-            <Table columns={columns.filter((c) => c.key !== 'actions')} dataSource={history} rowKey="id"
-              pagination={{ pageSize: 20 }} />
+            <ApprovalTable dataSource={history} />
           </Card>
         </Tabs.TabPane>
       </Tabs>
 
-      <Modal
-        title={currentAction === 'approve' ? '确认通过' : '确认驳回'}
+      <ApproveModal
         open={modalOpen}
+        action={currentAction}
+        request={currentRequest}
+        comment={comment}
+        onCommentChange={setComment}
         onOk={confirmAction}
         onCancel={() => setModalOpen(false)}
-        styles={{ body: { overscrollBehavior: 'contain' } }}
-      >
-        <p>{currentAction === 'approve' ? '确认通过此审批？' : '确认驳回此审批？'}</p>
-        <Input.TextArea
-          placeholder="审批意见（选填）…"
-          value={comment}
-          onChange={(e) => setComment(e.target.value)}
-          rows={3}
-        />
-      </Modal>
+        diffData={approveDiffData}
+        diffLoading={approveDiffLoading}
+        stepsItems={stepsItems}
+        currentStepIndex={currentStepIndex}
+      />
     </div>
   );
 }

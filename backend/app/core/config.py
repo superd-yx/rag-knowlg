@@ -70,6 +70,30 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
+    # Task 15: MFA - 短期 MFA 令牌有效期 (分钟), 登录二步验证时下发
+    MFA_TOKEN_EXPIRE_MINUTES: int = 5
+    MFA_ISSUER_NAME: str = "RAG-Knowlg"
+
+    # Task 16: SSO (SAML 2.0) 单点登录
+    # 默认全部关闭, 配置 IdP 后启用
+    SSO_ENABLED: bool = False
+    SSO_IDP_SSO_URL: Optional[str] = None      # IdP 单点登录 URL, SAML AuthnRequest 目标
+    SSO_IDP_ENTITY_ID: Optional[str] = None    # IdP 实体 ID
+    SSO_SP_ENTITY_ID: str = "rag-knowlg-sp"    # SP 实体 ID
+    SSO_SP_ACS_URL: Optional[str] = None       # SP ACS 回调 URL, 例如 https://kb.example.com/api/v1/auth/sso/callback
+    SSO_X509_CERT: Optional[str] = None        # IdP 公钥证书 (PEM 内容), 用于校验 SAML Response 签名
+
+    # Task 17: LDAP / AD 域认证
+    # 默认全部关闭, 配置 LDAP 服务器后启用
+    LDAP_ENABLED: bool = False
+    LDAP_SERVER: Optional[str] = None                       # 例如 "ldap://dc01.example.com:389"
+    LDAP_BIND_DN: Optional[str] = None                      # 管理员 bind DN (用于搜索用户, 可选)
+    LDAP_BIND_PASSWORD: str = ""                            # 管理员密码 (从环境变量读, 不写入文件)
+    LDAP_USER_SEARCH_BASE: Optional[str] = None             # 例如 "ou=users,dc=example,dc=com"
+    LDAP_USER_DN_TEMPLATE: Optional[str] = None             # 例如 "uid={username},ou=users,dc=example,dc=com"
+    LDAP_USE_SSL: bool = False
+    LDAP_DEFAULT_ROLE: str = "viewer"                       # LDAP 首次登录自动创建用户的角色
+
     # LLM
     LLM_PROVIDER: str = "openai"
     LLM_API_KEY: str = ""
@@ -82,6 +106,16 @@ class Settings(BaseSettings):
 
     # 安全
     ENCRYPTION_KEY: str = "change-me-32-bytes-key-here-!!"
+
+    # 数据安全 (Task 18: DataSecurityManager)
+    # base64 编码的 32 字节密钥; 生成方式:
+    #   python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"
+    # 未配置时启动打印警告, 加密降级为明文(带 PLAIN: 前缀), 不强制失败
+    DATA_ENCRYPTION_KEY: Optional[str] = None
+    # 默认敏感字段, 用于 encrypt_dict / decrypt_dict
+    SENSITIVE_DATA_FIELDS: List[str] = ["phone", "id_card", "email", "bank_card"]
+    # 审计日志开关; 关闭后 audit_log 直接跳过
+    AUDIT_LOG_ENABLED: bool = True
 
     # 文件上传
     MAX_UPLOAD_SIZE: int = 50 * 1024 * 1024  # 50MB

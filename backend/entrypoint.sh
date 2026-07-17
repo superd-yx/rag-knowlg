@@ -42,6 +42,11 @@ cd /app
 alembic upgrade head
 echo "[entrypoint] 迁移完成"
 
+# 初始化 Milvus/ES 索引（幂等，失败不阻断启动）
+echo "[entrypoint] 初始化 Milvus/ES 索引..."
+python -m app.rag.init_indexes || echo "[entrypoint] init_indexes failed, continuing..."
+echo "[entrypoint] 索引初始化步骤完成"
+
 # 启动 uvicorn（替换当前进程，便于接收 SIGTERM 等信号）
 echo "[entrypoint] 启动 uvicorn..."
 exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2

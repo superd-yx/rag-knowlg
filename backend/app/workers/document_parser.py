@@ -1,30 +1,150 @@
-"""
-文档解析异步任务
-"""
+"""文档解析异步任务"""
+import asyncio
+import uuid
+
 from app.workers.celery_app import celery_app
+from app.workers.db import sync_session_scope
 from app.core.logging import logger
+from app.models.knowledge import KnowledgeItem, DocumentChunk, QAPair
+from app.api.v1.knowledge import parse_document_content, chunk_document
+from app.rag.qa_generator import qa_generator
+
+
+def _to_uuid(value) -> uuid.UUID:
+    if isinstance(value, uuid.UUID):
+        return value
+    return uuid.UUID(str(value))
 
 
 @celery_app.task(name="parse_document")
 def parse_document_task(document_id: str, file_path: str, file_type: str):
-    """异步解析文档"""
+    """异步解析文档：读取文件 -> 解析文本 -> 切片 -> 写入 document_chunks -> 更新状态
+
+    复用 app.api.v1.knowledge 中的 parse_document_content / chunk_document 逻辑。
+    """
     logger.info(f"开始解析文档: {document_id}, 类型: {file_type}")
+    item_id = _to_uuid(document_id)
     try:
-        # TODO: 实际文档解析 + 向量化入库
-        logger.info(f"文档解析完成: {document_id}")
-        return {"status": "success", "document_id": document_id}
+        # 1. 读取文件二进制内容
+        with open(file_path, "rb") as f:
+            content_bytes = f.read()
+
+        # 2. 解析为文本（parse_document_content 是 async def，用 asyncio.run 调用）
+        ext = (file_type or "").lower()
+        text = asyncio.run(parse_document_content(content_bytes, ext, file_path))
+
+        # 3. 切片
+        chunks_text = chunk_document(text, strategy="default")
+
+        # 4. 写入 document_chunks + 更新 KnowledgeItem 状态
+        with sync_session_scope() as db:
+            item = db.get(KnowledgeItem, item_id)
+            if item is None:
+                raise ValueError(f"KnowledgeItem 不存在: {document_id}")
+
+            # 重试场景：清理旧切片
+            db.query(DocumentChunk).filter(
+                DocumentChunk.knowledge_id == item_id
+            ).delete()
+
+            for idx, ct in enumerate(chunks_text):
+                db.add(DocumentChunk(
+                    knowledge_id=item_id,
+                    chunk_index=idx,
+                    content=ct,
+                    token_count=len(ct),  # 简易 token 估算
+                    chunk_meta={"source": "parse_document_task", "file_type": ext},
+                ))
+
+            item.content = text
+            item.status = "parsed"
+
+        logger.info(f"文档解析完成: {document_id}, 切片数: {len(chunks_text)}")
+
+        # 解析成功后自动触发向量化任务（构成 parse -> embed 任务链）
+        try:
+            from app.workers.embedding_task import embed_chunks_task
+            embed_chunks_task.delay(document_id)
+            logger.info(f"已触发向量化任务: {document_id}")
+        except Exception as trigger_err:
+            # 触发失败不影响 parse 已完成的事实，仅记录错误
+            logger.error(f"触发向量化任务失败: {document_id}, {trigger_err}")
+
+        return {"status": "success", "document_id": document_id, "chunk_count": len(chunks_text)}
     except Exception as e:
         logger.error(f"文档解析失败: {document_id}, 错误: {e}")
+        _mark_item_failed(item_id)
         return {"status": "error", "document_id": document_id, "error": str(e)}
 
 
 @celery_app.task(name="generate_qa_pairs")
 def generate_qa_pairs_task(knowledge_id: str):
-    """异步生成问答对"""
+    """异步生成问答对：遍历 document_chunks -> QAGenerator 生成 -> 写入 qa_pairs"""
     logger.info(f"开始生成问答对: {knowledge_id}")
+    item_id = _to_uuid(knowledge_id)
     try:
-        # TODO: 实际问答对生成
-        return {"status": "success", "knowledge_id": knowledge_id}
+        # 1. 拉取所有 chunks
+        with sync_session_scope() as db:
+            item = db.get(KnowledgeItem, item_id)
+            if item is None:
+                raise ValueError(f"KnowledgeItem 不存在: {knowledge_id}")
+
+            chunks = (
+                db.query(DocumentChunk)
+                .filter(DocumentChunk.knowledge_id == item_id)
+                .order_by(DocumentChunk.chunk_index.asc())
+                .all()
+            )
+            chunk_data = [(c.id, c.content) for c in chunks]
+
+        if not chunk_data:
+            logger.warning(f"无切片可生成问答对: {knowledge_id}")
+            return {"status": "success", "knowledge_id": knowledge_id, "qa_count": 0}
+
+        # 2. 调用 QAGenerator 生成 QA 对（generate_qa_pairs 是 async def）
+        async def _gen_all():
+            results = []
+            for chunk_id, content in chunk_data:
+                metadata = {"title": item.title} if item else {}
+                pairs = await qa_generator.generate_qa_pairs(content, metadata)
+                for p in pairs:
+                    results.append({
+                        "chunk_id": chunk_id,
+                        "question": p.get("question", ""),
+                        "answer": p.get("answer", ""),
+                        "qa_type": p.get("qa_type"),
+                        "quality_score": p.get("quality_score"),
+                    })
+            return results
+
+        qa_rows = asyncio.run(_gen_all())
+
+        # 3. 写入 qa_pairs 表
+        with sync_session_scope() as db:
+            for row in qa_rows:
+                db.add(QAPair(
+                    knowledge_id=item_id,
+                    question=row["question"],
+                    answer=row["answer"],
+                    qa_type=row["qa_type"],
+                    quality_score=row["quality_score"],
+                    source_chunk_id=row["chunk_id"],
+                    status="pending_review",
+                ))
+
+        logger.info(f"问答对生成完成: {knowledge_id}, 数量: {len(qa_rows)}")
+        return {"status": "success", "knowledge_id": knowledge_id, "qa_count": len(qa_rows)}
     except Exception as e:
         logger.error(f"问答对生成失败: {knowledge_id}, 错误: {e}")
         return {"status": "error", "error": str(e)}
+
+
+def _mark_item_failed(item_id: uuid.UUID):
+    """异常时将 KnowledgeItem.status 置为 failed（独立 session，避免事务污染）"""
+    try:
+        with sync_session_scope() as db:
+            item = db.get(KnowledgeItem, item_id)
+            if item is not None:
+                item.status = "failed"
+    except Exception as inner:
+        logger.error(f"更新失败状态失败: {item_id}, {inner}")

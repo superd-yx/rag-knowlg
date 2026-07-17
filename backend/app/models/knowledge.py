@@ -51,6 +51,23 @@ class KnowledgeItem(Base):
     knowledge_base: Mapped["KnowledgeBase"] = relationship(back_populates="items")
     chunks: Mapped[list["DocumentChunk"]] = relationship(back_populates="knowledge_item")
     qa_pairs: Mapped[list["QAPair"]] = relationship(back_populates="knowledge_item")
+    versions: Mapped[list["KnowledgeVersion"]] = relationship(back_populates="knowledge_item", cascade="all, delete-orphan")
+
+
+class KnowledgeVersion(Base):
+    __tablename__ = "knowledge_versions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    item_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("knowledge_items.id"), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(500), nullable=True)
+    content: Mapped[str] = mapped_column(Text, nullable=True)
+    tags: Mapped[list] = mapped_column(JSON, default=list)
+    changed_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    change_reason: Mapped[str] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    knowledge_item: Mapped["KnowledgeItem"] = relationship(back_populates="versions")
 
 
 class DocumentChunk(Base):

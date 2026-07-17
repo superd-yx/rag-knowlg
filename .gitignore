@@ -38,6 +38,8 @@ node_modules/
 .next/
 out/
 frontend/.next/
+frontend/tsconfig.tsbuildinfo
+*.tsbuildinfo
 
 # Logs
 logs/

@@ -72,23 +72,21 @@ class ResponseGenerator:
         return prompt
 
     async def _call_llm(self, prompt: str, stream: bool = False) -> str:
-        """调用 LLM 接口"""
-        import httpx
-        async with httpx.AsyncClient(timeout=60) as client:
-            if self.provider == "openai":
-                response = await client.post(
-                    f"{self.base_url or 'https://api.openai.com'}/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={
-                        "model": self.model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.3,
-                        "max_tokens": 2000,
-                    },
-                )
-                data = response.json()
-                return data["choices"][0]["message"]["content"]
-            return self._fallback_response("", [])
+        """调用 LLM 接口（LangChain ChatOpenAI，兼容 OpenAI / Ollama 等 OpenAI 兼容服务）"""
+        from langchain_openai import ChatOpenAI
+        from langchain_core.messages import HumanMessage
+
+        # base_url 缺省指向本地 Ollama 的 OpenAI 兼容端点
+        base_url = self.base_url or "http://localhost:11434/v1"
+        llm = ChatOpenAI(
+            model=self.model,
+            api_key=self.api_key,
+            base_url=base_url,
+            temperature=0.7,
+            streaming=stream,
+        )
+        response = await llm.ainvoke([HumanMessage(content=prompt)])
+        return response.content
 
     def _fallback_response(self, query: str, context: List[Dict]) -> str:
         """降级回复"""
@@ -96,7 +94,7 @@ class ResponseGenerator:
             return "抱歉，我暂时没有找到与您问题相关的知识。请尝试换个方式提问，或者联系管理员补充相关知识。"
 
         top_doc = context[0]
-        return f"根据知识库中的相关内容，关于您提到的"{query[:30]}"，我找到了以下信息：\n\n{top_doc.get('content', '')[:300]}\n\n这来自于知识库中的相关文档。如需更详细的信息，请告诉我具体想了解哪方面。"
+        return f"根据知识库中的相关内容，关于您提到的“{query[:30]}”，我找到了以下信息：\n\n{top_doc.get('content', '')[:300]}\n\n这来自于知识库中的相关文档。如需更详细的信息，请告诉我具体想了解哪方面。"
 
 
 generator = ResponseGenerator()

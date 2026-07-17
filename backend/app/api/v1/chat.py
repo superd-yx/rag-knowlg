@@ -11,12 +11,13 @@ from sqlalchemy import select, func
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.chat import ChatSession, ChatMessage, ChatFeedback, HotQuestion
-from app.models.knowledge import QAPair
 from app.schemas import (
     ChatSessionCreate, ChatMessageRequest, ChatSessionResponse,
     ChatMessageResponse, ChatFeedbackCreate, ChatSessionUpdate, ApiResponse
 )
 from app.core.logging import logger
+from app.rag.retriever import HybridRetriever
+from app.rag.generator import ResponseGenerator
 
 router = APIRouter()
 
@@ -176,30 +177,59 @@ async def send_message(
     history = history_result.scalars().all()
     history.reverse()
 
-    # 模拟 RAG 检索
-    retrieved_docs = await retrieve_relevant_docs(data.content, db)
+    # RAG 检索：向量 + 关键词混合检索（RRF 融合）
+    try:
+        retrieved_docs = await HybridRetriever().retrieve(data.content, top_k=10)
+    except Exception as e:
+        logger.warning(f"RAG 检索失败: {e}")
+        retrieved_docs = []
+
+    # 构建引用来源（供 SSE 推送与助手消息保存）
+    sources = [
+        {
+            "title": d.get("title") or "知识文档",
+            "chunk_id": d.get("chunk_id") or d.get("id"),
+            "content": d.get("content", ""),
+            "chunk_index": d.get("chunk_index"),
+            "relevance_score": d.get("score", 0.0),
+            "source": d.get("source", "document"),
+        }
+        for d in retrieved_docs
+    ]
 
     # 流式生成回复
     async def generate_stream():
-        import time
         import asyncio
+        import re
 
         # 思考阶段
         yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': 'knowledge_qa'})}\n\n"
         await asyncio.sleep(0.3)
 
         # 检索阶段
-        yield f"event: retrieving\ndata: {json.dumps({'status': 'retrieving', 'sources_count': len(retrieved_docs)})}\n\n"
+        yield f"event: retrieving\ndata: {json.dumps({'status': 'retrieving', 'sources_count': len(sources)})}\n\n"
         await asyncio.sleep(0.3)
 
-        # 生成回答（模拟流式输出）
-        sources = [{"title": d["title"], "chunk_id": d["id"], "content": d.get("content", ""), "chunk_index": d.get("chunk_index"), "relevance_score": d["score"], "source": d.get("source", "document")} for d in retrieved_docs]
+        # 生成回答（调用 RAG ResponseGenerator → LangChain ChatOpenAI）
+        try:
+            history_dicts = [{"role": m.role, "content": m.content} for m in history]
+            response_text = await ResponseGenerator().generate(
+                data.content, sources, history_dicts
+            )
+        except Exception as e:
+            logger.warning(f"LLM 生成失败: {e}")
+            response_text = "抱歉，回答生成失败，请稍后重试"
 
-        response_text = await generate_response(data.content, retrieved_docs, history)
-        tokens = list(response_text)
-        for i, token in enumerate(tokens):
-            yield f"event: token\ndata: {json.dumps({'content': token, 'index': i})}\n\n"
-            await asyncio.sleep(0.02)
+        # 模拟流式输出：按换行/句号/问号/感叹号分割为多个块逐块推送
+        chunks = [c for c in re.split(r"(?<=[\n。！？!?])", response_text) if c]
+        if not chunks:
+            chunks = [response_text]
+
+        token_index = 0
+        for chunk in chunks:
+            yield f"event: token\ndata: {json.dumps({'content': chunk, 'index': token_index})}\n\n"
+            token_index += 1
+            await asyncio.sleep(0.05)
 
         # 保存助手消息
         assistant_msg = ChatMessage(
@@ -208,14 +238,14 @@ async def send_message(
             content=response_text,
             sources=sources,
             intent="knowledge_qa",
-            tokens_used=len(tokens),
+            tokens_used=len(response_text),
             latency_ms=1200,
         )
         db.add(assistant_msg)
         session.message_count = (session.message_count or 0) + 1
         await db.flush()
 
-        yield f"event: done\ndata: {json.dumps({'message_id': str(assistant_msg.id), 'sources': sources, 'tokens_used': len(tokens), 'latency_ms': 1200})}\n\n"
+        yield f"event: done\ndata: {json.dumps({'message_id': str(assistant_msg.id), 'sources': sources, 'tokens_used': len(response_text), 'latency_ms': 1200})}\n\n"
 
     return StreamingResponse(generate_stream(), media_type="text/event-stream")
 
@@ -326,62 +356,3 @@ async def get_hot_questions(
         ]
 
     return ApiResponse(data={"items": filtered[:6]})
-
-
-# ==================== RAG 辅助函数 ====================
-
-async def retrieve_relevant_docs(query: str, db: AsyncSession) -> list:
-    """检索相关文档（关键词匹配 + 问答对）"""
-    from app.models.knowledge import KnowledgeItem, DocumentChunk
-    # 检索文档切片
-    result = await db.execute(
-        select(DocumentChunk, KnowledgeItem)
-        .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
-        .where(DocumentChunk.content.ilike(f"%{query[:20]}%"))
-        .limit(5)
-    )
-    rows = result.all()
-
-    if not rows:
-        result = await db.execute(
-            select(DocumentChunk, KnowledgeItem)
-            .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
-            .limit(3)
-        )
-        rows = result.all()
-
-    docs = []
-    for chunk, item in rows[:5]:
-        docs.append({
-            "id": str(chunk.id),
-            "title": item.title,
-            "chunk_index": chunk.chunk_index,
-            "content": chunk.content,
-            "score": 0.85,
-            "source": "document",
-        })
-    # 匹配问答对
-    qa_result = await db.execute(
-        select(QAPair).where(QAPair.question.ilike(f"%{query[:30]}%")).limit(3)
-    )
-    qa_pairs = qa_result.scalars().all()
-    for qa in qa_pairs:
-        qa.ask_count += 1
-        docs.append({
-            "id": str(qa.id),
-            "title": qa.question,
-            "content": qa.answer,
-            "score": 0.9,
-            "source": "qa_pair",
-        })
-    await db.flush()
-    return docs
-
-
-async def generate_response(query: str, docs: list, history: list) -> str:
-    """生成回复（简化版，实际应调用 LLM）"""
-    if not docs:
-        return "抱歉，我暂时没有找到与您问题相关的知识。请尝试换个方式提问，或者联系管理员补充相关知识。"
-
-    top_doc = docs[0]
-    return f'根据知识库中的相关内容，关于您的问题\u201c{query[:30]}\u201d...，我找到了以下信息：\n\n{top_doc["content"][:300]}\n\n这来自于知识库中的相关文档。如果您需要更详细的信息，请告诉我具体想了解哪方面。'

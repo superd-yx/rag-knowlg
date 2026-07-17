@@ -1,7 +1,10 @@
 """
 知识库管理 API
 """
+import os
 import uuid
+import difflib
+import aiofiles
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,12 +12,13 @@ from sqlalchemy import select, func
 from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.security import get_current_user
-from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk, QAPair
+from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk, QAPair, KnowledgeVersion
 from app.models.approval import ApprovalWorkflow, ApprovalRequest
 from app.models.user import User
 from app.schemas import (
     KnowledgeBaseCreate, KnowledgeBaseUpdate, KnowledgeBaseResponse,
     KnowledgeItemCreate, KnowledgeItemUpdate, KnowledgeItemResponse,
+    KnowledgeVersionResponse,
     QAPairResponse, QAPairCreate, QAPairBatchImport, QAPairUpdate,
     ApiResponse, PaginatedResponse
 )
@@ -341,13 +345,26 @@ async def update_knowledge_item(
         raise HTTPException(status_code=404, detail="知识条目不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
-    update_data = data.model_dump(exclude_unset=True)
+    # Task 13.3: 先把当前内容作为旧版本快照写入 KnowledgeVersion
+    old_version = KnowledgeVersion(
+        item_id=item.id,
+        version=item.version,
+        title=item.title,
+        content=item.content,
+        tags=list(item.tags) if item.tags else [],
+        changed_by=uuid.UUID(current_user["user_id"]),
+        change_reason=data.change_reason,
+    )
+    db.add(old_version)
+
+    # 排除 change_reason，不写入 item 字段
+    update_data = data.model_dump(exclude_unset=True, exclude={"change_reason"})
     for key, value in update_data.items():
         setattr(item, key, value)
     item.version += 1
     item.updated_by = uuid.UUID(current_user["user_id"])
     await db.flush()
-    return ApiResponse(message="知识条目更新成功")
+    return ApiResponse(message="知识条目更新成功", data={"id": str(item.id), "version": item.version})
 
 
 @router.delete("/items/{item_id}", response_model=ApiResponse)
@@ -371,6 +388,168 @@ async def delete_knowledge_item(
     return ApiResponse(message="知识条目已删除")
 
 
+# ==================== 知识版本管理 (Task 13 / Task 14) ====================
+
+async def _get_item_with_tenant_check(item_id: uuid.UUID, current_user: dict, db: AsyncSession) -> KnowledgeItem:
+    """加载知识条目并完成租户校验，供版本相关接口复用"""
+    result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == item_id))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+    return item
+
+
+@router.get("/items/{item_id}/versions", response_model=ApiResponse)
+async def list_item_versions(
+    item_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Task 13.4: 列出知识条目的版本历史（按 version 降序，当前版本在前）"""
+    item = await _get_item_with_tenant_check(item_id, current_user, db)
+
+    result = await db.execute(
+        select(KnowledgeVersion)
+        .where(KnowledgeVersion.item_id == item_id)
+        .order_by(KnowledgeVersion.version.desc())
+    )
+    versions = result.scalars().all()
+
+    items = [KnowledgeVersionResponse.model_validate(v).model_dump(mode="json") for v in versions]
+    # 在列表最前面补充当前版本（未写入历史快照的当前内容），便于前端展示
+    current_snapshot = {
+        "id": None,
+        "item_id": str(item.id),
+        "version": item.version,
+        "title": item.title,
+        "content": item.content,
+        "tags": list(item.tags) if item.tags else [],
+        "changed_by": str(item.updated_by) if item.updated_by else (str(item.created_by) if item.created_by else None),
+        "change_reason": "当前版本",
+        "created_at": item.updated_at.isoformat() if item.updated_at else (item.created_at.isoformat() if item.created_at else None),
+    }
+    return ApiResponse(data={"items": [current_snapshot] + items, "current_version": item.version})
+
+
+@router.post("/items/{item_id}/rollback", response_model=ApiResponse)
+async def rollback_item_version(
+    item_id: uuid.UUID,
+    version: int = Query(..., ge=1, description="要回滚到的目标版本号"),
+    change_reason: Optional[str] = Query(None, max_length=500),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Task 13.5: 回滚到指定历史版本
+
+    - 先把当前内容存为新的 KnowledgeVersion（version=当前 item.version）
+    - 再将 item 的 title/content/tags 恢复为目标版本的内容
+    - item.version += 1
+    """
+    item = await _get_item_with_tenant_check(item_id, current_user, db)
+
+    target_result = await db.execute(
+        select(KnowledgeVersion).where(
+            KnowledgeVersion.item_id == item_id,
+            KnowledgeVersion.version == version,
+        )
+    )
+    target = target_result.scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail=f"版本 {version} 不存在")
+
+    # 1) 把当前内容存为新的历史快照
+    current_snapshot = KnowledgeVersion(
+        item_id=item.id,
+        version=item.version,
+        title=item.title,
+        content=item.content,
+        tags=list(item.tags) if item.tags else [],
+        changed_by=uuid.UUID(current_user["user_id"]),
+        change_reason=change_reason or f"回滚到版本 {version} 前的快照",
+    )
+    db.add(current_snapshot)
+
+    # 2) 恢复目标版本内容到 item
+    item.title = target.title
+    item.content = target.content
+    item.tags = list(target.tags) if target.tags else []
+    item.version += 1
+    item.updated_by = uuid.UUID(current_user["user_id"])
+
+    await db.flush()
+    return ApiResponse(
+        message=f"已回滚到版本 {version}",
+        data={"id": str(item.id), "version": item.version, "rolled_back_from": version},
+    )
+
+
+@router.get("/items/{item_id}/diff", response_model=ApiResponse)
+async def diff_item_versions(
+    item_id: uuid.UUID,
+    from_version: str = Query(..., description="起始版本号，可为整数或 'current'"),
+    to_version: str = Query(..., description="目标版本号，可为整数或 'current'"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Task 14.1: 计算两个版本之间的内容差异
+
+    返回 { from_version, to_version, from_content, to_content, diff: [行数组], html_diff: str }
+    """
+    item = await _get_item_with_tenant_check(item_id, current_user, db)
+
+    async def _resolve(version_str: str):
+        if version_str == "current":
+            return item.version, item.title, item.content
+        try:
+            v_int = int(version_str)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"非法版本号: {version_str}")
+        if v_int == item.version:
+            return item.version, item.title, item.content
+        v_result = await db.execute(
+            select(KnowledgeVersion).where(
+                KnowledgeVersion.item_id == item_id,
+                KnowledgeVersion.version == v_int,
+            )
+        )
+        v = v_result.scalar_one_or_none()
+        if not v:
+            raise HTTPException(status_code=404, detail=f"版本 {v_int} 不存在")
+        return v.version, v.title, v.content
+
+    from_v, _, from_content = await _resolve(from_version)
+    to_v, _, to_content = await _resolve(to_version)
+
+    from_lines = (from_content or "").splitlines()
+    to_lines = (to_content or "").splitlines()
+
+    diff_lines = list(difflib.unified_diff(
+        from_lines,
+        to_lines,
+        fromfile=f"v{from_v}",
+        tofile=f"v{to_v}",
+        lineterm="",
+    ))
+    try:
+        html_diff = difflib.HtmlDiff().make_table(from_lines, to_lines, f"v{from_v}", f"v{to_v}")
+    except Exception:
+        html_diff = ""
+
+    return ApiResponse(data={
+        "from_version": from_v,
+        "to_version": to_v,
+        "from_content": from_content,
+        "to_content": to_content,
+        "diff": diff_lines,
+        "html_diff": html_diff,
+    })
+
+
 # ==================== 文档上传 ====================
 
 @router.post("/bases/{kb_id}/upload", response_model=ApiResponse)
@@ -380,7 +559,11 @@ async def upload_document(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """上传文档到知识库"""
+    """上传文档到知识库（异步处理）
+
+    改为异步：保存文件 -> 创建 KnowledgeItem(status=pending) -> 触发 Celery 任务链
+    parse_document_task -> embed_chunks_task，立即返回 task_id。
+    """
     # 验证知识库存在
     kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
     kb = kb_result.scalar_one_or_none()
@@ -395,30 +578,36 @@ async def upload_document(
     if ext not in settings.ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"不支持的文件类型: {ext}")
 
-    # 读取文件内容
+    # 读取文件内容 + 大小校验
     content_bytes = await file.read()
     if len(content_bytes) > settings.MAX_UPLOAD_SIZE:
         raise HTTPException(status_code=400, detail="文件大小超过限制(50MB)")
 
-    # 解析文档内容
-    text_content = await parse_document_content(content_bytes, ext, file.filename)
+    # 预生成 item_id，便于落盘路径与任务参数保持一致
+    item_id = uuid.uuid4()
+    upload_dir = "data/uploads"
+    os.makedirs(upload_dir, exist_ok=True)
+    file_path = f"{upload_dir}/{item_id}.{ext}"
+    async with aiofiles.open(file_path, "wb") as f:
+        await f.write(content_bytes)
 
-    # 创建知识条目
+    # 创建知识条目（status='pending' 等待异步解析）
     item = KnowledgeItem(
+        id=item_id,
         kb_id=kb_id,
         title=file.filename,
-        content=text_content,
+        content=None,
         content_type="document",
         file_type=ext,
-        file_path=file.filename,
+        file_path=file_path,
         file_size=len(content_bytes),
         created_by=uuid.UUID(current_user["user_id"]),
-        status="pending_review",
+        status="pending",
     )
     db.add(item)
     await db.flush()
 
-    # 自动创建审批请求
+    # 自动创建审批请求（保持与原同步逻辑一致）
     wf_result = await db.execute(select(ApprovalWorkflow).limit(1))
     workflow = wf_result.scalar_one_or_none()
     if workflow:
@@ -431,27 +620,38 @@ async def upload_document(
         )
         db.add(approval_req)
 
-    # 切片处理
-    chunks = chunk_document(text_content, kb.chunk_strategy)
-    for i, chunk_text in enumerate(chunks):
-        chunk = DocumentChunk(
-            knowledge_id=item.id,
-            chunk_index=i,
-            content=chunk_text,
-            token_count=len(chunk_text),
-        )
-        db.add(chunk)
-
     kb.doc_count = (kb.doc_count or 0) + 1
-    kb.chunk_count = (kb.chunk_count or 0) + len(chunks)
     await db.flush()
 
+    # 触发 Celery 异步任务链：parse_document_task -> (任务内部触发) embed_chunks_task
+    from app.workers.document_parser import parse_document_task
+    task = parse_document_task.delay(str(item.id), file_path, ext)
+
     return ApiResponse(
-        message="文档上传成功",
+        message="文档已上传，正在异步解析",
         data={
-            "item_id": str(item.id),
-            "chunk_count": len(chunks),
-            "file_size": len(content_bytes),
+            "knowledge_item_id": str(item.id),
+            "task_id": task.id,
+            "status": "pending",
+        }
+    )
+
+
+@router.get("/upload-status/{task_id}", response_model=ApiResponse)
+async def get_upload_status(
+    task_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """查询文档异步处理 Celery 任务状态（PENDING/STARTED/SUCCESS/FAILURE）"""
+    from celery.result import AsyncResult
+    from app.workers.celery_app import celery_app
+    result = AsyncResult(task_id, app=celery_app)
+    return ApiResponse(
+        data={
+            "task_id": task_id,
+            "status": result.status,
+            "result": result.result if result.successful() else None,
+            "error": str(result.result) if result.failed() else None,
         }
     )
 

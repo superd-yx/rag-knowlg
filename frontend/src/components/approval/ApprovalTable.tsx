@@ -1,0 +1,61 @@
+'use client';
+import React from 'react';
+import { Table, Tag, Button, Space } from 'antd';
+import { CheckOutlined, CloseOutlined } from '@ant-design/icons';
+import { ApprovalRequest } from '@/types';
+
+export interface ApprovalTableProps {
+  dataSource: ApprovalRequest[];
+  loading?: boolean;
+  showActions?: boolean;
+  onAction?: (record: ApprovalRequest, action: 'approve' | 'reject') => void;
+}
+
+/**
+ * 审批表格组件
+ * 从 approval/page.tsx 提取，保持原有 UI 与行为不变。
+ */
+export default function ApprovalTable({ dataSource, loading, showActions = false, onAction }: ApprovalTableProps) {
+  const statusColor: Record<string, string> = {
+    pending: 'processing', approved: 'success', rejected: 'error', recalled: 'warning',
+  };
+
+  const columns: any[] = [
+    { title: '知识条目', dataIndex: 'knowledge_title', key: 'knowledge_title', width: 200, ellipsis: true,
+      render: (text: string, record: any) => text || (record.knowledge_id ? record.knowledge_id.substring(0, 8) + '...' : '-') },
+    { title: '提交人', dataIndex: 'submitter_name', key: 'submitter_name', width: 140,
+      render: (text: string, record: any) => text || (record.submitter_id ? record.submitter_id.substring(0, 8) + '...' : '-') },
+    { title: '状态', dataIndex: 'status', key: 'status', width: 100,
+      render: (s: string) => <Tag color={statusColor[s] || 'default'}>{s}</Tag> },
+    { title: '当前步骤', dataIndex: 'current_step_name', key: 'current_step_name', width: 120,
+      render: (text: string) => {
+        if (!text) return '-';
+        const colors: Record<string, string> = {
+          '自动审核': 'blue',
+          '知识管理员初审': 'orange',
+          '部门主管复审': 'gold',
+          '已完成': 'green',
+        };
+        return <Tag color={colors[text] || 'default'}>{text}</Tag>;
+      } },
+    { title: '提交时间', dataIndex: 'created_at', key: 'created_at', width: 180,
+      render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
+  ];
+
+  if (showActions && onAction) {
+    columns.push({
+      title: '操作', key: 'actions', width: 160,
+      render: (_: any, record: ApprovalRequest) => record.status === 'pending' ? (
+        <Space>
+          <Button type="primary" size="small" icon={<CheckOutlined />} onClick={() => onAction(record, 'approve')}>通过</Button>
+          <Button danger size="small" icon={<CloseOutlined />} onClick={() => onAction(record, 'reject')}>驳回</Button>
+        </Space>
+      ) : null,
+    });
+  }
+
+  return (
+    <Table columns={columns} dataSource={dataSource} rowKey="id" loading={loading}
+      pagination={{ pageSize: 20 }} />
+  );
+}

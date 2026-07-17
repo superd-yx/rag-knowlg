@@ -1,9 +1,12 @@
 'use client';
 import React, { useState, useEffect, useMemo } from 'react';
-import { Card, Table, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs } from 'antd';
-import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined } from '@ant-design/icons';
-import { knowledgeApi } from '@/services/api';
-import { KnowledgeBase, KnowledgeItem } from '@/types';
+import { Card, Table, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer } from 'antd';
+import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined } from '@ant-design/icons';
+import { knowledgeApi, analyticsApi } from '@/services/api';
+import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff } from '@/types';
+import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
+import KnowledgeTable from '@/components/knowledge/KnowledgeTable';
+import VersionDrawer from '@/components/knowledge/VersionDrawer';
 import QAPairsTab from './qa-pairs-tab';
 
 export default function KnowledgePage() {
@@ -19,6 +22,15 @@ export default function KnowledgePage() {
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<KnowledgeItem | null>(null);
   const [editForm] = Form.useForm();
+  // Task 13.6: 版本历史抽屉相关状态
+  const [versionDrawerOpen, setVersionDrawerOpen] = useState(false);
+  const [versionItem, setVersionItem] = useState<KnowledgeItem | null>(null);
+  const [versions, setVersions] = useState<KnowledgeVersion[]>([]);
+  const [versionsLoading, setVersionsLoading] = useState(false);
+  const [diffModalOpen, setDiffModalOpen] = useState(false);
+  const [diffData, setDiffData] = useState<VersionDiff | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffTitle, setDiffTitle] = useState('');
 
   useEffect(() => {
     loadBases();
@@ -69,6 +81,10 @@ export default function KnowledgePage() {
     try {
       const res = await knowledgeApi.uploadDocument(selectedBase, file);
       message.success(`上传成功，切片数: ${res.data.data.chunk_count}`);
+      // 埋点：上传文档
+      try {
+        analyticsApi.trackEvent({ event_type: 'knowledge_upload', event_data: { base_id: selectedBase } });
+      } catch {}
       setUploadModalOpen(false);
       loadBases();
       loadItems(selectedBase);
@@ -112,6 +128,50 @@ export default function KnowledgePage() {
     }
   };
 
+  // Task 13.6: 版本历史
+  const handleViewVersions = async (record: KnowledgeItem) => {
+    setVersionItem(record);
+    setVersionDrawerOpen(true);
+    setVersionsLoading(true);
+    try {
+      const res = await knowledgeApi.listVersions(record.id);
+      setVersions(res.data.data.items || []);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '加载版本历史失败');
+      setVersions([]);
+    } finally {
+      setVersionsLoading(false);
+    }
+  };
+
+  const handleViewDiff = async (record: KnowledgeItem, version: KnowledgeVersion) => {
+    // 对比：指定版本 -> 当前版本
+    setDiffModalOpen(true);
+    setDiffLoading(true);
+    setDiffTitle(`版本差异：v${version.version} → 当前(v${record.version})`);
+    setDiffData(null);
+    try {
+      const res = await knowledgeApi.getDiff(record.id, String(version.version), 'current');
+      setDiffData(res.data.data);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '加载差异失败');
+    } finally {
+      setDiffLoading(false);
+    }
+  };
+
+  const handleRollback = async (record: KnowledgeItem, version: KnowledgeVersion) => {
+    try {
+      await knowledgeApi.rollback(record.id, version.version);
+      message.success(`已回滚到版本 ${version.version}`);
+      // 刷新版本列表与条目列表
+      handleViewVersions(record);
+      loadItems();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '回滚失败');
+    }
+  };
+
   const filteredItems = useMemo(() => {
     if (!searchKeyword.trim()) return items;
     const kw = searchKeyword.trim().toLowerCase();
@@ -132,62 +192,23 @@ export default function KnowledgePage() {
     );
   }, [bases, baseSearchKeyword]);
 
-  const statusColor: Record<string, string> = {
-    draft: 'default', pending_review: 'processing', approved: 'success', rejected: 'error', archived: 'warning',
-  };
-
-  const columns = [
-    { title: '知识条目ID', dataIndex: 'id', key: 'id', width: 120, ellipsis: true, render: (id: string) => id ? id.substring(0, 8) + '...' : '-' },
-    { title: '知识条目名称', dataIndex: 'title', key: 'title', ellipsis: true },
-    { title: '类型', dataIndex: 'content_type', key: 'content_type', width: 100 },
-    { title: '文件类型', dataIndex: 'file_type', key: 'file_type', width: 80 },
-    { title: '状态', dataIndex: 'status', key: 'status', width: 100,
-      render: (s: string) => <Tag color={statusColor[s] || 'default'}>{s}</Tag> },
-    { title: '版本', dataIndex: 'version', key: 'version', width: 60 },
-    { title: '创建者', dataIndex: 'created_by_name', key: 'created_by_name', width: 140, render: (text: string) => text || '-' },
-    { title: '最后修改人', dataIndex: 'updated_by_name', key: 'updated_by_name', width: 140, render: (text: string) => text || '-' },
-    { title: '审批人', dataIndex: 'approved_by_name', key: 'approved_by_name', width: 140, render: (text: string) => text || '-' },
-    { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 180,
-      render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
-    { title: '最后修改时间', dataIndex: 'updated_at', key: 'updated_at', width: 180,
-      render: (text: string) => text ? new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(text)) : '-' },
-    { title: '操作', key: 'actions', width: 120,
-      render: (_: any, record: KnowledgeItem) => (
-        <Space>
-          <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => handleEdit(record)} />
-          <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteItem(record.id)} aria-label="删除" />
-        </Space>
-      ),
-    },
-  ];
-
   return (
     <div>
       <Tabs defaultActiveKey="items">
         <Tabs.TabPane tab="知识条目" key="items">
-          <Card>
-            <Space style={{ marginBottom: 16 }}>
-              <Select
-                placeholder="选择知识库筛选…"
-                allowClear
-                style={{ width: 200 }}
-                onChange={(val) => { setSelectedBase(val); loadItems(val); }}
-                options={bases.map((b) => ({ label: b.name, value: b.id }))}
-              />
-              <Input.Search
-                placeholder="搜索知识…"
-                value={searchKeyword}
-                onChange={(e) => setSearchKeyword(e.target.value)}
-                prefix={<SearchOutlined />}
-                style={{ width: 300 }}
-              />
-              <Button type="primary" icon={<UploadOutlined />} onClick={() => setUploadModalOpen(true)}>
-                上传文档
-              </Button>
-            </Space>
-            <Table columns={columns} dataSource={filteredItems} rowKey="id" loading={loading}
-              pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }} />
-          </Card>
+          <KnowledgeTable
+            items={filteredItems}
+            loading={loading}
+            bases={bases}
+            selectedBase={selectedBase}
+            searchKeyword={searchKeyword}
+            onBaseChange={(val) => { setSelectedBase(val); loadItems(val); }}
+            onSearchChange={setSearchKeyword}
+            onUploadClick={() => setUploadModalOpen(true)}
+            onEdit={handleEdit}
+            onViewVersions={handleViewVersions}
+            onDelete={handleDeleteItem}
+          />
         </Tabs.TabPane>
         <Tabs.TabPane tab="知识库管理" key="bases">
           <Card extra={<Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalOpen(true)}>新建知识库</Button>}>
@@ -280,6 +301,44 @@ export default function KnowledgePage() {
             <Input.TextArea rows={8} placeholder="知识条目内容" />
           </Form.Item>
         </Form>
+      </Modal>
+
+      {/* Task 13.6: 版本历史抽屉 */}
+      <VersionDrawer
+        open={versionDrawerOpen}
+        item={versionItem}
+        versions={versions}
+        loading={versionsLoading}
+        onClose={() => { setVersionDrawerOpen(false); setVersionItem(null); setVersions([]); }}
+        onViewDiff={handleViewDiff}
+        onRollback={handleRollback}
+      />
+
+      {/* Task 14.2 / 14.3: 版本差异展示 Modal */}
+      <Modal
+        title={diffTitle}
+        open={diffModalOpen}
+        onCancel={() => { setDiffModalOpen(false); setDiffData(null); }}
+        footer={null}
+        width={900}
+        styles={{ body: { maxHeight: '70vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
+      >
+        {diffLoading ? (
+          <div style={{ textAlign: 'center', padding: 40, color: '#999' }}>加载中…</div>
+        ) : diffData ? (
+          <div>
+            <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>
+              从 <Tag color="blue">v{diffData.from_version}</Tag> 到 <Tag color="green">v{diffData.to_version}</Tag> 的差异：
+            </div>
+            <VersionDiffViewer
+              fromContent={diffData.from_content}
+              toContent={diffData.to_content}
+              diffLines={diffData.diff}
+            />
+          </div>
+        ) : (
+          <div style={{ color: '#999', padding: 16 }}>无差异</div>
+        )}
       </Modal>
     </div>
   );

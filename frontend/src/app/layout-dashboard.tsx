@@ -4,7 +4,7 @@ import { Layout, Menu, Button, Avatar, Dropdown, Typography, theme, Modal, Form,
 import {
   MessageOutlined, BookOutlined, AuditOutlined, DashboardOutlined,
   UserOutlined, SettingOutlined, LogoutOutlined, MenuFoldOutlined, MenuUnfoldOutlined,
-  KeyOutlined, UploadOutlined,
+  KeyOutlined, UploadOutlined, SafetyCertificateOutlined,
 } from '@ant-design/icons';
 import { useRouter, usePathname } from 'next/navigation';
 import { useAuthStore } from '@/stores';
@@ -88,6 +88,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   const userMenuItems = [
     { key: 'profile', label: '个人信息', icon: <UserOutlined />, onClick: () => setProfileModalOpen(true) },
+    { key: 'settings', label: '个人设置', icon: <SafetyCertificateOutlined />, onClick: () => router.push('/profile') },
     { key: 'password', label: '修改密码', icon: <KeyOutlined />, onClick: () => setPasswordModalOpen(true) },
     { key: 'logout', label: '退出登录', icon: <LogoutOutlined />, danger: true, onClick: handleLogout },
   ];

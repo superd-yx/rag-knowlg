@@ -13,6 +13,25 @@ from fastapi.security import OAuth2PasswordBearer
 from app.core.config import settings
 from app.core.logging import logger
 
+# Task 15/17: 懒加载可选依赖 (pyotp/qrcode/ldap3), 未安装时 MFA/LDAP 接口友好降级
+try:
+    import pyotp  # type: ignore
+except ImportError:  # pragma: no cover
+    pyotp = None  # type: ignore
+
+try:
+    import qrcode  # type: ignore
+    import qrcode.image.pil  # noqa: F401  # type: ignore
+    _QRCODE_AVAILABLE = True
+except ImportError:  # pragma: no cover
+    qrcode = None  # type: ignore
+    _QRCODE_AVAILABLE = False
+
+try:
+    import ldap3  # type: ignore
+except ImportError:  # pragma: no cover
+    ldap3 = None  # type: ignore
+
 # S-10: Redis 黑名单/锁定依赖, 容错导入以保证缺少 redis 库时模块仍可 import
 try:
     import redis.asyncio as redis_async
@@ -54,6 +73,251 @@ def decode_token(token: str) -> dict:
         return payload
     except JWTError:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="无效的认证令牌")
+
+
+# ========== Task 15: MFA / TOTP ==========
+def create_mfa_token(data: dict) -> str:
+    """
+    Task 15: 生成短期 MFA 令牌 (默认 5 分钟), 用于登录二步验证。
+    令牌 type="mfa", 仅可用于 POST /auth/login/mfa 完成登录, 不能作为 access token 使用。
+    """
+    to_encode = data.copy()
+    expire = datetime.now(timezone.utc) + timedelta(minutes=settings.MFA_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire, "type": "mfa", "jti": str(uuid.uuid4())})
+    return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
+
+def generate_totp_secret() -> str:
+    """Task 15: 生成 base32 编码的随机 TOTP secret"""
+    if pyotp is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MFA 依赖 pyotp 未安装")
+    return pyotp.random_base32()
+
+
+def generate_totp_uri(secret: str, username: str, issuer: Optional[str] = None) -> str:
+    """Task 15: 生成 otpauth:// URI, 供二维码扫描导入 Authenticator 应用"""
+    if pyotp is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MFA 依赖 pyotp 未安装")
+    issuer_name = issuer or settings.MFA_ISSUER_NAME
+    return pyotp.TOTP(secret).provisioning_uri(name=username, issuer_name=issuer_name)
+
+
+def generate_totp_qrcode_data_uri(secret: str, username: str, issuer: Optional[str] = None) -> str:
+    """Task 15: 用 qrcode 生成 PNG 二维码, 返回 data URI (base64)"""
+    if not _QRCODE_AVAILABLE:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MFA 依赖 qrcode 未安装")
+    import io
+    import base64
+
+    uri = generate_totp_uri(secret, username, issuer)
+    img = qrcode.make(uri)  # type: ignore[union-attr]
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+def verify_totp(code: str, secret: str) -> bool:
+    """Task 15: 校验 6 位 TOTP 码, valid_window=1 允许前后 30 秒时钟漂移"""
+    if pyotp is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MFA 依赖 pyotp 未安装")
+    if not code or not secret:
+        return False
+    try:
+        return bool(pyotp.TOTP(secret).verify(code, valid_window=1))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+# ========== Task 17: LDAP / AD 域认证 ==========
+def ldap_authenticate(username: str, password: str) -> Optional[dict]:
+    """
+    Task 17: 使用 ldap3 连接 LDAP 服务器验证用户身份。
+    - 用 LDAP_USER_DN_TEMPLATE.format(username=...) 构造用户 DN
+    - bind 成功即视为认证通过, 返回用户属性 dict
+    - LDAP 未启用 / 不可达 / 未配置时返回 None
+    - 可选: 若配置了 LDAP_BIND_DN, 先管理员 bind 再搜索用户属性 (department/email/displayName)
+    返回 dict 字段: {username, email, display_name, department}
+    """
+    if not settings.LDAP_ENABLED:
+        return None
+    if ldap3 is None:
+        logger.warning("[LDAP] ldap3 库未安装, 无法进行 LDAP 认证")
+        return None
+    if not settings.LDAP_SERVER or not settings.LDAP_USER_DN_TEMPLATE:
+        logger.warning("[LDAP] LDAP_SERVER 或 LDAP_USER_DN_TEMPLATE 未配置")
+        return None
+    if not username or not password:
+        return None
+
+    try:
+        server = ldap3.Server(
+            settings.LDAP_SERVER,
+            use_ssl=settings.LDAP_USE_SSL,
+            get_info=ldap3.ALL,  # type: ignore[union-attr]
+        )
+        user_dn = settings.LDAP_USER_DN_TEMPLATE.format(username=username)
+
+        # 1) 用户 bind 验证身份
+        conn = ldap3.Connection(  # type: ignore[union-attr]
+            server, user=user_dn, password=password, auto_bind=True, read_only=True
+        )
+        try:
+            if not conn.bind():
+                logger.info(f"[LDAP] 用户 bind 失败: {username}")
+                return None
+        except Exception as exc:  # noqa: BLE001
+            logger.info(f"[LDAP] 用户 bind 异常 (凭据错误?): {username}: {exc}")
+            return None
+
+        # 2) 可选: 管理员 bind 搜索用户属性
+        attrs: dict = {"username": username, "email": None, "display_name": None, "department": None}
+        if settings.LDAP_BIND_DN and settings.LDAP_USER_SEARCH_BASE:
+            try:
+                admin_conn = ldap3.Connection(  # type: ignore[union-attr]
+                    server,
+                    user=settings.LDAP_BIND_DN,
+                    password=settings.LDAP_BIND_PASSWORD,
+                    auto_bind=True,
+                    read_only=True,
+                )
+                try:
+                    search_filter = f"(uid={username})"
+                    admin_conn.search(
+                        search_base=settings.LDAP_USER_SEARCH_BASE,
+                        search_filter=search_filter,
+                        attributes=["mail", "displayName", "department", "cn"],
+                    )
+                    if admin_conn.entries:
+                        entry = admin_conn.entries[0]
+                        attrs["email"] = _ldap_attr(entry, "mail")
+                        attrs["display_name"] = _ldap_attr(entry, "displayName") or _ldap_attr(entry, "cn")
+                        attrs["department"] = _ldap_attr(entry, "department")
+                finally:
+                    admin_conn.unbind()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"[LDAP] 管理员搜索用户属性失败, 跳过属性查询: {exc}")
+
+        try:
+            conn.unbind()
+        except Exception:  # noqa: BLE001
+            pass
+        logger.info(f"[LDAP] 用户认证成功: {username}")
+        return attrs
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[LDAP] 认证过程异常: {username}: {exc}")
+        return None
+
+
+def _ldap_attr(entry, attr_name: str) -> Optional[str]:
+    """Task 17: 从 ldap3 entry 安全读取属性首值"""
+    try:
+        val = entry[attr_name].value
+        if isinstance(val, bytes):
+            return val.decode("utf-8", errors="ignore")
+        return str(val) if val is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+# ========== Task 16: SSO (SAML 2.0) 辅助 ==========
+def sso_is_configured() -> bool:
+    """Task 16: 判断 SSO 是否已正确配置 (启用 + IdP/SP 关键参数齐全)"""
+    return bool(
+        settings.SSO_ENABLED
+        and settings.SSO_IDP_SSO_URL
+        and settings.SSO_IDP_ENTITY_ID
+        and settings.SSO_SP_ACS_URL
+    )
+
+
+def generate_sp_metadata_xml() -> str:
+    """
+    Task 16: 生成 SP 元数据 XML。
+    本框架不依赖 pysaml2, 直接拼装最小可用 SP 元数据, 供 IdP 导入。
+    完整签名/密钥需在生产环境配合 pysaml2 + xmlsec1 使用。
+    """
+    from xml.sax.saxutils import escape
+
+    entity_id = escape(settings.SSO_SP_ENTITY_ID or "rag-knowlg-sp")
+    acs_url = escape(settings.SSO_SP_ACS_URL or "")
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" '
+        f'entityID="{entity_id}">'
+        '<md:SPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">'
+        '<md:NameIDFormat>urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress</md:NameIDFormat>'
+        f'<md:AssertionConsumerService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" '
+        f'Location="{acs_url}" index="0" isDefault="true"/>'
+        '</md:SPSSODescriptor>'
+        '</md:EntityDescriptor>'
+    )
+
+
+def parse_saml_response(saml_response_b64: str) -> Optional[dict]:
+    """
+    Task 16: 解析 SAML Response, 提取用户身份信息。
+    使用 pysaml2 lazy import; 未安装或解析失败返回 None。
+    返回 dict: {name_id, attributes}
+    生产环境需校验签名 + 防重放, 本框架仅做最小实现。
+    """
+    if not sso_is_configured():
+        return None
+    try:
+        from saml2 import BINDING_HTTP_POST  # type: ignore
+        from saml2.client import Saml2Client  # type: ignore
+        from saml2.config import Config as Saml2Config  # type: ignore
+        import base64
+    except ImportError:
+        logger.warning("[SSO] pysaml2 未安装, 无法解析 SAML Response")
+        return None
+
+    try:
+        config = {
+            "entityid": settings.SSO_SP_ENTITY_ID,
+            "metadata": {
+                "remote": [{
+                    "entityid": settings.SSO_IDP_ENTITY_ID,
+                    "name": "IdP",
+                    "single_sign_on_service": {
+                        (settings.SSO_IDP_SSO_URL, BINDING_HTTP_POST),
+                    },
+                }],
+            },
+            "service": {
+                "sp": {
+                    "endpoints": {
+                        "assertion_consumer_service": [
+                            (settings.SSO_SP_ACS_URL, BINDING_HTTP_POST),
+                        ],
+                    },
+                    "allow_unsolicited": True,
+                },
+            },
+        }
+        if settings.SSO_X509_CERT:
+            config["key_file"] = settings.SSO_X509_CERT
+        sp_config = Saml2Config()
+        sp_config.load(config)
+        client = Saml2Client(config=sp_config)
+        saml_xml = base64.b64decode(saml_response_b64)
+        authn_response = client.parse_authn_request_response(
+            saml_xml, BINDING_HTTP_POST
+        )
+        if not authn_response or not authn_response.name_id:
+            return None
+        attrs = {}
+        try:
+            attrs = dict(authn_response.ava) if hasattr(authn_response, "ava") and authn_response.ava else {}
+        except Exception:  # noqa: BLE001
+            attrs = {}
+        return {
+            "name_id": authn_response.name_id.text,
+            "attributes": attrs,
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[SSO] SAML Response 解析失败: {exc}")
+        return None
 
 
 async def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:

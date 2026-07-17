@@ -19,6 +19,8 @@ class UserCreate(BaseModel):
 class UserLogin(BaseModel):
     username: str
     password: str
+    # Task 17: 认证类型, local=本地账号 (默认), ldap=AD 域账号
+    auth_type: Optional[str] = "local"
 
 
 class TokenResponse(BaseModel):
@@ -54,6 +56,25 @@ class ChangePasswordRequest(BaseModel):
 class UpdateProfileRequest(BaseModel):
     display_name: Optional[str] = None
     email: Optional[str] = None
+
+
+# ========== Task 15: MFA ==========
+class MFAVerifyRequest(BaseModel):
+    """Task 15: MFA 启用/禁用时的 TOTP 码验证请求"""
+    code: str = Field(..., min_length=6, max_length=6, description="6 位 TOTP 验证码")
+
+
+class MFALoginRequest(BaseModel):
+    """Task 15: MFA 二步登录请求 (mfa_token + totp_code)"""
+    mfa_token: str
+    totp_code: str = Field(..., min_length=6, max_length=6)
+
+
+# ========== Task 16: SSO ==========
+class SSOCallbackRequest(BaseModel):
+    """Task 16: SAML ACS 回调请求 (POST, IdP 提交 SAMLResponse)"""
+    SAMLResponse: str
+    RelayState: Optional[str] = None
 
 
 # ========== 知识库 ==========
@@ -103,6 +124,7 @@ class KnowledgeItemUpdate(BaseModel):
     content: Optional[str] = None
     tags: Optional[List[str]] = None
     extra_meta: Optional[dict] = None
+    change_reason: Optional[str] = Field(default=None, max_length=500)
 
 
 class KnowledgeItemResponse(BaseModel):
@@ -121,6 +143,22 @@ class KnowledgeItemResponse(BaseModel):
     approved_by_name: Optional[str] = None
     created_at: datetime
     updated_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
+class KnowledgeVersionResponse(BaseModel):
+    """知识条目历史版本快照"""
+    id: UUID
+    item_id: UUID
+    version: int
+    title: Optional[str] = None
+    content: Optional[str] = None
+    tags: List[Any] = []
+    changed_by: Optional[UUID] = None
+    change_reason: Optional[str] = None
+    created_at: datetime
 
     class Config:
         from_attributes = True

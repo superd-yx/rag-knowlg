@@ -132,6 +132,20 @@ services:
     restart: unless-stopped
 
   # ============================================================
+  # 本地 LLM - Ollama (Qwen2.5-1.5B Q4 量化)
+  # 内部网络访问, 不对宿主暴露端口 (S-7)
+  # 启动时自动拉取 qwen2.5:1.5b-instruct-q4_K_M 模型
+  # ============================================================
+  ollama:
+    image: ollama/ollama:latest
+    entrypoint: ["sh", "-c"]
+    command: ["ollama serve & sleep 8 && ollama pull qwen2.5:1.5b-instruct-q4_K_M && wait"]
+    volumes:
+      - ollama_data:/root/.ollama
+    mem_limit: 2g
+    restart: unless-stopped
+
+  # ============================================================
   # 应用后端 - FastAPI
   # 不对宿主暴露端口, 仅通过 nginx 反向代理访问 (S-7)
   # entrypoint.sh 由 Task 9 创建, 执行 alembic upgrade + seed + uvicorn
@@ -156,7 +170,10 @@ services:
       - ENCRYPTION_KEY=${ENCRYPTION_KEY}
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS}
       - DEBUG=${DEBUG:-false}
-      - LLM_API_KEY=${LLM_API_KEY:-}
+      - LLM_API_KEY=ollama
+      - LLM_BASE_URL=http://ollama:11434/v1
+      - LLM_MODEL=qwen2.5:1.5b-instruct-q4_K_M
+      - EMBEDDING_DEVICE=cpu
     entrypoint: ["/bin/sh", "/app/entrypoint.sh"]
     depends_on:
       postgres:
@@ -169,6 +186,8 @@ services:
         condition: service_healthy
       elasticsearch:
         condition: service_healthy
+      ollama:
+        condition: service_started
     mem_limit: 512m
     restart: unless-stopped
 
@@ -261,3 +280,4 @@ volumes:
   minio_data:
   milvus_data:
   es_data:
+  ollama_data:
