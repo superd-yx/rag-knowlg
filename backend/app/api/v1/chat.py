@@ -236,21 +236,35 @@ async def send_message(
         # 限制返回给前端的来源数为 RAG_FINAL_TOP_K（默认 3）
         sources_for_client = sources[:settings.RAG_FINAL_TOP_K]
 
-        # 保存助手消息
-        assistant_msg = ChatMessage(
-            session_id=session_id,
-            role="assistant",
-            content=full_response,
-            sources=sources_for_client,
-            intent="knowledge_qa",
-            tokens_used=len(full_response),
-            latency_ms=latency_ms,
-        )
-        db.add(assistant_msg)
-        session.message_count = (session.message_count or 0) + 1
-        await db.flush()
+        # 保存助手消息：使用独立 session（注入的 db 已随端点返回关闭）
+        # 不持久化会导致点赞点踩 404、历史会话无 assistant 答案、对话历史缺失
+        assistant_msg_id = str(uuid.uuid4())
+        try:
+            from app.core.database import async_session_factory
+            async with async_session_factory() as save_session:
+                assistant_msg = ChatMessage(
+                    id=assistant_msg_id,
+                    session_id=session_id,
+                    role="assistant",
+                    content=full_response,
+                    sources=sources_for_client,
+                    intent="knowledge_qa",
+                    tokens_used=len(full_response),
+                    latency_ms=latency_ms,
+                )
+                save_session.add(assistant_msg)
+                # 更新会话消息计数
+                sess_result = await save_session.execute(
+                    select(ChatSession).where(ChatSession.id == session_id)
+                )
+                sess_obj = sess_result.scalar_one_or_none()
+                if sess_obj:
+                    sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                await save_session.commit()
+        except Exception as e:
+            logger.warning(f"保存助手消息失败: {e}")
 
-        yield f"event: done\ndata: {json.dumps({'message_id': str(assistant_msg.id), 'sources': sources_for_client, 'tokens_used': len(full_response), 'latency_ms': latency_ms, 'ttft_ms': ttft_ms})}\n\n"
+        yield f"event: done\ndata: {json.dumps({'message_id': assistant_msg_id, 'sources': sources_for_client, 'tokens_used': len(full_response), 'latency_ms': latency_ms, 'ttft_ms': ttft_ms})}\n\n"
 
     return StreamingResponse(generate_stream(), media_type="text/event-stream")
 
