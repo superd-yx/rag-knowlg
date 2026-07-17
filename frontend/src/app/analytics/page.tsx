@@ -1,10 +1,10 @@
 'use client';
 import React, { useState, useEffect } from 'react';
-import { Card, Row, Col, Statistic, Spin, Tabs, DatePicker, Table, Empty, Tooltip } from 'antd';
+import { Card, Row, Col, Statistic, Spin, Tabs, DatePicker, Table, Empty, Tooltip, Button } from 'antd';
 import {
   BookOutlined, MessageOutlined, UserOutlined, ClockCircleOutlined,
   ThunderboltOutlined, RiseOutlined, CheckCircleOutlined,
-  DatabaseOutlined, AlertOutlined, TeamOutlined, InfoCircleOutlined, LikeOutlined,
+  DatabaseOutlined, AlertOutlined, TeamOutlined, InfoCircleOutlined, LikeOutlined, ReloadOutlined,
 } from '@ant-design/icons';
 import { Line, Column, Pie } from '@ant-design/charts';
 import { analyticsApi, chatApi } from '@/services/api';
@@ -33,7 +33,7 @@ const StatisticTitle: React.FC<{ title: string; tip: string }> = ({ title, tip }
 );
 
 // ==================== Tab 1: 知识库概览 ====================
-const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) => {
+const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
   const days = rangeToDays(timeRange);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [knowledgeData, setKnowledgeData] = useState<any>(null);
@@ -57,7 +57,7 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange })
       }
     };
     load();
-  }, [days]);
+  }, [days, refreshKey]);
 
   if (loading) return <Spin size="large" style={{ display: 'block', margin: '100px auto' }} />;
 
@@ -111,7 +111,7 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange })
 };
 
 // ==================== Tab 2: 对话分析 ====================
-const ChatAnalysisTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) => {
+const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
   const days = rangeToDays(timeRange);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [chatData, setChatData] = useState<any>(null);
@@ -141,7 +141,7 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) => {
       }
     };
     load();
-  }, [days]);
+  }, [days, refreshKey]);
 
   if (loading) return <Spin size="large" style={{ display: 'block', margin: '100px auto' }} />;
 
@@ -222,7 +222,7 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) => {
 };
 
 // ==================== Tab 3: 质量分析 ====================
-const QualityAnalysisTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) => {
+const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
   const days = rangeToDays(timeRange);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [qualityData, setQualityData] = useState<any>(null);
@@ -249,7 +249,7 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) =
       }
     };
     load();
-  }, [days]);
+  }, [days, refreshKey]);
 
   // 双趋势图共用一次 qualityTrend fetch
   const hitTrend = qualityTrend.map((it: any) => ({ date: it.date, value: Math.round((it.hit_rate || 0) * 100) }));
@@ -286,7 +286,7 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) =
         <Col span={6}>
           <Card style={{ borderLeft: '3px solid #52c41a' }}>
             <Statistic
-              title={<StatisticTitle title="满意度" tip="评分≥4 的反馈数 / 全部反馈数" />}
+              title={<StatisticTitle title="满意度" tip="点赞或评分≥4 的反馈数 / 全部反馈数" />}
               value={overview?.quality?.satisfaction_rate != null ? `${(overview.quality.satisfaction_rate * 100).toFixed(1)}%` : '--'}
               prefix={<LikeOutlined style={{ color: '#52c41a' }} />}
             />
@@ -333,7 +333,7 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) =
 };
 
 // ==================== Tab 4: 用户分析 ====================
-const UserAnalysisTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) => {
+const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
   const days = rangeToDays(timeRange);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [usersData, setUsersData] = useState<any>(null);
@@ -357,7 +357,7 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) => {
       }
     };
     load();
-  }, [days]);
+  }, [days, refreshKey]);
 
   if (loading) return <Spin size="large" style={{ display: 'block', margin: '100px auto' }} />;
 
@@ -411,7 +411,7 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) => {
 };
 
 // ==================== Tab 5: 系统监控 ====================
-const SystemMonitorTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) => {
+const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
   const days = rangeToDays(timeRange);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [loading, setLoading] = useState(true);
@@ -427,7 +427,7 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) => 
       }
     };
     load();
-  }, [days]);
+  }, [days, refreshKey]);
 
   if (loading) return <Spin size="large" style={{ display: 'block', margin: '100px auto' }} />;
 
@@ -487,19 +487,41 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange }> = ({ timeRange }) => 
 // ==================== 主页面 ====================
 export default function AnalyticsPage() {
   const [timeRange, setTimeRange] = useState<TimeRange>([dayjs().subtract(6, 'day'), dayjs()]);
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [lastUpdate, setLastUpdate] = useState<Dayjs>(dayjs());
+
+  // 手动刷新
+  const handleRefresh = () => {
+    setRefreshKey(k => k + 1);
+    setLastUpdate(dayjs());
+  };
+
+  // 30 秒自动轮询刷新
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setRefreshKey(k => k + 1);
+      setLastUpdate(dayjs());
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
 
   const items = [
-    { key: 'knowledge', label: '知识库概览', children: <KnowledgeOverviewTab timeRange={timeRange} /> },
-    { key: 'chat', label: '对话分析', children: <ChatAnalysisTab timeRange={timeRange} /> },
-    { key: 'quality', label: '质量分析', children: <QualityAnalysisTab timeRange={timeRange} /> },
-    { key: 'user', label: '用户分析', children: <UserAnalysisTab timeRange={timeRange} /> },
-    { key: 'system', label: '系统监控', children: <SystemMonitorTab timeRange={timeRange} /> },
+    { key: 'knowledge', label: '知识库概览', children: <KnowledgeOverviewTab timeRange={timeRange} refreshKey={refreshKey} /> },
+    { key: 'chat', label: '对话分析', children: <ChatAnalysisTab timeRange={timeRange} refreshKey={refreshKey} /> },
+    { key: 'quality', label: '质量分析', children: <QualityAnalysisTab timeRange={timeRange} refreshKey={refreshKey} /> },
+    { key: 'user', label: '用户分析', children: <UserAnalysisTab timeRange={timeRange} refreshKey={refreshKey} /> },
+    { key: 'system', label: '系统监控', children: <SystemMonitorTab timeRange={timeRange} refreshKey={refreshKey} /> },
   ];
 
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-        <h1 style={{ fontSize: 20, fontWeight: 600, margin: 0 }}>数据看板</h1>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <h1 style={{ fontSize: 20, fontWeight: 600, margin: 0 }}>数据看板</h1>
+          <Tooltip title={`最后更新: ${lastUpdate.format('YYYY-MM-DD HH:mm:ss')}\n点击立即刷新\n（每 30 秒自动刷新）`}>
+            <Button icon={<ReloadOutlined />} onClick={handleRefresh} size="small">刷新</Button>
+          </Tooltip>
+        </div>
         <RangePicker
           value={timeRange}
           onChange={(dates) => {

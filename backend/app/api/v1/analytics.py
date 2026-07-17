@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, cast, Integer
+from sqlalchemy import select, func, cast, Integer, or_
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.analytics import TrackingEvent, AuditLog
@@ -112,13 +112,13 @@ async def get_overview(
     )).scalar() or 0
     hit_rate = round(hit_messages / assistant_total, 4) if assistant_total > 0 else 0
 
-    # 满意度 = 评分>=4 的反馈数 / 有反馈的消息数
-    rated_messages = (await db.execute(
+    # 满意度 = (评分>=4 OR 点赞) 的反馈数 / 有反馈的消息数
+    satisfied_messages = (await db.execute(
         _tenant_or_empty(
             select(func.count()).select_from(ChatFeedback)
             .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
             .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatFeedback.rating >= 4),
+            .where(or_(ChatFeedback.rating >= 4, ChatFeedback.is_helpful == True)),
             ChatSession.tenant_id, current_user
         )
     )).scalar() or 0
@@ -130,7 +130,7 @@ async def get_overview(
             ChatSession.tenant_id, current_user
         )
     )).scalar() or 0
-    satisfaction_rate = round(rated_messages / total_feedback, 4) if total_feedback > 0 else 0
+    satisfaction_rate = round(satisfied_messages / total_feedback, 4) if total_feedback > 0 else 0
     # recall_rate 保留为 satisfaction_rate 别名（向后兼容）
     recall_rate = satisfaction_rate
 
@@ -484,17 +484,17 @@ async def get_quality_trend(
     )
     hit_map = {str(r.date): {"total": r.total, "hit": int(r.hit or 0)} for r in daily_hit.all()}
 
-    # 按日满意度：rating>=4 / 有反馈数
+    # 按日满意度：(rating>=4 OR is_helpful=True) / 有反馈数
     daily_sat = await db.execute(
         _tenant_or_empty(
             select(
                 func.date(ChatMessage.created_at).label("date"),
                 func.count().label("feedback"),
-                func.sum(cast(ChatFeedback.rating >= 4, Integer)).label("satisfied"),
+                func.sum(cast(or_(ChatFeedback.rating >= 4, ChatFeedback.is_helpful == True), Integer)).label("satisfied"),
             )
             .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
             .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatMessage.created_at >= since, ChatFeedback.rating.isnot(None))
+            .where(ChatMessage.created_at >= since, or_(ChatFeedback.rating.isnot(None), ChatFeedback.is_helpful.isnot(None)))
             .group_by(func.date(ChatMessage.created_at))
             .order_by("date"),
             ChatSession.tenant_id, current_user

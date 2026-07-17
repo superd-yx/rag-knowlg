@@ -115,11 +115,9 @@ export default function ApprovalPage() {
     if (record.request_type === 'qa_pairs') {
       loadQaPairs(record);
     } else {
-      // B4: knowledge_item 类型加载条目内容（approve + reject 均显示）
+      // B4: knowledge_item 类型加载条目内容 + 版本对比（approve + reject 均显示）
       loadItemPreview(record);
-      if (action === 'approve') {
-        loadApproveDiff(record);
-      }
+      loadApproveDiff(record);
     }
   };
 

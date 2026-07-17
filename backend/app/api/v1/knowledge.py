@@ -5,6 +5,7 @@ import os
 import uuid
 import difflib
 import aiofiles
+from datetime import datetime
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -585,10 +586,92 @@ async def upload_document(
     if len(content_bytes) > settings.MAX_UPLOAD_SIZE:
         raise HTTPException(status_code=400, detail="文件大小超过限制(50MB)")
 
-    # 预生成 item_id，便于落盘路径与任务参数保持一致
-    item_id = uuid.uuid4()
+    # 检测同名条目：若存在则覆盖+创建新版本快照，否则创建新条目
+    existing_result = await db.execute(
+        select(KnowledgeItem).where(
+            KnowledgeItem.kb_id == kb_id,
+            KnowledgeItem.title == file.filename,
+        )
+    )
+    existing_item = existing_result.scalar_one_or_none()
+
     upload_dir = "data/uploads"
     os.makedirs(upload_dir, exist_ok=True)
+
+    if existing_item:
+        # 同名覆盖：先把当前内容存为历史版本快照
+        old_version = KnowledgeVersion(
+            item_id=existing_item.id,
+            version=existing_item.version,
+            title=existing_item.title,
+            content=existing_item.content,
+            tags=list(existing_item.tags) if existing_item.tags else [],
+            changed_by=uuid.UUID(current_user["user_id"]),
+            change_reason=f"同名文件重新上传覆盖（v{existing_item.version} -> v{existing_item.version + 1}）",
+        )
+        db.add(old_version)
+
+        # 覆盖文件落盘（沿用原 item_id 保持路径稳定）
+        file_path = f"{upload_dir}/{existing_item.id}.{ext}"
+        async with aiofiles.open(file_path, "wb") as f:
+            await f.write(content_bytes)
+
+        # 更新条目字段
+        existing_item.content = None  # 重置内容，等待异步解析
+        existing_item.file_type = ext
+        existing_item.file_path = file_path
+        existing_item.file_size = len(content_bytes)
+        existing_item.version += 1
+        existing_item.status = "pending"
+        existing_item.updated_by = uuid.UUID(current_user["user_id"])
+        existing_item.updated_at = datetime.utcnow()
+        await db.flush()
+
+        # 重置已有 pending 审批请求的 current_step；无则创建新的
+        existing_req_result = await db.execute(
+            select(ApprovalRequest).where(
+                ApprovalRequest.knowledge_id == existing_item.id,
+                ApprovalRequest.status == "pending",
+            ).order_by(ApprovalRequest.created_at.desc()).limit(1)
+        )
+        existing_req = existing_req_result.scalar_one_or_none()
+        if existing_req:
+            existing_req.current_step = 1
+            existing_req.submitter_id = uuid.UUID(current_user["user_id"])
+            existing_req.updated_at = datetime.utcnow()
+        else:
+            wf_result = await db.execute(select(ApprovalWorkflow).limit(1))
+            workflow = wf_result.scalar_one_or_none()
+            if workflow:
+                db.add(ApprovalRequest(
+                    workflow_id=workflow.id,
+                    knowledge_id=existing_item.id,
+                    submitter_id=uuid.UUID(current_user["user_id"]),
+                    status="pending",
+                    current_step=1,
+                ))
+
+        await db.flush()
+        item_id = existing_item.id
+        # 不增加 kb.doc_count（条目未新增）
+
+        # 触发 Celery 异步任务链
+        from app.workers.document_parser import parse_document_task
+        task = parse_document_task.delay(str(item_id), file_path, ext)
+
+        return ApiResponse(
+            message=f"检测到同名文件，已覆盖并创建新版本 v{existing_item.version}，正在异步解析",
+            data={
+                "knowledge_item_id": str(item_id),
+                "task_id": task.id,
+                "status": "pending",
+                "is_overwrite": True,
+                "new_version": existing_item.version,
+            }
+        )
+
+    # 无同名条目：创建新条目
+    item_id = uuid.uuid4()
     file_path = f"{upload_dir}/{item_id}.{ext}"
     async with aiofiles.open(file_path, "wb") as f:
         await f.write(content_bytes)
