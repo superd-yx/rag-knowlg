@@ -10,7 +10,7 @@ from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalRecord
-from app.models.knowledge import KnowledgeItem, KnowledgeBase
+from app.models.knowledge import KnowledgeItem, KnowledgeBase, QAPair
 from app.models.user import User
 from app.schemas import ApprovalRequestResponse, ApprovalActionRequest, ApiResponse
 
@@ -93,6 +93,10 @@ async def list_pending_approvals(
         else:
             step_name = "已完成"
 
+        # Phase D: 从 auto_check_result 提取 qa_count
+        auto_result = req.auto_check_result or {}
+        qa_count = auto_result.get("qa_count") if isinstance(auto_result, dict) else None
+
         items.append({
             "id": str(req.id),
             "workflow_id": str(req.workflow_id),
@@ -105,6 +109,8 @@ async def list_pending_approvals(
             "current_step_name": step_name,
             "workflow_steps": steps,
             "workflow_name": row.workflow_name,
+            "request_type": req.request_type,
+            "qa_count": qa_count,
             "created_at": req.created_at.isoformat() if req.created_at else None,
             "updated_at": req.updated_at.isoformat() if req.updated_at else None,
         })
@@ -170,6 +176,10 @@ async def list_approval_history(
         else:
             step_name = "已完成"
 
+        # Phase D: 从 auto_check_result 提取 qa_count
+        auto_result = req.auto_check_result or {}
+        qa_count = auto_result.get("qa_count") if isinstance(auto_result, dict) else None
+
         items.append({
             "id": str(req.id),
             "workflow_id": str(req.workflow_id),
@@ -182,6 +192,8 @@ async def list_approval_history(
             "current_step_name": step_name,
             "workflow_steps": steps,
             "workflow_name": row.workflow_name,
+            "request_type": req.request_type,
+            "qa_count": qa_count,
             "created_at": req.created_at.isoformat() if req.created_at else None,
             "updated_at": req.updated_at.isoformat() if req.updated_at else None,
         })
@@ -192,6 +204,53 @@ async def list_approval_history(
         "page": page,
         "page_size": page_size,
         "total_pages": max(1, (total + page_size - 1) // page_size),
+    })
+
+
+@router.get("/{request_id}/qa-pairs", response_model=ApiResponse)
+async def list_request_qa_pairs(
+    request_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Phase D: 获取审批请求关联的所有 QA 对（用于审批人查看明细）"""
+    result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
+    approval_req = result.scalar_one_or_none()
+    if not approval_req:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+
+    # S-5: 通过知识条目→知识库校验租户归属
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    qa_result = await db.execute(
+        select(QAPair).where(QAPair.approval_request_id == request_id).order_by(QAPair.created_at)
+    )
+    qa_pairs = qa_result.scalars().all()
+
+    return ApiResponse(data={
+        "items": [
+            {
+                "id": str(qa.id),
+                "knowledge_id": str(qa.knowledge_id),
+                "question": qa.question,
+                "answer": qa.answer,
+                "qa_type": qa.qa_type,
+                "quality_score": qa.quality_score,
+                "status": qa.status,
+                "ask_count": qa.ask_count,
+                "created_at": qa.created_at.isoformat() if qa.created_at else None,
+            }
+            for qa in qa_pairs
+        ],
+        "total": len(qa_pairs),
     })
 
 
@@ -245,9 +304,19 @@ async def approve_request(
     approval_req.current_step = next_step
     if is_final:
         approval_req.status = "approved"
-        item.status = "approved"
-        item.approved_by = uuid.UUID(current_user["user_id"])
         msg = "审批已通过（流程完成）"
+        # Phase D: 根据 request_type 决定更新哪个对象的状态
+        if approval_req.request_type == "qa_pairs":
+            # QA 对批量审批：把所有关联 QAPair 置为 approved
+            qa_result = await db.execute(
+                select(QAPair).where(QAPair.approval_request_id == request_id)
+            )
+            for qa in qa_result.scalars().all():
+                qa.status = "approved"
+        else:
+            # 知识条目审批：更新 KnowledgeItem 状态
+            item.status = "approved"
+            item.approved_by = uuid.UUID(current_user["user_id"])
     else:
         # 多步流转：保持 pending 状态
         approval_req.status = "pending"
@@ -272,6 +341,7 @@ async def approve_request(
             "current_step": approval_req.current_step,
             "workflow_steps": steps,
             "is_final": is_final,
+            "request_type": approval_req.request_type,
         },
     )
 
@@ -313,8 +383,17 @@ async def reject_request(
     )
     db.add(record)
 
-    # 更新知识条目状态
-    item.status = "rejected"
+    # Phase D: 根据 request_type 决定更新哪个对象的状态
+    if approval_req.request_type == "qa_pairs":
+        # QA 对批量驳回：把所有关联 QAPair 置为 rejected
+        qa_result = await db.execute(
+            select(QAPair).where(QAPair.approval_request_id == request_id)
+        )
+        for qa in qa_result.scalars().all():
+            qa.status = "rejected"
+    else:
+        # 知识条目审批：更新 KnowledgeItem 状态
+        item.status = "rejected"
 
     await db.flush()
     return ApiResponse(message="审批已驳回")

@@ -30,6 +30,9 @@ class ApprovalRequest(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending")
     current_step: Mapped[int] = mapped_column(Integer, default=0)
     auto_check_result: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Phase D: 审批请求类型，区分"知识条目审批"与"QA 对批量审批"
+    # knowledge_item | qa_pairs
+    request_type: Mapped[str] = mapped_column(String(20), default="knowledge_item")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 

@@ -99,6 +99,18 @@ class Settings(BaseSettings):
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "gpt-4"
     LLM_BASE_URL: Optional[str] = None
+    # 生成参数（控制回答一致性 + 流式超时）
+    LLM_TEMPERATURE: float = 0.0          # 0=确定性输出，消除回答不一致
+    LLM_SEED: Optional[int] = 42          # 配合 temperature=0 固定采样
+    LLM_MAX_TOKENS: int = 1024            # 单次回答最大 token 数
+    LLM_REQUEST_TIMEOUT: int = 60         # LLM 整体请求超时（秒）
+    LLM_STREAM_CHUNK_TIMEOUT: int = 30    # 流式单 chunk 超时（秒）
+
+    # RAG 检索参数
+    RAG_RETRIEVAL_TOP_K: int = 20         # 各路检索召回数（融合前）
+    RAG_RERANK_TOP_K: int = 5             # Reranker 重排后保留数
+    RAG_FINAL_TOP_K: int = 3              # 最终返回给前端的来源数
+    RAG_ENABLE_RERANKER: bool = True      # 是否启用 BGE-Reranker
 
     # Embedding
     EMBEDDING_MODEL: str = "BAAI/bge-m3"

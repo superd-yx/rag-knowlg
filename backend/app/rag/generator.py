@@ -1,20 +1,62 @@
 """
 生成器模块：LLM 回复生成
+
+设计要点（Phase A 优化）：
+1. 单例 LLM：__init__ 中创建 ChatOpenAI 实例并复用，避免每条消息重建客户端
+2. 真流式：generate_stream() 用 astream() 逐 chunk yield，支持首 token 快速返回
+3. 一致性：temperature=0 + seed=42 保证同一问题回答一致
+4. 顶层 import：避免局部 import 重复开销
 """
-from typing import List, Dict, Any
+from typing import List, Dict, Any, AsyncGenerator, Optional
+
 from app.core.config import settings
 from app.core.logging import logger
 
+# 顶层 import：避免每条消息重复 import 开销
+try:
+    from langchain_openai import ChatOpenAI
+    from langchain_core.messages import HumanMessage
+    _LANGCHAIN_AVAILABLE = True
+except ImportError:
+    _LANGCHAIN_AVAILABLE = False
+    ChatOpenAI = None
+    HumanMessage = None
+
 
 class ResponseGenerator:
-    """LLM 回复生成器"""
+    """LLM 回复生成器（单例 LLM 客户端）"""
 
     def __init__(self):
         self.provider = settings.LLM_PROVIDER
         self.model = settings.LLM_MODEL
         self.api_key = settings.LLM_API_KEY
         self.base_url = settings.LLM_BASE_URL
-        self._llm = None
+        self._llm: Optional["ChatOpenAI"] = None
+        self._init_llm()
+
+    def _init_llm(self):
+        """初始化单例 LLM 客户端（若 LangChain 可用且配置了 api_key）"""
+        if not _LANGCHAIN_AVAILABLE or not self.api_key:
+            return
+        try:
+            base_url = self.base_url or "http://localhost:11434/v1"
+            model_kwargs: Dict[str, Any] = {}
+            if settings.LLM_SEED is not None:
+                model_kwargs["seed"] = settings.LLM_SEED
+            self._llm = ChatOpenAI(
+                model=self.model,
+                api_key=self.api_key,
+                base_url=base_url,
+                temperature=settings.LLM_TEMPERATURE,
+                max_tokens=settings.LLM_MAX_TOKENS,
+                streaming=True,
+                timeout=settings.LLM_REQUEST_TIMEOUT,
+                model_kwargs=model_kwargs,
+            )
+            logger.info(f"LLM 客户端初始化: model={self.model}, base_url={base_url}, temp={settings.LLM_TEMPERATURE}")
+        except Exception as e:
+            logger.warning(f"LLM 客户端初始化失败: {e}")
+            self._llm = None
 
     async def generate(
         self,
@@ -23,21 +65,45 @@ class ResponseGenerator:
         history: List[Dict[str, Any]] = None,
         stream: bool = False,
     ) -> str:
-        """
-        基于检索上下文生成回复
-        """
-        # 构建 Prompt
+        """基于检索上下文生成完整回复（非流式，用于离线 QA 对生成等场景）"""
         prompt = self._build_prompt(query, context, history)
 
-        # 调用 LLM
-        if self.api_key:
+        if self.api_key and self._llm is not None:
             try:
-                return await self._call_llm(prompt, stream)
+                response = await self._llm.ainvoke([HumanMessage(content=prompt)])
+                return response.content
             except Exception as e:
                 logger.warning(f"LLM 调用失败: {e}")
 
-        # 降级回复
         return self._fallback_response(query, context)
+
+    async def generate_stream(
+        self,
+        query: str,
+        context: List[Dict[str, Any]],
+        history: List[Dict[str, Any]] = None,
+    ) -> AsyncGenerator[str, None]:
+        """流式生成回复：逐 chunk yield，支持首 token 快速返回
+
+        用法：
+            async for chunk in generator.generate_stream(query, context, history):
+                yield chunk
+        """
+        prompt = self._build_prompt(query, context, history)
+
+        if not self.api_key or self._llm is None:
+            # 降级：一次性返回 fallback 文本
+            yield self._fallback_response(query, context)
+            return
+
+        try:
+            async for chunk in self._llm.astream([HumanMessage(content=prompt)]):
+                content = getattr(chunk, "content", None)
+                if content:
+                    yield content
+        except Exception as e:
+            logger.warning(f"LLM 流式生成失败: {e}")
+            yield self._fallback_response(query, context)
 
     def _build_prompt(
         self,
@@ -45,10 +111,24 @@ class ResponseGenerator:
         context: List[Dict[str, Any]],
         history: List[Dict[str, Any]] = None,
     ) -> str:
-        """构建提示词"""
+        """构建提示词
+
+        - 限制参考文档数量为 RAG_FINAL_TOP_K（默认 3）
+        - 在每个文档引用块标注相关度百分比
+        """
+        top_k = settings.RAG_FINAL_TOP_K
         context_text = ""
-        for i, doc in enumerate(context[:5]):
-            context_text += f"\n[参考文档 {i+1}]: {doc.get('content', '')[:500]}\n"
+        for i, doc in enumerate(context[:top_k]):
+            relevance = doc.get("relevance_score")
+            if relevance is not None:
+                try:
+                    pct = int(float(relevance) * 100)
+                except (TypeError, ValueError):
+                    pct = 0
+                label = f"[参考文档 {i+1} (相关度: {pct}%)]"
+            else:
+                label = f"[参考文档 {i+1}]"
+            context_text += f"\n{label}: {doc.get('content', '')[:500]}\n"
 
         history_text = ""
         if history:
@@ -70,23 +150,6 @@ class ResponseGenerator:
 请基于参考文档给出准确、专业的回答。如果参考文档中没有相关信息，请如实说明。回答中请标注引用来源。"""
 
         return prompt
-
-    async def _call_llm(self, prompt: str, stream: bool = False) -> str:
-        """调用 LLM 接口（LangChain ChatOpenAI，兼容 OpenAI / Ollama 等 OpenAI 兼容服务）"""
-        from langchain_openai import ChatOpenAI
-        from langchain_core.messages import HumanMessage
-
-        # base_url 缺省指向本地 Ollama 的 OpenAI 兼容端点
-        base_url = self.base_url or "http://localhost:11434/v1"
-        llm = ChatOpenAI(
-            model=self.model,
-            api_key=self.api_key,
-            base_url=base_url,
-            temperature=0.7,
-            streaming=stream,
-        )
-        response = await llm.ainvoke([HumanMessage(content=prompt)])
-        return response.content
 
     def _fallback_response(self, query: str, context: List[Dict]) -> str:
         """降级回复"""

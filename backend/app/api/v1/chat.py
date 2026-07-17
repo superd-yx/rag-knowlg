@@ -3,11 +3,13 @@
 """
 import uuid
 import json
+import time
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.chat import ChatSession, ChatMessage, ChatFeedback, HotQuestion
@@ -185,13 +187,16 @@ async def send_message(
         retrieved_docs = []
 
     # 构建引用来源（供 SSE 推送与助手消息保存）
+    # 使用 retriever 归一化后的 relevance_score，并透传 start_line/end_line
     sources = [
         {
             "title": d.get("title") or "知识文档",
             "chunk_id": d.get("chunk_id") or d.get("id"),
             "content": d.get("content", ""),
             "chunk_index": d.get("chunk_index"),
-            "relevance_score": d.get("score", 0.0),
+            "relevance_score": d.get("relevance_score", d.get("score", 0.0)),
+            "start_line": d.get("start_line"),
+            "end_line": d.get("end_line"),
             "source": d.get("source", "document"),
         }
         for d in retrieved_docs
@@ -199,53 +204,53 @@ async def send_message(
 
     # 流式生成回复
     async def generate_stream():
-        import asyncio
-        import re
-
-        # 思考阶段
+        # 思考阶段（立即推送，无人工延迟）
         yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': 'knowledge_qa'})}\n\n"
-        await asyncio.sleep(0.3)
 
         # 检索阶段
         yield f"event: retrieving\ndata: {json.dumps({'status': 'retrieving', 'sources_count': len(sources)})}\n\n"
-        await asyncio.sleep(0.3)
 
-        # 生成回答（调用 RAG ResponseGenerator → LangChain ChatOpenAI）
+        # 真流式生成：逐 chunk 推送 LLM 输出，首 token 即返回
+        start_time = time.time()
+        first_token_time = None
+        full_response = ""
+        history_dicts = [{"role": m.role, "content": m.content} for m in history]
+
         try:
-            history_dicts = [{"role": m.role, "content": m.content} for m in history]
-            response_text = await ResponseGenerator().generate(
+            async for token_chunk in ResponseGenerator().generate_stream(
                 data.content, sources, history_dicts
-            )
+            ):
+                if first_token_time is None:
+                    first_token_time = time.time()
+                full_response += token_chunk
+                yield f"event: token\ndata: {json.dumps({'content': token_chunk, 'index': 0})}\n\n"
         except Exception as e:
-            logger.warning(f"LLM 生成失败: {e}")
-            response_text = "抱歉，回答生成失败，请稍后重试"
+            logger.warning(f"LLM 流式生成异常: {e}")
+            if not full_response:
+                full_response = "抱歉，回答生成失败，请稍后重试"
+                yield f"event: token\ndata: {json.dumps({'content': full_response, 'index': 0})}\n\n"
 
-        # 模拟流式输出：按换行/句号/问号/感叹号分割为多个块逐块推送
-        chunks = [c for c in re.split(r"(?<=[\n。！？!?])", response_text) if c]
-        if not chunks:
-            chunks = [response_text]
+        latency_ms = int((time.time() - start_time) * 1000)
+        ttft_ms = int((first_token_time - start_time) * 1000) if first_token_time else latency_ms
 
-        token_index = 0
-        for chunk in chunks:
-            yield f"event: token\ndata: {json.dumps({'content': chunk, 'index': token_index})}\n\n"
-            token_index += 1
-            await asyncio.sleep(0.05)
+        # 限制返回给前端的来源数为 RAG_FINAL_TOP_K（默认 3）
+        sources_for_client = sources[:settings.RAG_FINAL_TOP_K]
 
         # 保存助手消息
         assistant_msg = ChatMessage(
             session_id=session_id,
             role="assistant",
-            content=response_text,
-            sources=sources,
+            content=full_response,
+            sources=sources_for_client,
             intent="knowledge_qa",
-            tokens_used=len(response_text),
-            latency_ms=1200,
+            tokens_used=len(full_response),
+            latency_ms=latency_ms,
         )
         db.add(assistant_msg)
         session.message_count = (session.message_count or 0) + 1
         await db.flush()
 
-        yield f"event: done\ndata: {json.dumps({'message_id': str(assistant_msg.id), 'sources': sources, 'tokens_used': len(response_text), 'latency_ms': 1200})}\n\n"
+        yield f"event: done\ndata: {json.dumps({'message_id': str(assistant_msg.id), 'sources': sources_for_client, 'tokens_used': len(full_response), 'latency_ms': latency_ms, 'ttft_ms': ttft_ms})}\n\n"
 
     return StreamingResponse(generate_stream(), media_type="text/event-stream")
 

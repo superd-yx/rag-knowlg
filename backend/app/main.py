@@ -18,6 +18,13 @@ async def lifespan(app: FastAPI):
     logger.info(f"启动 {settings.APP_NAME}...")
     await init_db()
     logger.info("数据库初始化完成")
+    # 预热 embedding 模型（避免首次对话阻塞）
+    try:
+        from app.rag.embedding import embedding_manager
+        await embedding_manager.load_model()
+        logger.info("Embedding 模型预热完成")
+    except Exception as e:
+        logger.warning(f"Embedding 预热失败（将懒加载）: {e}")
     yield
     logger.info(f"{settings.APP_NAME} 已关闭")
 

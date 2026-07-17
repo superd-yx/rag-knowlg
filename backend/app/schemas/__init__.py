@@ -173,6 +173,7 @@ class QAPairResponse(BaseModel):
     quality_score: Optional[float]
     status: str
     ask_count: int = 0
+    approval_request_id: Optional[UUID] = None
     created_at: datetime
 
     class Config:
@@ -268,6 +269,8 @@ class ApprovalRequestResponse(BaseModel):
     submitter_name: Optional[str] = None
     knowledge_title: Optional[str] = None
     current_step_name: Optional[str] = None
+    request_type: str = "knowledge_item"
+    qa_count: Optional[int] = None
     created_at: datetime
     updated_at: datetime
 

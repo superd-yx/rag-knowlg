@@ -3,6 +3,7 @@
 """
 import uuid
 from datetime import datetime
+from typing import Optional
 from sqlalchemy import String, Text, Integer, Float, BigInteger, DateTime, ForeignKey, func, Uuid, JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
@@ -98,5 +99,9 @@ class QAPair(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending_review")
     ask_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    # Phase D: 反向外键，关联到一条 ApprovalRequest（同一知识条目下多 QA 对合并为一条审批流）
+    approval_request_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("approval_requests.id"), nullable=True
+    )
 
     knowledge_item: Mapped["KnowledgeItem"] = relationship(back_populates="qa_pairs")

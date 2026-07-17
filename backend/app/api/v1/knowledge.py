@@ -212,6 +212,7 @@ async def list_knowledge_items(
         updater.display_name.label("updated_by_display"),
         approver.username.label("approved_by_username"),
         approver.display_name.label("approved_by_display"),
+        KnowledgeBase.name.label("kb_name"),
     ).outerjoin(creator, KnowledgeItem.created_by == creator.id
     ).outerjoin(updater, KnowledgeItem.updated_by == updater.id
     ).outerjoin(approver, KnowledgeItem.approved_by == approver.id
@@ -250,6 +251,7 @@ async def list_knowledge_items(
         items.append({
             "id": str(item.id),
             "kb_id": str(item.kb_id),
+            "kb_name": row.kb_name,
             "title": item.title,
             "content": item.content,
             "content_type": item.content_type,
@@ -763,7 +765,11 @@ async def create_qa_pair(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """手动创建问答对"""
+    """手动创建问答对
+
+    Phase D：自动创建/复用同知识条目下 pending 的 qa_pairs 类型审批请求，
+    使新 QA 对立即出现在审批工作台。
+    """
     # 验证知识条目存在
     result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == data.knowledge_id))
     item = result.scalar_one_or_none()
@@ -776,6 +782,11 @@ async def create_qa_pair(
         raise HTTPException(status_code=404, detail="知识条目不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
+    # Phase D: 获取或创建 qa_pairs 类型的 ApprovalRequest
+    approval_req = await _get_or_create_qa_approval_request(
+        data.knowledge_id, current_user, db
+    )
+
     qa = QAPair(
         knowledge_id=data.knowledge_id,
         question=data.question,
@@ -783,10 +794,18 @@ async def create_qa_pair(
         qa_type=data.qa_type or "manual",
         quality_score=0.8,
         status="pending_review",
+        approval_request_id=approval_req.id,
     )
     db.add(qa)
     await db.flush()
-    return ApiResponse(message="问答对创建成功", data={"id": str(qa.id)})
+
+    # 更新审批请求的 QA 数量
+    await _update_qa_count(approval_req, db)
+
+    return ApiResponse(
+        message="问答对创建成功，已加入审批流",
+        data={"id": str(qa.id), "approval_request_id": str(approval_req.id)},
+    )
 
 
 @router.post("/qa-pairs/batch", response_model=ApiResponse)
@@ -795,7 +814,10 @@ async def batch_import_qa_pairs(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """批量导入问答对"""
+    """批量导入问答对
+
+    Phase D：所有 QA 对合并到同一条 qa_pairs 类型审批请求。
+    """
     result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == data.knowledge_id))
     item = result.scalar_one_or_none()
     if not item:
@@ -807,6 +829,11 @@ async def batch_import_qa_pairs(
         raise HTTPException(status_code=404, detail="知识条目不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
+    # Phase D: 获取或创建 qa_pairs 类型的 ApprovalRequest
+    approval_req = await _get_or_create_qa_approval_request(
+        data.knowledge_id, current_user, db
+    )
+
     count = 0
     for pair in data.pairs:
         qa = QAPair(
@@ -816,12 +843,69 @@ async def batch_import_qa_pairs(
             qa_type='manual',
             quality_score=0.8,
             status="pending_review",
+            approval_request_id=approval_req.id,
         )
         db.add(qa)
         count += 1
 
     await db.flush()
-    return ApiResponse(message=f"成功导入 {count} 个问答对", data={"imported_count": count})
+    await _update_qa_count(approval_req, db)
+
+    return ApiResponse(
+        message=f"成功导入 {count} 个问答对，已合并到审批流",
+        data={"imported_count": count, "approval_request_id": str(approval_req.id)},
+    )
+
+
+async def _get_or_create_qa_approval_request(
+    knowledge_id: uuid.UUID,
+    current_user: dict,
+    db: AsyncSession,
+) -> ApprovalRequest:
+    """获取或创建 qa_pairs 类型的 ApprovalRequest
+
+    同一知识条目下若已有 pending 的 qa_pairs 审批请求则复用，否则创建新的。
+    """
+    existing = await db.execute(
+        select(ApprovalRequest).where(
+            ApprovalRequest.knowledge_id == knowledge_id,
+            ApprovalRequest.request_type == "qa_pairs",
+            ApprovalRequest.status == "pending",
+        ).limit(1)
+    )
+    approval_req = existing.scalar_one_or_none()
+    if approval_req is not None:
+        return approval_req
+
+    # 创建新的 qa_pairs 类型审批请求
+    wf_result = await db.execute(
+        select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
+    )
+    workflow = wf_result.scalar_one_or_none()
+    approval_req = ApprovalRequest(
+        workflow_id=workflow.id if workflow else None,
+        knowledge_id=knowledge_id,
+        submitter_id=uuid.UUID(current_user["user_id"]),
+        status="pending",
+        current_step=0,
+        request_type="qa_pairs",
+        auto_check_result={"passed": True, "issues": [], "qa_count": 0},
+    )
+    db.add(approval_req)
+    await db.flush()
+    return approval_req
+
+
+async def _update_qa_count(approval_req: ApprovalRequest, db: AsyncSession) -> None:
+    """更新审批请求 auto_check_result 中的 qa_count 字段"""
+    count_result = await db.execute(
+        select(func.count()).select_from(QAPair).where(
+            QAPair.approval_request_id == approval_req.id
+        )
+    )
+    qa_count = count_result.scalar() or 0
+    existing = approval_req.auto_check_result or {}
+    approval_req.auto_check_result = {**existing, "qa_count": qa_count}
 
 
 @router.put("/qa-pairs/{qa_id}", response_model=ApiResponse)

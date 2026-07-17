@@ -27,6 +27,7 @@ export interface KnowledgeBase {
 export interface KnowledgeItem {
   id: string;
   kb_id: string;
+  kb_name?: string;
   title: string;
   content: string;
   content_type: string;
