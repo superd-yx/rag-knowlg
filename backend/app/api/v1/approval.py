@@ -1,7 +1,9 @@
 """
 审批系统 API
 """
+import hashlib
 import uuid
+from datetime import datetime
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -22,6 +24,16 @@ class DelegateRequest(BaseModel):
     """Part B: 转审请求体"""
     delegate_to_id: str = Field(..., description="目标审批人 user_id")
     reason: str = Field(..., min_length=1, max_length=500, description="转审理由")
+
+
+def _generate_ticket_id(request_id: str, created_at: Optional[datetime]) -> str:
+    """根据 request_id 和 created_at 生成可读的审批电子流 ID
+
+    格式: APR{YYYYMMDDHHmmss}{6位hash大写}，如 APR20260718143025AB12CD
+    """
+    ts = created_at.strftime('%Y%m%d%H%M%S') if created_at else '00000000000000'
+    hash_part = hashlib.md5(str(request_id).encode()).hexdigest()[:6].upper()
+    return f'APR{ts}{hash_part}'
 
 
 def _check_tenant_access(resource_tenant_id, current_user):
@@ -206,6 +218,7 @@ async def list_pending_approvals(
 
         items.append({
             "id": str(req.id),
+            "ticket_id": _generate_ticket_id(str(req.id), req.created_at),
             "workflow_id": str(req.workflow_id),
             "knowledge_id": str(req.knowledge_id),
             "submitter_id": str(req.submitter_id),
@@ -301,6 +314,7 @@ async def list_approval_history(
 
         items.append({
             "id": str(req.id),
+            "ticket_id": _generate_ticket_id(str(req.id), req.created_at),
             "workflow_id": str(req.workflow_id),
             "knowledge_id": str(req.knowledge_id),
             "submitter_id": str(req.submitter_id),

@@ -26,6 +26,11 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
   const currentUser = useAuthStore((s) => s.user);
 
   const columns: any[] = [
+    // 审批电子流 ID（含时间戳，前 8 位 + ... 显示）
+    { title: '审批电子流ID', dataIndex: 'ticket_id', key: 'ticket_id', width: 200, ellipsis: true,
+      render: (ticketId: string, record: any) => ticketId
+        ? ticketId.substring(0, 8) + '...'
+        : (record.id ? record.id.substring(0, 8) + '...' : '-') },
     // Phase D: 新增"类型"列，区分知识条目审批 / QA 对批量审批
     { title: '类型', dataIndex: 'request_type', key: 'request_type', width: 110,
       render: (t: string) => t === 'qa_pairs'

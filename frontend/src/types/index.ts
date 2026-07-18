@@ -67,6 +67,7 @@ export interface ChatMessage {
 
 export interface ApprovalRequest {
   id: string;
+  ticket_id?: string;  // 审批电子流 ID（含时间戳，格式 APR{YYYYMMDDHHmmss}{6位hash}）
   workflow_id: string;
   knowledge_id: string;
   submitter_id: string;

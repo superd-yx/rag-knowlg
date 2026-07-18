@@ -203,30 +203,46 @@ export default function QAPairsTab() {
         message.warning('请输入问答对内容');
         return;
       }
-      // Parse JSON lines or CSV format: question,answer
-      const lines = importText.trim().split('\n').filter(l => l.trim());
       const pairs: any[] = [];
-      let knowledgeId = '';
-      const firstFormValues = await form.validateFields(['knowledge_id']).catch(() => null);
+      // 始终以表单中选中的知识条目作为默认值，避免 JSON 解析成功但未取到 knowledge_id 时丢失
+      let knowledgeId = form.getFieldValue('knowledge_id') || '';
 
       // Try to parse as JSON first
       try {
         const jsonData = JSON.parse(importText);
-        if (jsonData.knowledge_id) {
-          knowledgeId = jsonData.knowledge_id;
-        }
-        if (jsonData.pairs && Array.isArray(jsonData.pairs)) {
-          pairs.push(...jsonData.pairs);
+        if (jsonData && typeof jsonData === 'object' && !Array.isArray(jsonData)) {
+          if (jsonData.knowledge_id) {
+            knowledgeId = jsonData.knowledge_id;
+          }
+          if (jsonData.pairs && Array.isArray(jsonData.pairs)) {
+            // 标准格式: {"knowledge_id":"xxx","pairs":[...]}
+            pairs.push(...jsonData.pairs);
+          } else {
+            // 扁平格式: {"问题1":"答案1","问题2":"答案2"}
+            for (const [q, a] of Object.entries(jsonData)) {
+              if (q === 'knowledge_id') continue;
+              if (q && a !== undefined && a !== null) {
+                pairs.push({ question: String(q), answer: String(a) });
+              }
+            }
+          }
+        } else if (Array.isArray(jsonData)) {
+          // 数组格式: [{"question":"...","answer":"..."}, ...]
+          for (const item of jsonData) {
+            if (item && item.question !== undefined && item.answer !== undefined) {
+              pairs.push({ question: String(item.question), answer: String(item.answer) });
+            }
+          }
         }
       } catch {
-        // Parse as CSV: question,answer per line
+        // Parse as TSV: question\tanswer per line
+        const lines = importText.trim().split('\n').filter(l => l.trim());
         for (const line of lines) {
           const parts = line.split('\t');
           if (parts.length >= 2) {
             pairs.push({ question: parts[0].trim(), answer: parts[1].trim() });
           }
         }
-        knowledgeId = form.getFieldValue('knowledge_id');
       }
 
       if (!knowledgeId) {
@@ -242,6 +258,7 @@ export default function QAPairsTab() {
       message.success(res.data.message || '批量导入成功');
       setImportModalOpen(false);
       setImportText('');
+      form.resetFields();
       loadQAPairs();
     } catch (err: any) {
       if (err.response?.data?.detail) {

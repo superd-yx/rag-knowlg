@@ -30,6 +30,8 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
   // docx 渲染容器 + 渲染状态
   const containerRef = useRef<HTMLDivElement>(null);
   const [docxRendering, setDocxRendering] = useState(true);
+  // docx 渲染/加载失败的局部错误（独立于全局 error，避免触发提前返回，便于在 docx 分支降级展示 content）
+  const [docxError, setDocxError] = useState<string>('');
 
   // xlsx 渲染后的 HTML 表格
   const [sheetHtml, setSheetHtml] = useState<string>('');
@@ -62,9 +64,11 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
   useEffect(() => {
     if (!fullUrl || (fileType || '').toLowerCase() !== 'docx') {
       setDocxRendering(false);
+      setDocxError('');
       return;
     }
     setDocxRendering(true);
+    setDocxError('');
     let cancelled = false;
     fetch(fullUrl)
       .then((r) => {
@@ -73,30 +77,37 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
       })
       .then((blob) => {
         if (cancelled) return;
+        // 验证 blob：docx 本质是 ZIP，应为非空
+        if (blob.size === 0) throw new Error('文件为空');
         import('docx-preview').then(({ renderAsync }) => {
           if (cancelled || !containerRef.current) return;
           // 清空容器并渲染
           containerRef.current.innerHTML = '';
-          renderAsync(blob, containerRef.current, undefined, {
+          // docx-preview v0.3.x API: renderAsync(blob, container, options)
+          // 注意：用 as any 绕过 TS 类型定义不完整的问题
+          const opts = {
             className: 'docx-content',
             inWrapper: true,
             ignoreWidth: false,
             ignoreHeight: false,
             breakPages: true,
-            experimental: true,
-          }).then(() => {
+          } as any;
+          renderAsync(blob, containerRef.current, opts).then(() => {
             setDocxRendering(false);
-          }).catch(() => {
-            setError('Word 文档渲染失败');
+          }).catch((err) => {
+            console.error('docx 渲染失败:', err);
+            setDocxError(`Word 文档渲染失败: ${err?.message || err}`);
             setDocxRendering(false);
           });
-        }).catch(() => {
-          setError('docx-preview 模块加载失败');
+        }).catch((err) => {
+          console.error('docx-preview 模块加载失败:', err);
+          setDocxError('docx-preview 模块加载失败');
           setDocxRendering(false);
         });
       })
-      .catch(() => {
-        setError('Word 文件加载失败');
+      .catch((err) => {
+        console.error('docx 文件加载失败:', err);
+        setDocxError(`Word 文件加载失败: ${err?.message || err}`);
         setDocxRendering(false);
       });
     return () => { cancelled = true; };
@@ -186,18 +197,31 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
             <Spin tip="正在解析 Word 文档…" />
           </div>
         )}
-        {/* docx-preview 渲染区：滚动浏览，maxHeight 控制最大高度 */}
-        <div
-          ref={containerRef}
-          style={{
-            overflow: 'auto',
-            maxHeight: 600,
-            background: '#fff',
-            padding: 8,
-            border: '1px solid #f0f0f0',
-            borderRadius: 4,
-          }}
-        />
+        {/* docx-preview 渲染失败且存在解析后文本时，降级展示 content */}
+        {docxError && content && (
+          <Alert
+            type="warning"
+            message="Word 文档在线渲染失败，以下为解析后文本"
+            description={docxError}
+            style={{ marginBottom: 12 }}
+          />
+        )}
+        {docxError && content ? (
+          <Paragraph style={{ whiteSpace: 'pre-wrap' }}>{content}</Paragraph>
+        ) : (
+          /* docx-preview 渲染区：滚动浏览，maxHeight 控制最大高度 */
+          <div
+            ref={containerRef}
+            style={{
+              overflow: 'auto',
+              maxHeight: 600,
+              background: '#fff',
+              padding: 8,
+              border: '1px solid #f0f0f0',
+              borderRadius: 4,
+            }}
+          />
+        )}
       </div>
     );
   }
