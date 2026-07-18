@@ -1,8 +1,14 @@
 'use client';
-import React, { useState } from 'react';
-import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button } from 'antd';
-import { ApprovalRequest, VersionDiff, QAPair } from '@/types';
+import React, { useState, useEffect } from 'react';
+import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button, Divider, message, Empty, Timeline } from 'antd';
+import { SwapOutlined } from '@ant-design/icons';
+import { ApprovalRequest, VersionDiff, QAPair, ApprovalRecordItem } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
+import dynamic from 'next/dynamic';
+// react-pdf 在 SSG 时会加载 canvas 原生模块导致构建失败，用 ssr:false 动态导入
+const FilePreview = dynamic(() => import('@/components/knowledge/FilePreview'), { ssr: false, loading: () => <Spin size="small" /> });
+import UserSelect from '@/components/common/UserSelect';
+import { approvalApi } from '@/services/api';
 
 const { Text, Paragraph } = Typography;
 
@@ -15,6 +21,9 @@ export interface KnowledgeItemPreview {
   version: number;
   status: string;
   tags: string[];
+  // Task 6.3: 原文件信息（用于 FilePreview）
+  file_size?: number | null;
+  file_url?: string | null;
 }
 
 export interface ApproveModalProps {
@@ -35,15 +44,22 @@ export interface ApproveModalProps {
   // B4: 知识条目内容预览（knowledge 类型审批用）
   itemData: KnowledgeItemPreview | null;
   itemLoading: boolean;
+  // Task 17: 转审成功回调（刷新列表 + 关闭主 Modal）
+  onSuccess?: () => void;
 }
 
 /**
- * 审批 Modal（含 Steps 进度条 + diff 展示 + QA 对明细）
+ * 审批 Modal（含 Steps 进度条 + diff 展示 + QA 对明细 + 转审 + 审批记录）
  *
  * Phase D 改动：
  * - 新增 qaPairs / qaPairsLoading props
  * - request_type === 'qa_pairs' 时展示 QA 对明细列表（替代版本 diff 区块）
  * - 标题动态：qa_pairs → 批量审批 QA 对
+ *
+ * Task 17 改动：
+ * - footer 加"转审"按钮（与通过/驳回并列）
+ * - 二级 Modal：UserSelect + 转审理由 TextArea
+ * - 新增 onSuccess 回调，转审成功后由父组件刷新列表 + 关闭主 Modal
  */
 export default function ApproveModal({
   open,
@@ -61,9 +77,32 @@ export default function ApproveModal({
   qaPairsLoading,
   itemData,
   itemLoading,
+  onSuccess,
 }: ApproveModalProps) {
   const isQaPairs = request?.request_type === 'qa_pairs';
   const [contentExpanded, setContentExpanded] = useState(false);
+  // Task 17: 转审相关 state
+  const [delegateModalOpen, setDelegateModalOpen] = useState(false);
+  const [delegateToId, setDelegateToId] = useState<string>('');
+  const [delegateReason, setDelegateReason] = useState('');
+  const [delegating, setDelegating] = useState(false);
+  // Task 18: 审批记录
+  const [records, setRecords] = useState<ApprovalRecordItem[]>([]);
+  const [recordsLoading, setRecordsLoading] = useState(false);
+
+  useEffect(() => {
+    if (!request?.id || !open) return;
+    setRecordsLoading(true);
+    approvalApi.getRecords(request.id)
+      .then(resp => {
+        // 后端返回 {data: {items: [...], total: N}}，需取 items 字段
+        const data = resp.data?.data;
+        const items = Array.isArray(data) ? data : (data?.items || []);
+        setRecords(items as ApprovalRecordItem[]);
+      })
+      .catch(() => setRecords([]))
+      .finally(() => setRecordsLoading(false));
+  }, [request?.id, open]);
 
   const modalTitle = (() => {
     if (isQaPairs) {
@@ -71,6 +110,30 @@ export default function ApproveModal({
     }
     return action === 'approve' ? '确认通过' : '确认驳回';
   })();
+
+  // Task 17: 转审确认
+  const handleDelegate = async () => {
+    if (!delegateToId) {
+      message.warning('请选择目标审批人');
+      return;
+    }
+    if (!delegateReason.trim()) {
+      message.warning('请填写转审理由');
+      return;
+    }
+    if (!request) return;
+    setDelegating(true);
+    try {
+      await approvalApi.delegate(request.id, delegateToId, delegateReason);
+      message.success('转审成功');
+      setDelegateModalOpen(false);
+      onSuccess?.();  // 刷新列表 + 关闭主 Modal
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '转审失败');
+    } finally {
+      setDelegating(false);
+    }
+  };
 
   const qaColumns = [
     { title: '#', key: 'idx', width: 50,
@@ -86,6 +149,7 @@ export default function ApproveModal({
   ];
 
   return (
+    <>
     <Modal
       title={modalTitle}
       open={open}
@@ -93,6 +157,24 @@ export default function ApproveModal({
       onCancel={onCancel}
       width={isQaPairs ? 900 : (action === 'approve' ? 900 : 520)}
       styles={{ body: { maxHeight: '65vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
+      footer={[
+        <Button key="cancel" onClick={onCancel}>取消</Button>,
+        <Button
+          key="delegate"
+          icon={<SwapOutlined />}
+          disabled={request?.status !== 'pending'}
+          onClick={() => {
+            setDelegateToId('');
+            setDelegateReason('');
+            setDelegateModalOpen(true);
+          }}
+        >
+          转审
+        </Button>,
+        <Button key="ok" type="primary" onClick={onOk}>
+          {action === 'approve' ? '确认通过' : '确认驳回'}
+        </Button>,
+      ]}
     >
       {/* Task 12.4: 审批流程进度条 */}
       {request && (
@@ -160,6 +242,27 @@ export default function ApproveModal({
                     {contentExpanded ? '收起' : '展开全部'}
                   </Button>
                 )}
+                {itemData.file_url && (
+                  <>
+                    <Divider style={{ margin: '16px 0 12px' }} />
+                    <div style={{ marginBottom: 8, color: '#666', fontSize: 13, fontWeight: 500 }}>
+                      原文件预览
+                      {itemData.file_size && (
+                        <span style={{ marginLeft: 8, color: '#999', fontSize: 12 }}>
+                          ({(itemData.file_size / 1024).toFixed(1)} KB)
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ maxHeight: 500, overflow: 'auto', border: '1px solid #f0f0f0', borderRadius: 4, padding: 8 }}>
+                      <FilePreview
+                        fileUrl={itemData.file_url}
+                        fileType={itemData.file_type}
+                        fileName={itemData.title}
+                        content={itemData.content}
+                      />
+                    </div>
+                  </>
+                )}
               </div>
             ) : (
               <div style={{ color: '#999', padding: 16, background: '#fafafa', borderRadius: 4 }}>
@@ -193,6 +296,49 @@ export default function ApproveModal({
         </>
       )}
 
+      {/* Task 18: 审批记录 */}
+      <Divider style={{ margin: '16px 0 12px' }} />
+      <div style={{ marginBottom: 8, color: '#666', fontSize: 13, fontWeight: 500 }}>
+        审批记录
+      </div>
+      {recordsLoading ? (
+        <Spin size="small" />
+      ) : records.length === 0 ? (
+        <Empty description="暂无审批记录" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+      ) : (
+        <Timeline
+          items={records.map(r => ({
+            color: r.action === 'approve' ? 'green' : r.action === 'reject' ? 'red' : 'blue',
+            children: (
+              <div>
+                <div style={{ fontWeight: 500 }}>
+                  {r.approver_name}
+                  {r.approver_employee_no && <span style={{ color: '#999', marginLeft: 8, fontWeight: 'normal' }}>（{r.approver_employee_no}）</span>}
+                </div>
+                <div style={{ color: '#666', fontSize: 12, marginTop: 4 }}>
+                  {r.action === 'approve' && '通过审批'}
+                  {r.action === 'reject' && '驳回'}
+                  {r.action === 'delegate' && `转审给 ${r.delegate_to_name || ''}${r.delegate_to_employee_no ? `（${r.delegate_to_employee_no}）` : ''}`}
+                </div>
+                {r.comment && (
+                  <div style={{ color: '#333', fontSize: 13, marginTop: 4, padding: '4px 8px', background: '#fafafa', borderRadius: 4 }}>
+                    {r.comment}
+                  </div>
+                )}
+                {r.delegate_reason && (
+                  <div style={{ color: '#333', fontSize: 13, marginTop: 4, padding: '4px 8px', background: '#fafafa', borderRadius: 4 }}>
+                    转审理由：{r.delegate_reason}
+                  </div>
+                )}
+                <div style={{ color: '#999', fontSize: 11, marginTop: 4 }}>
+                  {new Date(r.created_at).toLocaleString('zh-CN')}
+                </div>
+              </div>
+            ),
+          }))}
+        />
+      )}
+
       <Input.TextArea
         placeholder="审批意见（选填）…"
         value={comment}
@@ -200,5 +346,35 @@ export default function ApproveModal({
         rows={3}
       />
     </Modal>
+
+    {/* Task 17: 转审二级 Modal */}
+    <Modal
+      title="转审给其他审批人"
+      open={delegateModalOpen}
+      onCancel={() => setDelegateModalOpen(false)}
+      onOk={handleDelegate}
+      confirmLoading={delegating}
+      okText="确认转审"
+      cancelText="取消"
+    >
+      <div style={{ marginBottom: 16 }}>
+        <div style={{ marginBottom: 8, color: '#666' }}>选择目标审批人</div>
+        <UserSelect
+          value={delegateToId}
+          onChange={setDelegateToId}
+          excludeIds={[]}
+        />
+      </div>
+      <div>
+        <div style={{ marginBottom: 8, color: '#666' }}>转审理由（必填）</div>
+        <Input.TextArea
+          value={delegateReason}
+          onChange={(e) => setDelegateReason(e.target.value)}
+          rows={3}
+          placeholder="请说明转审原因"
+        />
+      </div>
+    </Modal>
+    </>
   );
 }

@@ -101,6 +101,8 @@ export const authApi = {
   ssoLoginUrl: (provider: string) => `${API_BASE}/api/v1/auth/sso/${provider}`,
   ssoCallback: (SAMLResponse: string, RelayState?: string) =>
     api.post('/auth/sso/callback', { SAMLResponse, RelayState }),
+  // Task 6.1: 短期文件访问 token
+  getFileToken: () => api.post('/auth/file-token'),
 };
 
 // ========== 知识库 ==========
@@ -146,6 +148,8 @@ export const knowledgeApi = {
   searchQAPairs: (keyword: string, params?: any) =>
     api.get('/knowledge/qa-pairs/search', { params: { keyword, ...params } }),
   search: (keyword: string, params?: any) => api.post('/knowledge/search', null, { params: { keyword, ...params } }),
+  // Task 6.2: 知识条目原文件下载 URL
+  getItemFileUrl: (itemId: string) => `/api/v1/knowledge/items/${itemId}/file`,
 };
 
 // ========== 对话 ==========
@@ -173,6 +177,9 @@ export const approvalApi = {
   listRequestQAPairs: (requestId: string) => api.get(`/approval/${requestId}/qa-pairs`),
   // B4: 获取审批请求关联的知识条目内容（用于审批 Modal 预览）
   getRequestItem: (requestId: string) => api.get(`/approval/${requestId}/item`),
+  delegate: (requestId: string, delegateToId: string, reason: string) =>
+    api.post(`/approval/${requestId}/delegate`, { delegate_to_id: delegateToId, reason }),
+  getRecords: (requestId: string) => api.get(`/approval/${requestId}/records`),
 };
 
 // ========== 数据分析 ==========
@@ -202,6 +209,8 @@ export const adminApi = {
   getSettings: () => api.get('/admin/settings'),
   updateSettings: (data: any) => api.put('/admin/settings', data),
   listAuditLogs: (params?: any) => api.get('/admin/audit-logs', { params }),
+  getSimpleUsers: (params?: { keyword?: string; role?: string; limit?: number }) =>
+    api.get('/admin/users/simple', { params }),
 };
 
 export default api;

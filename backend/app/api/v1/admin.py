@@ -5,7 +5,7 @@ import uuid
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, or_
 from app.core.database import get_db
 from app.core.security import get_current_user, hash_password, PermissionChecker
 from app.models.user import User
@@ -80,6 +80,38 @@ async def create_user(
     db.add(user)
     await db.flush()
     return ApiResponse(message="用户创建成功", data={"user_id": str(user.id)})
+
+
+@router.get("/users/simple", response_model=ApiResponse)
+async def list_users_simple(
+    keyword: Optional[str] = Query(None, description="模糊搜索 username/display_name/employee_no"),
+    role: Optional[str] = Query(None),
+    limit: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(PermissionChecker(["knowledge:approve"])),  # 权限放宽到 knowledge:approve
+    db: AsyncSession = Depends(get_db),
+):
+    """简化用户列表（供转审选择目标审批人），权限放宽到 knowledge:approve"""
+    query = select(User).where(User.status == "active")
+    if keyword:
+        query = query.where(
+            or_(
+                User.username.ilike(f"%{keyword}%"),
+                User.display_name.ilike(f"%{keyword}%"),
+                User.employee_no.ilike(f"%{keyword}%"),
+            )
+        )
+    if role:
+        query = query.where(User.role == role)
+    query = query.limit(limit)
+    result = await db.execute(query)
+    users = result.scalars().all()
+    return ApiResponse(data=[{
+        "id": str(u.id),
+        "username": u.username,
+        "employee_no": u.employee_no,
+        "display_name": u.display_name,
+        "role": u.role,
+    } for u in users])
 
 
 @router.put("/users/{user_id}", response_model=ApiResponse)

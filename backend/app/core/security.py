@@ -75,6 +75,41 @@ def decode_token(token: str) -> dict:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="无效的认证令牌")
 
 
+# ========== Part A: 文件访问短期 token ==========
+def create_file_access_token(user_id: str) -> str:
+    """
+    Part A: 签发 5 分钟有效文件访问 token。
+    - claim type="file_access", 复用 JWT_SECRET_KEY 与 JWT_ALGORITHM
+    - 仅供 GET /api/v1/knowledge/items/{id}/file 通过 ?token= 鉴权使用
+    """
+    to_encode = {
+        "sub": str(user_id),
+        "type": "file_access",
+        "jti": str(uuid.uuid4()),
+    }
+    expire = datetime.now(timezone.utc) + timedelta(minutes=5)
+    to_encode["exp"] = expire
+    return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+
+
+def verify_file_access_token(token: str) -> str:
+    """
+    Part A: 校验文件访问 token。
+    - 校验签名 + 过期 + type == "file_access"
+    - 成功返回 user_id (sub claim); 失败抛 HTTPException(401, "文件访问 token 已过期")
+    """
+    try:
+        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+    except JWTError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="文件访问 token 已过期")
+    if payload.get("type") != "file_access":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="文件访问 token 已过期")
+    user_id = payload.get("sub")
+    if not user_id:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="文件访问 token 已过期")
+    return str(user_id)
+
+
 # ========== Task 15: MFA / TOTP ==========
 def create_mfa_token(data: dict) -> str:
     """

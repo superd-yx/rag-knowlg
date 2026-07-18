@@ -3,6 +3,7 @@
 """
 import uuid
 from datetime import datetime
+from typing import Optional
 from sqlalchemy import String, Boolean, DateTime, ForeignKey, func, Uuid, JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
@@ -37,5 +38,7 @@ class User(Base):
     status: Mapped[str] = mapped_column(String(20), default="active")
     last_login_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    # 工号字段：用于审批流程中展示审批人姓名+工号，历史数据由迁移 0005 回填为 username
+    employee_no: Mapped[Optional[str]] = mapped_column(String(50), unique=True, nullable=True)
 
     tenant: Mapped["Tenant"] = relationship(back_populates="users")

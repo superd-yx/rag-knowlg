@@ -21,6 +21,8 @@ from app.core.security import (
     ldap_authenticate,
     # Task 16: SSO
     sso_is_configured, generate_sp_metadata_xml, parse_saml_response,
+    # Part A: 文件访问短期 token
+    create_file_access_token,
 )
 from app.core.logging import logger
 from app.models.user import User, Tenant
@@ -343,6 +345,13 @@ async def logout(request: Request, current_user: dict = Depends(get_current_user
     exp = payload.get("exp")
     await blacklist_token(jti, exp)  # S-10: 注销令牌加入黑名单
     return ApiResponse(message="已登出")
+
+
+@router.post("/file-token", response_model=ApiResponse)
+async def get_file_access_token(current_user: dict = Depends(get_current_user)):
+    """Part A: 签发 5 分钟有效文件访问 token，供 GET /knowledge/items/{id}/file 通过 ?token= 鉴权"""
+    token = create_file_access_token(current_user["user_id"])
+    return ApiResponse(data={"token": token, "expires_in": 300})
 
 
 # ========== Task 15: MFA 多因子认证管理 ==========

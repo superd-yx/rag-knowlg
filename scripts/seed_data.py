@@ -287,6 +287,7 @@ async def seed_data():
             id=admin_id,
             tenant_id=tenant_id,
             username="admin",
+            employee_no="admin",
             display_name="系统管理员",
             email="admin@manufacturing.com",
             hashed_password=hash_password("admin123"),
@@ -298,9 +299,9 @@ async def seed_data():
 
         # 创建测试用户
         test_users_data = [
-            {"username": "z00001", "display_name": "张三", "role": "knowledge_manager", "email": "zhangsan@manufacturing.com"},
-            {"username": "z00002", "display_name": "李四", "role": "approver", "email": "lisi@manufacturing.com"},
-            {"username": "z00003", "display_name": "王五", "role": "editor", "email": "wangwu@manufacturing.com"},
+            {"username": "z00001", "employee_no": "z00001", "display_name": "张三", "role": "knowledge_manager", "email": "zhangsan@manufacturing.com"},
+            {"username": "z00002", "employee_no": "z00002", "display_name": "李四", "role": "approver", "email": "lisi@manufacturing.com"},
+            {"username": "z00003", "employee_no": "z00003", "display_name": "王五", "role": "editor", "email": "wangwu@manufacturing.com"},
         ]
 
         test_user_ids = []
@@ -313,6 +314,7 @@ async def seed_data():
             test_user = User(
                 tenant_id=tenant.id,
                 username=user_data["username"],
+                employee_no=user_data["employee_no"],
                 display_name=user_data["display_name"],
                 email=user_data["email"],
                 hashed_password=hash_password("123456"),
@@ -383,11 +385,21 @@ async def seed_data():
 
         # 5. 创建审批工作流
         for wf_data in create_approval_workflow_data():
+            # 为 manual 步骤动态填充 approver_ids（引用已创建用户 id；应用层仍可按 role 兜底）
+            steps = [dict(s) for s in wf_data["steps"]]
+            for step in steps:
+                if step.get("type") == "manual" and step.get("role"):
+                    role_result = await db.execute(
+                        select(User).where(User.role == step["role"], User.status == "active")
+                    )
+                    role_users = role_result.scalars().all()
+                    step["approver_ids"] = [str(u.id) for u in role_users]
+
             workflow = ApprovalWorkflow(
                 id=workflow_id,
                 tenant_id=tenant_id,
                 name=wf_data["name"],
-                steps=wf_data["steps"],
+                steps=steps,
                 auto_rules=wf_data["auto_rules"],
                 status="active",
             )

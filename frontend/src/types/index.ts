@@ -80,12 +80,29 @@ export interface ApprovalRequest {
   qa_count?: number;      // 关联 QA 对数量（仅 qa_pairs 类型）
   created_at: string;
   updated_at?: string;
+  current_assignee_name?: string;
+  current_assignee_employee_no?: string;
 }
 
 export interface ApprovalStep {
   name?: string;
   role?: string;
+  approver_ids?: string[];
+  approvers?: { id: string; name: string; employee_no: string }[];
   [key: string]: any;
+}
+
+export interface ApprovalRecordItem {
+  id: string;
+  approver_name: string;
+  approver_employee_no?: string;
+  step: number;
+  action: 'approve' | 'reject' | 'delegate';
+  comment?: string;
+  delegate_to_name?: string;
+  delegate_to_employee_no?: string;
+  delegate_reason?: string;
+  created_at: string;
 }
 
 export interface KnowledgeVersion {

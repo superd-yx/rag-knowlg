@@ -7,12 +7,13 @@ import difflib
 import aiofiles
 from datetime import datetime
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Header
+from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from sqlalchemy.orm import aliased
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_current_user, verify_file_access_token
 from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk, QAPair, KnowledgeVersion
 from app.models.approval import ApprovalWorkflow, ApprovalRequest
 from app.models.user import User
@@ -389,6 +390,87 @@ async def delete_knowledge_item(
     _check_tenant_access(kb.tenant_id, current_user)
     await db.delete(item)
     return ApiResponse(message="知识条目已删除")
+
+
+# ==================== 文件下载 (Part A) ====================
+
+# Part A: file_type -> media_type 映射
+_MEDIA_TYPE_BY_FILE_TYPE = {
+    "pdf": "application/pdf",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "txt": "text/plain",
+    "csv": "text/csv",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
+
+async def _get_user_from_header_or_token(
+    authorization: Optional[str] = Header(None),
+    token: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Part A Task 2.2: 文件下载鉴权双模式
+    - 优先 Authorization: Bearer xxx header -> get_current_user
+    - header 空时退而求其次用 ?token=xxx 短期文件访问 token -> 查 User 构造 current_user dict
+    """
+    # 1) 优先 Bearer header
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer_token = authorization.split(" ", 1)[1].strip()
+        return await get_current_user(bearer_token)
+
+    # 2) 退而求其次：?token= 短期文件访问 token
+    if token:
+        user_id = verify_file_access_token(token)  # 失败抛 401 "文件访问 token 已过期"
+        try:
+            user_uuid = uuid.UUID(user_id)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=401, detail="文件访问 token 已过期")
+        result = await db.execute(select(User).where(User.id == user_uuid))
+        user = result.scalar_one_or_none()
+        if not user or user.status != "active":
+            raise HTTPException(status_code=401, detail="文件访问 token 已过期")
+        return {
+            "user_id": str(user.id),
+            "tenant_id": str(user.tenant_id) if user.tenant_id else None,
+            "role": user.role,
+        }
+
+    # 3) 都没有 -> 401
+    raise HTTPException(status_code=401, detail="未提供认证信息")
+
+
+@router.get("/items/{item_id}/file")
+async def download_item_file(
+    item_id: uuid.UUID,
+    current_user: dict = Depends(_get_user_from_header_or_token),
+    db: AsyncSession = Depends(get_db),
+):
+    """Part A Task 2: 下载知识条目原文件
+    - 鉴权双模式：Bearer header 优先，否则 ?token= 短期文件访问 token
+    - 租户校验复用 _get_item_with_tenant_check（不存在/跨租户统一 404 不泄露）
+    - 返回 FileResponse，media_type 按 file_type 推断
+    """
+    # 复用 _get_item_with_tenant_check 完成加载 + 租户校验
+    item = await _get_item_with_tenant_check(item_id, current_user, db)
+
+    # 文件路径为空：无原文件
+    if not item.file_path:
+        raise HTTPException(status_code=404, detail="该条目无原文件")
+
+    # 文件磁盘丢失
+    if not os.path.isfile(item.file_path):
+        raise HTTPException(status_code=404, detail="文件不存在或已被删除")
+
+    media_type = _MEDIA_TYPE_BY_FILE_TYPE.get((item.file_type or "").lower(), "application/octet-stream")
+    return FileResponse(
+        item.file_path,
+        media_type=media_type,
+        filename=item.title,
+        content_disposition_type="inline",
+    )
 
 
 # ==================== 知识版本管理 (Task 13 / Task 14) ====================

@@ -80,6 +80,13 @@ export default function AdminPage() {
 
   const userColumns = [
     { title: '用户名', dataIndex: 'username', key: 'username' },
+    {
+      title: '工号',
+      dataIndex: 'employee_no',
+      key: 'employee_no',
+      width: 120,
+      render: (v: string, record: any) => v || record.username || '-',
+    },
     { title: '邮箱', dataIndex: 'email', key: 'email' },
     { title: '角色', dataIndex: 'role', key: 'role',
       render: (r: string) => <Tag>{ROLE_LABELS[r] || r}</Tag> },
@@ -133,6 +140,9 @@ export default function AdminPage() {
         <Form form={form} layout="vertical">
           <Form.Item name="username" label="用户名" rules={[{ required: true }]}>
             <Input />
+          </Form.Item>
+          <Form.Item label="工号" name="employee_no">
+            <Input placeholder="请输入工号（如 z00001）" />
           </Form.Item>
           <Form.Item name="email" label="邮箱">
             <Input type="email" />

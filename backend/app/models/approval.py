@@ -3,8 +3,19 @@
 """
 import uuid
 from datetime import datetime
-from sqlalchemy import String, Text, Integer, DateTime, ForeignKey, func, Uuid, JSON
-from sqlalchemy.orm import Mapped, mapped_column
+from typing import Optional
+from sqlalchemy import (
+    String,
+    Text,
+    Integer,
+    DateTime,
+    ForeignKey,
+    UniqueConstraint,
+    func,
+    Uuid,
+    JSON,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
 
 
@@ -33,8 +44,17 @@ class ApprovalRequest(Base):
     # Phase D: 审批请求类型，区分"知识条目审批"与"QA 对批量审批"
     # knowledge_item | qa_pairs
     request_type: Mapped[str] = mapped_column(String(20), default="knowledge_item")
+    # Part B: 当前步骤主审批人（单人选一人主负责），由应用层在提交/推进/转审时设置
+    current_assignee_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("users.id"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    # 当前处理人关系（与 submitter_id 的隐式关系区分开，需显式指定 foreign_keys）
+    current_assignee: Mapped[Optional["User"]] = relationship(
+        "User", foreign_keys=[current_assignee_id]
+    )
 
 
 class ApprovalRecord(Base):
@@ -47,3 +67,39 @@ class ApprovalRecord(Base):
     action: Mapped[str] = mapped_column(String(20), nullable=False)
     comment: Mapped[str] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    # Part B: 转审审计字段
+    delegate_to_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("users.id"), nullable=True
+    )
+    delegate_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    # 转审目标用户关系（与 approver_id 的隐式关系区分开，需显式指定 foreign_keys）
+    delegate_to: Mapped[Optional["User"]] = relationship(
+        "User", foreign_keys=[delegate_to_id]
+    )
+
+
+class ApprovalAssignee(Base):
+    """Part B: 审批指派关联表（支持一个步骤由多个审批人协同处理）
+
+    与 approval_requests.current_assignee_id 互补：
+    - current_assignee_id 表示当前步骤的主审批人（单人选一人主负责）
+    - approval_assignees 表示当前步骤的全部审批人（多人审批任一通过即推进）
+    """
+
+    __tablename__ = "approval_assignees"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("approval_requests.id"), nullable=False
+    )
+    step: Mapped[int] = mapped_column(Integer, nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        # 同一请求同一步骤同一用户只能指派一次（与迁移 0005 的 uq_approval_assignees 一致）
+        UniqueConstraint(
+            "request_id", "step", "user_id", name="uq_approval_assignees"
+        ),
+    )

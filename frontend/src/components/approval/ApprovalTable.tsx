@@ -46,6 +46,12 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
         };
         return <Tag color={colors[text] || 'default'}>{text}</Tag>;
       } },
+    { title: '当前处理人', dataIndex: 'current_assignee_name', key: 'current_assignee', width: 140,
+      render: (name: string, record: any) => {
+        if (!name) return '-';
+        const empNo = record.current_assignee_employee_no;
+        return empNo ? `${name}（${empNo}）` : name;
+      } },
     { title: '提交时间', dataIndex: 'created_at', key: 'created_at', width: 180,
       render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
   ];

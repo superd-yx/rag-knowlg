@@ -143,7 +143,7 @@ export default function ApprovalPage() {
     }
   };
 
-  // Task 12.4: 计算 Steps 的当前节点
+  // Task 12.4 / 16: 计算 Steps 的当前节点 + 节点审批人信息
   const stepsItems = useMemo(() => {
     if (!currentRequest) return [];
     const ws = currentRequest.workflow_steps || [];
@@ -151,7 +151,27 @@ export default function ApprovalPage() {
       // 单步审批：只展示一个"审批"节点
       return [{ title: '审批' }];
     }
-    return ws.map((s: any) => ({ title: s?.name || '审批步骤' }));
+    return ws.map((s: any) => {
+      // Task 16: 构造审批人信息
+      let description = '';
+      const approvers = s.approvers || [];
+      if (approvers.length > 0) {
+        // 已配置具体审批人
+        const names = approvers
+          .map((a: any) => `${a.name}（${a.employee_no || a.id.slice(0, 8)}）`)
+          .join('、');
+        description = `审批人：${names}`;
+      } else if (s.role) {
+        // 按 role 兜底
+        description = `按角色 ${s.role}`;
+      } else if (s.type === 'auto') {
+        description = '系统自动审核';
+      }
+      return {
+        title: s?.name || '审批步骤',
+        description,
+      };
+    });
   }, [currentRequest]);
 
   const currentStepIndex = useMemo(() => {
@@ -193,6 +213,11 @@ export default function ApprovalPage() {
         qaPairsLoading={qaPairsLoading}
         itemData={itemPreview}
         itemLoading={itemLoading}
+        onSuccess={() => {
+          setModalOpen(false);
+          loadPending();
+          loadHistory();
+        }}
       />
     </div>
   );

@@ -4,17 +4,24 @@
 import uuid
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, or_, delete
 from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.security import get_current_user
-from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalRecord
+from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalRecord, ApprovalAssignee
 from app.models.knowledge import KnowledgeItem, KnowledgeBase, QAPair
 from app.models.user import User
 from app.schemas import ApprovalRequestResponse, ApprovalActionRequest, ApiResponse
 
 router = APIRouter()
+
+
+class DelegateRequest(BaseModel):
+    """Part B: 转审请求体"""
+    delegate_to_id: str = Field(..., description="目标审批人 user_id")
+    reason: str = Field(..., min_length=1, max_length=500, description="转审理由")
 
 
 def _check_tenant_access(resource_tenant_id, current_user):
@@ -36,6 +43,81 @@ def _user_tenant_filter(current_user):
     return uuid.UUID(user_tenant)
 
 
+async def _check_approver_permission(db: AsyncSession, approval_req: ApprovalRequest, current_user: dict) -> bool:
+    """Part B: 校验当前用户是否是当前步骤的审批人
+
+    - super_admin 直接放行（管理需要）
+    - 否则要求 current_assignee_id == 当前用户 OR 在 approval_assignees 中
+    """
+    if current_user.get("role") == "super_admin":
+        return True
+    user_id = uuid.UUID(current_user["user_id"])
+    if approval_req.current_assignee_id == user_id:
+        return True
+    result = await db.execute(
+        select(ApprovalAssignee).where(
+            ApprovalAssignee.request_id == approval_req.id,
+            ApprovalAssignee.user_id == user_id,
+        )
+    )
+    return result.scalars().first() is not None
+
+
+async def _resolve_next_assignees(
+    db: AsyncSession, workflow_steps: list, next_step: int, tenant_id: Optional[uuid.UUID]
+) -> tuple[Optional[uuid.UUID], list[uuid.UUID]]:
+    """Part B: 解析下一步审批人，返回 (current_assignee_id, [assignee_user_ids])
+
+    - 优先用 step.approver_ids（多人审批）
+    - 兜底按 step.role 查 active 用户
+    - 都没有则 (None, [])
+    """
+    if next_step >= len(workflow_steps) or next_step < 0:
+        return None, []
+    step_cfg = workflow_steps[next_step] or {}
+    approver_ids = step_cfg.get("approver_ids") or []
+    if approver_ids:
+        user_ids = []
+        for uid in approver_ids:
+            try:
+                user_ids.append(uuid.UUID(str(uid)))
+            except (ValueError, TypeError):
+                continue
+        return (user_ids[0] if user_ids else None), user_ids
+    role = step_cfg.get("role")
+    if role:
+        query = select(User).where(User.role == role, User.status == "active")
+        if tenant_id is not None:
+            query = query.where(User.tenant_id == tenant_id)
+        result = await db.execute(query)
+        users = result.scalars().all()
+        if users:
+            user_ids = [u.id for u in users]
+            return user_ids[0], user_ids
+    return None, []
+
+
+async def _rebuild_assignees(
+    db: AsyncSession, request_id: uuid.UUID, step: int, user_ids: list[uuid.UUID]
+) -> None:
+    """Part B: 重建审批指派记录——删除当前请求的全部 assignees，插入新 step 的 user_ids"""
+    await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == request_id))
+    for uid in user_ids:
+        db.add(ApprovalAssignee(
+            request_id=request_id,
+            step=step,
+            user_id=uid,
+        ))
+
+
+def _find_first_manual_step(steps: list) -> int:
+    """Part B: 找到第一个 manual 步骤的索引，用于提交审批时跳过 auto 步骤；找不到返回 -1"""
+    for i, s in enumerate(steps or []):
+        if (s or {}).get("type") == "manual":
+            return i
+    return -1
+
+
 @router.get("/pending", response_model=ApiResponse)
 async def list_pending_approvals(
     page: int = Query(1, ge=1),
@@ -43,13 +125,22 @@ async def list_pending_approvals(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取待审批列表"""
+    """获取待审批列表
+
+    Task 10.1 (BREAKING): 仅返回当前用户是 current_assignee_id 或在 approval_assignees 中的请求；
+    super_admin 可见全部。
+    Task 10.2: 响应追加 current_assignee_name / current_assignee_employee_no。
+    """
     submitter = aliased(User)
+    current_assignee = aliased(User)
 
     query = select(
         ApprovalRequest,
         submitter.username.label("submitter_username"),
         submitter.display_name.label("submitter_display"),
+        current_assignee.display_name.label("current_assignee_name"),
+        current_assignee.employee_no.label("current_assignee_employee_no"),
+        current_assignee.username.label("current_assignee_username"),
         KnowledgeItem.title.label("knowledge_title"),
         ApprovalWorkflow.steps.label("workflow_steps"),
         ApprovalWorkflow.name.label("workflow_name"),
@@ -59,6 +150,8 @@ async def list_pending_approvals(
         KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
     ).join(
         ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
+    ).outerjoin(
+        current_assignee, ApprovalRequest.current_assignee_id == current_assignee.id
     ).where(ApprovalRequest.status == "pending")
 
     count_query = select(func.count()).select_from(ApprovalRequest).where(ApprovalRequest.status == "pending")
@@ -73,6 +166,20 @@ async def list_pending_approvals(
     elif current_user.get("role") != "super_admin":
         query = query.where(False)
         count_query = count_query.where(False)
+
+    # Task 10.1: 非超管仅返回当前用户是处理人的请求（current_assignee_id 命中 OR 在 approval_assignees 中）
+    if current_user.get("role") != "super_admin":
+        user_id = uuid.UUID(current_user["user_id"])
+        assignee_exists = select(ApprovalAssignee).where(
+            ApprovalAssignee.request_id == ApprovalRequest.id,
+            ApprovalAssignee.user_id == user_id,
+        ).exists()
+        assignee_filter = or_(
+            ApprovalRequest.current_assignee_id == user_id,
+            assignee_exists,
+        )
+        query = query.where(assignee_filter)
+        count_query = count_query.where(assignee_filter)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
@@ -111,6 +218,9 @@ async def list_pending_approvals(
             "workflow_name": row.workflow_name,
             "request_type": req.request_type,
             "qa_count": qa_count,
+            "current_assignee_id": str(req.current_assignee_id) if req.current_assignee_id else None,
+            "current_assignee_name": row.current_assignee_name or row.current_assignee_username,
+            "current_assignee_employee_no": row.current_assignee_employee_no,
             "created_at": req.created_at.isoformat() if req.created_at else None,
             "updated_at": req.updated_at.isoformat() if req.updated_at else None,
         })
@@ -131,13 +241,20 @@ async def list_approval_history(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取审批历史"""
+    """获取审批历史
+
+    Task 10.2: 响应追加 current_assignee_name / current_assignee_employee_no。
+    """
     submitter = aliased(User)
+    current_assignee = aliased(User)
 
     query = select(
         ApprovalRequest,
         submitter.username.label("submitter_username"),
         submitter.display_name.label("submitter_display"),
+        current_assignee.display_name.label("current_assignee_name"),
+        current_assignee.employee_no.label("current_assignee_employee_no"),
+        current_assignee.username.label("current_assignee_username"),
         KnowledgeItem.title.label("knowledge_title"),
         ApprovalWorkflow.steps.label("workflow_steps"),
         ApprovalWorkflow.name.label("workflow_name"),
@@ -147,6 +264,8 @@ async def list_approval_history(
         KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
     ).join(
         ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
+    ).outerjoin(
+        current_assignee, ApprovalRequest.current_assignee_id == current_assignee.id
     )
 
     count_query = select(func.count()).select_from(ApprovalRequest)
@@ -194,6 +313,9 @@ async def list_approval_history(
             "workflow_name": row.workflow_name,
             "request_type": req.request_type,
             "qa_count": qa_count,
+            "current_assignee_id": str(req.current_assignee_id) if req.current_assignee_id else None,
+            "current_assignee_name": row.current_assignee_name or row.current_assignee_username,
+            "current_assignee_employee_no": row.current_assignee_employee_no,
             "created_at": req.created_at.isoformat() if req.created_at else None,
             "updated_at": req.updated_at.isoformat() if req.updated_at else None,
         })
@@ -289,6 +411,8 @@ async def get_request_knowledge_item(
         "title": item.title,
         "content": item.content,
         "file_type": item.file_type,
+        "file_size": item.file_size,
+        "file_url": f"/api/v1/knowledge/items/{item.id}/file" if item.file_path else None,
         "kb_name": kb_name,
         "kb_id": str(item.kb_id),
         "version": item.version,
@@ -311,6 +435,9 @@ async def approve_request(
     - 读取 ApprovalWorkflow.steps 判断是否还有下一步
     - 多步流转: current_step += 1, status 保持 pending, 仅记录 ApprovalRecord
     - 最后一步（或无 workflow / steps 为空）: 置 approved, 更新 KnowledgeItem.status
+
+    Task 10.3: 校验当前用户是 current_assignee_id 或在 approval_assignees 中，否则 403；
+    推进步骤时根据 workflow.steps[next_step] 设置新 current_assignee_id 并重建 approval_assignees。
     """
     result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
     approval_req = result.scalar_one_or_none()
@@ -329,6 +456,10 @@ async def approve_request(
     if not kb:
         raise HTTPException(status_code=404, detail="审批请求不存在")
     _check_tenant_access(kb.tenant_id, current_user)
+
+    # Task 10.3: 权限校验——必须是当前步骤审批人
+    if not await _check_approver_permission(db, approval_req, current_user):
+        raise HTTPException(status_code=403, detail="您不是当前步骤的审批人")
 
     # Task 12.1: 读取 workflow.steps 判断是否还有下一步
     steps: list = []
@@ -349,6 +480,9 @@ async def approve_request(
     approval_req.current_step = next_step
     if is_final:
         approval_req.status = "approved"
+        approval_req.current_assignee_id = None
+        # 流程完成：清理全部 assignees
+        await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == request_id))
         msg = "审批已通过（流程完成）"
         # Phase D: 根据 request_type 决定更新哪个对象的状态
         if approval_req.request_type == "qa_pairs":
@@ -365,6 +499,12 @@ async def approve_request(
     else:
         # 多步流转：保持 pending 状态
         approval_req.status = "pending"
+        # Task 10.3: 解析下一步审批人并重建 assignees
+        new_assignee_id, new_assignee_ids = await _resolve_next_assignees(
+            db, steps, next_step, kb.tenant_id
+        )
+        approval_req.current_assignee_id = new_assignee_id
+        await _rebuild_assignees(db, request_id, next_step, new_assignee_ids)
         msg = f"已通过当前步骤，进入下一步（步骤 {next_step + 1}/{len(steps)}）"
 
     # 记录审批操作（step 用推进后的值，便于回溯）
@@ -384,6 +524,7 @@ async def approve_request(
             "request_id": str(approval_req.id),
             "status": approval_req.status,
             "current_step": approval_req.current_step,
+            "current_assignee_id": str(approval_req.current_assignee_id) if approval_req.current_assignee_id else None,
             "workflow_steps": steps,
             "is_final": is_final,
             "request_type": approval_req.request_type,
@@ -398,7 +539,10 @@ async def reject_request(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """驳回审批"""
+    """驳回审批
+
+    Task 10.4: 校验当前用户是 current_assignee_id 或在 approval_assignees 中，否则 403。
+    """
     result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
     approval_req = result.scalar_one_or_none()
     if not approval_req:
@@ -417,7 +561,14 @@ async def reject_request(
         raise HTTPException(status_code=404, detail="审批请求不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
+    # Task 10.4: 权限校验——必须是当前步骤审批人
+    if not await _check_approver_permission(db, approval_req, current_user):
+        raise HTTPException(status_code=403, detail="您不是当前步骤的审批人")
+
     approval_req.status = "rejected"
+    approval_req.current_assignee_id = None
+    # 流程终止：清理全部 assignees
+    await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == request_id))
 
     record = ApprovalRecord(
         request_id=request_id,
@@ -444,12 +595,177 @@ async def reject_request(
     return ApiResponse(message="审批已驳回")
 
 
+@router.post("/{request_id}/delegate", response_model=ApiResponse)
+async def delegate_approval(
+    request_id: uuid.UUID,
+    body: DelegateRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """转审：将当前审批任务转给其他用户
+
+    Task 10.5:
+    - 校验请求存在 + pending
+    - 校验当前用户权限（is current_assignee or in assignees）
+    - 校验 delegate_to_id 用户存在 + 同租户 + status=active
+    - 更新 current_assignee_id = delegate_to_id
+    - 重建 approval_assignees：仅保留 delegate_to_id
+    - 写 ApprovalRecord(action="delegate", delegate_to_id, delegate_reason)
+    """
+    result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
+    approval_req = result.scalar_one_or_none()
+    if not approval_req:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    if approval_req.status != "pending":
+        raise HTTPException(status_code=400, detail="该审批已处理")
+
+    # S-5: 校验租户归属
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # 校验当前用户权限
+    if not await _check_approver_permission(db, approval_req, current_user):
+        raise HTTPException(status_code=403, detail="您不是当前步骤的审批人")
+
+    # 解析并校验 delegate_to_id
+    try:
+        delegate_to_id = uuid.UUID(body.delegate_to_id)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="delegate_to_id 格式无效")
+
+    current_user_id = uuid.UUID(current_user["user_id"])
+    if delegate_to_id == current_user_id:
+        raise HTTPException(status_code=400, detail="不能转审给自己")
+
+    target_result = await db.execute(select(User).where(User.id == delegate_to_id))
+    target_user = target_result.scalar_one_or_none()
+    if not target_user:
+        raise HTTPException(status_code=404, detail="目标用户不存在")
+    if target_user.status != "active":
+        raise HTTPException(status_code=400, detail="目标用户不可用")
+    # 同租户校验（super_admin 可跨租户转审）
+    if current_user.get("role") != "super_admin":
+        user_tenant = current_user.get("tenant_id")
+        if user_tenant is None or str(target_user.tenant_id) != str(user_tenant):
+            raise HTTPException(status_code=403, detail="仅可转审给本租户用户")
+
+    # 更新 current_assignee_id
+    approval_req.current_assignee_id = delegate_to_id
+
+    # 重建 approval_assignees：仅保留 delegate_to_id
+    await _rebuild_assignees(db, request_id, approval_req.current_step, [delegate_to_id])
+
+    # 写 ApprovalRecord
+    record = ApprovalRecord(
+        request_id=request_id,
+        approver_id=current_user_id,
+        step=approval_req.current_step,
+        action="delegate",
+        delegate_to_id=delegate_to_id,
+        delegate_reason=body.reason,
+    )
+    db.add(record)
+
+    await db.flush()
+    return ApiResponse(message="转审成功", data={
+        "request_id": str(approval_req.id),
+        "current_assignee_id": str(delegate_to_id),
+    })
+
+
+@router.get("/{request_id}/records", response_model=ApiResponse)
+async def list_approval_records(
+    request_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取审批记录列表
+
+    Task 10.6: 返回审批记录列表（含审批人姓名+工号+动作+评论+时间），
+    JOIN users 获取 approver 和 delegate_to 的姓名+工号，按 created_at 升序。
+    """
+    # 校验请求存在
+    result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
+    approval_req = result.scalar_one_or_none()
+    if not approval_req:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+
+    # S-5: 租户校验
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # JOIN users 获取 approver 和 delegate_to 的姓名+工号
+    approver_user = aliased(User)
+    delegate_user = aliased(User)
+    query = select(
+        ApprovalRecord,
+        approver_user.display_name.label("approver_display"),
+        approver_user.username.label("approver_username"),
+        approver_user.employee_no.label("approver_employee_no"),
+        delegate_user.display_name.label("delegate_to_display"),
+        delegate_user.username.label("delegate_to_username"),
+        delegate_user.employee_no.label("delegate_to_employee_no"),
+    ).outerjoin(
+        approver_user, ApprovalRecord.approver_id == approver_user.id
+    ).outerjoin(
+        delegate_user, ApprovalRecord.delegate_to_id == delegate_user.id
+    ).where(
+        ApprovalRecord.request_id == request_id
+    ).order_by(ApprovalRecord.created_at.asc())
+
+    records_result = await db.execute(query)
+    rows = records_result.all()
+
+    items = []
+    for row in rows:
+        record = row[0]
+        approver_name = row.approver_display or row.approver_username
+        delegate_to_name = None
+        if row.delegate_to_display or row.delegate_to_username:
+            delegate_to_name = row.delegate_to_display or row.delegate_to_username
+
+        items.append({
+            "id": str(record.id),
+            "approver_id": str(record.approver_id),
+            "approver_name": approver_name,
+            "approver_employee_no": row.approver_employee_no,
+            "step": record.step,
+            "action": record.action,
+            "comment": record.comment,
+            "delegate_to_id": str(record.delegate_to_id) if record.delegate_to_id else None,
+            "delegate_to_name": delegate_to_name,
+            "delegate_to_employee_no": row.delegate_to_employee_no,
+            "delegate_reason": record.delegate_reason,
+            "created_at": record.created_at.isoformat() if record.created_at else None,
+        })
+
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
 @router.get("/workflows", response_model=ApiResponse)
 async def list_workflows(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取审批流配置"""
+    """获取审批流配置
+
+    Task 10.8: steps 中每个 step 追加 approvers: [{id, name, employee_no}]，
+    通过 JOIN users 把 approver_ids 解析为用户详情。
+    """
     query = select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active")
     # S-5: 非超管仅查看本租户审批流
     user_tenant = _user_tenant_filter(current_user)
@@ -459,7 +775,43 @@ async def list_workflows(
         query = query.where(False)
     result = await db.execute(query)
     workflows = result.scalars().all()
-    return ApiResponse(data=[{"id": str(w.id), "name": w.name, "steps": w.steps, "auto_rules": w.auto_rules} for w in workflows])
+
+    # Task 10.8: 批量查询所有 steps 中引用的 approver_ids 对应用户
+    all_user_ids: set[uuid.UUID] = set()
+    for w in workflows:
+        for step in (w.steps or []):
+            for uid in (step.get("approver_ids") or []):
+                try:
+                    all_user_ids.add(uuid.UUID(str(uid)))
+                except (ValueError, TypeError):
+                    continue
+    users_map: dict[str, dict] = {}
+    if all_user_ids:
+        users_result = await db.execute(select(User).where(User.id.in_(all_user_ids)))
+        for u in users_result.scalars().all():
+            users_map[str(u.id)] = {
+                "id": str(u.id),
+                "name": u.display_name or u.username,
+                "employee_no": u.employee_no,
+            }
+
+    data = []
+    for w in workflows:
+        enriched_steps = []
+        for step in (w.steps or []):
+            step_dict = dict(step) if step else {}
+            approver_ids = step_dict.get("approver_ids") or []
+            step_dict["approvers"] = [
+                users_map[str(uid)] for uid in approver_ids if str(uid) in users_map
+            ]
+            enriched_steps.append(step_dict)
+        data.append({
+            "id": str(w.id),
+            "name": w.name,
+            "steps": enriched_steps,
+            "auto_rules": w.auto_rules,
+        })
+    return ApiResponse(data=data)
 
 
 @router.post("/submit/{knowledge_id}", response_model=ApiResponse)
@@ -468,7 +820,11 @@ async def submit_for_approval(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """提交知识条目审批"""
+    """提交知识条目审批
+
+    Task 10.7: 提交时根据 workflow.steps 初始化 current_assignee_id 和 approval_assignees。
+    若第一步是 auto，直接推进到第一个 manual step 并初始化其 assignees。
+    """
     # 验证知识条目
     item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == knowledge_id))
     item = item_result.scalar_one_or_none()
@@ -491,13 +847,21 @@ async def submit_for_approval(
     # 自动审核
     auto_check = await auto_check_item(item)
 
+    # Task 10.7: 确定初始步骤——跳过 auto 步骤，定位到第一个 manual step
+    steps: list = list(workflow.steps) if (workflow and workflow.steps) else []
+    initial_step = 0
+    if steps:
+        first_manual = _find_first_manual_step(steps)
+        if first_manual >= 0:
+            initial_step = first_manual
+
     # 创建审批请求
     approval_req = ApprovalRequest(
         workflow_id=workflow.id if workflow else None,
         knowledge_id=knowledge_id,
         submitter_id=uuid.UUID(current_user["user_id"]),
         status="pending",
-        current_step=0,
+        current_step=initial_step,
         auto_check_result=auto_check,
     )
     db.add(approval_req)
@@ -505,7 +869,25 @@ async def submit_for_approval(
     item.status = "pending_review"
     await db.flush()
 
-    return ApiResponse(message="已提交审批", data={"request_id": str(approval_req.id), "auto_check": auto_check})
+    # Task 10.7: 初始化当前步骤的 current_assignee_id 和 approval_assignees
+    if steps:
+        current_assignee_id, assignee_user_ids = await _resolve_next_assignees(
+            db, steps, initial_step, kb.tenant_id
+        )
+        approval_req.current_assignee_id = current_assignee_id
+        for uid in assignee_user_ids:
+            db.add(ApprovalAssignee(
+                request_id=approval_req.id,
+                step=initial_step,
+                user_id=uid,
+            ))
+
+    return ApiResponse(message="已提交审批", data={
+        "request_id": str(approval_req.id),
+        "auto_check": auto_check,
+        "current_step": approval_req.current_step,
+        "current_assignee_id": str(approval_req.current_assignee_id) if approval_req.current_assignee_id else None,
+    })
 
 
 async def auto_check_item(item: KnowledgeItem) -> dict:
