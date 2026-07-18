@@ -1,7 +1,7 @@
 'use client';
 import React, { useState, useEffect, useMemo } from 'react';
 import { Card, Table, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer } from 'antd';
-import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined } from '@ant-design/icons';
+import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined } from '@ant-design/icons';
 import { knowledgeApi, analyticsApi } from '@/services/api';
 import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
@@ -42,6 +42,58 @@ export default function KnowledgePage() {
       const res = await knowledgeApi.listBases();
       setBases(res.data.data.items || []);
     } catch {}
+  };
+
+  const [editBaseModalOpen, setEditBaseModalOpen] = useState(false);
+  const [editingBase, setEditingBase] = useState<KnowledgeBase | null>(null);
+  const [editBaseForm] = Form.useForm();
+
+  const handleEditBase = (record: KnowledgeBase) => {
+    setEditingBase(record);
+    editBaseForm.setFieldsValue({
+      name: record.name,
+      description: record.description,
+      category: record.category,
+      chunk_strategy: record.chunk_strategy,
+    });
+    setEditBaseModalOpen(true);
+  };
+
+  const handleEditBaseSubmit = async () => {
+    if (!editingBase) return;
+    try {
+      const values = await editBaseForm.validateFields();
+      await knowledgeApi.updateBase(editingBase.id, values);
+      message.success('更新成功');
+      setEditBaseModalOpen(false);
+      setEditingBase(null);
+      loadBases();
+    } catch (err: any) {
+      if (err.response?.data?.detail) {
+        message.error(err.response.data.detail);
+      }
+    }
+  };
+
+  const handleDeleteBase = (record: KnowledgeBase) => {
+    Modal.confirm({
+      title: '确认删除',
+      icon: <ExclamationCircleOutlined />,
+      content: `确定要删除知识库"${record.name}"吗？该操作不可恢复。`,
+      okText: '确认删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await knowledgeApi.deleteBase(record.id);
+          message.success('删除成功');
+          loadBases();
+          loadItems();
+        } catch (err: any) {
+          message.error(err.response?.data?.detail || '删除失败');
+        }
+      },
+    });
   };
 
   const loadItems = async (kbId?: string) => {
@@ -225,6 +277,7 @@ export default function KnowledgePage() {
               dataSource={filteredBases}
               rowKey="id"
               columns={[
+                { title: '知识库ID', dataIndex: 'id', key: 'id', width: 120, ellipsis: true, render: (id: string) => id ? id.substring(0, 8) + '...' : '-' },
                 { title: '名称', dataIndex: 'name', key: 'name' },
                 { title: '分类', dataIndex: 'category', key: 'category' },
                 { title: '文档数', dataIndex: 'doc_count', key: 'doc_count' },
@@ -234,6 +287,14 @@ export default function KnowledgePage() {
                 { title: '创建者', dataIndex: 'created_by_name', key: 'created_by_name', width: 140, render: (text: string) => text || '-' },
                 { title: '创建时间', dataIndex: 'created_at', key: 'created_at',
                   render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
+                { title: '操作', key: 'actions', width: 120,
+                  render: (_: any, record: KnowledgeBase) => (
+                    <Space>
+                      <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => handleEditBase(record)} />
+                      <Button type="text" size="small" danger icon={<DeleteOutlined />} aria-label="删除" onClick={() => handleDeleteBase(record)} />
+                    </Space>
+                  ),
+                },
               ]}
             />
           </Card>
@@ -260,6 +321,33 @@ export default function KnowledgePage() {
             ]} />
           </Form.Item>
           <Form.Item name="chunk_strategy" label="切片策略" initialValue="default">
+            <Select options={[
+              { label: '默认', value: 'default' },
+              { label: 'SOP专用', value: 'sop' },
+              { label: '技术规格', value: 'technical_spec' },
+              { label: '法规标准', value: 'regulation' },
+            ]} />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal title="编辑知识库" open={editBaseModalOpen} onOk={handleEditBaseSubmit} onCancel={() => { setEditBaseModalOpen(false); setEditingBase(null); }}>
+        <Form form={editBaseForm} layout="vertical">
+          <Form.Item name="name" label="名称" rules={[{ required: true }]}>
+            <Input placeholder="知识库名称" />
+          </Form.Item>
+          <Form.Item name="description" label="描述">
+            <Input.TextArea rows={3} />
+          </Form.Item>
+          <Form.Item name="category" label="分类">
+            <Select options={[
+              { label: '标准作业程序(SOP)', value: 'sop' },
+              { label: '技术规格书', value: 'technical_spec' },
+              { label: '法规标准', value: 'regulation' },
+              { label: '通用知识', value: 'general' },
+            ]} />
+          </Form.Item>
+          <Form.Item name="chunk_strategy" label="切片策略">
             <Select options={[
               { label: '默认', value: 'default' },
               { label: 'SOP专用', value: 'sop' },

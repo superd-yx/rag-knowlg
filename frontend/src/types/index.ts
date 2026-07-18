@@ -81,6 +81,7 @@ export interface ApprovalRequest {
   qa_count?: number;      // 关联 QA 对数量（仅 qa_pairs 类型）
   created_at: string;
   updated_at?: string;
+  current_assignee_id?: string;
   current_assignee_name?: string;
   current_assignee_employee_no?: string;
 }

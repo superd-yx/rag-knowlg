@@ -1,24 +1,29 @@
 'use client';
 import React from 'react';
-import { Table, Tag, Button, Space } from 'antd';
-import { CheckOutlined, CloseOutlined } from '@ant-design/icons';
+import { Table, Tag, Button, Space, Tooltip } from 'antd';
+import { CheckOutlined, CloseOutlined, EyeOutlined } from '@ant-design/icons';
 import { ApprovalRequest } from '@/types';
+import { useAuthStore } from '@/stores';
 
 export interface ApprovalTableProps {
   dataSource: ApprovalRequest[];
   loading?: boolean;
   showActions?: boolean;
   onAction?: (record: ApprovalRequest, action: 'approve' | 'reject') => void;
+  onPreview?: (record: ApprovalRequest) => void;
 }
 
 /**
  * 审批表格组件
- * 从 approval/page.tsx 提取，保持原有 UI 与行为不变。
+ * - 预览文件按钮：始终显示（只要传入 onPreview）
+ * - 通过/驳回按钮：仅当当前登录用户是该请求的当前处理人时显示
  */
-export default function ApprovalTable({ dataSource, loading, showActions = false, onAction }: ApprovalTableProps) {
+export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview }: ApprovalTableProps) {
   const statusColor: Record<string, string> = {
     pending: 'processing', approved: 'success', rejected: 'error', recalled: 'warning',
   };
+  // 当前登录用户，用于判断是否为当前处理人
+  const currentUser = useAuthStore((s) => s.user);
 
   const columns: any[] = [
     // Phase D: 新增"类型"列，区分知识条目审批 / QA 对批量审批
@@ -56,17 +61,43 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
       render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
   ];
 
-  if (showActions && onAction) {
-    columns.push({
-      title: '操作', key: 'actions', width: 160,
-      render: (_: any, record: ApprovalRequest) => record.status === 'pending' ? (
-        <Space>
-          <Button type="primary" size="small" icon={<CheckOutlined />} onClick={() => onAction(record, 'approve')}>通过</Button>
-          <Button danger size="small" icon={<CloseOutlined />} onClick={() => onAction(record, 'reject')}>驳回</Button>
-        </Space>
-      ) : null,
-    });
-  }
+  // 判断当前登录用户是否为某条请求的当前处理人
+  const isCurrentAssignee = (record: ApprovalRequest): boolean => {
+    if (!currentUser) return false;
+    // super_admin 始终可见操作按钮
+    if (currentUser.role === 'super_admin') return true;
+    // 优先用 current_assignee_id 精确匹配当前用户 id
+    if (record.current_assignee_id && currentUser.id) {
+      return record.current_assignee_id === currentUser.id;
+    }
+    // 兜底：无 id 时按 current_assignee_name 是否存在判断（后端 pending 已过滤）
+    return record.current_assignee_name != null;
+  };
+
+  // 操作列：预览按钮始终显示，通过/驳回仅当前处理人可见
+  columns.push({
+    title: '操作', key: 'actions', width: 240,
+    render: (_: any, record: ApprovalRequest) => (
+      <Space>
+        {onPreview && (
+          <Button size="small" icon={<EyeOutlined />} onClick={() => onPreview(record)}>
+            预览文件
+          </Button>
+        )}
+        {showActions && onAction && record.status === 'pending' && isCurrentAssignee(record) && (
+          <>
+            <Button type="primary" size="small" icon={<CheckOutlined />} onClick={() => onAction(record, 'approve')}>通过</Button>
+            <Button danger size="small" icon={<CloseOutlined />} onClick={() => onAction(record, 'reject')}>驳回</Button>
+          </>
+        )}
+        {showActions && onAction && record.status === 'pending' && !isCurrentAssignee(record) && (
+          <Tooltip title="您不是当前处理人，无法操作">
+            <Tag color="default">非当前处理人</Tag>
+          </Tooltip>
+        )}
+      </Space>
+    ),
+  });
 
   return (
     <Table columns={columns} dataSource={dataSource} rowKey="id" loading={loading}

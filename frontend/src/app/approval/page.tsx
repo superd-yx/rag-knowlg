@@ -1,12 +1,16 @@
 'use client';
 import React, { useState, useEffect, useMemo } from 'react';
-import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs, Steps, Spin } from 'antd';
+import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs, Steps, Spin, Typography } from 'antd';
 import { CheckOutlined, CloseOutlined } from '@ant-design/icons';
+import dynamic from 'next/dynamic';
 import { approvalApi, analyticsApi, knowledgeApi } from '@/services/api';
 import { ApprovalRequest, VersionDiff, QAPair } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import ApprovalTable from '@/components/approval/ApprovalTable';
 import ApproveModal, { KnowledgeItemPreview } from '@/components/approval/ApproveModal';
+
+const FilePreview = dynamic(() => import('@/components/knowledge/FilePreview'), { ssr: false, loading: () => <Spin size="small" /> });
+const { Paragraph } = Typography;
 
 export default function ApprovalPage() {
   const [pending, setPending] = useState<ApprovalRequest[]>([]);
@@ -26,6 +30,9 @@ export default function ApprovalPage() {
   // B4: 知识条目内容预览
   const [itemPreview, setItemPreview] = useState<KnowledgeItemPreview | null>(null);
   const [itemLoading, setItemLoading] = useState(false);
+  const [previewModalOpen, setPreviewModalOpen] = useState(false);
+  const [previewItem, setPreviewItem] = useState<KnowledgeItemPreview | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
 
   useEffect(() => {
     loadPending();
@@ -99,6 +106,20 @@ export default function ApprovalPage() {
       // 加载失败不阻塞审批
     } finally {
       setItemLoading(false);
+    }
+  };
+
+  const handlePreviewFile = async (req: ApprovalRequest) => {
+    setPreviewModalOpen(true);
+    setPreviewItem(null);
+    setPreviewLoading(true);
+    try {
+      const res = await approvalApi.getRequestItem(req.id);
+      setPreviewItem(res.data.data);
+    } catch {
+      // 加载失败不阻塞
+    } finally {
+      setPreviewLoading(false);
     }
   };
 
@@ -187,12 +208,12 @@ export default function ApprovalPage() {
       <Tabs defaultActiveKey="pending">
         <Tabs.TabPane tab={`待审批 (${pending.length})`} key="pending">
           <Card>
-            <ApprovalTable dataSource={pending} loading={loading} showActions onAction={handleAction} />
+            <ApprovalTable dataSource={pending} loading={loading} showActions onAction={handleAction} onPreview={handlePreviewFile} />
           </Card>
         </Tabs.TabPane>
         <Tabs.TabPane tab="审批历史" key="history">
           <Card>
-            <ApprovalTable dataSource={history} />
+            <ApprovalTable dataSource={history} onPreview={handlePreviewFile} />
           </Card>
         </Tabs.TabPane>
       </Tabs>
@@ -219,6 +240,48 @@ export default function ApprovalPage() {
           loadHistory();
         }}
       />
+
+      <Modal
+        title="文件预览"
+        open={previewModalOpen}
+        onCancel={() => { setPreviewModalOpen(false); setPreviewItem(null); }}
+        footer={null}
+        width={900}
+        styles={{ body: { maxHeight: '75vh', overflow: 'auto' } }}
+      >
+        {previewLoading ? (
+          <div style={{ textAlign: 'center', padding: 40 }}>
+            <Spin tip="加载文件…" />
+          </div>
+        ) : previewItem ? (
+          <div>
+            <div style={{ marginBottom: 12, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              <span style={{ fontWeight: 500 }}>{previewItem.title}</span>
+              {previewItem.file_type && <Tag>{previewItem.file_type}</Tag>}
+              <Tag color="blue">v{previewItem.version}</Tag>
+              {previewItem.file_size && (
+                <span style={{ color: '#999', fontSize: 12 }}>
+                  ({(previewItem.file_size / 1024).toFixed(1)} KB)
+                </span>
+              )}
+            </div>
+            {previewItem.file_url ? (
+              <FilePreview
+                fileUrl={previewItem.file_url}
+                fileType={previewItem.file_type}
+                fileName={previewItem.title}
+                content={previewItem.content}
+              />
+            ) : (
+              <div style={{ padding: 16, background: '#fafafa', borderRadius: 4 }}>
+                <Paragraph style={{ whiteSpace: 'pre-wrap' }}>{previewItem.content || '(无内容)'}</Paragraph>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div style={{ textAlign: 'center', padding: 40, color: '#999' }}>暂无文件内容</div>
+        )}
+      </Modal>
     </div>
   );
 }
