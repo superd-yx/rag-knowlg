@@ -27,8 +27,9 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
   const [pageNumber, setPageNumber] = useState(1);
   const [scale, setScale] = useState(1.0);
 
-  // docx 渲染容器
+  // docx 渲染容器 + 渲染状态
   const containerRef = useRef<HTMLDivElement>(null);
+  const [docxRendering, setDocxRendering] = useState(true);
 
   // xlsx 渲染后的 HTML 表格
   const [sheetHtml, setSheetHtml] = useState<string>('');
@@ -56,47 +57,79 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
 
   const onDocumentLoadSuccess = ({ numPages }: { numPages: number }) => setNumPages(numPages);
 
-  // Task 5.5 docx: 动态 import docx-preview，渲染为 HTML（避免 SSR 问题）
+  // Task 5.5 docx: 动态 import docx-preview，渲染为 HTML
+  // 注意：docx-preview 的 renderAsync 会把 Word 文档内容（段落、标题、表格等）渲染为 HTML
   useEffect(() => {
-    if (fileType === 'docx' && fullUrl && containerRef.current) {
-      fetch(fullUrl)
-        .then((r) => r.blob())
-        .then((blob) => {
-          import('docx-preview').then(({ renderAsync }) => {
-            if (containerRef.current) {
-              renderAsync(blob, containerRef.current);
-            }
-          });
-        })
-        .catch(() => setError('Word 文件加载失败'));
+    if (!fullUrl || (fileType || '').toLowerCase() !== 'docx') {
+      setDocxRendering(false);
+      return;
     }
+    setDocxRendering(true);
+    let cancelled = false;
+    fetch(fullUrl)
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.blob();
+      })
+      .then((blob) => {
+        if (cancelled) return;
+        import('docx-preview').then(({ renderAsync }) => {
+          if (cancelled || !containerRef.current) return;
+          // 清空容器并渲染
+          containerRef.current.innerHTML = '';
+          renderAsync(blob, containerRef.current, undefined, {
+            className: 'docx-content',
+            inWrapper: true,
+            ignoreWidth: false,
+            ignoreHeight: false,
+            breakPages: true,
+            experimental: true,
+          }).then(() => {
+            setDocxRendering(false);
+          }).catch(() => {
+            setError('Word 文档渲染失败');
+            setDocxRendering(false);
+          });
+        }).catch(() => {
+          setError('docx-preview 模块加载失败');
+          setDocxRendering(false);
+        });
+      })
+      .catch(() => {
+        setError('Word 文件加载失败');
+        setDocxRendering(false);
+      });
+    return () => { cancelled = true; };
   }, [fileType, fullUrl]);
 
-  // Task 5.5 xlsx: 动态 import xlsx，渲染为 HTML 表格（避免 SSR 问题）
+  // Task 5.5 xlsx: 动态 import xlsx，渲染为 HTML 表格
   useEffect(() => {
-    if (fileType === 'xlsx' && fullUrl) {
-      fetch(fullUrl)
-        .then((r) => r.arrayBuffer())
-        .then((buf) => {
-          import('xlsx').then((XLSX) => {
-            const wb = XLSX.read(buf, { type: 'array' });
-            const firstSheet = wb.SheetNames[0];
-            const html = XLSX.utils.sheet_to_html(wb.Sheets[firstSheet]);
-            setSheetHtml(html);
-          });
-        })
-        .catch(() => setError('Excel 文件加载失败'));
-    }
+    if (!fullUrl || (fileType || '').toLowerCase() !== 'xlsx') return;
+    fetch(fullUrl)
+      .then((r) => r.arrayBuffer())
+      .then((buf) => {
+        import('xlsx').then((XLSX) => {
+          const wb = XLSX.read(buf, { type: 'array' });
+          // 渲染所有 sheet
+          const sheetsHtml = wb.SheetNames.map((name: string) => {
+            const html = XLSX.utils.sheet_to_html(wb.Sheets[name], { id: name });
+            return `<h4 style="margin: 12px 0 6px; color: #1677ff;">工作表：${name}</h4>${html}`;
+          }).join('');
+          setSheetHtml(sheetsHtml);
+        });
+      })
+      .catch(() => setError('Excel 文件加载失败'));
   }, [fileType, fullUrl]);
 
   // Task 5.5 txt/csv: fetch 文本内容
   useEffect(() => {
-    if ((fileType === 'txt' || fileType === 'csv') && fullUrl) {
-      fetch(fullUrl)
-        .then((r) => r.text())
-        .then((text) => setTextContent(text))
-        .catch(() => setError('文本文件加载失败'));
-    }
+    if (!fullUrl) return;
+    const ft = (fileType || '').toLowerCase();
+    if (ft !== 'txt' && ft !== 'csv' && ft !== 'json') return;
+    fetch(fullUrl)
+      .then((r) => r.text())
+      .then((text) => setTextContent(text))
+      .catch(() => setError('文本文件加载失败'));
   }, [fileType, fullUrl]);
 
   // Task 5.5: loading / error 状态
@@ -114,7 +147,7 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
   const ft = (fileType || '').toLowerCase();
 
   // Task 5.5: 分支渲染（按 file_type）
-  if (ft === 'png' || ft === 'jpg' || ft === 'jpeg') {
+  if (ft === 'png' || ft === 'jpg' || ft === 'jpeg' || ft === 'gif' || ft === 'webp') {
     return <Image src={fullUrl} alt={fileName} preview={{}} />;
   }
 
@@ -136,21 +169,49 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
           <span>{Math.round(scale * 100)}%</span>
           <Button onClick={() => setScale((s) => Math.min(3, s + 0.2))}>+</Button>
         </Space>
-        <Document file={fullUrl} onLoadSuccess={onDocumentLoadSuccess}>
-          <Page pageNumber={pageNumber} scale={scale} />
-        </Document>
+        <div style={{ maxHeight: 600, overflow: 'auto' }}>
+          <Document file={fullUrl} onLoadSuccess={onDocumentLoadSuccess}>
+            <Page pageNumber={pageNumber} scale={scale} />
+          </Document>
+        </div>
       </div>
     );
   }
 
   if (ft === 'docx') {
-    return <div ref={containerRef} style={{ overflow: 'auto', maxHeight: 600 }} />;
+    return (
+      <div>
+        {docxRendering && (
+          <div style={{ textAlign: 'center', padding: 16 }}>
+            <Spin tip="正在解析 Word 文档…" />
+          </div>
+        )}
+        {/* docx-preview 渲染区：滚动浏览，maxHeight 控制最大高度 */}
+        <div
+          ref={containerRef}
+          style={{
+            overflow: 'auto',
+            maxHeight: 600,
+            background: '#fff',
+            padding: 8,
+            border: '1px solid #f0f0f0',
+            borderRadius: 4,
+          }}
+        />
+      </div>
+    );
   }
 
   if (ft === 'xlsx') {
     return (
       <div
-        style={{ overflow: 'auto', maxHeight: 600 }}
+        style={{
+          overflow: 'auto',
+          maxHeight: 600,
+          border: '1px solid #f0f0f0',
+          borderRadius: 4,
+          padding: 8,
+        }}
         dangerouslySetInnerHTML={{ __html: sheetHtml }}
       />
     );
@@ -158,26 +219,30 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
 
   if (ft === 'ppt' || ft === 'pptx') {
     return (
-      <div>
+      <div style={{ maxHeight: 600, overflow: 'auto' }}>
         <Alert
           type="info"
           message="PPT 文件预览暂不支持在线渲染，以下为解析后文本"
           style={{ marginBottom: 12 }}
         />
-        <Paragraph>{content}</Paragraph>
+        <Paragraph style={{ whiteSpace: 'pre-wrap' }}>{content}</Paragraph>
       </div>
     );
   }
 
-  if (ft === 'txt' || ft === 'csv') {
+  if (ft === 'txt' || ft === 'csv' || ft === 'json') {
     return (
       <pre
         style={{
           whiteSpace: 'pre-wrap',
           wordBreak: 'break-word',
-          fontFamily: 'monospace',
+          fontFamily: ft === 'json' ? 'monospace' : 'inherit',
           maxHeight: 600,
           overflow: 'auto',
+          padding: 12,
+          background: '#fafafa',
+          borderRadius: 4,
+          margin: 0,
         }}
       >
         {textContent}
@@ -187,13 +252,13 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
 
   // doc / xls / 其他：降级显示解析后文本
   return (
-    <div>
+    <div style={{ maxHeight: 600, overflow: 'auto' }}>
       <Alert
         type="info"
-        message="原文件预览暂不支持此格式，以下为解析后文本"
+        message={`原文件预览暂不支持 ${ft || '此'} 格式，以下为解析后文本`}
         style={{ marginBottom: 12 }}
       />
-      <Paragraph>{content}</Paragraph>
+      <Paragraph style={{ whiteSpace: 'pre-wrap' }}>{content}</Paragraph>
     </div>
   );
 }

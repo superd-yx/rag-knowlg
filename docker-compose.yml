@@ -193,7 +193,7 @@ services:
         condition: service_started
     volumes:
       - hf_cache:/data/hf_cache
-      - uploads_data:/app/data/uploads
+      - ./backend/data/uploads:/app/data/uploads
     mem_limit: 2g
     restart: unless-stopped
 
@@ -228,7 +228,7 @@ services:
         condition: service_healthy
     volumes:
       - hf_cache:/data/hf_cache
-      - uploads_data:/app/data/uploads
+      - ./backend/data/uploads:/app/data/uploads
     mem_limit: 2g
     restart: unless-stopped
 
@@ -294,4 +294,3 @@ volumes:
   es_data:
   ollama_data:
   hf_cache:
-  uploads_data:
