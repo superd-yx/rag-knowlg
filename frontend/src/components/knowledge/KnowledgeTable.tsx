@@ -40,9 +40,9 @@ export default function KnowledgeTable({
   };
 
   const columns = [
-    { title: '知识库', dataIndex: 'kb_name', key: 'kb_name', width: 140, ellipsis: true, render: (text: string) => text || '-' },
-    { title: '知识条目名称', dataIndex: 'title', key: 'title', ellipsis: true, width: 200, render: (text: string) => text || '-' },
     { title: '知识条目ID', dataIndex: 'id', key: 'id', width: 120, ellipsis: true, render: (id: string) => id ? id.substring(0, 8) + '...' : '-' },
+    { title: '知识条目名称', dataIndex: 'title', key: 'title', ellipsis: true, width: 200, render: (text: string) => text || '-' },
+    { title: '所属知识库', dataIndex: 'kb_name', key: 'kb_name', width: 140, ellipsis: true, render: (text: string) => text || '-' },
     { title: '文件类型', dataIndex: 'file_type', key: 'file_type', width: 80 },
     { title: '状态', dataIndex: 'status', key: 'status', width: 100,
       render: (s: string) => <Tag color={statusColor[s] || 'default'}>{s}</Tag> },
