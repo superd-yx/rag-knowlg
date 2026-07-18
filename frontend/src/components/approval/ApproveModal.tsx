@@ -1,8 +1,9 @@
 'use client';
 import React, { useState, useEffect } from 'react';
-import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button, Divider, message, Empty, Timeline } from 'antd';
+import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button, Divider, message, Empty, Timeline, Watermark } from 'antd';
 import { SwapOutlined } from '@ant-design/icons';
 import { ApprovalRequest, VersionDiff, QAPair, ApprovalRecordItem } from '@/types';
+import { useAuthStore } from '@/stores';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import dynamic from 'next/dynamic';
 // react-pdf 在 SSG 时会加载 canvas 原生模块导致构建失败，用 ssr:false 动态导入
@@ -79,6 +80,11 @@ export default function ApproveModal({
   itemLoading,
   onSuccess,
 }: ApproveModalProps) {
+  // 当前登录用户（用于文件预览水印）
+  const currentUser = useAuthStore((s) => s.user);
+  const watermarkContent = currentUser
+    ? `${currentUser.display_name || currentUser.username}（${currentUser.employee_no || currentUser.username}）`
+    : '';
   const isQaPairs = request?.request_type === 'qa_pairs';
   const [contentExpanded, setContentExpanded] = useState(false);
   // Task 17: 转审相关 state
@@ -253,14 +259,16 @@ export default function ApproveModal({
                         </span>
                       )}
                     </div>
-                    <div style={{ maxHeight: 500, overflow: 'auto', border: '1px solid #f0f0f0', borderRadius: 4, padding: 8 }}>
-                      <FilePreview
-                        fileUrl={itemData.file_url}
-                        fileType={itemData.file_type}
-                        fileName={itemData.title}
-                        content={itemData.content}
-                      />
-                    </div>
+                    <Watermark content={watermarkContent} gap={[120, 120]} font={{ color: 'rgba(0,0,0,0.15)', fontSize: 14 }}>
+                      <div style={{ maxHeight: 500, overflow: 'auto', border: '1px solid #f0f0f0', borderRadius: 4, padding: 8 }}>
+                        <FilePreview
+                          fileUrl={itemData.file_url}
+                          fileType={itemData.file_type}
+                          fileName={itemData.title}
+                          content={itemData.content}
+                        />
+                      </div>
+                    </Watermark>
                   </>
                 )}
               </div>

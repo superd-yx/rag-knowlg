@@ -50,6 +50,8 @@ async def list_users(
             "email": u.email,
             "role": u.role,
             "status": u.status,
+            "display_name": u.display_name,
+            "employee_no": u.employee_no,
             "last_login_at": u.last_login_at.isoformat() if u.last_login_at else None,
             "created_at": u.created_at.isoformat() if u.created_at else None,
         } for u in users],
@@ -76,6 +78,7 @@ async def create_user(
         email=data.email,
         hashed_password=hash_password(data.password),
         role=data.role,
+        employee_no=data.employee_no,
     )
     db.add(user)
     await db.flush()

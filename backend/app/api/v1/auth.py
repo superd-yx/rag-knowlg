@@ -46,6 +46,7 @@ def _user_public_dict(user: User) -> dict:
         "display_name": user.display_name,
         "avatar": user.avatar,
         "mfa_enabled": bool(user.mfa_enabled),
+        "employee_no": user.employee_no,
     }
 
 

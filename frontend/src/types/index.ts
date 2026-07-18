@@ -9,6 +9,7 @@ export interface User {
   display_name?: string;
   avatar?: string;
   created_at: string;
+  employee_no?: string;
 }
 
 export interface KnowledgeBase {

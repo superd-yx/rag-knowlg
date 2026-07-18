@@ -156,6 +156,19 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
     );
   }
 
+  if (ft === 'ppt' || ft === 'pptx') {
+    return (
+      <div>
+        <Alert
+          type="info"
+          message="PPT 文件预览暂不支持在线渲染，以下为解析后文本"
+          style={{ marginBottom: 12 }}
+        />
+        <Paragraph>{content}</Paragraph>
+      </div>
+    );
+  }
+
   if (ft === 'txt' || ft === 'csv') {
     return (
       <pre

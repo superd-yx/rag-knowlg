@@ -14,6 +14,7 @@ class UserCreate(BaseModel):
     email: Optional[str] = None
     role: str = Field(default="viewer")
     display_name: Optional[str] = None
+    employee_no: Optional[str] = None
 
 
 class UserLogin(BaseModel):

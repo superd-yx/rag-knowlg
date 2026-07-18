@@ -67,7 +67,16 @@ export default function AdminPage() {
       setCreateModalOpen(false);
       form.resetFields();
       loadUsers();
-    } catch {}
+    } catch (err: any) {
+      if (err.response?.data?.detail) {
+        // 后端返回的错误（如用户名已存在、密码强度不足等）
+        message.error(err.response.data.detail);
+      } else if (err.errorFields) {
+        // 表单校验错误，antd 会自动在字段下方显示，无需额外处理
+      } else {
+        message.error('用户创建失败');
+      }
+    }
   };
 
   const handleDeleteUser = async (id: string) => {
@@ -147,7 +156,7 @@ export default function AdminPage() {
           <Form.Item name="email" label="邮箱">
             <Input type="email" />
           </Form.Item>
-          <Form.Item name="password" label="密码" rules={[{ required: true, min: 6 }]}>
+          <Form.Item name="password" label="密码" rules={[{ required: true, min: 8, message: '密码至少 8 位' }]}>
             <Input.Password />
           </Form.Item>
           <Form.Item name="role" label="角色" initialValue="viewer">
