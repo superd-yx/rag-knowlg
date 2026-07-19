@@ -8,7 +8,7 @@
 4. 文档位置行数：基于 chunk_index 估算 start_line/end_line
 """
 import asyncio
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -31,6 +31,7 @@ class HybridRetriever:
         top_k: int = 10,
         use_vector: bool = True,
         use_keyword: bool = True,
+        query_embedding: Optional[List[float]] = None,
     ) -> List[Dict[str, Any]]:
         """
         混合检索流程：
@@ -45,7 +46,7 @@ class HybridRetriever:
         if use_keyword:
             tasks.append(self.keyword_search(query, settings.RAG_RETRIEVAL_TOP_K))
         if use_vector:
-            tasks.append(self.vector_search(query, settings.RAG_RETRIEVAL_TOP_K))
+            tasks.append(self.vector_search(query, settings.RAG_RETRIEVAL_TOP_K, query_embedding))
 
         results: List[Dict[str, Any]] = []
         if tasks:
@@ -80,14 +81,15 @@ class HybridRetriever:
 
         return merged[:settings.RAG_RERANK_TOP_K]
 
-    async def vector_search(self, query: str, top_k: int = 10) -> List[Dict[str, Any]]:
+    async def vector_search(self, query: str, top_k: int = 10, query_embedding: Optional[List[float]] = None) -> List[Dict[str, Any]]:
         """向量检索：返回 chunk_id + score（无 content，由 retrieve 统一回查 DB）"""
         from app.rag.embedding import embedding_manager
         try:
             # 懒加载 embedding 模型（避免 API 进程未预热时返回零向量）
             if embedding_manager._model is None:
                 await embedding_manager.load_model()
-            query_embedding = await embedding_manager.embed_query(query)
+            if query_embedding is None:
+                query_embedding = await embedding_manager.embed_query(query)
             # embedding 模型未加载时返回零向量，跳过向量检索避免无意义召回
             if not any(query_embedding):
                 return []

@@ -9,6 +9,7 @@ aiosqlite==0.20.0
 asyncpg==0.29.0
 alembic==1.13.0
 psycopg2-binary==2.9.9
+pgvector==0.3.6  # 语义缓存向量存储（query_cache 表）
 
 # Redis
 redis==5.0.0
@@ -71,3 +72,7 @@ aiofiles==24.1.0
 python-dotenv==1.0.0
 loguru==0.7.0
 tenacity>=8.1.0,<9.0.0
+
+# 监控指标（Prometheus）
+prometheus-fastapi-instrumentator==7.0.0
+prometheus-client==0.21.1

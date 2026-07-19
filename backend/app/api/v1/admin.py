@@ -232,3 +232,72 @@ async def update_settings(
 ):
     """更新系统配置"""
     return ApiResponse(message="配置更新成功", data=data)
+
+
+# ==================== 租户管理 ====================
+
+@router.get("/tenants", response_model=ApiResponse)
+async def list_tenants(
+    current_user: dict = Depends(PermissionChecker(["system:config"])),  # S-3: 管理接口强制授权
+    db: AsyncSession = Depends(get_db),
+):
+    """获取租户列表（含语义缓存阈值配置）"""
+    from app.models.user import Tenant
+    result = await db.execute(select(Tenant).order_by(Tenant.created_at.desc()))
+    tenants = result.scalars().all()
+    return ApiResponse(data=[{
+        "id": str(t.id),
+        "name": t.name,
+        "code": t.code,
+        "status": t.status,
+        "semantic_cache_threshold": t.semantic_cache_threshold,  # A3: NULL 表示用全局默认
+        "created_at": t.created_at.isoformat() if t.created_at else None,
+    } for t in tenants])
+
+
+@router.put("/tenants/{tenant_id}", response_model=ApiResponse)
+async def update_tenant(
+    tenant_id: uuid.UUID,
+    data: dict,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),  # S-3: 管理接口强制授权
+    db: AsyncSession = Depends(get_db),
+):
+    """更新租户配置
+
+    A3: 支持 semantic_cache_threshold 字段更新（NULL 表示用全局默认 settings.SEMANTIC_CACHE_THRESHOLD）
+    允许的取值范围：0.0 ~ 1.0，建议 0.85 ~ 0.99
+    更新后自动失效 Redis 中的租户阈值缓存（key: tenant:cache_threshold:{tid}），下次请求重新加载
+    """
+    from app.models.user import Tenant
+    from app.core.security import get_redis
+
+    result = await db.execute(select(Tenant).where(Tenant.id == tenant_id))
+    tenant = result.scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在")
+
+    # A3: 仅允许更新 semantic_cache_threshold 字段（白名单）
+    if "semantic_cache_threshold" in data:
+        threshold = data["semantic_cache_threshold"]
+        if threshold is not None:
+            try:
+                threshold = float(threshold)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail="semantic_cache_threshold 必须为数字或 null")
+            if not (0.0 <= threshold <= 1.0):
+                raise HTTPException(status_code=400, detail="semantic_cache_threshold 取值范围 0.0~1.0")
+        tenant.semantic_cache_threshold = threshold
+
+    await db.flush()
+
+    # 失效 Redis 中的租户阈值缓存，下次请求重新加载
+    try:
+        redis = await get_redis()
+        await redis.delete(f"tenant:cache_threshold:{tenant_id}")
+    except Exception:
+        pass  # Redis 失败不影响 DB 更新
+
+    return ApiResponse(message="租户配置更新成功", data={
+        "id": str(tenant.id),
+        "semantic_cache_threshold": tenant.semantic_cache_threshold,
+    })

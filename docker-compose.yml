@@ -282,6 +282,116 @@ services:
     mem_limit: 64m
     restart: unless-stopped
 
+  # ============================================================
+  # 监控告警（Prometheus + Grafana + Alertmanager）
+  # ============================================================
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: rag-prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.retention.time=30d'
+    depends_on:
+      backend:
+        condition: service_started
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: rag-grafana
+    # C6: 移除宿主端口映射，通过 nginx 反代 /grafana/ 访问（S-7）
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_SERVER_ROOT_URL: "%(protocol)s://%(domain)s/grafana/"
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SMTP_ENABLED: "true"
+      GF_SMTP_HOST: ${SMTP_HOST:-smtp.example.com:587}
+      GF_SMTP_USER: ${SMTP_USER:-}
+      GF_SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      GF_SMTP_FROM_ADDRESS: ${SMTP_FROM:-grafana@example.com}
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      prometheus:
+        condition: service_started
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: rag-alertmanager
+    # C6: 移除宿主端口映射，通过 nginx 反代 /alertmanager/ 访问（S-7）
+    # --web.external-url 必须是完整 URL（带 scheme），否则 alertmanager 启动失败
+    # --web.route-prefix 设置内部路由前缀，使 nginx /alertmanager/ 反代能命中
+    command:
+      - '--web.external-url=http://localhost/alertmanager/'
+      - '--web.route-prefix=/alertmanager'
+    environment:
+      SMTP_SMARTHOST: ${SMTP_SMARTHOST:-smtp.example.com:587}
+      SMTP_FROM: ${SMTP_FROM:-alertmanager@example.com}
+      SMTP_AUTH_USERNAME: ${SMTP_AUTH_USERNAME:-alertmanager@example.com}
+      SMTP_AUTH_PASSWORD: ${SMTP_AUTH_PASSWORD:-your-smtp-password}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-ops@example.com}
+    volumes:
+      # 模板文件挂载为 .tmpl.yml，由 entrypoint 通过 envsubst 生成最终 .yml
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.tmpl.yml:ro
+      - ./monitoring/alertmanager-entrypoint.sh:/alertmanager-entrypoint.sh:ro
+      - alertmanager_data:/alertmanager
+    entrypoint: ["/bin/sh", "/alertmanager-entrypoint.sh"]
+    restart: unless-stopped
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: rag-node-exporter
+    restart: unless-stopped
+
+  # ============================================================
+  # PostgreSQL Exporter - 采集 PostgreSQL 指标供 Prometheus
+  # 内部网络访问，不对宿主暴露端口（S-7）
+  # ============================================================
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    container_name: rag-postgres-exporter
+    environment:
+      DATA_SOURCE_NAME: "postgresql://rag_user:${DB_PASSWORD}@postgres:5432/rag_knowlg?sslmode=disable"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 128m
+    restart: unless-stopped
+
+  # ============================================================
+  # Redis Exporter - 采集 Redis 指标供 Prometheus
+  # 内部网络访问，不对宿主暴露端口（S-7）
+  # ============================================================
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    container_name: rag-redis-exporter
+    environment:
+      REDIS_ADDR: "redis://redis:6379"
+    depends_on:
+      redis:
+        condition: service_healthy
+    mem_limit: 64m
+    restart: unless-stopped
+
+  # cadvisor: 容器指标采集（默认禁用，gcr.io 镜像在国内无法拉取；
+  # 启用时请配置代理或换用可访问的镜像源，如自建 registry 同步）
+  # cadvisor:
+  #   image: gcr.io/cadvisor/cadvisor:v0.49.1
+  #   container_name: rag-cadvisor
+  #   volumes:
+  #     - /:/rootfs:ro
+  #     - /var/run:/var/run:ro
+  #     - /sys:/sys:ro
+  #     - /var/lib/docker/:/var/lib/docker:ro
+  #   restart: unless-stopped
+
 # ============================================================
 # 持久化数据卷
 # ============================================================
@@ -294,3 +404,6 @@ volumes:
   es_data:
   ollama_data:
   hf_cache:
+  prometheus_data:
+  grafana_data:
+  alertmanager_data:

@@ -1,0 +1,28 @@
+# B1: ruff lint 配置
+# 文档: https://docs.astral.sh/ruff/configuration/
+target-version = "py311"
+line-length = 120
+extend-exclude = ["migrations", "htmlcov", ".venv"]
+
+[lint]
+# 启用规则集：
+# E  - pycodestyle errors
+# F  - Pyflakes
+# W  - pycodestyle warnings
+# I  - isort
+# B  - flake8-bugbear
+# UP - pyupgrade
+# N  - pep8-naming
+select = ["E", "F", "W", "I", "B", "UP", "N"]
+# 行长由 formatter 处理；其他忽略项保持最小集
+ignore = ["E501"]
+
+[lint.per-file-ignores]
+# 测试文件允许 assert / magic value comparison / 模块级 import 不分组等
+"tests/**" = ["S101", "PLR2004", "E402"]
+# 迁移文件允许魔法值与未注解
+"migrations/**" = ["N999", "E402"]
+
+[format]
+# 配合 Ruff formatter（可选；此处仅 lint 不强制 format）
+quote-style = "double"

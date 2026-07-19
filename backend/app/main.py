@@ -10,6 +10,7 @@ from app.core.database import init_db
 from app.core.logging import logger
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.audit_middleware import AuditMiddleware
+from prometheus_fastapi_instrumentator import Instrumentator
 
 
 @asynccontextmanager
@@ -52,7 +53,26 @@ async def lifespan(app: FastAPI):
     )
     logger.info("应用启动预热完成")
 
+    # C1: 业务指标采集后台 task（每 30s 采集 Celery 队列长度 + DB 活跃连接数）
+    # 替代 celery-worker 内的 update_business_metrics_task，确保 Prometheus scrape backend:8000 时能采到
+    async def _business_metrics_collector():
+        from app.workers.business_metrics_collector import collect_business_metrics
+        while True:
+            try:
+                await collect_business_metrics()
+            except Exception as e:
+                logger.warning(f"业务指标采集失败: {e}")
+            await asyncio.sleep(30)
+
+    metrics_task = asyncio.create_task(_business_metrics_collector())
+    logger.info("业务指标采集后台 task 已启动（30s 周期）")
+
     yield
+    metrics_task.cancel()
+    try:
+        await metrics_task
+    except asyncio.CancelledError:
+        pass
     logger.info(f"{settings.APP_NAME} 已关闭")
 
 
@@ -84,6 +104,14 @@ app.add_middleware(
     per_seconds=60,
     path_limits={"/api/v1/auth/login": (settings.RATE_LIMIT_LOGIN, 60)},
 )
+
+# Prometheus 指标暴露
+instrumentator = Instrumentator(
+    should_group_status_codes=True,
+    should_ignore_untemplated=True,
+    excluded_handlers=["/metrics", "/api/health"],
+)
+instrumentator.instrument(app).expose(app, endpoint="/metrics", include_in_schema=False)
 
 
 @app.get("/api/health")

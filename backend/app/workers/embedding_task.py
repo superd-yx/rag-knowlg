@@ -308,3 +308,46 @@ def embed_qa_pairs_task(knowledge_id: str, qa_ids: list = None):
     except Exception as e:
         logger.error(f"QA 向量化失败: knowledge_id={knowledge_id}, 错误: {e}")
         return {"status": "error", "error": str(e)}
+
+
+@celery_app.task(name="cleanup_expired_query_cache")
+def cleanup_expired_query_cache_task():
+    """清理过期的语义缓存记录（每小时由 celery-beat 触发）
+
+    两阶段清理：
+    1. 按 expires_at 删除已过期记录
+    2. 兜底 LRU：每 tenant+fingerprint 保留最新 max_entries 条，删除多余
+    """
+    from app.models.knowledge import QueryCache
+    from app.core.config import settings
+    from datetime import datetime
+    from sqlalchemy import text
+    with sync_session_scope() as db:
+        # 阶段 1：删除已过期
+        deleted_expired = db.query(QueryCache).filter(
+            QueryCache.expires_at < datetime.utcnow()
+        ).delete(synchronize_session=False)
+        db.commit()
+
+        # 阶段 2：兜底 LRU 配额管控
+        max_entries = settings.SEMANTIC_CACHE_MAX_ENTRIES
+        evicted = 0
+        if max_entries > 0:
+            try:
+                result = db.execute(text(
+                    "WITH ranked AS ("
+                    "  SELECT id, ROW_NUMBER() OVER ("
+                    "    PARTITION BY COALESCE(tenant_id::text, ''), fingerprint "
+                    "    ORDER BY created_at DESC"
+                    "  ) AS rn FROM query_cache"
+                    ") "
+                    "DELETE FROM query_cache WHERE id IN (SELECT id FROM ranked WHERE rn > :max_n) "
+                    "RETURNING id"
+                ), {"max_n": max_entries})
+                evicted = result.rowcount or 0
+                db.commit()
+            except Exception as e:
+                logger.warning(f"LRU 兜底清理失败: {e}")
+                db.rollback()
+
+        logger.info(f"清理语义缓存：过期 {deleted_expired} 条，LRU 兜底 {evicted} 条")

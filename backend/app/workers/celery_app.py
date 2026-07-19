@@ -43,5 +43,12 @@ celery_app.conf.update(
             "task": "cleanup_old_events",
             "schedule": crontab(hour=3, minute=0, day_of_week=0),  # 每周日 03:00
         },
+        "cleanup-expired-query-cache": {
+            "task": "cleanup_expired_query_cache",
+            "schedule": crontab(minute=0),  # 每小时整点
+        },
+        # 注：update-business-metrics 已迁移到 backend 进程内 asyncio 后台 task
+        # （见 app/main.py lifespan + app/workers/business_metrics_collector.py）
+        # 原因：celery-worker 进程内的 Gauge 对 Prometheus 不可见（只 scrape backend:8000）
     },
 )

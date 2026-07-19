@@ -115,6 +115,14 @@ class Settings(BaseSettings):
     # 对话答案缓存（Redis）
     CHAT_ANSWER_CACHE_ENABLED: bool = True
     CHAT_ANSWER_CACHE_TTL: int = 3600  # 缓存 TTL（秒），默认 1 小时
+    SEMANTIC_CACHE_ENABLED: bool = True
+    SEMANTIC_CACHE_THRESHOLD: float = 0.95  # 余弦相似度阈值
+    SEMANTIC_CACHE_MAX_ENTRIES: int = 10000  # 每租户+每个 fingerprint 最大缓存条数
+    SEMANTIC_CACHE_GLOBAL_MAX_ENTRIES: int = 20000  # A6: 每租户全局最大缓存条数（跨 fingerprint）
+    # A1: 负缓存（Negative Cache）防热点 miss 雪崩
+    # RAG 召回为空或 LLM 异常时，将 query 标记为"近期 miss"，TTL 内相同 query 直接返回降级响应
+    CHAT_NEGATIVE_CACHE_ENABLED: bool = True
+    CHAT_NEGATIVE_CACHE_TTL: int = 30  # 负缓存 TTL（秒），短 TTL 避免脏数据
 
     # Embedding
     EMBEDDING_MODEL: str = "BAAI/bge-m3"

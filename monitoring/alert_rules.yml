@@ -1,0 +1,127 @@
+groups:
+  - name: rag-alerts
+    rules:
+      - alert: HighTTFT
+        expr: histogram_quantile(0.95, sum by (le, tenant_id) (rate(rag_ttft_seconds_bucket[5m]))) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TTFT P95 > 5s (租户: {{ $labels.tenant_id }}, 当前: {{ $value }}s)"
+          description: "首 token 耗时 95 分位超过 5 秒阈值，请检查 LLM 负载与 RAG 检索性能"
+
+      - alert: HighErrorRate
+        expr: sum(rate(http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(http_requests_total[5m])), 1) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API 5xx 错误率 > 5%"
+          description: "后端 5xx 错误率持续超过 5%，可能存在服务异常"
+
+      - alert: ServiceDown
+        expr: up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "服务 {{ $labels.job }} 宕机"
+          description: "{{ $labels.instance }} 已离线超过 1 分钟"
+
+      - alert: LowDiskSpace
+        expr: 100 - (node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"} * 100) > 90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "磁盘空间不足 10% ({{ $labels.mountpoint }})"
+          description: "挂载点 {{ $labels.mountpoint }} 磁盘使用率超过 90%"
+
+      - alert: HighMemoryUsage
+        expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "内存使用率 > 90%"
+          description: "主机内存使用率持续超过 90%"
+
+      - alert: HighCPUUsage
+        expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 80
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CPU 使用率 > 80% 持续 10 分钟"
+          description: "主机 {{ $labels.instance }} CPU 使用率持续偏高"
+
+      - alert: LowCacheHitRate
+        expr: |
+          sum(rate(chat_cache_hits_total[5m]))
+          / clamp_min(sum(rate(chat_cache_requests_total[5m])), 1)
+          < 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "对话缓存命中率 < 10%"
+          description: "5 分钟内缓存命中率持续低于 10%，请检查语义缓存阈值与 fingerprint 策略"
+
+      - alert: CeleryTaskBacklog
+        expr: max(celery_queue_length) > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Celery 队列积压 > 100 ({{ $labels.queue }})"
+          description: "队列 {{ $labels.queue }} 持续积压超过 100 任务，可能 worker 宕机或处理过慢"
+
+      - alert: HighDBConnections
+        expr: db_active_connections > 80
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "数据库活跃连接 > 80"
+          description: "PostgreSQL 活跃连接数持续超过 80，可能存在连接泄漏"
+
+      # ============================================================
+      # C4: postgres-exporter / redis-exporter 派生告警
+      # ============================================================
+
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL 实例宕机"
+          description: "postgres-exporter 采集到 pg_up==0，PostgreSQL 主库不可达"
+
+      - alert: PostgresHighConnections
+        expr: sum by (datname) (pg_stat_activity_count) > 80
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL 单库活跃连接 > 80 (库: {{ $labels.datname }})"
+          description: "数据库 {{ $labels.datname }} 活跃连接持续超过 80，建议检查连接池配置或扩容"
+
+      - alert: RedisDown
+        expr: redis_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis 实例宕机"
+          description: "redis-exporter 采集到 redis_up==0，缓存/消息队列 Redis 不可达"
+
+      - alert: RedisHighMemoryUsage
+        expr: |
+          redis_memory_used_bytes / clamp_min(redis_memory_max_bytes, 1) > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis 内存使用率 > 90%"
+          description: "Redis 内存使用持续超过 maxmemory 的 90%，可能触发 LRU 淘汰，建议扩容或调整淘汰策略"

@@ -16,6 +16,7 @@ from app.models.chat import ChatSession, ChatMessage, ChatFeedback
 from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk
 from app.models.user import User
 from app.schemas import ApiResponse
+from app.metrics import approval_pending_count
 
 router = APIRouter()
 
@@ -68,6 +69,14 @@ async def get_overview(
             ApprovalWorkflow.tenant_id, current_user
         )
     )).scalar() or 0
+
+    # 更新待审批 Gauge
+    try:
+        _tenant = _user_tenant_filter(current_user)
+        tenant_label = str(_tenant) if _tenant else "global"
+        approval_pending_count.labels(tenant_id=tenant_label).set(pending_count)
+    except Exception:
+        pass
 
     # 对话统计
     today = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)

@@ -3,9 +3,10 @@
 """
 import uuid
 from datetime import datetime
-from typing import Optional
+from typing import Optional, List
 from sqlalchemy import String, Text, Integer, Float, BigInteger, DateTime, ForeignKey, func, Uuid, JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from pgvector.sqlalchemy import Vector
 from app.core.database import Base
 
 
@@ -105,3 +106,19 @@ class QAPair(Base):
     )
 
     knowledge_item: Mapped["KnowledgeItem"] = relationship(back_populates="qa_pairs")
+
+
+class QueryCache(Base):
+    """语义缓存：存储历史 query 的 BGE-M3 向量与答案，支持 KNN 相似度检索"""
+    __tablename__ = "query_cache"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True, index=True)
+    query_text: Mapped[str] = mapped_column(Text, nullable=False)
+    query_embedding: Mapped[List[float]] = mapped_column(Vector(1024), nullable=False)
+    answer: Mapped[str] = mapped_column(Text, nullable=False)
+    sources: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    fingerprint: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    ttft_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    rag_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
