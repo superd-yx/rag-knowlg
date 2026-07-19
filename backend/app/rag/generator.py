@@ -128,14 +128,14 @@ class ResponseGenerator:
                 label = f"[参考文档 {i+1} (相关度: {pct}%)]"
             else:
                 label = f"[参考文档 {i+1}]"
-            context_text += f"\n{label}: {doc.get('content', '')[:500]}\n"
+            context_text += f"\n{label}: {doc.get('content', '')[:300]}\n"
 
         history_text = ""
         if history:
-            recent = history[-6:]
+            recent = history[-3:]
             for msg in recent:
                 role = "用户" if msg.get("role") == "user" else "助手"
-                history_text += f"{role}: {msg.get('content', '')[:200]}\n"
+                history_text += f"{role}: {msg.get('content', '')[:120]}\n"
 
         prompt = f"""你是制造业知识库助手，请基于以下参考文档回答用户问题。
 

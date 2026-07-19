@@ -1,16 +1,16 @@
 'use client';
-import React from 'react';
-import { Button, Space, Tag, Typography, Spin, message } from 'antd';
+import React, { useState } from 'react';
+import { Button, Space, Tag, Typography, Spin, message, Modal, Input } from 'antd';
 import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined } from '@ant-design/icons';
 import { ChatMessage } from '@/types';
 import ReactMarkdown from 'react-markdown';
 
-const { Text } = Typography;
+const { Text: TextTypography } = Typography;
 
 export interface MessageListProps {
   messages: ChatMessage[];
   loading: boolean;
-  onFeedback: (messageId: string, isHelpful: boolean) => void;
+  onFeedback: (messageId: string, isHelpful: boolean, comment?: string) => void;
   onSourceClick: (source: any) => void;
   messagesEndRef: React.RefObject<HTMLDivElement>;
 }
@@ -22,8 +22,17 @@ export interface MessageListProps {
  * - 复制按钮新增 onClick（navigator.clipboard）
  * - 点赞点踩按钮图标根据 feedback 状态切换实心（LikeFilled/DislikeFilled）
  * - 参考来源 Tag 显示相关度百分比
+ *
+ * 轮次八改动：
+ * - 点踩按钮改为弹出 Modal（含 TextArea）让用户填写反馈意见，意见随 is_helpful=false 一起提交
+ * - 点赞按钮维持原行为（直接调用 onFeedback）
  */
 export default function MessageList({ messages, loading, onFeedback, onSourceClick, messagesEndRef }: MessageListProps) {
+  // 点踩反馈 Modal 状态
+  const [dislikeModalOpen, setDislikeModalOpen] = useState(false);
+  const [dislikeMessageId, setDislikeMessageId] = useState<string | null>(null);
+  const [dislikeComment, setDislikeComment] = useState('');
+
   const handleCopy = (content: string) => {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(content).then(
@@ -48,6 +57,33 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
     }
   };
 
+  // 点踩按钮：打开 Modal 让用户填写意见
+  const openDislikeModal = (messageId: string) => {
+    setDislikeMessageId(messageId);
+    setDislikeComment('');
+    setDislikeModalOpen(true);
+  };
+
+  // Modal 确认：提交点踩 + 反馈意见
+  const handleDislikeSubmit = () => {
+    if (dislikeMessageId) {
+      onFeedback(dislikeMessageId, false, dislikeComment.trim() || undefined);
+      setDislikeModalOpen(false);
+      setDislikeMessageId(null);
+      setDislikeComment('');
+    }
+  };
+
+  // Modal 跳过：仅提交点踩不带意见
+  const handleDislikeSkip = () => {
+    if (dislikeMessageId) {
+      onFeedback(dislikeMessageId, false, undefined);
+      setDislikeModalOpen(false);
+      setDislikeMessageId(null);
+      setDislikeComment('');
+    }
+  };
+
   return (
     <div style={{ flex: 1, overflow: 'auto', padding: 16 }}>
       {messages.map((msg) => (
@@ -63,7 +99,7 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
             </div>
             {msg.sources && msg.sources.length > 0 && (
               <div style={{ marginTop: 8 }}>
-                <Text type="secondary" style={{ fontSize: 12 }}>参考来源：</Text>
+                <TextTypography type="secondary" style={{ fontSize: 12 }}>参考来源：</TextTypography>
                 {msg.sources.map((s: any, i: number) => {
                   const relevancePct = s.relevance_score != null
                     ? Math.round((s.relevance_score || 0) * 100)
@@ -95,7 +131,7 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                   size="small"
                   icon={msg.feedback === 'dislike' ? <DislikeFilled /> : <DislikeOutlined />}
                   aria-label="无用"
-                  onClick={() => onFeedback(msg.id, false)}
+                  onClick={() => openDislikeModal(msg.id)}
                 />
                 <Button
                   type="text"
@@ -111,6 +147,31 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
       ))}
       {loading && <Spin tip="思考中…" style={{ display: 'block', margin: '16px auto' }} />}
       <div ref={messagesEndRef} />
+
+      {/* 点踩反馈意见 Modal */}
+      <Modal
+        title="感谢您的反馈"
+        open={dislikeModalOpen}
+        onOk={handleDislikeSubmit}
+        onCancel={handleDislikeSkip}
+        okText="提交意见"
+        cancelText="跳过"
+        destroyOnClose
+        maskClosable={false}
+      >
+        <p style={{ marginBottom: 8, color: '#666' }}>
+          请告诉我们这条回答哪里不够好，我们会将您的意见汇总到数据看板用于持续优化回答质量。
+        </p>
+        <Input.TextArea
+          value={dislikeComment}
+          onChange={(e) => setDislikeComment(e.target.value)}
+          placeholder="例如：答案过时、与问题无关、内容错误、缺少关键信息等"
+          autoSize={{ minRows: 4, maxRows: 8 }}
+          maxLength={500}
+          showCount
+          autoFocus
+        />
+      </Modal>
     </div>
   );
 }

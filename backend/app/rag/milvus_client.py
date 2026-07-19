@@ -153,3 +153,28 @@ def upsert_chunks_to_milvus(chunks: List[Dict]) -> int:
     except Exception as e:
         logger.warning(f"Milvus 写入失败: {e}")
         return 0
+
+
+def delete_chunks_from_milvus(chunk_ids: List[str]) -> int:
+    """按 chunk_id 删除 Milvus 中的向量
+
+    用于 QA 对/文档删除时清理索引，避免被检索器召回。
+    """
+    if not chunk_ids:
+        return 0
+    collection = milvus_client.get_collection()
+    if collection is None:
+        logger.warning("Milvus collection 不可用，跳过删除")
+        return 0
+    try:
+        from pymilvus import Expr
+        # Milvus 表达式：chunk_id in ["id1", "id2", ...]
+        ids_str = [str(c) for c in chunk_ids]
+        expr = f"chunk_id in {ids_str}"
+        collection.delete(expr)
+        collection.flush()
+        logger.info(f"Milvus 删除 {len(ids_str)} 条向量")
+        return len(ids_str)
+    except Exception as e:
+        logger.warning(f"Milvus 删除失败: {e}")
+        return 0

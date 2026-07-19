@@ -156,3 +156,26 @@ def index_chunks_to_es(chunks: List[Dict]) -> int:
     except Exception as e:
         logger.warning(f"ES 索引失败: {e}")
         return 0
+
+
+def delete_chunks_from_es(chunk_ids: List[str]) -> int:
+    """按 chunk_id 批量删除 ES 中的文档
+
+    用于 QA 对/文档删除时清理索引。
+    """
+    if not chunk_ids:
+        return 0
+    client = es_client.get_client()
+    if client is None:
+        logger.warning("ES 客户端不可用，跳过删除")
+        return 0
+    try:
+        ids_str = [str(c) for c in chunk_ids]
+        body = {"query": {"terms": {"chunk_id": ids_str}}}
+        resp = client.delete_by_query(index=INDEX_NAME, body=body, refresh=True)
+        deleted = resp.get("deleted", 0)
+        logger.info(f"ES 删除 {deleted} 条文档")
+        return deleted
+    except Exception as e:
+        logger.warning(f"ES 删除失败: {e}")
+        return 0

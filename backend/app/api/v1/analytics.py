@@ -7,9 +7,11 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, cast, Integer, or_
+from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.models.analytics import TrackingEvent, AuditLog
+from app.models.approval import ApprovalRequest, ApprovalWorkflow
 from app.models.chat import ChatSession, ChatMessage, ChatFeedback
 from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk
 from app.models.user import User
@@ -56,12 +58,16 @@ async def get_overview(
             KnowledgeBase.tenant_id, current_user
         )
     )).scalar()
+    # 待审批电子流数：统计所有类型（knowledge_item + qa_pairs）的 pending 审批请求
+    # 通过 workflow.tenant_id 实现租户过滤
     pending_count = (await db.execute(
         _tenant_or_empty(
-            select(func.count()).select_from(KnowledgeItem).join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id).where(KnowledgeItem.status == "pending_review"),
-            KnowledgeBase.tenant_id, current_user
+            select(func.count()).select_from(ApprovalRequest)
+            .join(ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id)
+            .where(ApprovalRequest.status == "pending"),
+            ApprovalWorkflow.tenant_id, current_user
         )
-    )).scalar()
+    )).scalar() or 0
 
     # 对话统计
     today = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -168,8 +174,19 @@ async def get_overview(
     )).scalar()
     avg_latency = round(avg_latency, 2) if avg_latency else 0
 
-    # 平均首token时间（暂用 latency_ms/2 估算）
-    avg_ttft = round(avg_latency / 2, 2) if avg_latency > 0 else 0
+    # 平均首 token 耗时（仅统计 ttft_ms 非 NULL 的 assistant 消息）
+    avg_ttft = (await db.execute(
+        _tenant_or_empty(
+            select(func.avg(ChatMessage.ttft_ms))
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(
+                ChatMessage.role == "assistant",
+                ChatMessage.ttft_ms.isnot(None)
+            ),
+            ChatSession.tenant_id, current_user
+        )
+    )).scalar()
+    avg_ttft = round(avg_ttft, 2) if avg_ttft else 0
 
     return ApiResponse(data={
         "knowledge": {
@@ -521,8 +538,11 @@ async def get_missed_questions(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """未命中问题 TOP20：assistant 消息 sources 为空时对应的 user 问题"""
-    # 取 sources 为空的 assistant 消息，关联同会话上一条 user 消息
+    """未命中问题 TOP20：assistant 消息 sources 为空时对应的 user 问题，按问题文本聚合统计出现次数
+
+    返回 TOP N 个未命中问题（按出现次数倒序），每条包含：question / count / last_seen_at
+    """
+    # 取所有 sources 为空的 assistant 消息，关联同会话上一条 user 消息
     result = await db.execute(
         _tenant_or_empty(
             select(ChatMessage.content, ChatMessage.session_id, ChatMessage.created_at)
@@ -532,14 +552,14 @@ async def get_missed_questions(
                 func.json_array_length(ChatMessage.sources) == 0,
             )
             .order_by(ChatMessage.created_at.desc())
-            .limit(limit),
+            .limit(500),  # 取最近 500 条做聚合，避免全表扫描
             ChatSession.tenant_id, current_user
         )
     )
     missed = result.all()
 
-    # 回查对应 user 问题（取同会话中早于 assistant 消息的最近一条 user 消息）
-    items = []
+    # 应用层聚合：按问题文本分组统计出现次数 + 记录最近一次出现时间
+    question_stats: dict = {}
     for content, session_id, created_at in missed:
         user_msg = await db.execute(
             select(ChatMessage.content)
@@ -551,13 +571,23 @@ async def get_missed_questions(
             .order_by(ChatMessage.created_at.desc())
             .limit(1)
         )
-        question = user_msg.scalar_one_or_none()
-        items.append({
-            "question": question or "(未找到问题)",
-            "answer": content,
-            "session_id": str(session_id),
-            "created_at": created_at.isoformat() if created_at else None,
-        })
+        question = user_msg.scalar_one_or_none() or "(未找到问题)"
+        if question not in question_stats:
+            question_stats[question] = {
+                "question": question,
+                "count": 0,
+                "last_seen_at": created_at.isoformat() if created_at else None,
+                "latest_answer": content,
+            }
+        question_stats[question]["count"] += 1
+        # 更新最近一次出现时间（missed 已按 created_at desc 排序，首次遇到即最新）
+        if created_at:
+            existing = question_stats[question].get("last_seen_at")
+            if existing is None or created_at.isoformat() > existing:
+                question_stats[question]["last_seen_at"] = created_at.isoformat()
+
+    # 按出现次数倒序取 TOP N
+    items = sorted(question_stats.values(), key=lambda x: x["count"], reverse=True)[:limit]
     return ApiResponse(data={"items": items, "total": len(items)})
 
 
@@ -579,6 +609,136 @@ async def get_low_quality_distribution(
         )
     )
     items = [{"rating": r[0], "count": r[1]} for r in result.all()]
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
+@router.get("/quality/ttft_top", response_model=ApiResponse)
+async def get_ttft_top(
+    limit: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """首 token 耗时 TOP20 排行：返回 ttft_ms 最大的 N 条 assistant 消息及其对应 user 问题
+
+    用于质量分析定位"首 token 响应最慢"的问题，便于优化检索/生成链路。
+    """
+    # 取 ttft_ms 最大的 N 条 assistant 消息
+    result = await db.execute(
+        _tenant_or_empty(
+            select(ChatMessage.id, ChatMessage.session_id, ChatMessage.content, ChatMessage.ttft_ms, ChatMessage.latency_ms, ChatMessage.rag_ms, ChatMessage.created_at)
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(
+                ChatMessage.role == "assistant",
+                ChatMessage.ttft_ms.isnot(None),
+            )
+            .order_by(ChatMessage.ttft_ms.desc())
+            .limit(limit),
+            ChatSession.tenant_id, current_user
+        )
+    )
+    rows = result.all()
+
+    items = []
+    for msg_id, session_id, content, ttft_ms, latency_ms, rag_ms, created_at in rows:
+        # 回查同会话中早于 assistant 消息的最近一条 user 消息作为问题
+        user_msg = await db.execute(
+            select(ChatMessage.content)
+            .where(
+                ChatMessage.session_id == session_id,
+                ChatMessage.role == "user",
+                ChatMessage.created_at < created_at,
+            )
+            .order_by(ChatMessage.created_at.desc())
+            .limit(1)
+        )
+        question = user_msg.scalar_one_or_none()
+        items.append({
+            "message_id": str(msg_id),
+            "question": question or "(未找到问题)",
+            "answer": content,
+            "ttft_ms": int(ttft_ms) if ttft_ms is not None else 0,
+            "latency_ms": int(latency_ms) if latency_ms is not None else 0,
+            "rag_ms": int(rag_ms) if rag_ms is not None else 0,
+            "session_id": str(session_id),
+            "created_at": created_at.isoformat() if created_at else None,
+        })
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
+@router.get("/feedback/negative", response_model=ApiResponse)
+async def get_negative_feedback(
+    limit: int = Query(100, ge=1, le=500),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """点踩/反馈意见列表：返回 is_helpful=false 或带 comment/correction 的反馈明细
+
+    用于数据看板展示用户对回答的不满意见与文字反馈，便于持续优化 RAG 召回质量。
+    返回字段：feedback_id / message_id / is_helpful / rating / comment / correction / question / answer / user_name / created_at
+    """
+    # JOIN ChatFeedback + ChatMessage（取 answer）+ ChatSession + User
+    feedback_user = aliased(User)
+    result = await db.execute(
+        _tenant_or_empty(
+            select(
+                ChatFeedback.id,
+                ChatFeedback.message_id,
+                ChatFeedback.is_helpful,
+                ChatFeedback.rating,
+                ChatFeedback.comment,
+                ChatFeedback.correction,
+                ChatFeedback.created_at,
+                ChatMessage.content.label("answer"),
+                ChatMessage.session_id,
+                ChatMessage.created_at.label("msg_created_at"),
+                feedback_user.display_name.label("user_display"),
+                feedback_user.username.label("user_username"),
+            )
+            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .outerjoin(feedback_user, ChatFeedback.user_id == feedback_user.id)
+            .where(
+                or_(
+                    ChatFeedback.is_helpful == False,
+                    ChatFeedback.comment.isnot(None),
+                    ChatFeedback.correction.isnot(None),
+                )
+            )
+            .order_by(ChatFeedback.created_at.desc())
+            .limit(limit),
+            ChatSession.tenant_id, current_user
+        )
+    )
+    rows = result.all()
+
+    items = []
+    for row in rows:
+        # 回查同会话上一条 user 消息作为 question
+        user_msg = await db.execute(
+            select(ChatMessage.content)
+            .where(
+                ChatMessage.session_id == row.session_id,
+                ChatMessage.role == "user",
+                ChatMessage.created_at < row.msg_created_at,
+            )
+            .order_by(ChatMessage.created_at.desc())
+            .limit(1)
+        )
+        question = user_msg.scalar_one_or_none()
+        user_name = row.user_display or row.user_username or "未知用户"
+        items.append({
+            "feedback_id": str(row.id),
+            "message_id": str(row.message_id),
+            "is_helpful": row.is_helpful,
+            "rating": row.rating,
+            "comment": row.comment,
+            "correction": row.correction,
+            "question": question or "(未找到问题)",
+            "answer": row.answer,
+            "user_name": user_name,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        })
+
     return ApiResponse(data={"items": items, "total": len(items)})
 
 

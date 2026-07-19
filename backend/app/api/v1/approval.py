@@ -12,12 +12,37 @@ from sqlalchemy import select, func, or_, delete
 from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.security import get_current_user
+from app.core.logging import logger
 from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalRecord, ApprovalAssignee
 from app.models.knowledge import KnowledgeItem, KnowledgeBase, QAPair
 from app.models.user import User
 from app.schemas import ApprovalRequestResponse, ApprovalActionRequest, ApiResponse
 
 router = APIRouter()
+
+
+def _trigger_qa_vectorization(knowledge_id: uuid.UUID, qa_ids: list) -> None:
+    """审批通过后异步触发 QA 对向量化（失败不阻塞审批流程）"""
+    try:
+        from app.workers.embedding_task import embed_qa_pairs_task
+        embed_qa_pairs_task.delay(str(knowledge_id), [str(qid) for qid in qa_ids])
+        logger.info(f"已触发 QA 向量化: knowledge_id={knowledge_id}, qa_ids={qa_ids}")
+    except Exception as e:
+        logger.warning(f"触发 QA 向量化失败（不阻塞审批）: {e}")
+
+
+def _trigger_chunks_vectorization(knowledge_id: uuid.UUID) -> None:
+    """审批通过后异步触发文档切片向量化（失败不阻塞审批流程）
+
+    若文档已在上传时向量化过（status='indexed'），重复执行 embed_chunks_task 会重复写入向量。
+    当前实现接受这一重复（检索去重由 RRF 融合 + chunk_id 唯一性兜底），优先保证审批通过后内容一定可被检索。
+    """
+    try:
+        from app.workers.embedding_task import embed_chunks_task
+        embed_chunks_task.delay(str(knowledge_id))
+        logger.info(f"已触发文档向量化: knowledge_id={knowledge_id}")
+    except Exception as e:
+        logger.warning(f"触发文档向量化失败（不阻塞审批）: {e}")
 
 
 class DelegateRequest(BaseModel):
@@ -504,12 +529,19 @@ async def approve_request(
             qa_result = await db.execute(
                 select(QAPair).where(QAPair.approval_request_id == request_id)
             )
+            approved_qa_ids = []
             for qa in qa_result.scalars().all():
                 qa.status = "approved"
+                approved_qa_ids.append(qa.id)
+            # 触发 QA 对向量化（异步，不阻塞审批响应）
+            if approved_qa_ids:
+                _trigger_qa_vectorization(approval_req.knowledge_id, approved_qa_ids)
         else:
             # 知识条目审批：更新 KnowledgeItem 状态
             item.status = "approved"
             item.approved_by = uuid.UUID(current_user["user_id"])
+            # 触发文档切片向量化（异步，不阻塞审批响应）
+            _trigger_chunks_vectorization(approval_req.knowledge_id)
     else:
         # 多步流转：保持 pending 状态
         approval_req.status = "pending"

@@ -107,10 +107,14 @@ class Settings(BaseSettings):
     LLM_STREAM_CHUNK_TIMEOUT: int = 30    # 流式单 chunk 超时（秒）
 
     # RAG 检索参数
-    RAG_RETRIEVAL_TOP_K: int = 20         # 各路检索召回数（融合前）
+    RAG_RETRIEVAL_TOP_K: int = 10         # 各路检索召回数（融合前）
     RAG_RERANK_TOP_K: int = 5             # Reranker 重排后保留数
     RAG_FINAL_TOP_K: int = 3              # 最终返回给前端的来源数
     RAG_ENABLE_RERANKER: bool = True      # 是否启用 BGE-Reranker
+
+    # 对话答案缓存（Redis）
+    CHAT_ANSWER_CACHE_ENABLED: bool = True
+    CHAT_ANSWER_CACHE_TTL: int = 3600  # 缓存 TTL（秒），默认 1 小时
 
     # Embedding
     EMBEDDING_MODEL: str = "BAAI/bge-m3"

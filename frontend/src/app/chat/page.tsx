@@ -326,12 +326,12 @@ export default function ChatPage() {
     setSourceDrawerOpen(true);
   };
 
-  const handleFeedback = async (messageId: string, isHelpful: boolean) => {
+  const handleFeedback = async (messageId: string, isHelpful: boolean, comment?: string) => {
     try {
-      await chatApi.submitFeedback({ message_id: messageId, is_helpful: isHelpful });
+      await chatApi.submitFeedback({ message_id: messageId, is_helpful: isHelpful, comment });
       const currentMessages = useChatStore.getState().messages;
       setMessages(currentMessages.map(m => m.id === messageId ? { ...m, feedback: isHelpful ? 'like' : 'dislike' as 'like' | 'dislike' } : m));
-      message.success(isHelpful ? '感谢反馈' : '已记录您的反馈');
+      message.success(isHelpful ? '感谢反馈' : (comment ? '已记录您的反馈意见' : '已记录您的反馈'));
     } catch (e) {
       message.error('反馈提交失败');
     }

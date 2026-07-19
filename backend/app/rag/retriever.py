@@ -244,6 +244,8 @@ class HybridRetriever:
         估算公式：每个 chunk 约 25 行
         - start_line = chunk_index * 25 + 1
         - end_line = (chunk_index + 1) * 25
+
+        QA 对 chunk_index = -1（标记为非文档切片），不计算行号，置为 None。
         """
         for r in results:
             chunk_index = r.get("chunk_index")
@@ -256,6 +258,11 @@ class HybridRetriever:
             except (TypeError, ValueError):
                 r.setdefault("start_line", None)
                 r.setdefault("end_line", None)
+                continue
+            # QA 对 chunk_index = -1，不算行号
+            if idx < 0:
+                r["start_line"] = None
+                r["end_line"] = None
                 continue
             r["start_line"] = idx * _ESTIMATED_LINES_PER_CHUNK + 1
             r["end_line"] = (idx + 1) * _ESTIMATED_LINES_PER_CHUNK

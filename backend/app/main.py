@@ -1,6 +1,7 @@
 """
 FastAPI 应用入口
 """
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,13 +19,39 @@ async def lifespan(app: FastAPI):
     logger.info(f"启动 {settings.APP_NAME}...")
     await init_db()
     logger.info("数据库初始化完成")
-    # 预热 embedding 模型（避免首次对话阻塞）
-    try:
-        from app.rag.embedding import embedding_manager
-        await embedding_manager.load_model()
-        logger.info("Embedding 模型预热完成")
-    except Exception as e:
-        logger.warning(f"Embedding 预热失败（将懒加载）: {e}")
+
+    # 并发预热模型（失败不阻塞启动）
+    async def _preheat_embedding():
+        try:
+            from app.rag.embedding import embedding_manager
+            await embedding_manager.load_model()
+            logger.info("Embedding 模型预热完成")
+        except Exception as e:
+            logger.warning(f"预热失败: {e}")
+
+    async def _preheat_reranker():
+        try:
+            from app.rag.reranker import reranker
+            await reranker.load_model()
+            logger.info("Reranker 模型预热完成")
+        except Exception as e:
+            logger.warning(f"预热失败: {e}")
+
+    async def _preheat_llm():
+        try:
+            # LLM 客户端已随模块导入时 ResponseGenerator.__init__ 调用 _init_llm 完成初始化
+            logger.info("LLM 客户端已随模块加载初始化")
+        except Exception as e:
+            logger.warning(f"预热失败: {e}")
+
+    await asyncio.gather(
+        _preheat_embedding(),
+        _preheat_reranker(),
+        _preheat_llm(),
+        return_exceptions=True,
+    )
+    logger.info("应用启动预热完成")
+
     yield
     logger.info(f"{settings.APP_NAME} 已关闭")
 

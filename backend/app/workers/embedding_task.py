@@ -1,17 +1,20 @@
 """向量化异步任务"""
 import asyncio
 import uuid
+import json
 
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
 from app.core.logging import logger
-from app.models.knowledge import KnowledgeItem, DocumentChunk
+from app.models.knowledge import KnowledgeItem, DocumentChunk, QAPair
 from app.rag.embedding import embedding_manager
 from app.rag.milvus_client import (
     milvus_client, upsert_chunks_to_milvus, COLLECTION_NAME as MILVUS_COLLECTION,
+    delete_chunks_from_milvus,
 )
 from app.rag.es_client import (
     es_client, index_chunks_to_es, INDEX_NAME as ES_INDEX,
+    delete_chunks_from_es,
 )
 
 
@@ -62,14 +65,19 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None):
 
         embeddings = asyncio.run(_embed())
 
-        # 3. 写入 Milvus
+        # 3. 写入 Milvus 前先按 chunk_id 删除旧向量（幂等：审批通过后再次触发不会产生重复向量）
+        chunk_id_strs = [str(c[0]) for c in chunk_payload]
+        delete_chunks_from_milvus(chunk_id_strs)
+        # ES 用 chunk_id 作 _id，index 是 upsert 天然幂等，无需先删除
+
+        # 4. 写入 Milvus
         milvus_rows = [
             {"chunk_id": str(chunk_payload[i][0]), "embedding": embeddings[i]}
             for i in range(len(chunk_payload))
         ]
         milvus_n = upsert_chunks_to_milvus(milvus_rows)
 
-        # 4. 写入 ES
+        # 5. 写入 ES
         es_rows = [
             {
                 "chunk_id": str(chunk_payload[i][0]),
@@ -81,10 +89,11 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None):
         ]
         es_n = index_chunks_to_es(es_rows)
 
-        # 5. 更新 KnowledgeItem 状态
+        # 6. 更新 KnowledgeItem 状态：仅在 parsed/failed 时置为 indexed，
+        # 避免覆盖审批通过的 approved 状态（审批通过后再次触发向量化时应保持 approved）
         with sync_session_scope() as db:
             item = db.get(KnowledgeItem, item_id)
-            if item is not None:
+            if item is not None and item.status in ("parsed", "failed"):
                 item.status = "indexed"
 
         logger.info(
@@ -174,3 +183,128 @@ def _mark_item_failed(item_id: uuid.UUID):
                 item.status = "failed"
     except Exception as inner:
         logger.error(f"更新失败状态失败: {item_id}, {inner}")
+
+
+@celery_app.task(name="embed_qa_pairs")
+def embed_qa_pairs_task(knowledge_id: str, qa_ids: list = None):
+    """异步向量化 QA 对：将审批通过的 QAPair 写入索引（DocumentChunk + Milvus + ES）
+
+    复用 DocumentChunk 表，chunk_meta 标记 source_type='qa' + qa_id，便于后续按 QA 删除。
+    每条 QA 对生成一个 chunk，content = "Q: {question}\\nA: {answer}"。
+    重复执行幂等：先按 qa_id 删除旧 chunk，再写入新 chunk。
+
+    Args:
+        knowledge_id: 关联的 KnowledgeItem.id（用于回查 kb_id 写 ES）
+        qa_ids: 待向量化的 QAPair.id 列表（字符串）；为空时向量该 knowledge_id 下所有 approved QA 对
+    """
+    logger.info(f"开始向量化 QA 对: knowledge_id={knowledge_id}, qa_ids={qa_ids}")
+    item_id = _to_uuid(knowledge_id)
+    try:
+        with sync_session_scope() as db:
+            item = db.get(KnowledgeItem, item_id)
+            if item is None:
+                raise ValueError(f"KnowledgeItem 不存在: {knowledge_id}")
+            kb_id = item.kb_id
+
+            # 拉取待向量化的 QA 对
+            q = db.query(QAPair).filter(QAPair.knowledge_id == item_id)
+            if qa_ids:
+                try:
+                    parsed_qa_ids = [_to_uuid(x) for x in qa_ids]
+                except Exception:
+                    parsed_qa_ids = []
+                if parsed_qa_ids:
+                    q = q.filter(QAPair.id.in_(parsed_qa_ids))
+            qa_list = q.all()
+            if not qa_list:
+                logger.warning(f"无 QA 对可向量化: knowledge_id={knowledge_id}")
+                return {"status": "success", "qa_count": 0}
+
+            qa_id_strs = [str(qa.id) for qa in qa_list]
+
+            # 1. 删除旧 chunk（按 chunk_meta.qa_id 匹配）
+            old_chunks = db.query(DocumentChunk).filter(
+                DocumentChunk.knowledge_id == item_id,
+                DocumentChunk.chunk_meta.op('->>')('source_type') == 'qa',
+            ).all()
+            old_chunk_ids_to_delete = []
+            for c in old_chunks:
+                meta = c.chunk_meta or {}
+                if meta.get('qa_id') in qa_id_strs:
+                    old_chunk_ids_to_delete.append(str(c.id))
+            if old_chunk_ids_to_delete:
+                # 从 DB 删除
+                for c in old_chunks:
+                    if (c.chunk_meta or {}).get('qa_id') in qa_id_strs:
+                        db.delete(c)
+                db.flush()
+                # 从 Milvus + ES 删除
+                delete_chunks_from_milvus(old_chunk_ids_to_delete)
+                delete_chunks_from_es(old_chunk_ids_to_delete)
+                logger.info(f"清理旧 QA chunks: {len(old_chunk_ids_to_delete)} 条")
+
+            # 2. 创建新 chunk + 记录 question/answer 以便构造 embedding 文本
+            new_chunks = []
+            for qa in qa_list:
+                chunk_content = f"Q: {qa.question}\nA: {qa.answer}"
+                chunk = DocumentChunk(
+                    knowledge_id=item_id,
+                    chunk_index=-1,  # QA 对 chunk_index 用 -1 标记，区别于文档切片
+                    content=chunk_content,
+                    token_count=len(chunk_content),
+                    chunk_meta={
+                        "source_type": "qa",
+                        "qa_id": str(qa.id),
+                        "question": qa.question,
+                        "answer": qa.answer,
+                    },
+                )
+                db.add(chunk)
+                new_chunks.append((chunk, chunk_content))
+            db.flush()
+
+            chunk_payload = [(str(c.id), text) for c, text in new_chunks]
+            texts = [text for _, text in new_chunks]
+
+        if not chunk_payload:
+            return {"status": "success", "qa_count": 0}
+
+        # 3. 调用 EmbeddingManager 向量化
+        async def _embed():
+            await embedding_manager.load_model()
+            return await embedding_manager.embed_texts(texts)
+
+        embeddings = asyncio.run(_embed())
+
+        # 4. 写入 Milvus
+        milvus_rows = [
+            {"chunk_id": chunk_payload[i][0], "embedding": embeddings[i]}
+            for i in range(len(chunk_payload))
+        ]
+        milvus_n = upsert_chunks_to_milvus(milvus_rows)
+
+        # 5. 写入 ES
+        es_rows = [
+            {
+                "chunk_id": chunk_payload[i][0],
+                "content": chunk_payload[i][1],
+                "item_id": str(item_id),
+                "knowledge_base_id": str(kb_id),
+            }
+            for i in range(len(chunk_payload))
+        ]
+        es_n = index_chunks_to_es(es_rows)
+
+        logger.info(
+            f"QA 向量化完成: knowledge_id={knowledge_id}, QA 数: {len(chunk_payload)}, "
+            f"Milvus: {milvus_n}, ES: {es_n}"
+        )
+        return {
+            "status": "success",
+            "qa_count": len(chunk_payload),
+            "milvus_count": milvus_n,
+            "es_count": es_n,
+        }
+    except Exception as e:
+        logger.error(f"QA 向量化失败: knowledge_id={knowledge_id}, 错误: {e}")
+        return {"status": "error", "error": str(e)}

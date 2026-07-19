@@ -197,6 +197,10 @@ export const analyticsApi = {
   getMissedQuestions: (limit?: number) => api.get('/analytics/chat/missed', { params: { limit } }),
   getLowQualityDist: () => api.get('/analytics/quality/low_dist'),
   getNewUserTrend: (days?: number) => api.get('/analytics/users/new_trend', { params: { days } }),
+  // 首 token 耗时 TOP20 排行（质量分析）
+  getTtftTop: (limit?: number) => api.get('/analytics/quality/ttft_top', { params: { limit } }),
+  // 点踩反馈意见列表（质量分析）
+  getNegativeFeedback: (limit?: number) => api.get('/analytics/feedback/negative', { params: { limit } }),
 };
 
 // ========== 管理 ==========

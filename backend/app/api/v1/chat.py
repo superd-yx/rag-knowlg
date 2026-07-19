@@ -4,6 +4,7 @@
 import uuid
 import json
 import time
+import hashlib
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
@@ -11,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_current_user, get_redis
 from app.models.chat import ChatSession, ChatMessage, ChatFeedback, HotQuestion
 from app.schemas import (
     ChatSessionCreate, ChatMessageRequest, ChatSessionResponse,
@@ -19,7 +20,7 @@ from app.schemas import (
 )
 from app.core.logging import logger
 from app.rag.retriever import HybridRetriever
-from app.rag.generator import ResponseGenerator
+from app.rag.generator import generator
 
 router = APIRouter()
 
@@ -30,6 +31,59 @@ def _check_session_owner(session, current_user):
         return
     if session.user_id != uuid.UUID(current_user["user_id"]):
         raise HTTPException(status_code=404, detail="会话不存在")
+
+
+async def _knowledge_fingerprint(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> str:
+    """计算租户知识库版本指纹：MAX(updated_at) + 总 chunk 数
+
+    知识库变更时指纹变化，自动失效缓存。
+    super_admin（tenant_id 为 None）查全库。
+    KnowledgeItem 无 tenant_id 字段，通过 JOIN KnowledgeBase 过滤租户。
+    """
+    from app.models.knowledge import KnowledgeItem, KnowledgeBase, DocumentChunk
+    from sqlalchemy import select, func
+    item_q = select(func.max(KnowledgeItem.updated_at), func.count()).select_from(KnowledgeItem)
+    chunk_q = select(func.count()).select_from(DocumentChunk)
+    if tenant_id is not None:
+        # KnowledgeItem.tenant_id 在 KnowledgeBase 上，需 JOIN
+        item_q = item_q.join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id).where(KnowledgeBase.tenant_id == tenant_id)
+        chunk_q = chunk_q.join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id).join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id).where(KnowledgeBase.tenant_id == tenant_id)
+    item_row = (await db.execute(item_q)).one()
+    chunk_count = (await db.execute(chunk_q)).scalar() or 0
+    max_updated = item_row[0].isoformat() if item_row[0] else "none"
+    return f"{max_updated}_{chunk_count}"
+
+
+def _cache_key(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str) -> str:
+    """构造 Redis 缓存 key: chat:answer:{tenant_id}:{sha256(query+fingerprint)}"""
+    tid = str(tenant_id) if tenant_id else "global"
+    digest = hashlib.sha256(f"{query}|{fingerprint}".encode("utf-8")).hexdigest()[:32]
+    return f"chat:answer:{tid}:{digest}"
+
+
+async def _get_cached_answer(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str) -> Optional[dict]:
+    """从 Redis 读取缓存的答案；未命中返回 None"""
+    try:
+        redis = await get_redis()
+        key = _cache_key(tenant_id, query, fingerprint)
+        raw = await redis.get(key)
+        if raw:
+            import json as _json
+            return _json.loads(raw)
+    except Exception as e:
+        logger.warning(f"读取答案缓存失败: {e}")
+    return None
+
+
+async def _set_cached_answer(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, data: dict, ttl: int) -> None:
+    """写入答案缓存到 Redis"""
+    try:
+        redis = await get_redis()
+        key = _cache_key(tenant_id, query, fingerprint)
+        import json as _json
+        await redis.set(key, _json.dumps(data, ensure_ascii=False), ex=ttl)
+    except Exception as e:
+        logger.warning(f"写入答案缓存失败: {e}")
 
 
 # ==================== 会话管理 ====================
@@ -172,6 +226,54 @@ async def send_message(
         session.title = data.content[:50]
     await db.flush()
 
+    # 答案缓存：查询前先尝试命中
+    tenant_id = session.tenant_id
+    fingerprint = None
+    cached = None
+    if settings.CHAT_ANSWER_CACHE_ENABLED:
+        fingerprint = await _knowledge_fingerprint(db, tenant_id)
+        cached = await _get_cached_answer(tenant_id, data.content, fingerprint)
+
+    if cached:
+        # 缓存命中：跳过 RAG + LLM，直接流式回放缓存答案
+        cached_answer = cached.get("answer", "")
+        cached_sources = cached.get("sources", [])
+        assistant_msg_id_cached = str(uuid.uuid4())
+
+        async def replay_cached_stream():
+            yield f"event: thinking\ndata: {json.dumps({'status': 'cache_hit', 'intent': 'knowledge_qa'})}\n\n"
+            # 按字符块流式回放，前端体验接近真实流式
+            chunk_size = 8
+            for i in range(0, len(cached_answer), chunk_size):
+                yield f"event: token\ndata: {json.dumps({'content': cached_answer[i:i+chunk_size], 'index': 0})}\n\n"
+            # 保存 assistant 消息
+            try:
+                from app.core.database import async_session_factory
+                async with async_session_factory() as save_session:
+                    assistant_msg = ChatMessage(
+                        id=assistant_msg_id_cached,
+                        session_id=session_id,
+                        role="assistant",
+                        content=cached_answer,
+                        sources=cached_sources,
+                        intent="knowledge_qa",
+                        tokens_used=len(cached_answer),
+                        latency_ms=0,
+                        ttft_ms=0,
+                        rag_ms=0,
+                    )
+                    save_session.add(assistant_msg)
+                    sess_result = await save_session.execute(select(ChatSession).where(ChatSession.id == session_id))
+                    sess_obj = sess_result.scalar_one_or_none()
+                    if sess_obj:
+                        sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                await save_session.commit()
+            except Exception as e:
+                logger.warning(f"保存缓存命中助手消息失败: {e}")
+            yield f"event: done\ndata: {json.dumps({'message_id': assistant_msg_id_cached, 'sources': cached_sources, 'tokens_used': len(cached_answer), 'latency_ms': 0, 'ttft_ms': 0, 'rag_ms': 0, 'cache_hit': True})}\n\n"
+
+        return StreamingResponse(replay_cached_stream(), media_type="text/event-stream")
+
     # 构建对话历史
     history_result = await db.execute(
         select(ChatMessage).where(ChatMessage.session_id == session_id).order_by(ChatMessage.created_at.desc()).limit(10)
@@ -180,11 +282,13 @@ async def send_message(
     history.reverse()
 
     # RAG 检索：向量 + 关键词混合检索（RRF 融合）
+    rag_start = time.time()
     try:
         retrieved_docs = await HybridRetriever().retrieve(data.content, top_k=10)
     except Exception as e:
         logger.warning(f"RAG 检索失败: {e}")
         retrieved_docs = []
+    rag_ms = int((time.time() - rag_start) * 1000)
 
     # 构建引用来源（供 SSE 推送与助手消息保存）
     # 使用 retriever 归一化后的 relevance_score，并透传 start_line/end_line
@@ -223,7 +327,7 @@ async def send_message(
         history_dicts = [{"role": m.role, "content": m.content} for m in history]
 
         try:
-            async for token_chunk in ResponseGenerator().generate_stream(
+            async for token_chunk in generator.generate_stream(
                 data.content, sources, history_dicts
             ):
                 if first_token_time is None:
@@ -257,6 +361,8 @@ async def send_message(
                     intent="knowledge_qa",
                     tokens_used=len(full_response),
                     latency_ms=latency_ms,
+                    ttft_ms=ttft_ms,
+                    rag_ms=rag_ms,
                 )
                 save_session.add(assistant_msg)
                 # 更新会话消息计数
@@ -270,7 +376,14 @@ async def send_message(
         except Exception as e:
             logger.warning(f"保存助手消息失败: {e}")
 
-        yield f"event: done\ndata: {json.dumps({'message_id': assistant_msg_id, 'sources': sources_for_client, 'tokens_used': len(full_response), 'latency_ms': latency_ms, 'ttft_ms': ttft_ms})}\n\n"
+        # 回写答案缓存
+        if settings.CHAT_ANSWER_CACHE_ENABLED and fingerprint is not None and full_response:
+            await _set_cached_answer(tenant_id, data.content, fingerprint, {
+                "answer": full_response,
+                "sources": sources_for_client,
+            }, settings.CHAT_ANSWER_CACHE_TTL)
+
+        yield f"event: done\ndata: {json.dumps({'message_id': assistant_msg_id, 'sources': sources_for_client, 'tokens_used': len(full_response), 'latency_ms': latency_ms, 'ttft_ms': ttft_ms, 'rag_ms': rag_ms})}\n\n"
 
     return StreamingResponse(generate_stream(), media_type="text/event-stream")
 

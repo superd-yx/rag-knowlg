@@ -3,6 +3,7 @@
 """
 import uuid
 from datetime import datetime
+from typing import Optional
 from sqlalchemy import String, Text, Integer, DateTime, ForeignKey, func, Uuid, JSON
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
@@ -36,6 +37,10 @@ class ChatMessage(Base):
     intent: Mapped[str] = mapped_column(String(50), nullable=True)
     tokens_used: Mapped[int] = mapped_column(Integer, nullable=True)
     latency_ms: Mapped[int] = mapped_column(Integer, nullable=True)
+    # 首 token 响应耗时（毫秒）；仅 assistant 消息记录，由流式生成阶段测量
+    ttft_ms: Mapped[int] = mapped_column(Integer, nullable=True)
+    # RAG 检索阶段耗时（毫秒）；仅 assistant 消息记录，由 send_message 检索前后测量
+    rag_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     session: Mapped["ChatSession"] = relationship(back_populates="messages")

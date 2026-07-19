@@ -1,6 +1,6 @@
 'use client';
 import React, { useState, useEffect } from 'react';
-import { Card, Row, Col, Statistic, Spin, Tabs, DatePicker, Table, Empty, Tooltip, Button } from 'antd';
+import { Card, Row, Col, Statistic, Spin, Tabs, DatePicker, Table, Empty, Tooltip, Button, Tag, Space } from 'antd';
 import {
   BookOutlined, MessageOutlined, UserOutlined, ClockCircleOutlined,
   ThunderboltOutlined, RiseOutlined, CheckCircleOutlined,
@@ -64,7 +64,11 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
   const typeDistribution = (knowledgeData?.type_distribution || []).map((t: any) => ({ type: t.type || '未知', count: t.count }));
   const statusDistribution = (knowledgeData?.status_distribution || []).map((s: any) => ({ name: s.status || '未知', value: s.count }));
   const dailyNew = knowledgeData?.daily_new || [];
-  const todayNew = dailyNew.length > 0 ? dailyNew[dailyNew.length - 1]?.count || 0 : 0;
+  // 修复：仅当 dailyNew 最后一条为今日时取其 count，否则今日新增为 0（避免误读昨日数据为今日）
+  const todayStr = dayjs().format('YYYY-MM-DD');
+  const todayNew = dailyNew.length > 0 && dailyNew[dailyNew.length - 1]?.date === todayStr
+    ? dailyNew[dailyNew.length - 1]?.count || 0
+    : 0;
 
   return (
     <div>
@@ -81,7 +85,7 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
         </Col>
         <Col span={8}>
           <Card style={{ borderLeft: '3px solid #faad14' }}>
-            <Statistic title={<StatisticTitle title="待审核数" tip="处于待审批状态的知识条目数" />} value={overview?.knowledge.pending_review || 0} prefix={<ClockCircleOutlined style={{ color: '#faad14' }} />} valueStyle={{ color: '#faad14' }} />
+            <Statistic title={<StatisticTitle title="待审批数" tip="处于待审批状态的电子流总数（含知识条目审批与问答对批量审批）" />} value={overview?.knowledge.pending_review || 0} prefix={<ClockCircleOutlined style={{ color: '#faad14' }} />} valueStyle={{ color: '#faad14' }} />
           </Card>
         </Col>
       </Row>
@@ -158,7 +162,10 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
   const missedColumns = [
     { title: '排名', dataIndex: 'key', key: 'rank', width: 60 },
     { title: '未命中问题', dataIndex: 'question', key: 'question', ellipsis: true },
-    { title: '出现次数', dataIndex: 'count', key: 'count', width: 100 },
+    { title: '出现次数', dataIndex: 'count', key: 'count', width: 100,
+      render: (v: number) => <span style={{ color: v >= 5 ? '#ff4d4f' : v >= 2 ? '#faad14' : '#52c41a' }}>{v || 1}</span> },
+    { title: '最近出现', dataIndex: 'last_seen_at', key: 'last_seen_at', width: 160,
+      render: (t: string) => t ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) : '-' },
   ];
 
   return (
@@ -228,22 +235,28 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
   const [qualityData, setQualityData] = useState<any>(null);
   const [qualityTrend, setQualityTrend] = useState<any[]>([]);
   const [lowQualityDist, setLowQualityDist] = useState<{ type: string; count: number }[]>([]);
+  const [ttftTop, setTtftTop] = useState<any[]>([]);
+  const [negativeFeedback, setNegativeFeedback] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     const load = async () => {
       setLoading(true);
       try {
-        const [ov, ql, qt, lq] = await Promise.all([
+        const [ov, ql, qt, lq, tt, nf] = await Promise.all([
           analyticsApi.getOverview(),
           analyticsApi.getQuality(),
           analyticsApi.getQualityTrend(days),
           analyticsApi.getLowQualityDist(),
+          analyticsApi.getTtftTop(20),
+          analyticsApi.getNegativeFeedback(100),
         ]);
         setOverview(ov.data.data);
         setQualityData(ql.data.data);
         setQualityTrend(qt.data.data?.items || []);
         setLowQualityDist((lq.data.data?.items || []).map((it: any) => ({ type: `${it.rating}星`, count: it.count })));
+        setTtftTop((tt.data.data?.items || []).map((it: any, i: number) => ({ ...it, key: String(i + 1) })));
+        setNegativeFeedback((nf.data.data?.items || []).map((it: any, i: number) => ({ ...it, key: String(i + 1) })));
       } catch {} finally {
         setLoading(false);
       }
@@ -262,10 +275,46 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
 
   if (loading) return <Spin size="large" style={{ display: 'block', margin: '100px auto' }} />;
 
+  const ttftColumns = [
+    { title: '排名', dataIndex: 'key', key: 'rank', width: 60 },
+    { title: '问题', dataIndex: 'question', key: 'question', ellipsis: true },
+    { title: '首token耗时', dataIndex: 'ttft_ms', key: 'ttft_ms', width: 120,
+      render: (v: number) => <span style={{ color: v > 2000 ? '#ff4d4f' : v > 1000 ? '#faad14' : '#52c41a' }}>{v}ms</span>,
+      sorter: (a: any, b: any) => b.ttft_ms - a.ttft_ms },
+    { title: '检索耗时', dataIndex: 'rag_ms', key: 'rag_ms', width: 120,
+      render: (v: number) => v != null
+        ? <span style={{ color: v > 3000 ? '#ff4d4f' : v > 1500 ? '#faad14' : '#52c41a' }}>{v}ms</span>
+        : '-',
+      sorter: (a: any, b: any) => (b.rag_ms || 0) - (a.rag_ms || 0) },
+    { title: '总耗时', dataIndex: 'latency_ms', key: 'latency_ms', width: 100, render: (v: number) => `${v}ms` },
+    { title: '时间', dataIndex: 'created_at', key: 'created_at', width: 160,
+      render: (t: string) => t ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) : '-' },
+  ];
+
+  const negativeFeedbackColumns = [
+    { title: '排名', dataIndex: 'key', key: 'rank', width: 60 },
+    { title: '用户', dataIndex: 'user_name', key: 'user_name', width: 120, ellipsis: true },
+    { title: '原问题', dataIndex: 'question', key: 'question', width: 200, ellipsis: true },
+    { title: '回答摘要', dataIndex: 'answer', key: 'answer', width: 220, ellipsis: true,
+      render: (v: string) => v ? (v.length > 60 ? v.slice(0, 60) + '…' : v) : '-' },
+    { title: '反馈类型', key: 'feedback_type', width: 120,
+      render: (_: any, r: any) => {
+        const tags: any[] = [];
+        if (r.is_helpful === false) tags.push(<Tag key="d" color="red">点踩</Tag>);
+        if (r.comment) tags.push(<Tag key="c" color="orange">意见</Tag>);
+        if (r.correction) tags.push(<Tag key="cr" color="purple">纠正</Tag>);
+        return tags.length > 0 ? <Space size={4} wrap>{tags}</Space> : '-';
+      } },
+    { title: '反馈意见', dataIndex: 'comment', key: 'comment', ellipsis: true,
+      render: (v: string, r: any) => v || r.correction || '-' },
+    { title: '时间', dataIndex: 'created_at', key: 'created_at', width: 160,
+      render: (t: string) => t ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) : '-' },
+  ];
+
   return (
     <div>
       <Row gutter={[16, 16]}>
-        <Col span={6}>
+        <Col xs={24} sm={12} md={8} lg={6} xl={6}>
           <Card style={{ borderLeft: '3px solid #13c2c2' }}>
             <Statistic
               title={<StatisticTitle title="检索命中率" tip="有引用来源的 assistant 消息数 / 全部 assistant 消息数" />}
@@ -274,7 +323,7 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
             />
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={24} sm={12} md={8} lg={6} xl={6}>
           <Card style={{ borderLeft: '3px solid #eb2f96' }}>
             <Statistic
               title={<StatisticTitle title="准确率" tip="有帮助反馈数 / 全部反馈数" />}
@@ -283,7 +332,7 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
             />
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={24} sm={12} md={8} lg={6} xl={6}>
           <Card style={{ borderLeft: '3px solid #52c41a' }}>
             <Statistic
               title={<StatisticTitle title="满意度" tip="点赞或评分≥4 的反馈数 / 全部反馈数" />}
@@ -292,12 +341,21 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
             />
           </Card>
         </Col>
-        <Col span={6}>
+        <Col xs={24} sm={12} md={8} lg={6} xl={6}>
           <Card style={{ borderLeft: '3px solid #fa8c16' }}>
             <Statistic
-              title={<StatisticTitle title="平均回复耗时" tip="assistant 消息平均生成耗时" />}
+              title={<StatisticTitle title="平均回复耗时" tip="assistant 消息平均生成耗时（首 token 至完整响应）" />}
               value={overview?.quality?.avg_latency_ms != null ? `${overview.quality.avg_latency_ms}ms` : '--'}
               prefix={<ThunderboltOutlined style={{ color: '#fa8c16' }} />}
+            />
+          </Card>
+        </Col>
+        <Col xs={24} sm={12} md={8} lg={6} xl={6}>
+          <Card style={{ borderLeft: '3px solid #1677ff' }}>
+            <Statistic
+              title={<StatisticTitle title="平均首token耗时" tip="assistant 消息从请求到首 token 输出的平均耗时，反映检索+预填充阶段性能" />}
+              value={overview?.quality?.avg_ttft_ms != null ? `${overview.quality.avg_ttft_ms}ms` : '--'}
+              prefix={<ClockCircleOutlined style={{ color: '#1677ff' }} />}
             />
           </Card>
         </Col>
@@ -325,6 +383,38 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
         <Col span={12}>
           <Card title="反馈评分分布">
             {ratingDistribution.length > 0 ? <Pie data={ratingDistribution} angleField="count" colorField="type" height={300} /> : <EmptyChart />}
+          </Card>
+        </Col>
+      </Row>
+
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        <Col span={24}>
+          <Card title="首token耗时 TOP20 问题排行">
+            <Table
+              dataSource={ttftTop}
+              columns={ttftColumns}
+              rowKey="key"
+              size="small"
+              pagination={false}
+              scroll={{ y: 400 }}
+              locale={{ emptyText: <Empty description="暂无首 token 耗时数据" /> }}
+            />
+          </Card>
+        </Col>
+      </Row>
+
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        <Col span={24}>
+          <Card title={<StatisticTitle title="点踩反馈意见列表" tip="用户点踩按钮后提交的反馈意见，按时间倒序排列；含点踩、意见、纠正三类标签" />}>
+            <Table
+              dataSource={negativeFeedback}
+              columns={negativeFeedbackColumns}
+              rowKey="key"
+              size="small"
+              pagination={{ pageSize: 10, showSizeChanger: false, size: 'small' }}
+              scroll={{ x: 'max-content', y: 400 }}
+              locale={{ emptyText: <Empty description="暂无点踩反馈意见" /> }}
+            />
           </Card>
         </Col>
       </Row>
