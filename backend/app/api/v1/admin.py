@@ -90,10 +90,10 @@ async def list_users_simple(
     keyword: Optional[str] = Query(None, description="模糊搜索 username/display_name/employee_no"),
     role: Optional[str] = Query(None),
     limit: int = Query(20, ge=1, le=100),
-    current_user: dict = Depends(PermissionChecker(["knowledge:approve"])),  # 权限放宽到 knowledge:approve
+    current_user: dict = Depends(PermissionChecker(["knowledge:view"])),  # 权限放宽到 knowledge:view，供 KB 成员管理使用
     db: AsyncSession = Depends(get_db),
 ):
-    """简化用户列表（供转审选择目标审批人），权限放宽到 knowledge:approve"""
+    """简化用户列表（供转审/KB成员管理搜索用户），权限放宽到 knowledge:view"""
     query = select(User).where(User.status == "active")
     if keyword:
         query = query.where(

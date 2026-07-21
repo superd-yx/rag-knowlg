@@ -4,7 +4,7 @@ import { Layout, Menu, Button, Avatar, Dropdown, Typography, theme, Modal, Form,
 import {
   MessageOutlined, BookOutlined, AuditOutlined, DashboardOutlined,
   UserOutlined, SettingOutlined, LogoutOutlined, MenuFoldOutlined, MenuUnfoldOutlined,
-  KeyOutlined, UploadOutlined, SafetyCertificateOutlined,
+  KeyOutlined, UploadOutlined, SafetyCertificateOutlined, ControlOutlined,
 } from '@ant-design/icons';
 import { useRouter, usePathname } from 'next/navigation';
 import { useAuthStore } from '@/stores';
@@ -19,6 +19,7 @@ const menuItems = [
   { key: '/approval', icon: <AuditOutlined />, label: '审批工作台' },
   { key: '/analytics', icon: <DashboardOutlined />, label: '数据看板' },
   { key: '/admin', icon: <SettingOutlined />, label: '系统管理' },
+  { key: '/ops', icon: <ControlOutlined />, label: '运维管控' },
 ];
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
@@ -31,6 +32,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const { token: themeToken } = theme.useToken();
   const [passwordForm] = Form.useForm();
   const [passwordLoading, setPasswordLoading] = useState(false);
+
+  // 模块 C：取 pathname 第一段作为 selectedKey，确保子路由（如 /ops/monitoring）也能高亮父菜单（/ops）
+  const selectedKey = '/' + (pathname.split('/')[1] || '');
 
   useEffect(() => {
     const token = localStorage.getItem('access_token');
@@ -104,7 +108,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         <Menu
           theme="dark"
           mode="inline"
-          selectedKeys={[pathname]}
+          selectedKeys={[selectedKey]}
           items={menuItems}
           onClick={({ key }) => router.push(key)}
         />

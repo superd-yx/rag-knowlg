@@ -238,8 +238,12 @@ async def list_pending_approvals(
             step_name = "已完成"
 
         # Phase D: 从 auto_check_result 提取 qa_count
+        # 模块 A：document_access 类型提取 access_type / classification / item_title
         auto_result = req.auto_check_result or {}
         qa_count = auto_result.get("qa_count") if isinstance(auto_result, dict) else None
+        access_type = auto_result.get("access_type") if isinstance(auto_result, dict) else None
+        doc_classification = auto_result.get("classification") if isinstance(auto_result, dict) else None
+        doc_item_title = auto_result.get("item_title") if isinstance(auto_result, dict) else None
 
         items.append({
             "id": str(req.id),
@@ -256,6 +260,9 @@ async def list_pending_approvals(
             "workflow_name": row.workflow_name,
             "request_type": req.request_type,
             "qa_count": qa_count,
+            "access_type": access_type,
+            "doc_classification": doc_classification,
+            "doc_item_title": doc_item_title,
             "current_assignee_id": str(req.current_assignee_id) if req.current_assignee_id else None,
             "current_assignee_name": row.current_assignee_name or row.current_assignee_username,
             "current_assignee_employee_no": row.current_assignee_employee_no,
@@ -334,8 +341,12 @@ async def list_approval_history(
             step_name = "已完成"
 
         # Phase D: 从 auto_check_result 提取 qa_count
+        # 模块 A：document_access 类型提取 access_type / classification / item_title
         auto_result = req.auto_check_result or {}
         qa_count = auto_result.get("qa_count") if isinstance(auto_result, dict) else None
+        access_type = auto_result.get("access_type") if isinstance(auto_result, dict) else None
+        doc_classification = auto_result.get("classification") if isinstance(auto_result, dict) else None
+        doc_item_title = auto_result.get("item_title") if isinstance(auto_result, dict) else None
 
         items.append({
             "id": str(req.id),
@@ -352,6 +363,9 @@ async def list_approval_history(
             "workflow_name": row.workflow_name,
             "request_type": req.request_type,
             "qa_count": qa_count,
+            "access_type": access_type,
+            "doc_classification": doc_classification,
+            "doc_item_title": doc_item_title,
             "current_assignee_id": str(req.current_assignee_id) if req.current_assignee_id else None,
             "current_assignee_name": row.current_assignee_name or row.current_assignee_username,
             "current_assignee_employee_no": row.current_assignee_employee_no,
@@ -536,6 +550,23 @@ async def approve_request(
             # 触发 QA 对向量化（异步，不阻塞审批响应）
             if approved_qa_ids:
                 _trigger_qa_vectorization(approval_req.knowledge_id, approved_qa_ids)
+        elif approval_req.request_type == "document_access":
+            # 模块 A：文档访问审批通过，生成 30 分钟有效的 DocumentAccessToken
+            from app.models.knowledge import DocumentAccessToken
+            acr = approval_req.auto_check_result or {}
+            access_type = acr.get("access_type", "preview")
+            from datetime import timedelta
+            token = DocumentAccessToken(
+                request_id=approval_req.id,
+                user_id=approval_req.submitter_id,
+                knowledge_id=approval_req.knowledge_id,
+                access_type=access_type,
+                expires_at=datetime.utcnow() + timedelta(minutes=30),
+                status="active",
+            )
+            db.add(token)
+            msg = "访问审批已通过，已发放 30 分钟访问令牌"
+            # 不修改 item.status（与 knowledge_item 类型不同）
         else:
             # 知识条目审批：更新 KnowledgeItem 状态
             item.status = "approved"

@@ -140,9 +140,39 @@ services:
     image: ollama/ollama:latest
     entrypoint: ["sh", "-c"]
     command: ["ollama serve & sleep 8 && ollama pull qwen2.5:1.5b-instruct-q4_K_M && wait"]
+    environment:
+      - OLLAMA_NUM_PARALLEL=2          # 允许 2 并发 stream（意图分类 + 主生成）
+      - OLLAMA_MAX_LOADED_MODELS=1     # 仅 Qwen2.5-1.5B 常驻
+      - OLLAMA_KEEP_ALIVE=24h          # 模型常驻显存，避免冷启动
     volumes:
       - ollama_data:/root/.ollama
-    mem_limit: 2g
+    mem_limit: 4g
+    # GPU 推理（符合 memory 硬约束：Qwen2.5-1.5B Q4 4GB GPU 优先推理）
+    # 无 NVIDIA GPU 时注释 deploy 段并接受 CPU 降级
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  # ============================================================
+  # 知识图谱数据库 - Neo4j Community
+  # 存储实体关系图，支持 RAG 第三路检索（实体关联）
+  # 1GB 内存限制（社区版，CPU 跑）
+  # ============================================================
+  neo4j:
+    image: neo4j:5.20-community
+    environment:
+      - NEO4J_AUTH=neo4j/rag_knowlg_2026
+      - NEO4J_PLUGINS=["apoc"]
+      - NEO4J_server_memory_heap_max__size=512m
+      - NEO4J_server_memory_pagecache_size=256m
+    volumes:
+      - neo4j_data:/data
+    mem_limit: 1g
     restart: unless-stopped
 
   # ============================================================
@@ -177,6 +207,10 @@ services:
       - HF_ENDPOINT=https://hf-mirror.com
       - TRANSFORMERS_CACHE=/data/hf_cache
       - SENTENCE_TRANSFORMERS_HOME=/data/hf_cache
+      - NEO4J_URI=bolt://neo4j:7687
+      - NEO4J_USER=neo4j
+      - NEO4J_PASSWORD=rag_knowlg_2026
+      - RAG_ENABLE_GRAPH=true
     entrypoint: ["/bin/sh", "/app/entrypoint.sh"]
     depends_on:
       postgres:
@@ -191,9 +225,16 @@ services:
         condition: service_healthy
       ollama:
         condition: service_started
+      neo4j:
+        condition: service_started
     volumes:
       - hf_cache:/data/hf_cache
       - ./backend/data/uploads:/app/data/uploads
+      # 运维监控：挂载 docker.sock（只读）供 backend 查询容器健康状态与日志
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    # 运维监控：appuser 附加到 root 组（gid 0），获得 docker.sock 组读权限
+    group_add:
+      - "0"
     mem_limit: 2g
     restart: unless-stopped
 
@@ -202,7 +243,10 @@ services:
   # 不对宿主暴露端口 (S-7)
   # ============================================================
   celery-worker:
-    build: ./backend
+    build:
+      context: ./backend
+      args:
+        INSTALL_DEV: "true"  # 安装 pytest 等开发依赖，供 ops.run_tests 任务调用
     command: celery -A app.workers.celery_app worker -l info -Q document,embedding,analytics --concurrency=2
     env_file:
       - .env
@@ -221,10 +265,14 @@ services:
       - HF_ENDPOINT=https://hf-mirror.com
       - TRANSFORMERS_CACHE=/data/hf_cache
       - SENTENCE_TRANSFORMERS_HOME=/data/hf_cache
+      # 测试用例执行时，pytest 通过此地址访问 backend（celery-worker 容器视角）
+      - API_BASE=http://backend:8000/api/v1
     depends_on:
       redis:
         condition: service_healthy
       postgres:
+        condition: service_healthy
+      backend:
         condition: service_healthy
     volumes:
       - hf_cache:/data/hf_cache
@@ -308,6 +356,11 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
       GF_SERVER_ROOT_URL: "%(protocol)s://%(domain)s/grafana/"
       GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      # 允许 iframe 嵌入（关闭 Grafana 自身的 X-Frame-Options: deny）
+      GF_SECURITY_ALLOW_EMBEDDING: "true"
+      # 匿名访问（Viewer 角色，配合 kiosk=1 仅查看 dashboard，避免 302 跳转到登录页）
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
       GF_SMTP_ENABLED: "true"
       GF_SMTP_HOST: ${SMTP_HOST:-smtp.example.com:587}
       GF_SMTP_USER: ${SMTP_USER:-}
@@ -403,6 +456,7 @@ volumes:
   milvus_data:
   es_data:
   ollama_data:
+  neo4j_data:
   hf_cache:
   prometheus_data:
   grafana_data:

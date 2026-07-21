@@ -41,8 +41,8 @@ class ApprovalRequest(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending")
     current_step: Mapped[int] = mapped_column(Integer, default=0)
     auto_check_result: Mapped[dict] = mapped_column(JSON, default=dict)
-    # Phase D: 审批请求类型，区分"知识条目审批"与"QA 对批量审批"
-    # knowledge_item | qa_pairs
+    # Phase D: 审批请求类型，区分"知识条目审批"与"QA 对批量审批"与"文档访问审批"
+    # knowledge_item | qa_pairs | document_access（模块 A）
     request_type: Mapped[str] = mapped_column(String(20), default="knowledge_item")
     # Part B: 当前步骤主审批人（单人选一人主负责），由应用层在提交/推进/转审时设置
     current_assignee_id: Mapped[Optional[uuid.UUID]] = mapped_column(

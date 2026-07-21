@@ -480,11 +480,13 @@ ROLE_PERMISSIONS = {
         "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
         "chat:use", "chat:history:view", "chat:export",
         "user:manage", "system:config", "audit:view", "analytics:view",
+        "ops:view", "ops:config", "ops:deploy",
     ],
     "admin": [
         "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
         "chat:use", "chat:history:view", "chat:export",
         "user:manage", "audit:view", "analytics:view",
+        "ops:view", "ops:config", "ops:deploy",
     ],
     "knowledge_manager": [
         "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
@@ -523,6 +525,9 @@ PERMISSION_LABELS = {
     "system:config": "系统配置",
     "audit:view": "审计日志查看",
     "analytics:view": "数据看板查看",
+    "ops:view": "运维监控查看",
+    "ops:config": "运维参数配置",
+    "ops:deploy": "触发部署",
 }
 
 # 角色码 → 中文名称

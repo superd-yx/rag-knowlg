@@ -24,6 +24,12 @@ minio==7.2.0
 # 搜索引擎
 elasticsearch==8.14.0
 
+# 知识图谱（Neo4j）
+neo4j==5.20.0
+
+# 中文分词（实体抽取）
+jieba==0.42.1
+
 # 认证
 python-jose[cryptography]==3.3.0
 passlib[bcrypt]==1.7.4
@@ -67,6 +73,9 @@ Pillow==10.4.0
 # 异步HTTP
 httpx==0.27.0
 aiofiles==24.1.0
+
+# 运维监控：Docker 容器健康状态与日志查询
+aiodocker==0.23.0
 
 # 工具
 python-dotenv==1.0.0

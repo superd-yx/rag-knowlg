@@ -21,6 +21,12 @@ export interface KnowledgeBase {
   status: string;
   doc_count: number;
   chunk_count: number;
+  // 模块 A：KB 级密级策略
+  default_classification?: string;
+  allow_confidential_preview?: boolean;
+  allow_confidential_download?: boolean;
+  allow_secret_preview?: boolean;
+  allow_secret_download?: boolean;
   created_by_name?: string;
   created_at: string;
 }
@@ -37,11 +43,80 @@ export interface KnowledgeItem {
   tags: string[];
   status: string;
   version: number;
+  // 模块 A：条目密级 public/internal/confidential/secret
+  classification?: string;
   created_by_name?: string;
   updated_by_name?: string;
   approved_by_name?: string;
   created_at: string;
   updated_at?: string;
+}
+
+// 模块 A：密级类型与展示映射
+export type KnowledgeClassification = 'public' | 'internal' | 'confidential' | 'secret';
+
+export const CLASSIFICATION_LABELS: Record<KnowledgeClassification, string> = {
+  public: '外部公开',
+  internal: '内部公开',
+  confidential: '机密',
+  secret: '绝密',
+};
+
+export const CLASSIFICATION_COLORS: Record<KnowledgeClassification, string> = {
+  public: 'green',
+  internal: 'blue',
+  confidential: 'orange',
+  secret: 'red',
+};
+
+// 模块 A：KB 成员
+export interface KnowledgeBaseMember {
+  id: string;
+  kb_id: string;
+  user_id: string;
+  role: 'kb_admin' | 'kb_editor' | 'kb_viewer';
+  granted_at?: string;
+  granted_by?: string;
+  username?: string;
+  display_name?: string;
+}
+
+export const KB_MEMBER_ROLE_LABELS: Record<string, string> = {
+  kb_admin: '知识库管理员',
+  kb_editor: '编辑者',
+  kb_viewer: '只读者',
+};
+
+// 模块 A：文档访问审批
+export interface DocumentAccessToken {
+  id?: string;
+  request_id?: string;
+  user_id?: string;
+  knowledge_id?: string;
+  access_type: 'preview' | 'download';
+  expires_at?: string;
+  used_at?: string;
+  status?: 'active' | 'used' | 'expired';
+}
+
+export interface DocumentAccessStatus {
+  classification: string;
+  preview: {
+    allowed: boolean;
+    has_token?: boolean;
+    expires_at?: string;
+    request_id?: string;
+    request_status?: string;
+    need_approval?: boolean;
+  };
+  download: {
+    allowed: boolean;
+    has_token?: boolean;
+    expires_at?: string;
+    request_id?: string;
+    request_status?: string;
+    need_approval?: boolean;
+  };
 }
 
 export interface ChatSession {
@@ -78,8 +153,12 @@ export interface ApprovalRequest {
   current_step_name?: string;
   workflow_steps?: any[];
   workflow_name?: string;
-  request_type?: string;  // 'knowledge_item' | 'qa_pairs'
+  request_type?: string;  // 'knowledge_item' | 'qa_pairs' | 'document_access'
   qa_count?: number;      // 关联 QA 对数量（仅 qa_pairs 类型）
+  // 模块 A：document_access 类型字段
+  access_type?: 'preview' | 'download';
+  doc_classification?: string;
+  doc_item_title?: string;
   created_at: string;
   updated_at?: string;
   current_assignee_id?: string;
@@ -175,4 +254,34 @@ export interface HotQuestion {
   question: string;
   category?: string;
   sort_order: number;
+}
+
+// ========== 对话链路追踪 ==========
+export interface ChatTraceNode {
+  id: string;
+  node_name: string;
+  node_label: string;
+  node_order: number;
+  status: 'success' | 'failed' | 'skipped';
+  duration_ms?: number;
+  error_message?: string;
+  node_metadata?: any;
+  created_at?: string;
+  user_query?: string;
+  intent?: string;
+}
+
+export interface ChatTraceSummary {
+  trace_id: string;
+  session_id: string;
+  message_id?: string;
+  node_count: number;
+  failed_count: number;
+  skipped_count: number;
+  success_count: number;
+  total_duration_ms?: number;
+  first_created_at: string;
+  status_summary: Record<string, number>;
+  user_query?: string;
+  intent?: string;
 }

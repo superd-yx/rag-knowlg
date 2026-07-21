@@ -2,7 +2,7 @@
 import React from 'react';
 import { Table, Tag, Button, Space, Tooltip } from 'antd';
 import { CheckOutlined, CloseOutlined, EyeOutlined } from '@ant-design/icons';
-import { ApprovalRequest } from '@/types';
+import { ApprovalRequest, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
 import { useAuthStore } from '@/stores';
 
 export interface ApprovalTableProps {
@@ -26,21 +26,35 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
   const currentUser = useAuthStore((s) => s.user);
 
   const columns: any[] = [
-    // 审批电子流 ID（含时间戳，前 8 位 + ... 显示）
-    { title: '审批电子流ID', dataIndex: 'ticket_id', key: 'ticket_id', width: 200, ellipsis: true,
-      render: (ticketId: string, record: any) => ticketId
-        ? ticketId.substring(0, 8) + '...'
-        : (record.id ? record.id.substring(0, 8) + '...' : '-') },
-    // Phase D: 新增"类型"列，区分知识条目审批 / QA 对批量审批
+    // 审批电子流 ID（完整显示，过长时 antd Table ellipsis + Tooltip 自动悬浮展示）
+    { title: '审批电子流ID', dataIndex: 'ticket_id', key: 'ticket_id', width: 220, ellipsis: true,
+      render: (ticketId: string, record: any) => ticketId || (record.id || '-'), },
+    // Phase D: 新增"类型"列，区分知识条目审批 / QA 对批量审批 / 文档访问审批
     { title: '类型', dataIndex: 'request_type', key: 'request_type', width: 110,
-      render: (t: string) => t === 'qa_pairs'
-        ? <Tag color="purple">QA对批量</Tag>
-        : <Tag color="blue">知识条目</Tag> },
+      render: (t: string) => {
+        if (t === 'qa_pairs') return <Tag color="purple">QA对批量</Tag>;
+        if (t === 'document_access') return <Tag color="magenta">文档访问</Tag>;
+        return <Tag color="blue">知识条目</Tag>;
+      } },
     { title: '知识条目/QA对所属', dataIndex: 'knowledge_title', key: 'knowledge_title', width: 200, ellipsis: true,
       render: (text: string, record: any) => text || (record.knowledge_id ? record.knowledge_id.substring(0, 8) + '...' : '-') },
     // Phase D: 新增"QA数量"列，仅 qa_pairs 类型有值
     { title: 'QA数量', dataIndex: 'qa_count', key: 'qa_count', width: 90,
       render: (v: number) => v != null ? v : '-' },
+    // 模块 A：document_access 类型展示访问方式 + 文档密级
+    { title: '访问方式', dataIndex: 'access_type', key: 'access_type', width: 90,
+      render: (t: string, record: any) => {
+        if (record.request_type !== 'document_access' || !t) return '-';
+        return <Tag color={t === 'download' ? 'red' : 'orange'}>{t === 'download' ? '下载' : '预览'}</Tag>;
+      } },
+    { title: '文档密级', dataIndex: 'doc_classification', key: 'doc_classification', width: 100,
+      render: (c: string, record: any) => {
+        if (record.request_type !== 'document_access' || !c) return '-';
+        const cls = c as KnowledgeClassification;
+        const label = CLASSIFICATION_LABELS[cls] || c;
+        const color = CLASSIFICATION_COLORS[cls] || 'blue';
+        return <Tag color={color}>{label}</Tag>;
+      } },
     { title: '提交人', dataIndex: 'submitter_name', key: 'submitter_name', width: 140,
       render: (text: string, record: any) => text || (record.submitter_id ? record.submitter_id.substring(0, 8) + '...' : '-') },
     { title: '状态', dataIndex: 'status', key: 'status', width: 100,

@@ -111,6 +111,26 @@ class Settings(BaseSettings):
     RAG_RERANK_TOP_K: int = 5             # Reranker 重排后保留数
     RAG_FINAL_TOP_K: int = 3              # 最终返回给前端的来源数
     RAG_ENABLE_RERANKER: bool = True      # 是否启用 BGE-Reranker
+    RAG_MIN_RELEVANCE_SCORE: float = 0.65  # 最低相关度阈值，低于此值的检索结果过滤掉（避免 LLM 基于低相关度 context 幻觉；0.65 确保闲聊问题被过滤走兜底）
+    # 知识图谱检索（Neo4j）
+    RAG_ENABLE_GRAPH: bool = True         # 是否启用知识图谱检索（False 时降级两路检索）
+    RAG_GRAPH_TOP_K: int = 5              # 知识图谱检索召回数
+
+    # 意图识别
+    INTENT_USE_LLM_FALLBACK: bool = True  # 规则未命中时是否调 LLM 兜底分类（GPU 推理 ~180ms）
+    INTENT_CACHE_TTL: int = 600           # 意图识别 LLM 结果 Redis 缓存 TTL（秒，默认 10 分钟）
+    INTENT_LLM_TIMEOUT: int = 5           # 意图识别 LLM 调用超时（秒）
+
+    # 查询改写
+    QUERY_REWRITE_ENABLED: bool = True    # 是否启用查询改写（仅多轮触发）
+    QUERY_REWRITE_CACHE_TTL: int = 300    # 改写结果 Redis 缓存 TTL（秒，默认 5 分钟）
+    QUERY_REWRITE_LLM_TIMEOUT: int = 8    # 改写 LLM 调用超时（秒）
+    QUERY_REWRITE_MAX_TOKENS: int = 64    # 改写输出最大 token 数
+
+    # 知识图谱（Neo4j）
+    NEO4J_URI: str = "bolt://neo4j:7687"
+    NEO4J_USER: str = "neo4j"
+    NEO4J_PASSWORD: str = "rag_knowlg_2026"
 
     # 对话答案缓存（Redis）
     CHAT_ANSWER_CACHE_ENABLED: bool = True
@@ -144,6 +164,26 @@ class Settings(BaseSettings):
     # 文件上传
     MAX_UPLOAD_SIZE: int = 50 * 1024 * 1024  # 50MB
     ALLOWED_EXTENSIONS: list = ["pdf", "docx", "doc", "xlsx", "xls", "txt", "csv", "png", "jpg", "jpeg"]
+
+    # Ops Console（运维管控平台）
+    # GitHub Actions API 集成（需 PAT with actions:read + actions:write scope）
+    GITHUB_TOKEN: str = ""
+    GITHUB_OWNER: str = ""
+    GITHUB_REPO: str = ""
+    # CD 部署目标
+    DOCKER_REGISTRY: str = ""
+    DEPLOY_SSH_HOST: str = ""
+    DEPLOY_SSH_USER: str = "deploy"
+    DEPLOY_SSH_KEY_PATH: str = "/app/keys/deploy_id_rsa"
+    # 监控栈内部 URL（Prometheus / Alertmanager）
+    # Alertmanager 启动参数 --web.route-prefix=/alertmanager，所有 API 路径需带该前缀
+    PROMETHEUS_URL: str = "http://prometheus:9090"
+    ALERTMANAGER_URL: str = "http://alertmanager:9093/alertmanager"
+
+    # 审计日志增强（Phase 14-16）
+    AUDIT_REALTIME_PUSH_ENABLED: bool = True       # 是否启用 Redis pubsub 实时推送
+    AUDIT_ANOMALY_CHECK_INTERVAL_SEC: int = 300    # 异常检测轮询间隔（秒，默认 5 分钟）
+    AUDIT_REPORT_OUTPUT_DIR: str = "/tmp/audit-reports"  # 报表归档目录
 
     class Config:
         env_file = ".env"

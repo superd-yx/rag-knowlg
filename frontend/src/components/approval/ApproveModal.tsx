@@ -1,8 +1,8 @@
 'use client';
 import React, { useState, useEffect } from 'react';
-import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button, Divider, message, Empty, Timeline, Watermark } from 'antd';
+import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button, Divider, message, Empty, Timeline, Watermark, Alert } from 'antd';
 import { SwapOutlined } from '@ant-design/icons';
-import { ApprovalRequest, VersionDiff, QAPair, ApprovalRecordItem } from '@/types';
+import { ApprovalRequest, VersionDiff, QAPair, ApprovalRecordItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
 import { useAuthStore } from '@/stores';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import dynamic from 'next/dynamic';
@@ -86,6 +86,7 @@ export default function ApproveModal({
     ? `${currentUser.display_name || currentUser.username}（${currentUser.employee_no || currentUser.username}）`
     : '';
   const isQaPairs = request?.request_type === 'qa_pairs';
+  const isDocumentAccess = request?.request_type === 'document_access';
   const [contentExpanded, setContentExpanded] = useState(false);
   // Task 17: 转审相关 state
   const [delegateModalOpen, setDelegateModalOpen] = useState(false);
@@ -113,6 +114,9 @@ export default function ApproveModal({
   const modalTitle = (() => {
     if (isQaPairs) {
       return action === 'approve' ? '批量审批 QA 对' : '驳回 QA 对审批';
+    }
+    if (isDocumentAccess) {
+      return action === 'approve' ? '审批文档访问申请' : '驳回文档访问申请';
     }
     return action === 'approve' ? '确认通过' : '确认驳回';
   })();
@@ -161,7 +165,7 @@ export default function ApproveModal({
       open={open}
       onOk={onOk}
       onCancel={onCancel}
-      width={isQaPairs ? 900 : (action === 'approve' ? 900 : 520)}
+      width={isQaPairs ? 900 : (isDocumentAccess ? 720 : (action === 'approve' ? 900 : 520))}
       styles={{ body: { maxHeight: '65vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
       footer={[
         <Button key="cancel" onClick={onCancel}>取消</Button>,
@@ -217,6 +221,49 @@ export default function ApproveModal({
             />
           )}
         </div>
+      ) : isDocumentAccess ? (
+        <>
+          {/* 模块 A：document_access 类型展示访问申请详情 */}
+          <Alert
+            type="info"
+            message="文档访问审批"
+            description="审批通过后将向申请人发放 30 分钟有效的临时访问令牌"
+            style={{ marginBottom: 16 }}
+            showIcon
+          />
+          <div style={{ marginBottom: 16, padding: 16, background: '#fafafa', borderRadius: 4, border: '1px solid #f0f0f0' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
+              <div>
+                <Text type="secondary" style={{ fontSize: 13 }}>申请文档：</Text>
+                <Text strong style={{ fontSize: 13, marginLeft: 4 }}>
+                  {request?.doc_item_title || request?.knowledge_title || '-'}
+                </Text>
+              </div>
+            </div>
+            <div style={{ marginTop: 12, display: 'flex', flexWrap: 'wrap', gap: 12 }}>
+              <div>
+                <Text type="secondary" style={{ fontSize: 13 }}>访问方式：</Text>
+                <Tag color={request?.access_type === 'download' ? 'red' : 'orange'} style={{ marginLeft: 4 }}>
+                  {request?.access_type === 'download' ? '下载' : '预览'}
+                </Tag>
+              </div>
+              <div>
+                <Text type="secondary" style={{ fontSize: 13 }}>文档密级：</Text>
+                {(() => {
+                  const cls = (request?.doc_classification || 'internal') as KnowledgeClassification;
+                  const label = CLASSIFICATION_LABELS[cls] || request?.doc_classification || '-';
+                  const color = CLASSIFICATION_COLORS[cls] || 'blue';
+                  return <Tag color={color} style={{ marginLeft: 4 }}>{label}</Tag>;
+                })()}
+              </div>
+            </div>
+            <div style={{ marginTop: 12 }}>
+              <Text type="secondary" style={{ fontSize: 13 }}>申请人：</Text>
+              <Text style={{ fontSize: 13, marginLeft: 4 }}>{request?.submitter_name || '-'}</Text>
+            </div>
+          </div>
+          <p>{action === 'approve' ? '确认通过此访问申请？' : '确认驳回此访问申请？'}</p>
+        </>
       ) : (
         <>
           <p>{action === 'approve' ? '确认通过此审批？' : '确认驳回此审批？'}</p>

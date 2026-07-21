@@ -181,6 +181,13 @@ export default function ChatPage() {
         signal: controller.signal,
       });
 
+      if (!response.ok) {
+        message.error(`发送消息失败 (HTTP ${response.status})`);
+        // 移除占位的 assistant 消息（store 不支持函数式更新，需读取最新状态）
+        setMessages(useChatStore.getState().messages.filter((m) => !m.id.startsWith('temp-assistant-')));
+        return;
+      }
+
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();
       let assistantContent = '';

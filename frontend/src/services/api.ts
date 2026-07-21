@@ -1,7 +1,7 @@
 // API 服务层
 import axios, { AxiosInstance } from 'axios';
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || '';
+export const API_BASE = process.env.NEXT_PUBLIC_API_URL || '';
 
 let authToken: string | null = null;
 
@@ -112,9 +112,10 @@ export const knowledgeApi = {
   getBase: (id: string) => api.get(`/knowledge/bases/${id}`),
   updateBase: (id: string, data: any) => api.put(`/knowledge/bases/${id}`, data),
   deleteBase: (id: string) => api.delete(`/knowledge/bases/${id}`),
-  uploadDocument: (kbId: string, file: File) => {
+  uploadDocument: (kbId: string, file: File, classification?: string) => {
     const formData = new FormData();
     formData.append('file', file);
+    if (classification) formData.append('classification', classification);
     return api.post(`/knowledge/bases/${kbId}/upload`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
@@ -150,6 +151,19 @@ export const knowledgeApi = {
   search: (keyword: string, params?: any) => api.post('/knowledge/search', null, { params: { keyword, ...params } }),
   // Task 6.2: 知识条目原文件下载 URL
   getItemFileUrl: (itemId: string) => `/api/v1/knowledge/items/${itemId}/file`,
+  // 模块 A：KB 成员管理
+  listKbMembers: (kbId: string) => api.get(`/knowledge/bases/${kbId}/members`),
+  addKbMember: (kbId: string, data: { user_id: string; role: string }) =>
+    api.post(`/knowledge/bases/${kbId}/members`, data),
+  updateKbMember: (kbId: string, userId: string, role: string) =>
+    api.put(`/knowledge/bases/${kbId}/members/${userId}`, { role }),
+  deleteKbMember: (kbId: string, userId: string) =>
+    api.delete(`/knowledge/bases/${kbId}/members/${userId}`),
+  getMyKbPermission: (kbId: string) => api.get(`/knowledge/bases/${kbId}/my-permission`),
+  // 模块 A：文档访问审批
+  requestDocumentAccess: (itemId: string, accessType: 'preview' | 'download') =>
+    api.post(`/knowledge/items/${itemId}/request-access`, { access_type: accessType }),
+  getDocumentAccessStatus: (itemId: string) => api.get(`/knowledge/items/${itemId}/access-status`),
 };
 
 // ========== 对话 ==========
@@ -183,20 +197,27 @@ export const approvalApi = {
 };
 
 // ========== 数据分析 ==========
+// 模块 B：所有时间范围接口统一支持 start_date / end_date（覆盖 days）
+export interface AnalyticsTimeParams {
+  days?: number;
+  start_date?: string;
+  end_date?: string;
+}
+
 export const analyticsApi = {
-  getOverview: () => api.get('/analytics/overview'),
-  getKnowledge: (days?: number) => api.get('/analytics/knowledge', { params: { days } }),
-  getChat: (days?: number) => api.get('/analytics/chat', { params: { days } }),
-  getQuality: () => api.get('/analytics/quality'),
-  getUsers: (days?: number) => api.get('/analytics/users', { params: { days } }),
+  getOverview: (params?: AnalyticsTimeParams) => api.get('/analytics/overview', { params }),
+  getKnowledge: (params?: AnalyticsTimeParams) => api.get('/analytics/knowledge', { params }),
+  getChat: (params?: AnalyticsTimeParams) => api.get('/analytics/chat', { params }),
+  getQuality: (params?: AnalyticsTimeParams) => api.get('/analytics/quality', { params }),
+  getUsers: (params?: AnalyticsTimeParams) => api.get('/analytics/users', { params }),
   trackEvent: (data: any) => api.post('/analytics/events', data),
   getEvents: (params?: any) => api.get('/analytics/events', { params }),
   // B5: 扩展指标（真实 DB 数据）
   getHotKnowledge: (limit?: number) => api.get('/analytics/knowledge/hot', { params: { limit } }),
-  getQualityTrend: (days?: number) => api.get('/analytics/quality/trend', { params: { days } }),
+  getQualityTrend: (params?: AnalyticsTimeParams) => api.get('/analytics/quality/trend', { params }),
   getMissedQuestions: (limit?: number) => api.get('/analytics/chat/missed', { params: { limit } }),
-  getLowQualityDist: () => api.get('/analytics/quality/low_dist'),
-  getNewUserTrend: (days?: number) => api.get('/analytics/users/new_trend', { params: { days } }),
+  getLowQualityDist: (params?: AnalyticsTimeParams) => api.get('/analytics/quality/low_dist', { params }),
+  getNewUserTrend: (params?: AnalyticsTimeParams) => api.get('/analytics/users/new_trend', { params }),
   // 首 token 耗时 TOP20 排行（质量分析）
   getTtftTop: (limit?: number) => api.get('/analytics/quality/ttft_top', { params: { limit } }),
   // 点踩反馈意见列表（质量分析）
@@ -215,6 +236,107 @@ export const adminApi = {
   listAuditLogs: (params?: any) => api.get('/admin/audit-logs', { params }),
   getSimpleUsers: (params?: { keyword?: string; role?: string; limit?: number }) =>
     api.get('/admin/users/simple', { params }),
+};
+
+// ========== 运维管控（Ops Console）==========
+export const opsApi = {
+  // 监控
+  getMonitoringOverview: () => api.get('/ops/monitoring/overview'),
+  getSystemMetrics: (params?: { hours?: number }) =>
+    api.get('/ops/monitoring/system', { params }),
+  getAlerts: () => api.get('/ops/monitoring/alerts'),
+  getServices: () => api.get('/ops/monitoring/services'),
+  getGrafanaDashboards: () => api.get('/ops/monitoring/grafana-dashboards'),
+  testAlert: () => api.post('/ops/monitoring/test-alert'),
+  // 运维监控增强：服务实例日志下载 + AI 诊断
+  getServiceLogsUrl: (serviceName: string, tail: number = 1000) =>
+    `${API_BASE}/api/v1/ops/monitoring/services/${encodeURIComponent(serviceName)}/logs?tail=${tail}`,
+  diagnoseServiceStreamUrl: (serviceName: string, tail: number = 500) =>
+    `${API_BASE}/api/v1/ops/monitoring/services/${encodeURIComponent(serviceName)}/diagnose?tail=${tail}`,
+  // 流水线
+  getPipelineRuns: (params?: any) => api.get('/ops/pipeline/runs', { params }),
+  getPipelineRun: (runId: number) => api.get(`/ops/pipeline/runs/${runId}`),
+  rerunPipeline: (runId: number) => api.post(`/ops/pipeline/runs/${runId}/rerun`),
+  deploy: (data: { env: string; image_tag: string }) => api.post('/ops/pipeline/deploy', data),
+  getDeployHistory: (params?: any) => api.get('/ops/pipeline/deploy/history', { params }),
+  // 测试
+  getTestRuns: (params?: any) => api.get('/ops/tests/runs', { params }),
+  getTestRun: (runId: string) => api.get(`/ops/tests/runs/${runId}`),
+  getTestReport: (runId: string) => api.get(`/ops/tests/runs/${runId}/report`),
+  runTests: (data: { scope: string }) => api.post('/ops/tests/run', data),
+  getTestConfig: () => api.get('/ops/tests/config'),
+  updateTestConfig: (data: any) => api.put('/ops/tests/config', data),
+  // 测试用例管理（CRUD + 批量执行 + 导入导出）
+  getTestCases: (params?: any) => api.get('/ops/test-cases', { params }),
+  getTestCase: (id: string) => api.get(`/ops/test-cases/${id}`),
+  createTestCase: (data: any) => api.post('/ops/test-cases', data),
+  updateTestCase: (id: string, data: any) => api.put(`/ops/test-cases/${id}`, data),
+  deleteTestCase: (id: string) => api.delete(`/ops/test-cases/${id}`),
+  batchDeleteTestCases: (caseIds: string[]) => api.post('/ops/test-cases/batch-delete', { case_ids: caseIds }),
+  batchExecuteTestCases: (caseIds: string[]) => api.post('/ops/test-cases/batch-execute', { case_ids: caseIds }),
+  executeSingleTestCase: (id: string) => api.post(`/ops/test-cases/${id}/execute`),
+  importTestCases: (cases: any[], overwrite: boolean = false) =>
+    api.post('/ops/test-cases/import', { cases, overwrite }),
+  exportTestCasesUrl: (params?: any, format: 'json' | 'csv' = 'json') =>
+    `${API_BASE}/api/v1/ops/test-cases/export?format=${format}${params ? '&' + new URLSearchParams(params).toString() : ''}`,
+  exportTestCases: (params?: any, format: 'json' | 'csv' = 'json') =>
+    api.get('/ops/test-cases/export', { params: { ...(params || {}), format }, responseType: 'blob' }),
+  // 配置
+  getMonitoringConfig: () => api.get('/ops/config/monitoring'),
+  updateMonitoringConfig: (data: any) => api.put('/ops/config/monitoring', data),
+  getPipelineConfig: () => api.get('/ops/config/pipeline'),
+  updatePipelineConfig: (data: any) => api.put('/ops/config/pipeline', data),
+  // 审计日志（基础）
+  getAuditLogs: (params?: any) => api.get('/ops/audit/logs', { params }),
+  getAuditLog: (logId: string) => api.get(`/ops/audit/logs/${logId}`),
+  getAuditStats: () => api.get('/ops/audit/stats'),
+  exportAuditLogs: (params?: any) =>
+    api.get('/ops/audit/export', { params, responseType: 'blob' }),
+  // ========== 审计日志增强（Phase 14-16）==========
+  // 异常检测规则
+  getAuditRules: () => api.get('/ops/audit/rules'),
+  createAuditRule: (data: any) => api.post('/ops/audit/rules', data),
+  updateAuditRule: (id: string, data: any) => api.put(`/ops/audit/rules/${id}`, data),
+  deleteAuditRule: (id: string) => api.delete(`/ops/audit/rules/${id}`),
+  testAuditRule: (id: string) => api.post(`/ops/audit/rules/${id}/test`),
+  // 异常告警
+  getAuditAlerts: (params?: any) => api.get('/ops/audit/alerts', { params }),
+  getAuditAlert: (id: string) => api.get(`/ops/audit/alerts/${id}`),
+  ackAuditAlert: (id: string) => api.post(`/ops/audit/alerts/${id}/ack`),
+  // 操作回放
+  getReplayByUser: (userId: string, params?: any) =>
+    api.get(`/ops/audit/replay/user/${userId}`, { params }),
+  getReplaySessions: (params?: any) => api.get('/ops/audit/replay/sessions', { params }),
+  getReplayByIpUa: (params: {
+    ip: string;
+    user_agent: string;
+    start_time?: string;
+    end_time?: string;
+  }) => api.get('/ops/audit/replay/by-ipua', { params }),
+  // 合规报表
+  getAuditReports: (params?: any) => api.get('/ops/audit/reports', { params }),
+  getAuditReport: (id: string) => api.get(`/ops/audit/reports/${id}`),
+  downloadAuditReport: (id: string) =>
+    api.get(`/ops/audit/reports/${id}/download`, { responseType: 'blob' }),
+  generateAuditReport: (data: {
+    period_type: string;
+    period_start: string;
+    period_end: string;
+  }) => api.post('/ops/audit/reports/generate', data),
+  getReportSchedule: () => api.get('/ops/audit/reports/schedule'),
+  updateReportSchedule: (data: any) => api.put('/ops/audit/reports/schedule', data),
+  getRiskUsers: (params?: any) => api.get('/ops/audit/risk-users', { params }),
+  // 保留策略
+  getRetention: () => api.get('/ops/audit/retention'),
+  updateRetention: (data: any) => api.put('/ops/audit/retention', data),
+  archiveNow: (data: { before_date: string }) =>
+    api.post('/ops/audit/retention/archive-now', data),
+  // ========== 对话链路追踪 ==========
+  getChatTraces: (params?: any) => api.get('/ops/traces', { params }),
+  getChatTrace: (traceId: string) => api.get(`/ops/traces/${traceId}`),
+  getChatTraceNodes: (traceId: string) => api.get(`/ops/traces/${traceId}/nodes`),
+  diagnoseTraceNodeStreamUrl: (traceId: string, nodeName: string) =>
+    `${API_BASE}/api/v1/ops/traces/${traceId}/nodes/${encodeURIComponent(nodeName)}/diagnose`,
 };
 
 export default api;

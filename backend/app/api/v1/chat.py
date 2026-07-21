@@ -32,6 +32,87 @@ from app.metrics import (
 router = APIRouter()
 
 
+# ==================== 对话链路追踪 ====================
+
+class _TraceCollector:
+    """对话链路追踪采集器：在 send_message 各节点前后记录耗时与状态
+
+    所有写入操作用 try/except 包裹，失败仅记录 warning，不影响主对话流程。
+    trace_id 串联一次请求的所有节点；status ∈ {success, failed, skipped}。
+    """
+
+    # 13 个必经数据节点定义：(node_name, node_label, node_order)
+    NODE_DEFINITIONS = [
+        ("session_check", "会话校验", 1),
+        ("intent_recognition", "意图识别", 2),
+        ("cache_exact", "精确缓存查询", 3),
+        ("cache_semantic", "语义缓存查询", 4),
+        ("query_rewrite", "查询改写", 5),
+        ("embedding", "Query 向量化", 6),
+        ("vector_search", "向量检索", 7),
+        ("keyword_search", "关键词检索", 8),
+        ("graph_search", "知识图谱检索", 9),
+        ("rerank", "重排", 10),
+        ("rag_retrieval", "RAG 检索汇总", 11),
+        ("llm_generate", "LLM 流式生成", 12),
+        ("persist", "持久化+缓存回写", 13),
+    ]
+
+    def __init__(self, session_id: uuid.UUID, tenant_id: Optional[uuid.UUID], user_id: Optional[uuid.UUID]):
+        self.trace_id = uuid.uuid4()
+        self.session_id = session_id
+        self.tenant_id = tenant_id
+        self.user_id = user_id
+        self.user_query: Optional[str] = None  # 由 send_message 设置（用户原始问题）
+        self.intent: Optional[str] = None      # 由 send_message 设置（意图识别结果）
+        self.records: List[dict] = []
+        self._node_map = {name: (label, order) for name, label, order in self.NODE_DEFINITIONS}
+
+    async def record(
+        self,
+        node_name: str,
+        status: str,
+        duration_ms: Optional[int] = None,
+        error_message: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ):
+        """记录一个节点（仅存内存，不立即写库）"""
+        if node_name not in self._node_map:
+            return
+        label, order = self._node_map[node_name]
+        self.records.append({
+            "trace_id": self.trace_id,
+            "session_id": self.session_id,
+            "user_id": self.user_id,
+            "tenant_id": self.tenant_id,
+            "node_name": node_name,
+            "node_label": label,
+            "node_order": order,
+            "status": status,
+            "duration_ms": duration_ms,
+            "error_message": error_message,
+            "node_metadata": metadata,
+            "user_query": self.user_query,
+            "intent": self.intent,
+        })
+
+    async def flush(self, message_id: Optional[uuid.UUID] = None):
+        """批量写入 chat_traces 表（独立 session，失败仅 warning）"""
+        if not self.records:
+            return
+        try:
+            from app.core.database import async_session_factory
+            from app.models.chat import ChatTrace
+            async with async_session_factory() as db:
+                for rec in self.records:
+                    if message_id is not None:
+                        rec["message_id"] = message_id
+                    db.add(ChatTrace(**rec))
+                await db.commit()
+        except Exception as e:
+            logger.warning(f"[trace] 写入 chat_traces 失败: {e}")
+
+
 def _check_session_owner(session, current_user):
     """S-5: 会话归属校验，越权返回 404（不泄露存在性）"""
     if current_user.get("role") == "super_admin":
@@ -211,16 +292,16 @@ async def _semantic_cache_lookup(
             tenant_filter = "tenant_id IS NULL"
             params = {"fp": fingerprint, "emb": emb_str}
         else:
-            tenant_filter = "tenant_id = :tid::uuid"
+            tenant_filter = "tenant_id = CAST(:tid AS uuid)"
             params = {"tid": str(tenant_id), "fp": fingerprint, "emb": emb_str}
         sql = text(f"""
             SELECT answer, sources, ttft_ms, rag_ms,
-                   1 - (query_embedding <=> :emb::vector) AS similarity
+                   1 - (query_embedding <=> CAST(:emb AS vector)) AS similarity
             FROM query_cache
             WHERE {tenant_filter}
               AND fingerprint = :fp
               AND expires_at > NOW()
-            ORDER BY query_embedding <=> :emb::vector
+            ORDER BY query_embedding <=> CAST(:emb AS vector)
             LIMIT 1
         """)
         result = await db.execute(sql, params)
@@ -239,6 +320,11 @@ async def _semantic_cache_lookup(
             }
     except Exception as e:
         logger.warning(f"语义缓存查询失败: {e}")
+        # 缓存查询失败不应污染主事务，否则后续 SQL 会进入 aborted 状态
+        try:
+            await db.rollback()
+        except Exception:
+            pass
     return None
 
 
@@ -262,7 +348,7 @@ async def _semantic_cache_store(
             tenant_filter = "tenant_id IS NULL"
             lru_params = {"fp": fingerprint}
         else:
-            tenant_filter = "tenant_id = :tid::uuid"
+            tenant_filter = "tenant_id = CAST(:tid AS uuid)"
             lru_params = {"fp": fingerprint, "tid": str(tenant_id)}
 
         # LRU 配额管控：超量时删除最老记录
@@ -349,7 +435,7 @@ async def _refresh_cache_ttl(
             tenant_filter = "tenant_id IS NULL"
             params = {"fp": fingerprint, "q": query, "ttl_sec": ttl}
         else:
-            tenant_filter = "tenant_id = :tid::uuid"
+            tenant_filter = "tenant_id = CAST(:tid AS uuid)"
             params = {"tid": str(tenant_id), "fp": fingerprint, "q": query, "ttl_sec": ttl}
         sql = sa_text(f"""
             UPDATE query_cache
@@ -489,12 +575,32 @@ async def send_message(
     db: AsyncSession = Depends(get_db),
 ):
     """发送消息（SSE 流式响应）"""
+    # ===== 链路追踪：节点 1 session_check =====
+    trace = _TraceCollector(
+        session_id=session_id,
+        tenant_id=None,  # 回填：session 加载后设置
+        user_id=uuid.UUID(current_user["user_id"]) if current_user.get("user_id") else None,
+    )
+    sc_start = time.time()
     result = await db.execute(select(ChatSession).where(ChatSession.id == session_id))
     session = result.scalar_one_or_none()
     if not session:
+        await trace.record("session_check", "failed", duration_ms=int((time.time() - sc_start) * 1000),
+                           error_message="会话不存在")
+        await trace.flush()
         raise HTTPException(status_code=404, detail="会话不存在")
     # S-5: 会话归属校验
-    _check_session_owner(session, current_user)
+    try:
+        _check_session_owner(session, current_user)
+        trace.tenant_id = session.tenant_id
+        await trace.record("session_check", "success", duration_ms=int((time.time() - sc_start) * 1000),
+                           metadata={"session_title": session.title})
+    except HTTPException as e:
+        trace.tenant_id = session.tenant_id
+        await trace.record("session_check", "failed", duration_ms=int((time.time() - sc_start) * 1000),
+                           error_message=f"归属校验失败: {e.detail}")
+        await trace.flush()
+        raise
 
     # 保存用户消息
     user_msg = ChatMessage(
@@ -510,6 +616,116 @@ async def send_message(
     await db.flush()
     chat_messages_total.labels(tenant_id=str(session.tenant_id) if session.tenant_id else "global", role="user").inc()
 
+    # ===== 链路追踪：节点 2 intent_recognition =====
+    # 提前查 history（供意图识别 + 查询改写 + LLM 生成复用）
+    history_result = await db.execute(
+        select(ChatMessage).where(ChatMessage.session_id == session_id).order_by(ChatMessage.created_at.desc()).limit(10)
+    )
+    history = history_result.scalars().all()
+    history.reverse()
+    history_dicts = [{"role": m.role, "content": m.content} for m in history if m.id != user_msg.id]
+
+    intent_result = None
+    # 提前 import，确保 except 分支也能使用
+    from app.rag.intent import intent_classifier, INTENT_CHITCHAT, INTENT_OTHER, INTENT_KNOWLEDGE_QA
+    try:
+        ir_start = time.time()
+        intent_result = await intent_classifier.classify(data.content, history_dicts)
+        await trace.record("intent_recognition", "success",
+                           duration_ms=intent_result.duration_ms,
+                           metadata={
+                               "intent": intent_result.intent,
+                               "confidence": intent_result.confidence,
+                               "source": intent_result.source,
+                           })
+    except Exception as e:
+        ir_start = ir_start if 'ir_start' in locals() else time.time()
+        await trace.record("intent_recognition", "failed",
+                           duration_ms=int((time.time() - ir_start) * 1000),
+                           error_message=str(e))
+        # 降级：默认 knowledge_qa
+        intent_result = type('IntentResult', (), {
+            'intent': INTENT_KNOWLEDGE_QA, 'confidence': 0.0, 'source': 'default', 'duration_ms': 0
+        })()
+
+    intent_label = intent_result.intent
+
+    # 设置 trace 的 user_query 和 intent（供列表页展示与筛选）
+    trace.user_query = data.content
+    trace.intent = intent_label
+
+    # ===== chitchat/other 链路：跳过 RAG，直接返回固定兜底话术 =====
+    # INTENT_OTHER 也走兜底：other 是模糊意图，走 RAG 风险大（可能返回不相关文档），
+    # 走兜底话术更安全，引导用户明确提问
+    if intent_result.intent in (INTENT_CHITCHAT, INTENT_OTHER):
+        # 标记后续 RAG 节点为 skipped（reason=intent_chitchat）
+        await trace.record("cache_exact", "skipped", metadata={"reason": "intent_chitchat"})
+        await trace.record("cache_semantic", "skipped", metadata={"reason": "intent_chitchat"})
+        await trace.record("query_rewrite", "skipped", metadata={"reason": "intent_chitchat"})
+        await trace.record("embedding", "skipped", metadata={"reason": "intent_chitchat"})
+        await trace.record("vector_search", "skipped", metadata={"reason": "intent_chitchat"})
+        await trace.record("keyword_search", "skipped", metadata={"reason": "intent_chitchat"})
+        await trace.record("graph_search", "skipped", metadata={"reason": "intent_chitchat"})
+        await trace.record("rerank", "skipped", metadata={"reason": "intent_chitchat"})
+        await trace.record("rag_retrieval", "skipped", metadata={"reason": "intent_chitchat"})
+
+        async def chitchat_stream():
+            """闲聊链路：直接返回固定兜底话术，不调 LLM 生成
+
+            设计要点：
+            - 不调 LLM 生成，TTFT <50ms（极快）
+            - 统一兜底话术，回复稳定一致，避免 LLM 闲聊回复质量不稳定
+            - 引导用户提出制造业知识库相关问题
+            """
+            # 闲聊固定兜底话术
+            full_response = (
+                "您好！我无法回答您的问题。我可以提供制造业相关的知识问答、"
+                "设备维护规程查询和工艺流程咨询等服务。\n\n"
+                "请问您有什么关于制造业的知识库相关问题吗？"
+            )
+
+            # 推送 thinking 事件
+            yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': intent_label})}\n\n"
+
+            # 一次性推送兜底话术（模拟 token 流，保持前端体验一致）
+            llm_start = time.time()
+            yield f"event: token\ndata: {json.dumps({'content': full_response})}\n\n"
+            ttft_ms = int((time.time() - llm_start) * 1000)
+            await trace.record("llm_generate", "skipped",
+                               duration_ms=ttft_ms,
+                               metadata={"reason": "chitchat_fallback",
+                                         "ttft_ms": ttft_ms,
+                                         "tokens_used": len(full_response),
+                                         "intent": intent_label})
+
+            # ===== 链路追踪：节点 13 persist =====
+            try:
+                ps_start = time.time()
+                assistant_msg = ChatMessage(
+                    session_id=session_id,
+                    role="assistant",
+                    content=full_response,
+                    sources=[],
+                    intent=intent_label,
+                    tokens_used=len(full_response),
+                )
+                db.add(assistant_msg)
+                session.message_count = (session.message_count or 0) + 1
+                await db.flush()
+                await trace.record("persist", "success",
+                                   duration_ms=int((time.time() - ps_start) * 1000),
+                                   metadata={"message_id": str(assistant_msg.id)})
+                await trace.flush(message_id=assistant_msg.id)
+            except Exception as e:
+                await trace.record("persist", "failed",
+                                   duration_ms=int((time.time() - ps_start) * 1000) if 'ps_start' in locals() else 0,
+                                   error_message=str(e))
+                await trace.flush()
+
+            yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': intent_label})}\n\n"
+
+        return StreamingResponse(chitchat_stream(), media_type="text/event-stream")
+
     # 答案缓存：查询前先尝试命中
     tenant_id = session.tenant_id
     fingerprint = None
@@ -518,19 +734,51 @@ async def send_message(
     tenant_label = str(tenant_id) if tenant_id else "global"
     if settings.CHAT_ANSWER_CACHE_ENABLED:
         fingerprint = await _knowledge_fingerprint(db, tenant_id)
+        # ===== 链路追踪：节点 2 cache_exact =====
+        ce_start = time.time()
         cached = await _get_cached_answer(tenant_id, data.content, fingerprint)
+        ce_status = "success" if cached else "skipped"
+        await trace.record("cache_exact", ce_status,
+                           duration_ms=int((time.time() - ce_start) * 1000),
+                           metadata={"cache_hit": bool(cached), "hit_type": "exact" if cached else None})
         if cached is None and settings.SEMANTIC_CACHE_ENABLED:
             # 精确未命中 → 语义缓存
-            query_embedding = await embedding_manager.embed_query(data.content)
+            # ===== 链路追踪：节点 4 embedding（语义缓存路径）=====
+            emb_start = time.time()
+            try:
+                query_embedding = await embedding_manager.embed_query(data.content)
+                await trace.record("embedding", "success",
+                                   duration_ms=int((time.time() - emb_start) * 1000),
+                                   metadata={"path": "semantic_cache"})
+            except Exception as e:
+                await trace.record("embedding", "failed",
+                                   duration_ms=int((time.time() - emb_start) * 1000),
+                                   error_message=str(e))
+                query_embedding = None
             # A3: 优先使用租户配置的相似度阈值，回退到全局 settings.SEMANTIC_CACHE_THRESHOLD
             cache_threshold = await _get_tenant_cache_threshold(db, tenant_id)
+            # ===== 链路追踪：节点 3 cache_semantic =====
+            cs_start = time.time()
             cached = await _semantic_cache_lookup(
                 db, tenant_id, query_embedding, fingerprint,
                 cache_threshold, settings.CHAT_ANSWER_CACHE_TTL,
             )
+            cs_status = "success" if cached else "skipped"
+            await trace.record("cache_semantic", cs_status,
+                               duration_ms=int((time.time() - cs_start) * 1000),
+                               metadata={"cache_hit": bool(cached), "hit_type": "semantic" if cached else None,
+                                         "similarity": cached.get("similarity") if cached else None})
             if cached:
                 cached["_semantic_hit"] = True
                 cached["_effective_threshold"] = cache_threshold  # 供 refresh_cache_ttl 阈值判断
+        else:
+            # 语义缓存未启用或精确命中 → 标记 cache_semantic 为 skipped
+            await trace.record("cache_semantic", "skipped",
+                               metadata={"reason": "exact_hit" if cached else "semantic_cache_disabled"})
+    else:
+        # 缓存未启用
+        await trace.record("cache_exact", "skipped", metadata={"reason": "cache_disabled"})
+        await trace.record("cache_semantic", "skipped", metadata={"reason": "cache_disabled"})
 
     # A1: 负缓存检查 - 精确+语义未命中时，若近期该 query 已被标记为 miss，直接返回降级响应
     # 避免 RAG 召回为空或 LLM 异常时热点 query 反复触发全链路
@@ -558,6 +806,16 @@ async def send_message(
         cache_type_label = "semantic" if cached.get("_semantic_hit") else "exact"
         chat_cache_hits_total.labels(tenant_id=tenant_label, cache_type=cache_type_label).inc()
 
+        # 缓存命中场景：标记 RAG/LLM 节点为 skipped
+        await trace.record("embedding", "skipped", metadata={"reason": "cache_hit"} if not query_embedding else {"reason": "already_computed_for_semantic"})
+        await trace.record("vector_search", "skipped", metadata={"reason": "cache_hit"})
+        await trace.record("keyword_search", "skipped", metadata={"reason": "cache_hit"})
+        await trace.record("query_rewrite", "skipped", metadata={"reason": "cache_hit"})
+        await trace.record("graph_search", "skipped", metadata={"reason": "cache_hit"})
+        await trace.record("rerank", "skipped", metadata={"reason": "cache_hit"})
+        await trace.record("rag_retrieval", "skipped", metadata={"reason": "cache_hit"})
+        await trace.record("llm_generate", "skipped", metadata={"reason": "cache_hit"})
+
         # A2: 高质量命中异步刷新 TTL（防 cache stampede）
         # 仅对 similarity >= threshold + 0.02 的高相似度命中刷新，避免低质量命中续期污染缓存
         # A3: 使用实际生效阈值（可能为租户配置），回退到全局配置
@@ -569,12 +827,14 @@ async def send_message(
             ))
 
         async def replay_cached_stream():
-            yield f"event: thinking\ndata: {json.dumps({'status': 'cache_hit', 'intent': 'knowledge_qa'})}\n\n"
+            yield f"event: thinking\ndata: {json.dumps({'status': 'cache_hit', 'intent': intent_label})}\n\n"
             # 按字符块流式回放，前端体验接近真实流式
             chunk_size = 8
             for i in range(0, len(cached_answer), chunk_size):
                 yield f"event: token\ndata: {json.dumps({'content': cached_answer[i:i+chunk_size], 'index': 0})}\n\n"
             # 保存 assistant 消息
+            # ===== 链路追踪：节点 10 persist（缓存命中路径）=====
+            ps_start = time.time()
             try:
                 from app.core.database import async_session_factory
                 async with async_session_factory() as save_session:
@@ -584,7 +844,7 @@ async def send_message(
                         role="assistant",
                         content=cached_answer,
                         sources=cached_sources,
-                        intent="knowledge_qa",
+                        intent=intent_label,
                         tokens_used=len(cached_answer),
                         latency_ms=0,
                         ttft_ms=0,
@@ -596,8 +856,15 @@ async def send_message(
                     if sess_obj:
                         sess_obj.message_count = (sess_obj.message_count or 0) + 1
                 await save_session.commit()
+                await trace.record("persist", "success",
+                                   duration_ms=int((time.time() - ps_start) * 1000),
+                                   metadata={"cache_hit": True, "tokens_used": len(cached_answer)})
             except Exception as e:
                 logger.warning(f"保存缓存命中助手消息失败: {e}")
+                await trace.record("persist", "failed",
+                                   duration_ms=int((time.time() - ps_start) * 1000),
+                                   error_message=str(e))
+            await trace.flush(message_id=uuid.UUID(assistant_msg_id_cached))
             done_payload = {
                 "message_id": assistant_msg_id_cached,
                 "sources": cached_sources,
@@ -618,10 +885,22 @@ async def send_message(
         negative_answer = "抱歉，我暂时无法回答这个问题，请稍后重试或换个方式提问。"
         assistant_msg_id_neg = str(uuid.uuid4())
 
+        # 负缓存场景：标记 RAG/LLM 节点为 skipped
+        await trace.record("embedding", "skipped", metadata={"reason": "negative_cache_hit"})
+        await trace.record("vector_search", "skipped", metadata={"reason": "negative_cache_hit"})
+        await trace.record("keyword_search", "skipped", metadata={"reason": "negative_cache_hit"})
+        await trace.record("query_rewrite", "skipped", metadata={"reason": "negative_cache_hit"})
+        await trace.record("graph_search", "skipped", metadata={"reason": "negative_cache_hit"})
+        await trace.record("rerank", "skipped", metadata={"reason": "negative_cache_hit"})
+        await trace.record("rag_retrieval", "skipped", metadata={"reason": "negative_cache_hit"})
+        await trace.record("llm_generate", "skipped", metadata={"reason": "negative_cache_hit"})
+
         async def replay_negative_stream():
-            yield f"event: thinking\ndata: {json.dumps({'status': 'negative_cache_hit', 'intent': 'knowledge_qa'})}\n\n"
+            yield f"event: thinking\ndata: {json.dumps({'status': 'negative_cache_hit', 'intent': intent_label})}\n\n"
             yield f"event: token\ndata: {json.dumps({'content': negative_answer, 'index': 0})}\n\n"
             # 保存 assistant 消息
+            # ===== 链路追踪：节点 10 persist（负缓存路径）=====
+            ps_start = time.time()
             try:
                 from app.core.database import async_session_factory
                 async with async_session_factory() as save_session:
@@ -631,7 +910,7 @@ async def send_message(
                         role="assistant",
                         content=negative_answer,
                         sources=[],
-                        intent="knowledge_qa",
+                        intent=intent_label,
                         tokens_used=len(negative_answer),
                         latency_ms=0,
                         ttft_ms=0,
@@ -643,27 +922,152 @@ async def send_message(
                     if sess_obj:
                         sess_obj.message_count = (sess_obj.message_count or 0) + 1
                 await save_session.commit()
+                await trace.record("persist", "success",
+                                   duration_ms=int((time.time() - ps_start) * 1000),
+                                   metadata={"negative_cache_hit": True})
             except Exception as e:
                 logger.warning(f"保存负缓存命中助手消息失败: {e}")
+                await trace.record("persist", "failed",
+                                   duration_ms=int((time.time() - ps_start) * 1000),
+                                   error_message=str(e))
+            await trace.flush(message_id=uuid.UUID(assistant_msg_id_neg))
             yield f"event: done\ndata: {json.dumps({'message_id': assistant_msg_id_neg, 'sources': [], 'tokens_used': len(negative_answer), 'latency_ms': 0, 'ttft_ms': 0, 'rag_ms': 0, 'cache_hit': False, 'negative_cache_hit': True})}\n\n"
 
         return StreamingResponse(replay_negative_stream(), media_type="text/event-stream")
 
-    # 构建对话历史
-    history_result = await db.execute(
-        select(ChatMessage).where(ChatMessage.session_id == session_id).order_by(ChatMessage.created_at.desc()).limit(10)
-    )
-    history = history_result.scalars().all()
-    history.reverse()
+    # ===== 链路追踪：节点 5 query_rewrite（仅多轮 + knowledge_qa 触发）=====
+    # history_dicts 已在 intent_recognition 节点提前查询（行 617-622），此处直接复用
+    # TTFT 优化：若 embedding 未在 cache_semantic 路径计算（query_embedding is None），
+    # 则与 query_rewrite 并行执行（节省 ~80ms embedding 耗时）
+    search_query = data.content  # 默认用原 query
+    need_rewrite = (bool(history_dicts) and intent_label == "knowledge_qa"
+                    and settings.QUERY_REWRITE_ENABLED)
+    need_embedding = query_embedding is None  # cache_semantic 未启用或未触发时为 True
+
+    if need_rewrite and need_embedding:
+        # 并行执行 embedding + query_rewrite（TTFT 优化）
+        from app.rag.query_rewrite import query_rewriter
+        parallel_start = time.time()
+        emb_task = embedding_manager.embed_query(data.content)
+        rewrite_task = query_rewriter.rewrite(data.content, history_dicts)
+        emb_result, rewrite_result = await asyncio.gather(
+            emb_task, rewrite_task, return_exceptions=True
+        )
+        parallel_duration = int((time.time() - parallel_start) * 1000)
+
+        # 处理 embedding 结果
+        if isinstance(emb_result, Exception):
+            await trace.record("embedding", "failed",
+                               duration_ms=parallel_duration,
+                               error_message=str(emb_result))
+            query_embedding = None  # retriever 内部会兜底计算
+        else:
+            query_embedding = emb_result
+            await trace.record("embedding", "success",
+                               duration_ms=parallel_duration,
+                               metadata={"path": "parallel_with_rewrite"})
+
+        # 处理 rewrite 结果
+        if isinstance(rewrite_result, Exception):
+            await trace.record("query_rewrite", "failed",
+                               duration_ms=parallel_duration,
+                               error_message=str(rewrite_result))
+        else:
+            await trace.record("query_rewrite",
+                               "success" if rewrite_result.changed else "skipped",
+                               duration_ms=rewrite_result.duration_ms,
+                               metadata={"original": data.content,
+                                         "rewritten": rewrite_result.rewritten_query,
+                                         "changed": rewrite_result.changed,
+                                         "source": rewrite_result.source,
+                                         "cached": rewrite_result.cached})
+            if rewrite_result.changed:
+                search_query = rewrite_result.rewritten_query
+
+    elif need_rewrite:
+        # 仅 query_rewrite（embedding 已在 cache_semantic 路径计算）
+        from app.rag.query_rewrite import query_rewriter
+        qr_start = time.time()
+        try:
+            rewrite_result = await query_rewriter.rewrite(data.content, history_dicts)
+            await trace.record("query_rewrite",
+                               "success" if rewrite_result.changed else "skipped",
+                               duration_ms=rewrite_result.duration_ms,
+                               metadata={"original": data.content,
+                                         "rewritten": rewrite_result.rewritten_query,
+                                         "changed": rewrite_result.changed,
+                                         "source": rewrite_result.source,
+                                         "cached": rewrite_result.cached})
+            if rewrite_result.changed:
+                search_query = rewrite_result.rewritten_query
+        except Exception as e:
+            await trace.record("query_rewrite", "failed",
+                               duration_ms=int((time.time() - qr_start) * 1000),
+                               error_message=str(e))
+
+    else:
+        # 不需要改写（首轮或非 knowledge_qa）
+        await trace.record("query_rewrite", "skipped",
+                           metadata={"reason": "first_turn_or_non_knowledge_qa"})
 
     # RAG 检索：向量 + 关键词混合检索（RRF 融合）
+    # 注：embedding 用原 query 计算（保持语义缓存一致性），改写仅影响关键词检索与图谱实体抽取
     rag_start = time.time()
+    retriever_inst = HybridRetriever()
     try:
-        retrieved_docs = await HybridRetriever().retrieve(data.content, top_k=10, query_embedding=query_embedding)
+        retrieved_docs = await retriever_inst.retrieve(search_query, top_k=10, query_embedding=query_embedding)
+        rag_status = "success" if retrieved_docs else "success"  # 召回为空不算失败
     except Exception as e:
         logger.warning(f"RAG 检索失败: {e}")
         retrieved_docs = []
+        rag_status = "failed"
+        await trace.record("rag_retrieval", "failed",
+                           duration_ms=int((time.time() - rag_start) * 1000),
+                           error_message=str(e))
     rag_ms = int((time.time() - rag_start) * 1000)
+
+    # ===== 链路追踪：节点 4-8 从 retriever.last_trace 读取子步骤 =====
+    # 若 embedding 已在语义缓存路径计算，则节点 4 已记录，此处不覆盖
+    sub_trace = getattr(retriever_inst, "last_trace", {}) or {}
+    emb_trace = sub_trace.get("embedding")
+    if emb_trace and emb_trace.get("status") != "skipped":
+        # retriever 内部计算的 embedding（query_embedding 为 None 时）
+        await trace.record("embedding", emb_trace["status"],
+                           duration_ms=emb_trace.get("duration_ms"),
+                           error_message=emb_trace.get("error"),
+                           metadata={"path": "rag_retrieval"})
+    elif not query_embedding:
+        # 未经过缓存路径也未经过 retriever 计算（异常情况）
+        await trace.record("embedding", "skipped", metadata={"reason": "not_triggered"})
+
+    vs_trace = sub_trace.get("vector_search", {})
+    await trace.record("vector_search", vs_trace.get("status", "skipped"),
+                       duration_ms=vs_trace.get("duration_ms"),
+                       error_message=vs_trace.get("error"),
+                       metadata={"count": vs_trace.get("count", 0)})
+
+    ks_trace = sub_trace.get("keyword_search", {})
+    await trace.record("keyword_search", ks_trace.get("status", "skipped"),
+                       duration_ms=ks_trace.get("duration_ms"),
+                       error_message=ks_trace.get("error"),
+                       metadata={"count": ks_trace.get("count", 0)})
+
+    rr_trace = sub_trace.get("rerank", {})
+    await trace.record("rerank", rr_trace.get("status", "skipped"),
+                       duration_ms=rr_trace.get("duration_ms"),
+                       error_message=rr_trace.get("error"))
+
+    gs_trace = sub_trace.get("graph_search", {})
+    await trace.record("graph_search", gs_trace.get("status", "skipped"),
+                       duration_ms=gs_trace.get("duration_ms"),
+                       error_message=gs_trace.get("error"),
+                       metadata={"count": gs_trace.get("count", 0)})
+
+    # 节点 8 rag_retrieval（总耗时）
+    if rag_status != "failed":
+        await trace.record("rag_retrieval", "success",
+                           duration_ms=rag_ms,
+                           metadata={"retrieved_count": len(retrieved_docs)})
 
     # A1: RAG 召回为空时写入负缓存，TTL 内相同 query 直接返回降级响应，避免热点 miss 雪崩
     if not retrieved_docs and settings.CHAT_NEGATIVE_CACHE_ENABLED and fingerprint is not None:
@@ -694,16 +1098,61 @@ async def send_message(
     # 流式生成回复
     async def generate_stream():
         # 思考阶段（立即推送，无人工延迟）
-        yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': 'knowledge_qa'})}\n\n"
+        yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': intent_label})}\n\n"
 
         # 检索阶段
         yield f"event: retrieving\ndata: {json.dumps({'status': 'retrieving', 'sources_count': len(sources)})}\n\n"
 
+        # ===== 兜底 1：RAG 检索为空时，直接返回统一兜底话术，不让 LLM 基于空 context 幻觉 =====
+        if not sources:
+            llm_start = time.time()
+            # 统一兜底话术（与 chitchat 链路一致）
+            full_response = (
+                "您好！我无法回答您的问题。我可以提供制造业相关的知识问答、"
+                "设备维护规程查询和工艺流程咨询等服务。\n\n"
+                "请问您有什么关于制造业的知识库相关问题吗？"
+            )
+            yield f"event: token\ndata: {json.dumps({'content': full_response, 'index': 0})}\n\n"
+            ttft_ms = int((time.time() - llm_start) * 1000)
+            await trace.record("llm_generate", "skipped",
+                               duration_ms=ttft_ms,
+                               metadata={"reason": "empty_sources_fallback",
+                                         "ttft_ms": ttft_ms, "tokens_used": len(full_response)})
+            # 持久化
+            ps_start = time.time()
+            try:
+                assistant_msg = ChatMessage(
+                    session_id=session_id,
+                    role="assistant",
+                    content=full_response,
+                    sources=[],
+                    intent=intent_label,
+                    tokens_used=len(full_response),
+                )
+                db.add(assistant_msg)
+                session.message_count = (session.message_count or 0) + 1
+                await db.flush()
+                await trace.record("persist", "success",
+                                   duration_ms=int((time.time() - ps_start) * 1000),
+                                   metadata={"message_id": str(assistant_msg.id)})
+                await trace.flush(message_id=assistant_msg.id)
+            except Exception as e:
+                await trace.record("persist", "failed",
+                                   duration_ms=int((time.time() - ps_start) * 1000) if 'ps_start' in locals() else 0,
+                                   error_message=str(e))
+                await trace.flush()
+            yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': intent_label})}\n\n"
+            return
+
         # 真流式生成：逐 chunk 推送 LLM 输出，首 token 即返回
+        # ===== 链路追踪：节点 9 llm_generate =====
+        llm_start = time.time()
         start_time = time.time()
         first_token_time = None
         full_response = ""
-        history_dicts = [{"role": m.role, "content": m.content} for m in history]
+        llm_failed = False
+        llm_error = None
+        # history_dicts 已在 intent_recognition 节点查询并构造（闭包复用）
 
         try:
             async for token_chunk in generator.generate_stream(
@@ -715,16 +1164,30 @@ async def send_message(
                 yield f"event: token\ndata: {json.dumps({'content': token_chunk, 'index': 0})}\n\n"
         except Exception as e:
             logger.warning(f"LLM 流式生成异常: {e}")
+            llm_failed = True
+            llm_error = str(e)
             if not full_response:
                 full_response = "抱歉，回答生成失败，请稍后重试"
                 yield f"event: token\ndata: {json.dumps({'content': full_response, 'index': 0})}\n\n"
 
         latency_ms = int((time.time() - start_time) * 1000)
         ttft_ms = int((first_token_time - start_time) * 1000) if first_token_time else latency_ms
+        llm_duration = int((time.time() - llm_start) * 1000)
+
+        await trace.record("llm_generate",
+                           "failed" if llm_failed else "success",
+                           duration_ms=llm_duration,
+                           error_message=llm_error,
+                           metadata={"tokens_used": len(full_response),
+                                     "ttft_ms": ttft_ms, "latency_ms": latency_ms})
 
         # 限制返回给前端的来源数为 RAG_FINAL_TOP_K（默认 3）
         sources_for_client = sources[:settings.RAG_FINAL_TOP_K]
 
+        # ===== 链路追踪：节点 10 persist =====
+        ps_start = time.time()
+        persist_failed = False
+        persist_error = None
         # 保存助手消息：使用独立 session（注入的 db 已随端点返回关闭）
         # 不持久化会导致点赞点踩 404、历史会话无 assistant 答案、对话历史缺失
         assistant_msg_id = str(uuid.uuid4())
@@ -737,7 +1200,7 @@ async def send_message(
                     role="assistant",
                     content=full_response,
                     sources=sources_for_client,
-                    intent="knowledge_qa",
+                    intent=intent_label,
                     tokens_used=len(full_response),
                     latency_ms=latency_ms,
                     ttft_ms=ttft_ms,
@@ -754,6 +1217,8 @@ async def send_message(
                 await save_session.commit()
         except Exception as e:
             logger.warning(f"保存助手消息失败: {e}")
+            persist_failed = True
+            persist_error = str(e)
 
         # 回写答案缓存
         if settings.CHAT_ANSWER_CACHE_ENABLED and fingerprint is not None and full_response:
@@ -777,6 +1242,16 @@ async def send_message(
                     await cache_db.commit()
             except Exception as e:
                 logger.warning(f"语义缓存写入失败: {e}")
+
+        await trace.record("persist",
+                           "failed" if persist_failed else "success",
+                           duration_ms=int((time.time() - ps_start) * 1000),
+                           error_message=persist_error,
+                           metadata={"tokens_used": len(full_response),
+                                     "cache_writeback": settings.CHAT_ANSWER_CACHE_ENABLED and bool(fingerprint)})
+
+        # flush 所有 trace 记录到 chat_traces 表
+        await trace.flush(message_id=uuid.UUID(assistant_msg_id))
 
         # TTFT 埋点 + assistant 消息计数
         try:

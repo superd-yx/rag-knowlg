@@ -1,12 +1,13 @@
 'use client';
 import React, { useState, useEffect, useMemo } from 'react';
 import { Card, Table, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer } from 'antd';
-import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined } from '@ant-design/icons';
+import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined, SettingOutlined } from '@ant-design/icons';
 import { knowledgeApi, analyticsApi } from '@/services/api';
-import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff } from '@/types';
+import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff, CLASSIFICATION_LABELS } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import KnowledgeTable from '@/components/knowledge/KnowledgeTable';
 import VersionDrawer from '@/components/knowledge/VersionDrawer';
+import KbManageDrawer from '@/components/knowledge/KbManageDrawer';
 import QAPairsTab from './qa-pairs-tab';
 
 export default function KnowledgePage() {
@@ -31,6 +32,10 @@ export default function KnowledgePage() {
   const [diffData, setDiffData] = useState<VersionDiff | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffTitle, setDiffTitle] = useState('');
+  // 模块 A：上传文档时密级选择 + KB 管理抽屉
+  const [uploadClassification, setUploadClassification] = useState<string>('internal');
+  const [kbManageOpen, setKbManageOpen] = useState(false);
+  const [managingKb, setManagingKb] = useState<KnowledgeBase | null>(null);
 
   useEffect(() => {
     loadBases();
@@ -131,7 +136,7 @@ export default function KnowledgePage() {
       return;
     }
     try {
-      const res = await knowledgeApi.uploadDocument(selectedBase, file);
+      const res = await knowledgeApi.uploadDocument(selectedBase, file, uploadClassification);
       message.success(`上传成功，切片数: ${res.data.data.chunk_count}`);
       // 埋点：上传文档
       try {
@@ -280,6 +285,9 @@ export default function KnowledgePage() {
                 { title: '知识库ID', dataIndex: 'id', key: 'id', width: 120, ellipsis: true, render: (id: string) => id ? id.substring(0, 8) + '...' : '-' },
                 { title: '名称', dataIndex: 'name', key: 'name' },
                 { title: '分类', dataIndex: 'category', key: 'category' },
+                { title: '默认密级', dataIndex: 'default_classification', key: 'default_classification', width: 100,
+                  render: (c: string) => c ? <Tag color={c === 'secret' ? 'red' : c === 'confidential' ? 'orange' : c === 'public' ? 'green' : 'blue'}>{CLASSIFICATION_LABELS[c as keyof typeof CLASSIFICATION_LABELS] || c}</Tag> : <Tag color="blue">内部公开</Tag>,
+                },
                 { title: '文档数', dataIndex: 'doc_count', key: 'doc_count' },
                 { title: '切片数', dataIndex: 'chunk_count', key: 'chunk_count' },
                 { title: '状态', dataIndex: 'status', key: 'status',
@@ -287,9 +295,10 @@ export default function KnowledgePage() {
                 { title: '创建者', dataIndex: 'created_by_name', key: 'created_by_name', width: 140, render: (text: string) => text || '-' },
                 { title: '创建时间', dataIndex: 'created_at', key: 'created_at',
                   render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
-                { title: '操作', key: 'actions', width: 120,
+                { title: '操作', key: 'actions', width: 160,
                   render: (_: any, record: KnowledgeBase) => (
                     <Space>
+                      <Button type="text" size="small" icon={<SettingOutlined />} aria-label="管理" title="成员与密级策略" onClick={() => { setManagingKb(record); setKbManageOpen(true); }} />
                       <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => handleEditBase(record)} />
                       <Button type="text" size="small" danger icon={<DeleteOutlined />} aria-label="删除" onClick={() => handleDeleteBase(record)} />
                     </Space>
@@ -328,6 +337,9 @@ export default function KnowledgePage() {
               { label: '法规标准', value: 'regulation' },
             ]} />
           </Form.Item>
+          <Form.Item name="default_classification" label="默认密级" initialValue="internal" tooltip="新建条目未指定密级时取此默认值；可在管理抽屉中修改">
+            <Select options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))} />
+          </Form.Item>
         </Form>
       </Modal>
 
@@ -364,8 +376,20 @@ export default function KnowledgePage() {
             <Select
               placeholder="选择知识库"
               style={{ width: '100%' }}
-              onChange={(val) => setSelectedBase(val)}
+              onChange={(val) => {
+                setSelectedBase(val);
+                // 自动取该 KB 的 default_classification 作为默认密级
+                const kb = bases.find((b) => b.id === val);
+                setUploadClassification(kb?.default_classification || 'internal');
+              }}
               options={bases.map((b) => ({ label: b.name, value: b.id }))}
+            />
+          </Form.Item>
+          <Form.Item label="密级" required tooltip="机密/绝密文档需走访问审批或 stricter 审批流程">
+            <Select
+              value={uploadClassification}
+              onChange={setUploadClassification}
+              options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))}
             />
           </Form.Item>
           <Upload.Dragger
@@ -400,6 +424,14 @@ export default function KnowledgePage() {
         onClose={() => { setVersionDrawerOpen(false); setVersionItem(null); setVersions([]); }}
         onViewDiff={handleViewDiff}
         onRollback={handleRollback}
+      />
+
+      {/* 模块 A：知识库管理抽屉（成员管理 + 密级策略） */}
+      <KbManageDrawer
+        open={kbManageOpen}
+        kb={managingKb}
+        onClose={() => { setKbManageOpen(false); setManagingKb(null); }}
+        onUpdated={() => loadBases()}
       />
 
       {/* Task 14.2 / 14.3: 版本差异展示 Modal */}

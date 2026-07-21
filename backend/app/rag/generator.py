@@ -105,6 +105,79 @@ class ResponseGenerator:
             logger.warning(f"LLM 流式生成失败: {e}")
             yield self._fallback_response(query, context)
 
+    async def generate_chitchat_stream(
+        self,
+        query: str,
+        history: List[Dict[str, Any]] = None,
+    ) -> AsyncGenerator[str, None]:
+        """闲聊流式生成：使用专门的闲聊 prompt，不走 RAG context
+
+        用法：
+            async for chunk in generator.generate_chitchat_stream(query, history):
+                yield chunk
+
+        设计要点：
+        - 先直接回应用户闲聊（无法回答的坦诚说明，如天气/时间）
+        - 简要介绍系统能力（制造业知识库问答）
+        - 简短回复（max_tokens 限制）
+        """
+        prompt = self._build_chitchat_prompt(query, history)
+
+        if not self.api_key or self._llm is None:
+            # 降级：一次性返回闲聊兜底文本
+            yield self._chitchat_fallback(query)
+            return
+
+        try:
+            # 闲聊使用更小的 max_tokens，避免冗长回复
+            from langchain_core.messages import HumanMessage as _HM
+            chitchat_llm = self._llm.model_copy(update={"max_tokens": 256})
+            async for chunk in chitchat_llm.astream([_HM(content=prompt)]):
+                content = getattr(chunk, "content", None)
+                if content:
+                    yield content
+        except Exception as e:
+            logger.warning(f"LLM 闲聊流式生成失败: {e}")
+            yield self._chitchat_fallback(query)
+
+    def _build_chitchat_prompt(
+        self,
+        query: str,
+        history: List[Dict[str, Any]] = None,
+    ) -> str:
+        """构建闲聊 prompt（不走 RAG context）
+
+        回复策略：
+        1. 先直接回应用户闲聊（如无法回答天气/时间，坦诚说明）
+        2. 简要介绍系统能力（制造业知识库问答、文档检索等）
+        3. 简短友好（不超过 150 字）
+        """
+        history_text = ""
+        if history:
+            recent = history[-3:]
+            for msg in recent:
+                role = "用户" if msg.get("role") == "user" else "助手"
+                history_text += f"{role}: {msg.get('content', '')[:120]}\n"
+
+        return f"""你是制造业知识库助手。对于闲聊问题，请按以下要求回复：
+
+1. 先直接回应用户的闲聊（如果是天气/时间等你无法获取的信息，坦诚说明你无法查询）
+2. 简要介绍你能提供的功能（如：制造业知识问答、设备维护规程查询、工艺流程咨询等）
+3. 回复要简短友好（不超过 150 字），引导用户提出知识库相关问题
+
+历史对话：
+{history_text}
+
+用户问题：{query}
+
+回复："""
+
+    def _chitchat_fallback(self, query: str) -> str:
+        """闲聊降级回复（LLM 不可用时）"""
+        return ("您好，我是制造业知识库助手，无法查询天气/时间等实时信息。"
+                "我可以为您解答制造业相关知识，如设备维护、工艺流程、操作规程等。"
+                "请问有什么知识库相关的问题想了解吗？")
+
     def _build_prompt(
         self,
         query: str,

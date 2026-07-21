@@ -1,26 +1,33 @@
 'use client';
 import React, { useState, useEffect, useRef } from 'react';
-import { Spin, Alert, Image, Button, Space, Typography } from 'antd';
+import { Spin, Alert, Image, Button, Space, Typography, message } from 'antd';
 import { Document, Page, pdfjs } from 'react-pdf';
-import { authApi } from '@/services/api';
+import { authApi, API_BASE, knowledgeApi } from '@/services/api';
+import { DocumentAccessStatus, CLASSIFICATION_LABELS } from '@/types';
 
 // Task 5.6: 配置 pdfjs worker（react-pdf v9 用 cdnjs）
 pdfjs.GlobalWorkerOptions.workerSrc = `//cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjs.version}/pdf.worker.min.mjs`;
 
-const { Paragraph } = Typography;
+const { Paragraph, Text } = Typography;
 
 export interface FilePreviewProps {
   fileUrl: string;       // 如 "/api/v1/knowledge/items/{id}/file"
   fileType: string | null;
   fileName: string;
   content?: string | null;  // 不支持格式时降级显示
+  itemId?: string;          // 模块 A：知识条目 ID，用于访问审批
 }
 
-export default function FilePreview({ fileUrl, fileType, fileName, content }: FilePreviewProps) {
+export default function FilePreview({ fileUrl, fileType, fileName, content, itemId }: FilePreviewProps) {
   // Task 5.3: 内部状态
   const [fileToken, setFileToken] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>('');
+
+  // 模块 A：访问审批状态
+  const [accessStatus, setAccessStatus] = useState<DocumentAccessStatus | null>(null);
+  const [accessChecking, setAccessChecking] = useState(false);
+  const [requestingAccess, setRequestingAccess] = useState(false);
 
   // PDF 状态
   const [numPages, setNumPages] = useState(0);
@@ -32,6 +39,8 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
   const [docxRendering, setDocxRendering] = useState(true);
   // docx 渲染/加载失败的局部错误（独立于全局 error，避免触发提前返回，便于在 docx 分支降级展示 content）
   const [docxError, setDocxError] = useState<string>('');
+  // PDF 加载失败的局部错误（独立于全局 error，便于在 PDF 分支降级展示 content）
+  const [pdfError, setPdfError] = useState<string>('');
 
   // xlsx 渲染后的 HTML 表格
   const [sheetHtml, setSheetHtml] = useState<string>('');
@@ -39,7 +48,22 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
   // txt/csv 文本内容
   const [textContent, setTextContent] = useState<string>('');
 
-  // Task 5.1: 挂载时获取短期 token
+  // 模块 A：加载访问状态
+  const loadAccessStatus = async () => {
+    if (!itemId) return;
+    setAccessChecking(true);
+    try {
+      const resp = await knowledgeApi.getDocumentAccessStatus(itemId);
+      setAccessStatus(resp.data.data);
+    } catch {
+      // 静默失败：不阻塞预览
+      setAccessStatus(null);
+    } finally {
+      setAccessChecking(false);
+    }
+  };
+
+  // Task 5.1: 挂载时获取短期 token + 访问状态
   useEffect(() => {
     const loadToken = async () => {
       try {
@@ -52,12 +76,83 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
       }
     };
     loadToken();
-  }, []);
+    loadAccessStatus();
+  }, [itemId]);
 
-  // Task 5.4: 构造完整 URL
-  const fullUrl = fileToken ? `${fileUrl}?token=${encodeURIComponent(fileToken)}` : '';
+  // 模块 A：发起访问审批
+  const handleRequestAccess = async (accessType: 'preview' | 'download') => {
+    if (!itemId) return;
+    setRequestingAccess(true);
+    try {
+      const resp = await knowledgeApi.requestDocumentAccess(itemId, accessType);
+      const data = resp.data.data;
+      if (data.has_token) {
+        message.success('已获得访问令牌');
+        loadAccessStatus();
+      } else if (data.request_id) {
+        message.success(`访问审批已发起，审批 ID：${data.request_id}`);
+        loadAccessStatus();
+      }
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '发起访问审批失败');
+    } finally {
+      setRequestingAccess(false);
+    }
+  };
+
+  // Task 5.4: 构造完整 URL（拼接 API_BASE，避免相对路径在前端 host 上 404）
+  const fullUrl = fileToken ? `${API_BASE}${fileUrl}?token=${encodeURIComponent(fileToken)}` : '';
+
+  // 模块 A：若访问状态显示 preview 不允许且需要审批，渲染申请访问 UI
+  if (accessStatus && !accessStatus.preview.allowed) {
+    const cls = accessStatus.classification as keyof typeof CLASSIFICATION_LABELS;
+    const clsLabel = CLASSIFICATION_LABELS[cls] || accessStatus.classification;
+    const reqStatus = accessStatus.preview.request_status;
+    return (
+      <div style={{ padding: 24, textAlign: 'center' }}>
+        <Alert
+          type="warning"
+          message={`该文档为「${clsLabel}」级别，需发起访问审批后方可预览`}
+          showIcon
+          style={{ marginBottom: 16 }}
+        />
+        {reqStatus === 'pending' && (
+          <Alert
+            type="info"
+            message={`访问审批进行中（审批 ID：${accessStatus.preview.request_id || '-'}），请等待审批人处理`}
+            style={{ marginBottom: 16 }}
+          />
+        )}
+        <Space>
+          <Button
+            type="primary"
+            loading={requestingAccess}
+            disabled={reqStatus === 'pending'}
+            onClick={() => handleRequestAccess('preview')}
+          >
+            {reqStatus === 'pending' ? '审批中' : '申请预览权限'}
+          </Button>
+          <Button
+            loading={requestingAccess}
+            disabled={reqStatus === 'pending'}
+            onClick={() => handleRequestAccess('download')}
+          >
+            申请下载权限
+          </Button>
+          <Button onClick={loadAccessStatus} loading={accessChecking}>刷新状态</Button>
+        </Space>
+      </div>
+    );
+  }
 
   const onDocumentLoadSuccess = ({ numPages }: { numPages: number }) => setNumPages(numPages);
+
+  // PDF: 文件切换时重置局部错误与分页状态
+  useEffect(() => {
+    setPdfError('');
+    setNumPages(0);
+    setPageNumber(1);
+  }, [fileType, fullUrl]);
 
   // Task 5.5 docx: 动态 import docx-preview，渲染为 HTML
   // 注意：docx-preview 的 renderAsync 会把 Word 文档内容（段落、标题、表格等）渲染为 HTML
@@ -165,26 +260,70 @@ export default function FilePreview({ fileUrl, fileType, fileName, content }: Fi
   if (ft === 'pdf') {
     return (
       <div>
-        <Space style={{ marginBottom: 12 }}>
-          <Button onClick={() => setPageNumber((p) => Math.max(1, p - 1))} disabled={pageNumber <= 1}>
-            上一页
-          </Button>
-          <span>{pageNumber} / {numPages}</span>
-          <Button
-            onClick={() => setPageNumber((p) => Math.min(numPages, p + 1))}
-            disabled={pageNumber >= numPages}
-          >
-            下一页
-          </Button>
-          <Button onClick={() => setScale((s) => Math.max(0.5, s - 0.2))}>-</Button>
-          <span>{Math.round(scale * 100)}%</span>
-          <Button onClick={() => setScale((s) => Math.min(3, s + 0.2))}>+</Button>
-        </Space>
-        <div style={{ maxHeight: 600, overflow: 'auto' }}>
-          <Document file={fullUrl} onLoadSuccess={onDocumentLoadSuccess}>
-            <Page pageNumber={pageNumber} scale={scale} />
-          </Document>
-        </div>
+        {pdfError && content && (
+          <Alert
+            type="warning"
+            message="PDF 在线渲染失败，以下为解析后文本"
+            description={pdfError}
+            style={{ marginBottom: 12 }}
+          />
+        )}
+        {pdfError && content ? (
+          <Paragraph style={{ whiteSpace: 'pre-wrap' }}>{content}</Paragraph>
+        ) : (
+          <>
+            <Space style={{ marginBottom: 12 }} align="center">
+              <Button
+                size="small"
+                disabled={pageNumber <= 1}
+                onClick={() => setPageNumber((p) => Math.max(1, p - 1))}
+              >
+                上一页
+              </Button>
+              <Text>
+                第 {pageNumber} / {numPages || '?'} 页
+              </Text>
+              <Button
+                size="small"
+                disabled={numPages > 0 && pageNumber >= numPages}
+                onClick={() => setPageNumber((p) => (numPages > 0 ? Math.min(numPages, p + 1) : p + 1))}
+              >
+                下一页
+              </Button>
+              <Button size="small" onClick={() => setScale((s) => Math.max(0.5, +(s - 0.2).toFixed(1)))}>
+                缩小
+              </Button>
+              <Text>{(scale * 100).toFixed(0)}%</Text>
+              <Button size="small" onClick={() => setScale((s) => Math.min(3.0, +(s + 0.2).toFixed(1)))}>
+                放大
+              </Button>
+            </Space>
+            <div
+              style={{
+                overflow: 'auto',
+                maxHeight: 600,
+                background: '#fff',
+                padding: 8,
+                border: '1px solid #f0f0f0',
+                borderRadius: 4,
+                display: 'flex',
+                justifyContent: 'center',
+              }}
+            >
+              <Document
+                file={fullUrl}
+                onLoadSuccess={onDocumentLoadSuccess}
+                onLoadError={(err) => {
+                  console.error('PDF 加载失败:', err);
+                  setPdfError(`PDF 加载失败: ${err?.message || err}`);
+                }}
+                loading={<Spin tip="正在加载 PDF…" />}
+              >
+                <Page pageNumber={pageNumber} scale={scale} />
+              </Document>
+            </div>
+          </>
+        )}
       </div>
     );
   }

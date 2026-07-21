@@ -135,6 +135,9 @@ export default function ApprovalPage() {
     // 根据类型加载不同明细
     if (record.request_type === 'qa_pairs') {
       loadQaPairs(record);
+    } else if (record.request_type === 'document_access') {
+      // 模块 A：document_access 类型无需加载条目内容/版本对比，详情来自 auto_check_result
+      return;
     } else {
       // B4: knowledge_item 类型加载条目内容 + 版本对比（approve + reject 均显示）
       loadItemPreview(record);

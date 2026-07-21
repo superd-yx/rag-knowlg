@@ -69,7 +69,15 @@ jobs:
           LLM_API_KEY: test-key
           TESTING: '1'
           RAG_USE_PGVECTOR: '1'
-        run: python -m pytest --cov-report=xml
+        run: python -m pytest --junitxml=pytest-report.xml --cov-report=xml
+
+      - name: Upload pytest JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-junit-report
+          path: backend/pytest-report.xml
+          retention-days: 14
 
       - name: Run benchmark tests (B5, non-blocking)
         working-directory: backend
@@ -133,3 +141,46 @@ jobs:
 
       - name: Build Docker images
         run: docker compose build backend celery-worker frontend
+
+  deploy:
+    needs: [backend-test, frontend-test, build]
+    # 仅 main 分支 push 触发自动部署；PR 与 dev 分支不部署
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Login to Docker Registry
+        if: ${{ secrets.DOCKER_REGISTRY != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.DOCKER_REGISTRY }}
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+
+      - name: Tag and push images
+        if: ${{ secrets.DOCKER_REGISTRY != '' }}
+        run: |
+          TAG=${GITHUB_SHA::7}
+          for svc in backend celery-worker frontend nginx; do
+            docker tag rag-knowlg-${svc}:latest ${{ secrets.DOCKER_REGISTRY }}/rag-knowlg-${svc}:${TAG}
+            docker push ${{ secrets.DOCKER_REGISTRY }}/rag-knowlg-${svc}:${TAG}
+          done
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            cd /opt/rag-knowlg
+            git fetch --all
+            git reset --hard origin/main
+            docker compose pull
+            docker compose up -d --remove-orphans
+            docker image prune -f
+            sleep 5
+            curl -fsS http://localhost/api/health || exit 1

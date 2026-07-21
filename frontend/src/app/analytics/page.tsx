@@ -7,7 +7,7 @@ import {
   DatabaseOutlined, AlertOutlined, TeamOutlined, InfoCircleOutlined, LikeOutlined, ReloadOutlined,
 } from '@ant-design/icons';
 import { Line, Column, Pie } from '@ant-design/charts';
-import { analyticsApi, chatApi } from '@/services/api';
+import { analyticsApi, chatApi, opsApi } from '@/services/api';
 import { AnalyticsOverview, HotQuestion } from '@/types';
 import dayjs, { Dayjs } from 'dayjs';
 
@@ -17,6 +17,23 @@ type TimeRange = [Dayjs, Dayjs];
 
 /** 将时间范围转换为天数 */
 const rangeToDays = (range: TimeRange): number => Math.max(1, range[1].diff(range[0], 'day') + 1);
+
+/** 将时间范围转换为小时数（用于系统监控 API 调用趋势时间窗口，限 1~168） */
+const rangeToHours = (range: TimeRange): number => Math.min(168, Math.max(1, rangeToDays(range) * 24));
+
+/** 模块 B：将时间范围转换为后端 start_date/end_date 字符串（YYYY-MM-DD） */
+const rangeToParams = (range: TimeRange) => ({
+  start_date: range[0].format('YYYY-MM-DD'),
+  end_date: range[1].format('YYYY-MM-DD'),
+});
+
+/** 将字节数格式化为人类可读的 KB/MB/GB */
+const formatBytes = (bytes: number): string => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(2)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+};
 
 const EmptyChart: React.FC = () => (
   <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#999' }}>暂无数据</div>
@@ -35,6 +52,7 @@ const StatisticTitle: React.FC<{ title: string; tip: string }> = ({ title, tip }
 // ==================== Tab 1: 知识库概览 ====================
 const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
   const days = rangeToDays(timeRange);
+  const timeParams = rangeToParams(timeRange);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [knowledgeData, setKnowledgeData] = useState<any>(null);
   const [hotKnowledge, setHotKnowledge] = useState<{ name: string; value: number }[]>([]);
@@ -45,8 +63,8 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
       setLoading(true);
       try {
         const [ov, kn, hot] = await Promise.all([
-          analyticsApi.getOverview(),
-          analyticsApi.getKnowledge(days),
+          analyticsApi.getOverview(timeParams),
+          analyticsApi.getKnowledge(timeParams),
           analyticsApi.getHotKnowledge(10),
         ]);
         setOverview(ov.data.data);
@@ -57,7 +75,8 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
       }
     };
     load();
-  }, [days, refreshKey]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeParams.start_date, timeParams.end_date, refreshKey]);
 
   if (loading) return <Spin size="large" style={{ display: 'block', margin: '100px auto' }} />;
 
@@ -117,6 +136,7 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
 // ==================== Tab 2: 对话分析 ====================
 const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
   const days = rangeToDays(timeRange);
+  const timeParams = rangeToParams(timeRange);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [chatData, setChatData] = useState<any>(null);
   const [hotQuestions, setHotQuestions] = useState<HotQuestion[]>([]);
@@ -129,10 +149,10 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
       setLoading(true);
       try {
         const [ov, ch, hq, qt, mq] = await Promise.all([
-          analyticsApi.getOverview(),
-          analyticsApi.getChat(days),
+          analyticsApi.getOverview(timeParams),
+          analyticsApi.getChat(timeParams),
           chatApi.getHotQuestions(),
-          analyticsApi.getQualityTrend(days),
+          analyticsApi.getQualityTrend(timeParams),
           analyticsApi.getMissedQuestions(20),
         ]);
         setOverview(ov.data.data);
@@ -145,7 +165,8 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
       }
     };
     load();
-  }, [days, refreshKey]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeParams.start_date, timeParams.end_date, refreshKey]);
 
   if (loading) return <Spin size="large" style={{ display: 'block', margin: '100px auto' }} />;
 
@@ -231,6 +252,7 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
 // ==================== Tab 3: 质量分析 ====================
 const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
   const days = rangeToDays(timeRange);
+  const timeParams = rangeToParams(timeRange);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [qualityData, setQualityData] = useState<any>(null);
   const [qualityTrend, setQualityTrend] = useState<any[]>([]);
@@ -244,10 +266,10 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
       setLoading(true);
       try {
         const [ov, ql, qt, lq, tt, nf] = await Promise.all([
-          analyticsApi.getOverview(),
-          analyticsApi.getQuality(),
-          analyticsApi.getQualityTrend(days),
-          analyticsApi.getLowQualityDist(),
+          analyticsApi.getOverview(timeParams),
+          analyticsApi.getQuality(timeParams),
+          analyticsApi.getQualityTrend(timeParams),
+          analyticsApi.getLowQualityDist(timeParams),
           analyticsApi.getTtftTop(20),
           analyticsApi.getNegativeFeedback(100),
         ]);
@@ -262,7 +284,8 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
       }
     };
     load();
-  }, [days, refreshKey]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeParams.start_date, timeParams.end_date, refreshKey]);
 
   // 双趋势图共用一次 qualityTrend fetch
   const hitTrend = qualityTrend.map((it: any) => ({ date: it.date, value: Math.round((it.hit_rate || 0) * 100) }));
@@ -425,6 +448,7 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
 // ==================== Tab 4: 用户分析 ====================
 const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
   const days = rangeToDays(timeRange);
+  const timeParams = rangeToParams(timeRange);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [usersData, setUsersData] = useState<any>(null);
   const [newUsersCount, setNewUsersCount] = useState(0);
@@ -435,9 +459,9 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
       setLoading(true);
       try {
         const [ov, us, nut] = await Promise.all([
-          analyticsApi.getOverview(),
-          analyticsApi.getUsers(days),
-          analyticsApi.getNewUserTrend(days),
+          analyticsApi.getOverview(timeParams),
+          analyticsApi.getUsers(timeParams),
+          analyticsApi.getNewUserTrend(timeParams),
         ]);
         setOverview(ov.data.data);
         setUsersData(us.data.data);
@@ -447,7 +471,8 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
       }
     };
     load();
-  }, [days, refreshKey]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeParams.start_date, timeParams.end_date, refreshKey]);
 
   if (loading) return <Spin size="large" style={{ display: 'block', margin: '100px auto' }} />;
 
@@ -502,24 +527,43 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
 
 // ==================== Tab 5: 系统监控 ====================
 const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
-  const days = rangeToDays(timeRange);
+  const hours = rangeToHours(timeRange);
+  const timeParams = rangeToParams(timeRange);
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
+  const [systemMetrics, setSystemMetrics] = useState<{
+    error_rate: number | null;
+    storage_usage_bytes: number | null;
+    storage_usage_rate: number | null;
+    api_call_trend: Array<{ timestamp: string; count: number }>;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     const load = async () => {
       setLoading(true);
       try {
-        const ov = await analyticsApi.getOverview();
+        // 平均延迟走 overview；其余 4 个指标走 ops 系统监控端点
+        const [ov, sys] = await Promise.all([
+          analyticsApi.getOverview(timeParams),
+          opsApi.getSystemMetrics({ hours }),
+        ]);
         setOverview(ov.data.data);
+        setSystemMetrics(sys.data?.data || null);
       } catch {} finally {
         setLoading(false);
       }
     };
     load();
-  }, [days, refreshKey]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeParams.start_date, timeParams.end_date, refreshKey]);
 
   if (loading) return <Spin size="large" style={{ display: 'block', margin: '100px auto' }} />;
+
+  // API 调用趋势数据：timestamp 格式化为短时间字符串
+  const apiTrendData = (systemMetrics?.api_call_trend || []).map((p) => ({
+    time: dayjs(p.timestamp).format('MM-DD HH:mm'),
+    count: Number(p.count.toFixed(2)),
+  }));
 
   return (
     <div>
@@ -536,8 +580,8 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> =
         <Col span={6}>
           <Card style={{ borderLeft: '3px solid #ff4d4f' }}>
             <Statistic
-              title={<StatisticTitle title="错误率" tip="暂无数据（需接入日志系统）" />}
-              value="--"
+              title={<StatisticTitle title="错误率" tip="5xx 错误占比（5 分钟瞬时速率）" />}
+              value={systemMetrics?.error_rate != null ? `${(systemMetrics.error_rate * 100).toFixed(2)}%` : '--'}
               prefix={<AlertOutlined style={{ color: '#ff4d4f' }} />}
               valueStyle={{ color: '#ff4d4f' }}
             />
@@ -546,8 +590,8 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> =
         <Col span={6}>
           <Card style={{ borderLeft: '3px solid #52c41a' }}>
             <Statistic
-              title={<StatisticTitle title="存储使用量" tip="暂无数据（需接入存储监控）" />}
-              value="--"
+              title={<StatisticTitle title="存储使用量" tip="PostgreSQL 数据库存储大小" />}
+              value={systemMetrics?.storage_usage_bytes != null ? formatBytes(systemMetrics.storage_usage_bytes) : '--'}
               prefix={<DatabaseOutlined style={{ color: '#52c41a' }} />}
             />
           </Card>
@@ -555,9 +599,10 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> =
         <Col span={6}>
           <Card style={{ borderLeft: '3px solid #722ed1' }}>
             <Statistic
-              title={<StatisticTitle title="存储使用率" tip="暂无数据（需接入存储监控）" />}
-              value="--"
+              title={<StatisticTitle title="存储使用率" tip="宿主机文件系统使用率（过滤 tmpfs/overlay）" />}
+              value={systemMetrics?.storage_usage_rate != null ? `${(systemMetrics.storage_usage_rate * 100).toFixed(2)}%` : '--'}
               prefix={<DatabaseOutlined style={{ color: '#722ed1' }} />}
+              valueStyle={{ color: '#722ed1' }}
             />
           </Card>
         </Col>
@@ -565,8 +610,19 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> =
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col span={24}>
-          <Card title={<StatisticTitle title="API 调用量趋势" tip="暂无数据（需接入日志系统）" />}>
-            <EmptyChart />
+          <Card title={<StatisticTitle title="API 调用量趋势" tip={'HTTP 请求速率（最近 ' + hours + ' 小时，按时间窗口聚合）'} />}>
+            {apiTrendData.length > 0 ? (
+              <Line
+                data={apiTrendData}
+                xField="time"
+                yField="count"
+                height={300}
+                smooth
+                tooltip={{ showMarkers: false }}
+              />
+            ) : (
+              <EmptyChart />
+            )}
           </Card>
         </Col>
       </Row>

@@ -56,7 +56,8 @@ export default function QAPairsTab() {
 
   const loadItems = async () => {
     try {
-      const res = await knowledgeApi.listItems({ page_size: 100 });
+      // 仅加载已审核入库的知识条目（pending/failed 状态无完整切片内容，无法用于关联/生成 QA 对）
+      const res = await knowledgeApi.listItems({ page_size: 100, status: 'approved' });
       setItems(res.data.data.items || []);
     } catch (err) {
       console.error('Failed to load items:', err);

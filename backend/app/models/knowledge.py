@@ -4,7 +4,7 @@
 import uuid
 from datetime import datetime
 from typing import Optional, List
-from sqlalchemy import String, Text, Integer, Float, BigInteger, DateTime, ForeignKey, func, Uuid, JSON
+from sqlalchemy import String, Text, Integer, Float, BigInteger, Boolean, DateTime, ForeignKey, func, Uuid, JSON, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from pgvector.sqlalchemy import Vector
 from app.core.database import Base
@@ -23,10 +23,19 @@ class KnowledgeBase(Base):
     status: Mapped[str] = mapped_column(String(20), default="active")
     doc_count: Mapped[int] = mapped_column(Integer, default=0)
     chunk_count: Mapped[int] = mapped_column(Integer, default=0)
+    # 模块 A：KB 级密级策略
+    # default_classification: 新建条目默认密级，取值 public/internal/confidential/secret
+    default_classification: Mapped[str] = mapped_column(String(20), default="internal", nullable=False)
+    # 机密/绝密是否允许直接预览/下载；false 表示需走访问审批
+    allow_confidential_preview: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    allow_confidential_download: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    allow_secret_preview: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    allow_secret_download: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     items: Mapped[list["KnowledgeItem"]] = relationship(back_populates="knowledge_base")
+    members: Mapped[list["KnowledgeBaseMember"]] = relationship(back_populates="knowledge_base", cascade="all, delete-orphan")
 
 
 class KnowledgeItem(Base):
@@ -42,6 +51,8 @@ class KnowledgeItem(Base):
     file_size: Mapped[int] = mapped_column(BigInteger, nullable=True)
     tags: Mapped[list] = mapped_column(JSON, default=list)
     extra_meta: Mapped[dict] = mapped_column("extra_meta", JSON, default=dict)
+    # 模块 A：条目密级，取值 public(外部公开)/internal(内部公开)/confidential(机密)/secret(绝密)
+    classification: Mapped[str] = mapped_column(String(20), default="internal", nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(20), default="draft")
     version: Mapped[int] = mapped_column(Integer, default=1)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
@@ -106,6 +117,44 @@ class QAPair(Base):
     )
 
     knowledge_item: Mapped["KnowledgeItem"] = relationship(back_populates="qa_pairs")
+
+
+class KnowledgeBaseMember(Base):
+    """模块 A：KB 级成员关系表
+
+    role 取值：kb_admin(知识库管理员)/kb_editor(可上传编辑)/kb_viewer(只读)
+    kb_admin 可管理成员、配置密级策略；kb_editor 可上传/编辑；kb_viewer 只读
+    """
+    __tablename__ = "knowledge_base_members"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    kb_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("knowledge_bases.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    role: Mapped[str] = mapped_column(String(20), default="kb_viewer", nullable=False)
+    granted_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    granted_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+
+    knowledge_base: Mapped["KnowledgeBase"] = relationship(back_populates="members")
+
+    __table_args__ = (UniqueConstraint("kb_id", "user_id", name="uq_kb_member"),)
+
+
+class DocumentAccessToken(Base):
+    """模块 A：机密/绝密文档临时访问令牌
+
+    审批通过后生成，默认 30 分钟有效期；access_type=preview/download
+    """
+    __tablename__ = "document_access_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("approval_requests.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    knowledge_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("knowledge_items.id", ondelete="CASCADE"), nullable=False)
+    access_type: Mapped[str] = mapped_column(String(20), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
 class QueryCache(Base):

@@ -75,3 +75,32 @@ class HotQuestion(Base):
     role_scope: Mapped[list] = mapped_column(JSON, default=list)  # empty list = all roles
     status: Mapped[str] = mapped_column(String(20), default="active")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class ChatTrace(Base):
+    """对话链路追踪：记录一次对话请求 13 个必经节点的耗时/状态/错误信息
+
+    trace_id 串联同一次请求的所有节点；status ∈ {success, failed, skipped}。
+    供运维管控平台可视化节点图与失败节点 AI 诊断。
+    user_query/intent 冗余存储，避免列表页 JOIN chat_messages 取用户问题。
+    """
+    __tablename__ = "chat_traces"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    trace_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    message_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True, index=True)
+    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    node_name: Mapped[str] = mapped_column(String(50), nullable=False)
+    node_label: Mapped[str] = mapped_column(String(100), nullable=False)
+    node_order: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
+    duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    node_metadata: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    user_query: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    intent: Mapped[Optional[str]] = mapped_column(String(30), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)

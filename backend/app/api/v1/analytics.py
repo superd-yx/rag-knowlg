@@ -41,14 +41,52 @@ def _tenant_or_empty(query, model_tenant_field, current_user):
     return query
 
 
+def _parse_date(s: Optional[str]) -> Optional[datetime]:
+    """模块 B：解析 YYYY-MM-DD 字符串为 UTC datetime；失败返回 None"""
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s, "%Y-%m-%d")
+    except Exception:
+        return None
+
+
+def _compute_range(
+    days: int,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> tuple[Optional[datetime], Optional[datetime]]:
+    """模块 B：计算时间范围 [since, until)
+
+    - 优先使用 start_date/end_date（精确到日，end_date 取当日 23:59:59）
+    - 否则回退到 days（自 UTC 当前时间向前 N 天）
+    """
+    sd = _parse_date(start_date)
+    ed = _parse_date(end_date)
+    if sd or ed:
+        since = sd if sd else (datetime.utcnow() - timedelta(days=365))
+        until = (ed + timedelta(days=1)) if ed else None
+        return since, until
+    return datetime.utcnow() - timedelta(days=days), None
+
+
 # ==================== 数据看板 ====================
 
 @router.get("/overview", response_model=ApiResponse)
 async def get_overview(
+    days: int = Query(30, ge=1, le=365),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD，与 end_date 同时提供时覆盖 days"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取概览数据"""
+    """获取概览数据
+
+    模块 B：新增 days / start_date / end_date 参数。
+    - 知识库总数 / 条目总数 / 待审批数 / 用户总数 / 会话总数：全量统计，不随时间筛选刷新（累计值）
+    - 今日消息数 / 质量指标（命中率/满意度/准确率/平均耗时）：随时间范围刷新
+    """
+    since, until = _compute_range(days, start_date, end_date)
     # 知识库统计
     kb_count = (await db.execute(
         _tenant_or_empty(select(func.count()).select_from(KnowledgeBase), KnowledgeBase.tenant_id, current_user)
@@ -79,15 +117,19 @@ async def get_overview(
         pass
 
     # 对话统计
-    today = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     session_count = (await db.execute(
         _tenant_or_empty(select(func.count()).select_from(ChatSession), ChatSession.tenant_id, current_user)
     )).scalar()
-    today_messages = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatMessage).join(ChatSession, ChatMessage.session_id == ChatSession.id).where(ChatMessage.created_at >= today),
-            ChatSession.tenant_id, current_user
-        )
+    # 模块 B：时间范围内的消息数（替换原 today_messages，但仍保留 today_messages 字段名以兼容前端）
+    range_msg_query = (
+        select(func.count()).select_from(ChatMessage)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        range_msg_query = range_msg_query.where(ChatMessage.created_at < until)
+    range_messages = (await db.execute(
+        _tenant_or_empty(range_msg_query, ChatSession.tenant_id, current_user)
     )).scalar()
 
     # 用户统计
@@ -95,105 +137,109 @@ async def get_overview(
         _tenant_or_empty(select(func.count()).select_from(User), User.tenant_id, current_user)
     )).scalar()
 
-    # 质量指标
-    total_messages = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatMessage).join(ChatSession, ChatMessage.session_id == ChatSession.id),
-            ChatSession.tenant_id, current_user
-        )
-    )).scalar() or 0
-
+    # 质量指标（模块 B：随时间范围刷新）
     # assistant 消息总数（命中率分母）
+    asst_query = (
+        select(func.count()).select_from(ChatMessage)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.role == "assistant", ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        asst_query = asst_query.where(ChatMessage.created_at < until)
     assistant_total = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatMessage)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatMessage.role == "assistant"),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(asst_query, ChatSession.tenant_id, current_user)
     )).scalar() or 0
 
     # 检索命中率 = 有引用来源(sources 非空)的 assistant 消息数 / 全部 assistant 消息数
-    hit_messages = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatMessage)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(
-                ChatMessage.role == "assistant",
-                func.json_array_length(ChatMessage.sources) > 0,
-            ),
-            ChatSession.tenant_id, current_user
+    hit_query = (
+        select(func.count()).select_from(ChatMessage)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(
+            ChatMessage.role == "assistant",
+            ChatMessage.created_at >= since,
+            func.json_array_length(ChatMessage.sources) > 0,
         )
+    )
+    if until is not None:
+        hit_query = hit_query.where(ChatMessage.created_at < until)
+    hit_messages = (await db.execute(
+        _tenant_or_empty(hit_query, ChatSession.tenant_id, current_user)
     )).scalar() or 0
     hit_rate = round(hit_messages / assistant_total, 4) if assistant_total > 0 else 0
 
     # 满意度 = (评分>=4 OR 点赞) 的反馈数 / 有反馈的消息数
+    satisfied_query = (
+        select(func.count()).select_from(ChatFeedback)
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.created_at >= since, or_(ChatFeedback.rating >= 4, ChatFeedback.is_helpful == True))
+    )
+    if until is not None:
+        satisfied_query = satisfied_query.where(ChatMessage.created_at < until)
     satisfied_messages = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatFeedback)
-            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(or_(ChatFeedback.rating >= 4, ChatFeedback.is_helpful == True)),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(satisfied_query, ChatSession.tenant_id, current_user)
     )).scalar() or 0
+
+    feedback_query = (
+        select(func.count()).select_from(ChatFeedback)
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        feedback_query = feedback_query.where(ChatMessage.created_at < until)
     total_feedback = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatFeedback)
-            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(feedback_query, ChatSession.tenant_id, current_user)
     )).scalar() or 0
     satisfaction_rate = round(satisfied_messages / total_feedback, 4) if total_feedback > 0 else 0
     # recall_rate 保留为 satisfaction_rate 别名（向后兼容）
     recall_rate = satisfaction_rate
 
-    # 准确率 = 有帮助反馈数 / 总反馈数
-    total_feedback = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatFeedback)
-            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id),
-            ChatSession.tenant_id, current_user
-        )
-    )).scalar() or 0
+    # 准确率 = 有帮助反馈数 / 总反馈数（沿用上面已计算的 total_feedback）
+    helpful_query = (
+        select(func.count()).select_from(ChatFeedback)
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.created_at >= since, ChatFeedback.is_helpful == True)
+    )
+    if until is not None:
+        helpful_query = helpful_query.where(ChatMessage.created_at < until)
     helpful_feedback = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatFeedback)
-            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatFeedback.is_helpful == True),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(helpful_query, ChatSession.tenant_id, current_user)
     )).scalar() or 0
     accuracy_rate = round(helpful_feedback / total_feedback, 4) if total_feedback > 0 else 0
 
     # 平均回复耗时（仅 assistant 角色消息）
-    avg_latency = (await db.execute(
-        _tenant_or_empty(
-            select(func.avg(ChatMessage.latency_ms))
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(
-                ChatMessage.role == "assistant",
-                ChatMessage.latency_ms.isnot(None)
-            ),
-            ChatSession.tenant_id, current_user
+    avg_lat_query = (
+        select(func.avg(ChatMessage.latency_ms))
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(
+            ChatMessage.role == "assistant",
+            ChatMessage.created_at >= since,
+            ChatMessage.latency_ms.isnot(None)
         )
+    )
+    if until is not None:
+        avg_lat_query = avg_lat_query.where(ChatMessage.created_at < until)
+    avg_latency = (await db.execute(
+        _tenant_or_empty(avg_lat_query, ChatSession.tenant_id, current_user)
     )).scalar()
     avg_latency = round(avg_latency, 2) if avg_latency else 0
 
     # 平均首 token 耗时（仅统计 ttft_ms 非 NULL 的 assistant 消息）
-    avg_ttft = (await db.execute(
-        _tenant_or_empty(
-            select(func.avg(ChatMessage.ttft_ms))
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(
-                ChatMessage.role == "assistant",
-                ChatMessage.ttft_ms.isnot(None)
-            ),
-            ChatSession.tenant_id, current_user
+    avg_ttft_query = (
+        select(func.avg(ChatMessage.ttft_ms))
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(
+            ChatMessage.role == "assistant",
+            ChatMessage.created_at >= since,
+            ChatMessage.ttft_ms.isnot(None)
         )
+    )
+    if until is not None:
+        avg_ttft_query = avg_ttft_query.where(ChatMessage.created_at < until)
+    avg_ttft = (await db.execute(
+        _tenant_or_empty(avg_ttft_query, ChatSession.tenant_id, current_user)
     )).scalar()
     avg_ttft = round(avg_ttft, 2) if avg_ttft else 0
 
@@ -205,7 +251,9 @@ async def get_overview(
         },
         "chat": {
             "total_sessions": session_count,
-            "today_messages": today_messages,
+            "today_messages": range_messages,  # 模块 B：实际为时间范围内消息数，保留字段名兼容前端
+            "range_start": since.isoformat() if since else None,
+            "range_end": until.isoformat() if until else None,
         },
         "users": {
             "total_users": user_count,
@@ -224,21 +272,31 @@ async def get_overview(
 @router.get("/knowledge", response_model=ApiResponse)
 async def get_knowledge_analytics(
     days: int = Query(30, ge=1, le=365),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """知识库分析"""
-    since = datetime.utcnow() - timedelta(days=days)
+    """知识库分析
+
+    模块 B：新增 start_date/end_date，覆盖 days；daily_new 随时间范围刷新，
+    type_distribution / status_distribution 为累计全量分布，不随时间刷新。
+    """
+    since, until = _compute_range(days, start_date, end_date)
 
     # 每日新增知识
+    daily_new_query = (
+        select(
+            func.date(KnowledgeItem.created_at).label("date"),
+            func.count().label("count")
+        ).join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+        .where(KnowledgeItem.created_at >= since)
+    )
+    if until is not None:
+        daily_new_query = daily_new_query.where(KnowledgeItem.created_at < until)
+    daily_new_query = daily_new_query.group_by(func.date(KnowledgeItem.created_at)).order_by("date")
     daily_new = await db.execute(
-        _tenant_or_empty(
-            select(
-                func.date(KnowledgeItem.created_at).label("date"),
-                func.count().label("count")
-            ).join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id).where(KnowledgeItem.created_at >= since).group_by(func.date(KnowledgeItem.created_at)).order_by("date"),
-            KnowledgeBase.tenant_id, current_user
-        )
+        _tenant_or_empty(daily_new_query, KnowledgeBase.tenant_id, current_user)
     )
     new_items = [{"date": str(r.date), "count": r.count} for r in daily_new.all()]
 
@@ -270,55 +328,74 @@ async def get_knowledge_analytics(
 @router.get("/chat", response_model=ApiResponse)
 async def get_chat_analytics(
     days: int = Query(30, ge=1, le=365),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """对话分析"""
-    since = datetime.utcnow() - timedelta(days=days)
+    """对话分析
+
+    模块 B：新增 start_date/end_date 覆盖 days；avg_latency / 满意度 / helpful_count 全部加上时间过滤，
+    修复原先伪联动（仅 daily_messages 受 days 限制，其他子查询为全量统计）。
+    """
+    since, until = _compute_range(days, start_date, end_date)
 
     # 每日对话量
+    daily_chat_query = (
+        select(
+            func.date(ChatMessage.created_at).label("date"),
+            func.count().label("count")
+        ).join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        daily_chat_query = daily_chat_query.where(ChatMessage.created_at < until)
+    daily_chat_query = daily_chat_query.group_by(func.date(ChatMessage.created_at)).order_by("date")
     daily_chat = await db.execute(
-        _tenant_or_empty(
-            select(
-                func.date(ChatMessage.created_at).label("date"),
-                func.count().label("count")
-            ).join(ChatSession, ChatMessage.session_id == ChatSession.id).where(ChatMessage.created_at >= since).group_by(func.date(ChatMessage.created_at)).order_by("date"),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(daily_chat_query, ChatSession.tenant_id, current_user)
     )
     daily_messages = [{"date": str(r.date), "count": r.count} for r in daily_chat.all()]
 
-    # 平均响应时间
+    # 平均响应时间（模块 B：加时间过滤）
+    avg_lat_query = (
+        select(func.avg(ChatMessage.latency_ms))
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.latency_ms.isnot(None), ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        avg_lat_query = avg_lat_query.where(ChatMessage.created_at < until)
     avg_latency = (await db.execute(
-        _tenant_or_empty(
-            select(func.avg(ChatMessage.latency_ms)).join(ChatSession, ChatMessage.session_id == ChatSession.id).where(ChatMessage.latency_ms.isnot(None)),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(avg_lat_query, ChatSession.tenant_id, current_user)
     )).scalar() or 0
 
-    # 满意度统计
+    # 满意度统计（模块 B：加时间过滤）
+    sat_query = (
+        select(
+            func.avg(ChatFeedback.rating),
+            func.count()
+        ).join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatFeedback.rating.isnot(None), ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        sat_query = sat_query.where(ChatMessage.created_at < until)
     satisfaction = await db.execute(
-        _tenant_or_empty(
-            select(
-                func.avg(ChatFeedback.rating),
-                func.count()
-            ).join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatFeedback.rating.isnot(None)),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(sat_query, ChatSession.tenant_id, current_user)
     )
     sat_row = satisfaction.one()
     avg_rating = float(sat_row[0]) if sat_row[0] else 0
 
+    # helpful_count（模块 B：加时间过滤）
+    helpful_query = (
+        select(func.count()).select_from(ChatFeedback)
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatFeedback.is_helpful == True, ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        helpful_query = helpful_query.where(ChatMessage.created_at < until)
     helpful_count = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatFeedback)
-            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatFeedback.is_helpful == True),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(helpful_query, ChatSession.tenant_id, current_user)
     )).scalar()
 
     return ApiResponse(data={
@@ -332,48 +409,66 @@ async def get_chat_analytics(
 
 @router.get("/quality", response_model=ApiResponse)
 async def get_quality_analytics(
+    days: int = Query(30, ge=1, le=365),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """质量分析"""
+    """质量分析
+
+    模块 B：新增 days / start_date / end_date，所有子查询加时间过滤。
+    """
+    since, until = _compute_range(days, start_date, end_date)
+
     # 反馈分布
+    rating_query = (
+        select(ChatFeedback.rating, func.count())
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatFeedback.rating.isnot(None), ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        rating_query = rating_query.where(ChatMessage.created_at < until)
+    rating_query = rating_query.group_by(ChatFeedback.rating)
     rating_dist = await db.execute(
-        _tenant_or_empty(
-            select(ChatFeedback.rating, func.count())
-            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatFeedback.rating.isnot(None)).group_by(ChatFeedback.rating),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(rating_query, ChatSession.tenant_id, current_user)
     )
     rating_distribution = [{"rating": r[0], "count": r[1]} for r in rating_dist.all()]
 
     # 有用/无用比
+    total_query = (
+        select(func.count()).select_from(ChatFeedback)
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        total_query = total_query.where(ChatMessage.created_at < until)
     total_feedback = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatFeedback)
-            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(total_query, ChatSession.tenant_id, current_user)
     )).scalar()
+    helpful_query = (
+        select(func.count()).select_from(ChatFeedback)
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatFeedback.is_helpful == True, ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        helpful_query = helpful_query.where(ChatMessage.created_at < until)
     helpful = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatFeedback)
-            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatFeedback.is_helpful == True),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(helpful_query, ChatSession.tenant_id, current_user)
     )).scalar()
+    not_helpful_query = (
+        select(func.count()).select_from(ChatFeedback)
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatFeedback.is_helpful == False, ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        not_helpful_query = not_helpful_query.where(ChatMessage.created_at < until)
     not_helpful = (await db.execute(
-        _tenant_or_empty(
-            select(func.count()).select_from(ChatFeedback)
-            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatFeedback.is_helpful == False),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(not_helpful_query, ChatSession.tenant_id, current_user)
     )).scalar()
 
     return ApiResponse(data={
@@ -388,20 +483,30 @@ async def get_quality_analytics(
 @router.get("/users", response_model=ApiResponse)
 async def get_user_analytics(
     days: int = Query(30, ge=1, le=365),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """用户分析"""
-    since = datetime.utcnow() - timedelta(days=days)
+    """用户分析
+
+    模块 B：新增 start_date/end_date 覆盖 days；active_users 随时间范围刷新。
+    total_users / role_distribution 为累计全量统计，不随时间刷新。
+    """
+    since, until = _compute_range(days, start_date, end_date)
 
     total_users = (await db.execute(
         _tenant_or_empty(select(func.count()).select_from(User), User.tenant_id, current_user)
     )).scalar()
+    active_query = (
+        select(func.count(func.distinct(ChatMessage.session_id)))
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        active_query = active_query.where(ChatMessage.created_at < until)
     active_users = (await db.execute(
-        _tenant_or_empty(
-            select(func.count(func.distinct(ChatMessage.session_id))).join(ChatSession, ChatMessage.session_id == ChatSession.id).where(ChatMessage.created_at >= since),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(active_query, ChatSession.tenant_id, current_user)
     )).scalar()
 
     # 角色分布
@@ -482,49 +587,56 @@ async def get_hot_knowledge(
 @router.get("/quality/trend", response_model=ApiResponse)
 async def get_quality_trend(
     days: int = Query(30, ge=1, le=365),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """质量趋势：按日返回检索命中率 + 满意度"""
-    since = datetime.utcnow() - timedelta(days=days)
+    """质量趋势：按日返回检索命中率 + 满意度
+
+    模块 B：新增 start_date/end_date 覆盖 days。
+    """
+    since, until = _compute_range(days, start_date, end_date)
 
     # 按日 assistant 消息：总数 + 命中数
-    daily_hit = await db.execute(
-        _tenant_or_empty(
-            select(
-                func.date(ChatMessage.created_at).label("date"),
-                func.count().label("total"),
-                func.sum(
-                    cast(
-                        func.json_array_length(ChatMessage.sources) > 0,
-                        Integer,
-                    )
-                ).label("hit"),
-            )
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatMessage.role == "assistant", ChatMessage.created_at >= since)
-            .group_by(func.date(ChatMessage.created_at))
-            .order_by("date"),
-            ChatSession.tenant_id, current_user
+    daily_hit_query = (
+        select(
+            func.date(ChatMessage.created_at).label("date"),
+            func.count().label("total"),
+            func.sum(
+                cast(
+                    func.json_array_length(ChatMessage.sources) > 0,
+                    Integer,
+                )
+            ).label("hit"),
         )
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.role == "assistant", ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        daily_hit_query = daily_hit_query.where(ChatMessage.created_at < until)
+    daily_hit_query = daily_hit_query.group_by(func.date(ChatMessage.created_at)).order_by("date")
+    daily_hit = await db.execute(
+        _tenant_or_empty(daily_hit_query, ChatSession.tenant_id, current_user)
     )
     hit_map = {str(r.date): {"total": r.total, "hit": int(r.hit or 0)} for r in daily_hit.all()}
 
     # 按日满意度：(rating>=4 OR is_helpful=True) / 有反馈数
-    daily_sat = await db.execute(
-        _tenant_or_empty(
-            select(
-                func.date(ChatMessage.created_at).label("date"),
-                func.count().label("feedback"),
-                func.sum(cast(or_(ChatFeedback.rating >= 4, ChatFeedback.is_helpful == True), Integer)).label("satisfied"),
-            )
-            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatMessage.created_at >= since, or_(ChatFeedback.rating.isnot(None), ChatFeedback.is_helpful.isnot(None)))
-            .group_by(func.date(ChatMessage.created_at))
-            .order_by("date"),
-            ChatSession.tenant_id, current_user
+    daily_sat_query = (
+        select(
+            func.date(ChatMessage.created_at).label("date"),
+            func.count().label("feedback"),
+            func.sum(cast(or_(ChatFeedback.rating >= 4, ChatFeedback.is_helpful == True), Integer)).label("satisfied"),
         )
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.created_at >= since, or_(ChatFeedback.rating.isnot(None), ChatFeedback.is_helpful.isnot(None)))
+    )
+    if until is not None:
+        daily_sat_query = daily_sat_query.where(ChatMessage.created_at < until)
+    daily_sat_query = daily_sat_query.group_by(func.date(ChatMessage.created_at)).order_by("date")
+    daily_sat = await db.execute(
+        _tenant_or_empty(daily_sat_query, ChatSession.tenant_id, current_user)
     )
     sat_map = {str(r.date): {"feedback": r.feedback, "satisfied": int(r.satisfied or 0)} for r in daily_sat.all()}
 
@@ -602,20 +714,28 @@ async def get_missed_questions(
 
 @router.get("/quality/low_dist", response_model=ApiResponse)
 async def get_low_quality_distribution(
+    days: int = Query(30, ge=1, le=365),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """低质量分布：按 rating 1-5 分桶"""
+    """低质量分布：按 rating 1-5 分桶
+
+    模块 B：新增 days / start_date / end_date，所有反馈按时间范围过滤。
+    """
+    since, until = _compute_range(days, start_date, end_date)
+    query = (
+        select(ChatFeedback.rating, func.count())
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatFeedback.rating.isnot(None), ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        query = query.where(ChatMessage.created_at < until)
+    query = query.group_by(ChatFeedback.rating).order_by(ChatFeedback.rating)
     result = await db.execute(
-        _tenant_or_empty(
-            select(ChatFeedback.rating, func.count())
-            .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
-            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatFeedback.rating.isnot(None))
-            .group_by(ChatFeedback.rating)
-            .order_by(ChatFeedback.rating),
-            ChatSession.tenant_id, current_user
-        )
+        _tenant_or_empty(query, ChatSession.tenant_id, current_user)
     )
     items = [{"rating": r[0], "count": r[1]} for r in result.all()]
     return ApiResponse(data={"items": items, "total": len(items)})
@@ -754,22 +874,28 @@ async def get_negative_feedback(
 @router.get("/users/new_trend", response_model=ApiResponse)
 async def get_new_user_trend(
     days: int = Query(30, ge=1, le=365),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """按日新增用户趋势"""
-    since = datetime.utcnow() - timedelta(days=days)
-    result = await db.execute(
-        _tenant_or_empty(
-            select(
-                func.date(User.created_at).label("date"),
-                func.count().label("count"),
-            )
-            .where(User.created_at >= since)
-            .group_by(func.date(User.created_at))
-            .order_by("date"),
-            User.tenant_id, current_user
+    """按日新增用户趋势
+
+    模块 B：新增 start_date/end_date 覆盖 days。
+    """
+    since, until = _compute_range(days, start_date, end_date)
+    query = (
+        select(
+            func.date(User.created_at).label("date"),
+            func.count().label("count"),
         )
+        .where(User.created_at >= since)
+    )
+    if until is not None:
+        query = query.where(User.created_at < until)
+    query = query.group_by(func.date(User.created_at)).order_by("date")
+    result = await db.execute(
+        _tenant_or_empty(query, User.tenant_id, current_user)
     )
     items = [{"date": str(r.date), "count": r.count} for r in result.all()]
     return ApiResponse(data={"items": items, "total": len(items)})

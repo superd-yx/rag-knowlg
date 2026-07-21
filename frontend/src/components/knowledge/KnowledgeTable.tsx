@@ -2,7 +2,7 @@
 import React from 'react';
 import { Card, Table, Button, Input, Select, Tag, Space } from 'antd';
 import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined } from '@ant-design/icons';
-import { KnowledgeBase, KnowledgeItem } from '@/types';
+import { KnowledgeBase, KnowledgeItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
 
 export interface KnowledgeTableProps {
   items: KnowledgeItem[];
@@ -43,6 +43,14 @@ export default function KnowledgeTable({
     { title: '知识条目ID', dataIndex: 'id', key: 'id', width: 120, ellipsis: true, render: (id: string) => id ? id.substring(0, 8) + '...' : '-' },
     { title: '知识条目名称', dataIndex: 'title', key: 'title', ellipsis: true, width: 200, render: (text: string) => text || '-' },
     { title: '所属知识库', dataIndex: 'kb_name', key: 'kb_name', width: 140, ellipsis: true, render: (text: string) => text || '-' },
+    { title: '密级', dataIndex: 'classification', key: 'classification', width: 90,
+      render: (c: string) => {
+        const cls = (c || 'internal') as KnowledgeClassification;
+        const label = CLASSIFICATION_LABELS[cls] || c || '内部公开';
+        const color = CLASSIFICATION_COLORS[cls] || 'blue';
+        return <Tag color={color}>{label}</Tag>;
+      },
+    },
     { title: '文件类型', dataIndex: 'file_type', key: 'file_type', width: 80 },
     { title: '状态', dataIndex: 'status', key: 'status', width: 100,
       render: (s: string) => <Tag color={statusColor[s] || 'default'}>{s}</Tag> },
