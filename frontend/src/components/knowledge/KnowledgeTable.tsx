@@ -1,0 +1,106 @@
+'use client';
+import React from 'react';
+import { Card, Table, Button, Input, Select, Tag, Space } from 'antd';
+import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined } from '@ant-design/icons';
+import { KnowledgeBase, KnowledgeItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
+
+export interface KnowledgeTableProps {
+  items: KnowledgeItem[];
+  loading: boolean;
+  bases: KnowledgeBase[];
+  selectedBase: string | null;
+  searchKeyword: string;
+  onBaseChange: (val: string | null) => void;
+  onSearchChange: (val: string) => void;
+  onUploadClick: () => void;
+  onEdit: (record: KnowledgeItem) => void;
+  onViewVersions: (record: KnowledgeItem) => void;
+  onDelete: (id: string) => void;
+  onDownload: (record: KnowledgeItem) => void;
+}
+
+/**
+ * 知识条目表格组件
+ * 从 knowledge/page.tsx 提取，保持原有 UI 与行为不变。
+ */
+export default function KnowledgeTable({
+  items,
+  loading,
+  bases,
+  selectedBase,
+  searchKeyword,
+  onBaseChange,
+  onSearchChange,
+  onUploadClick,
+  onEdit,
+  onViewVersions,
+  onDelete,
+  onDownload,
+}: KnowledgeTableProps) {
+  const statusColor: Record<string, string> = {
+    draft: 'default', pending_review: 'processing', approved: 'success', rejected: 'error', archived: 'warning',
+  };
+
+  const columns = [
+    { title: '知识条目ID', dataIndex: 'id', key: 'id', width: 280, ellipsis: true, render: (id: string) => id || '-' },
+    { title: '知识条目名称', dataIndex: 'title', key: 'title', ellipsis: true, width: 200, render: (text: string) => text || '-' },
+    { title: '所属知识库', dataIndex: 'kb_name', key: 'kb_name', width: 140, ellipsis: true, render: (text: string) => text || '-' },
+    { title: '密级', dataIndex: 'classification', key: 'classification', width: 90,
+      render: (c: string) => {
+        const cls = (c || 'internal') as KnowledgeClassification;
+        const label = CLASSIFICATION_LABELS[cls] || c || '内部公开';
+        const color = CLASSIFICATION_COLORS[cls] || 'blue';
+        return <Tag color={color}>{label}</Tag>;
+      },
+    },
+    { title: '文件类型', dataIndex: 'file_type', key: 'file_type', width: 80 },
+    { title: '状态', dataIndex: 'status', key: 'status', width: 100,
+      render: (s: string) => <Tag color={statusColor[s] || 'default'}>{s}</Tag> },
+    { title: '版本', dataIndex: 'version', key: 'version', width: 60 },
+    { title: '创建者', dataIndex: 'created_by_name', key: 'created_by_name', width: 140, render: (text: string) => text || '-' },
+    { title: '最后修改人', dataIndex: 'updated_by_name', key: 'updated_by_name', width: 140, render: (text: string) => text || '-' },
+    { title: '审批人', dataIndex: 'approved_by_name', key: 'approved_by_name', width: 140, render: (text: string) => text || '-' },
+    { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 180,
+      render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
+    { title: '最后修改时间', dataIndex: 'updated_at', key: 'updated_at', width: 180,
+      render: (text: string) => text ? new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(text)) : '-' },
+    { title: '操作', key: 'actions', width: 200,
+      render: (_: any, record: KnowledgeItem) => (
+        <Space>
+          <Button type="text" size="small" icon={<DownloadOutlined />} aria-label="下载" title="下载" onClick={() => onDownload(record)} />
+          <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => onEdit(record)} />
+          <Button type="text" size="small" icon={<HistoryOutlined />} aria-label="版本历史" onClick={() => onViewVersions(record)} />
+          <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => onDelete(record.id)} aria-label="删除" />
+        </Space>
+      ),
+    },
+  ];
+
+  return (
+    <Card>
+      <Space style={{ marginBottom: 16 }}>
+        <Select
+          placeholder="选择知识库筛选…"
+          allowClear
+          style={{ width: 200 }}
+          value={selectedBase ?? undefined}
+          onChange={(val) => onBaseChange(val ?? null)}
+          options={bases.map((b) => ({ label: b.name, value: b.id }))}
+        />
+        <Input.Search
+          placeholder="搜索知识…"
+          value={searchKeyword}
+          onChange={(e) => onSearchChange(e.target.value)}
+          prefix={<SearchOutlined />}
+          style={{ width: 300 }}
+        />
+        <Button type="primary" icon={<UploadOutlined />} onClick={onUploadClick}>
+          上传文档
+        </Button>
+      </Space>
+      <Table columns={columns} dataSource={items} rowKey="id" loading={loading}
+        scroll={{ x: 'max-content' }}
+        pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }} />
+    </Card>
+  );
+}

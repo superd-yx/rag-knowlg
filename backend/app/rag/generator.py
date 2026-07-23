@@ -1,20 +1,62 @@
 """
 生成器模块：LLM 回复生成
+
+设计要点（Phase A 优化）：
+1. 单例 LLM：__init__ 中创建 ChatOpenAI 实例并复用，避免每条消息重建客户端
+2. 真流式：generate_stream() 用 astream() 逐 chunk yield，支持首 token 快速返回
+3. 一致性：temperature=0 + seed=42 保证同一问题回答一致
+4. 顶层 import：避免局部 import 重复开销
 """
-from typing import List, Dict, Any
+from typing import List, Dict, Any, AsyncGenerator, Optional
+
 from app.core.config import settings
 from app.core.logging import logger
 
+# 顶层 import：避免每条消息重复 import 开销
+try:
+    from langchain_openai import ChatOpenAI
+    from langchain_core.messages import HumanMessage
+    _LANGCHAIN_AVAILABLE = True
+except ImportError:
+    _LANGCHAIN_AVAILABLE = False
+    ChatOpenAI = None
+    HumanMessage = None
+
 
 class ResponseGenerator:
-    """LLM 回复生成器"""
+    """LLM 回复生成器（单例 LLM 客户端）"""
 
     def __init__(self):
         self.provider = settings.LLM_PROVIDER
         self.model = settings.LLM_MODEL
         self.api_key = settings.LLM_API_KEY
         self.base_url = settings.LLM_BASE_URL
-        self._llm = None
+        self._llm: Optional["ChatOpenAI"] = None
+        self._init_llm()
+
+    def _init_llm(self):
+        """初始化单例 LLM 客户端（若 LangChain 可用且配置了 api_key）"""
+        if not _LANGCHAIN_AVAILABLE or not self.api_key:
+            return
+        try:
+            base_url = self.base_url or "http://localhost:11434/v1"
+            # seed 必须作为顶层参数传入，不能放在 model_kwargs 里（LangChain 校验限制）
+            init_kwargs: Dict[str, Any] = {
+                "model": self.model,
+                "api_key": self.api_key,
+                "base_url": base_url,
+                "temperature": settings.LLM_TEMPERATURE,
+                "max_tokens": settings.LLM_MAX_TOKENS,
+                "streaming": True,
+                "timeout": settings.LLM_REQUEST_TIMEOUT,
+            }
+            if settings.LLM_SEED is not None:
+                init_kwargs["seed"] = settings.LLM_SEED
+            self._llm = ChatOpenAI(**init_kwargs)
+            logger.info(f"LLM 客户端初始化: model={self.model}, base_url={base_url}, temp={settings.LLM_TEMPERATURE}")
+        except Exception as e:
+            logger.warning(f"LLM 客户端初始化失败: {e}")
+            self._llm = None
 
     async def generate(
         self,
@@ -23,72 +65,181 @@ class ResponseGenerator:
         history: List[Dict[str, Any]] = None,
         stream: bool = False,
     ) -> str:
-        """
-        基于检索上下文生成回复
-        """
-        # 构建 Prompt
+        """基于检索上下文生成完整回复（非流式，用于离线 QA 对生成等场景）"""
         prompt = self._build_prompt(query, context, history)
 
-        # 调用 LLM
-        if self.api_key:
+        if self.api_key and self._llm is not None:
             try:
-                return await self._call_llm(prompt, stream)
+                response = await self._llm.ainvoke([HumanMessage(content=prompt)])
+                return response.content
             except Exception as e:
                 logger.warning(f"LLM 调用失败: {e}")
 
-        # 降级回复
         return self._fallback_response(query, context)
 
-    def _build_prompt(
+    async def generate_stream(
         self,
         query: str,
         context: List[Dict[str, Any]],
         history: List[Dict[str, Any]] = None,
-    ) -> str:
-        """构建提示词"""
-        context_text = ""
-        for i, doc in enumerate(context[:5]):
-            context_text += f"\n[参考文档 {i+1}]: {doc.get('content', '')[:500]}\n"
+        attachments: List[str] = None,
+    ) -> AsyncGenerator[str, None]:
+        """流式生成回复：逐 chunk yield，支持首 token 快速返回
 
+        用法：
+            async for chunk in generator.generate_stream(query, context, history, attachments):
+                yield chunk
+
+        attachments: 用户上传附件的解析文本列表，作为独立"用户上传附件"上下文段
+        （与 RAG 参考文档段分开），让 LLM 基于附件内容回答。
+        """
+        prompt = self._build_prompt(query, context, history, attachments)
+
+        if not self.api_key or self._llm is None:
+            # 降级：一次性返回 fallback 文本
+            yield self._fallback_response(query, context)
+            return
+
+        try:
+            async for chunk in self._llm.astream([HumanMessage(content=prompt)]):
+                content = getattr(chunk, "content", None)
+                if content:
+                    yield content
+        except Exception as e:
+            logger.warning(f"LLM 流式生成失败: {e}")
+            yield self._fallback_response(query, context)
+
+    async def generate_chitchat_stream(
+        self,
+        query: str,
+        history: List[Dict[str, Any]] = None,
+    ) -> AsyncGenerator[str, None]:
+        """闲聊流式生成：使用专门的闲聊 prompt，不走 RAG context
+
+        用法：
+            async for chunk in generator.generate_chitchat_stream(query, history):
+                yield chunk
+
+        设计要点：
+        - 先直接回应用户闲聊（无法回答的坦诚说明，如天气/时间）
+        - 简要介绍系统能力（企业知识库问答）
+        - 简短回复（max_tokens 限制）
+        """
+        prompt = self._build_chitchat_prompt(query, history)
+
+        if not self.api_key or self._llm is None:
+            # 降级：一次性返回闲聊兜底文本
+            yield self._chitchat_fallback(query)
+            return
+
+        try:
+            # 闲聊使用更小的 max_tokens，避免冗长回复
+            from langchain_core.messages import HumanMessage as _HM
+            chitchat_llm = self._llm.model_copy(update={"max_tokens": 256})
+            async for chunk in chitchat_llm.astream([_HM(content=prompt)]):
+                content = getattr(chunk, "content", None)
+                if content:
+                    yield content
+        except Exception as e:
+            logger.warning(f"LLM 闲聊流式生成失败: {e}")
+            yield self._chitchat_fallback(query)
+
+    def _build_chitchat_prompt(
+        self,
+        query: str,
+        history: List[Dict[str, Any]] = None,
+    ) -> str:
+        """构建闲聊 prompt（不走 RAG context）
+
+        回复策略：
+        1. 先直接回应用户闲聊（如无法回答天气/时间，坦诚说明）
+        2. 简要介绍系统能力（企业知识库问答、文档检索等）
+        3. 简短友好（不超过 150 字）
+        """
         history_text = ""
         if history:
-            recent = history[-6:]
+            recent = history[-3:]
             for msg in recent:
                 role = "用户" if msg.get("role") == "user" else "助手"
-                history_text += f"{role}: {msg.get('content', '')[:200]}\n"
+                history_text += f"{role}: {msg.get('content', '')[:120]}\n"
 
-        prompt = f"""你是制造业知识库助手，请基于以下参考文档回答用户问题。
+        return f"""你是企业知识库助手。对于闲聊问题，请按以下要求回复：
 
-参考文档：
-{context_text}
+1. 先直接回应用户的闲聊（如果是天气/时间等你无法获取的信息，坦诚说明你无法查询）
+2. 简要介绍你能提供的功能（如：制造业知识问答、设备维护规程查询、工艺流程咨询等）
+3. 回复要简短友好（不超过 150 字），引导用户提出知识库相关问题
 
 历史对话：
 {history_text}
 
 用户问题：{query}
 
-请基于参考文档给出准确、专业的回答。如果参考文档中没有相关信息，请如实说明。回答中请标注引用来源。"""
+回复："""
+
+    def _chitchat_fallback(self, query: str) -> str:
+        """闲聊降级回复（LLM 不可用时）"""
+        return ("您好，我是企业知识库助手，无法查询天气/时间等实时信息。"
+                "我可以为您解答制造业相关知识，如设备维护、工艺流程、操作规程等。"
+                "请问有什么知识库相关的问题想了解吗？")
+
+    def _build_prompt(
+        self,
+        query: str,
+        context: List[Dict[str, Any]],
+        history: List[Dict[str, Any]] = None,
+        attachments: List[str] = None,
+    ) -> str:
+        """构建提示词
+
+        - 限制参考文档数量为 RAG_FINAL_TOP_K（默认 3）
+        - 在每个文档引用块标注相关度百分比
+        - 附件内容作为独立"用户上传附件"段，与 RAG 参考文档分开
+        """
+        top_k = settings.RAG_FINAL_TOP_K
+        context_text = ""
+        for i, doc in enumerate(context[:top_k]):
+            relevance = doc.get("relevance_score")
+            if relevance is not None:
+                try:
+                    pct = int(float(relevance) * 100)
+                except (TypeError, ValueError):
+                    pct = 0
+                label = f"[参考文档 {i+1} (相关度: {pct}%)]"
+            else:
+                label = f"[参考文档 {i+1}]"
+            context_text += f"\n{label}: {doc.get('content', '')[:300]}\n"
+
+        # 附件上下文段：独立于 RAG 参考文档，每个附件截断到 8000 字符
+        attachment_section = ""
+        if attachments:
+            attachment_text = ""
+            for i, att in enumerate(attachments):
+                attachment_text += f"\n[用户上传附件 {i+1}]:\n{att[:8000]}\n"
+            attachment_section = f"""
+用户上传附件：
+{attachment_text}
+"""
+
+        history_text = ""
+        if history:
+            recent = history[-3:]
+            for msg in recent:
+                role = "用户" if msg.get("role") == "user" else "助手"
+                history_text += f"{role}: {msg.get('content', '')[:120]}\n"
+
+        prompt = f"""你是企业知识库助手，请基于以下参考文档回答用户问题。
+
+参考文档：
+{context_text}
+{attachment_section}
+历史对话：
+{history_text}
+
+用户问题：{query}
+
+请基于参考文档和用户上传附件给出准确、专业的回答。如果参考文档和附件中没有相关信息，请如实说明。回答中请标注引用来源。"""
 
         return prompt
-
-    async def _call_llm(self, prompt: str, stream: bool = False) -> str:
-        """调用 LLM 接口"""
-        import httpx
-        async with httpx.AsyncClient(timeout=60) as client:
-            if self.provider == "openai":
-                response = await client.post(
-                    f"{self.base_url or 'https://api.openai.com'}/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={
-                        "model": self.model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.3,
-                        "max_tokens": 2000,
-                    },
-                )
-                data = response.json()
-                return data["choices"][0]["message"]["content"]
-            return self._fallback_response("", [])
 
     def _fallback_response(self, query: str, context: List[Dict]) -> str:
         """降级回复"""
@@ -96,7 +247,7 @@ class ResponseGenerator:
             return "抱歉，我暂时没有找到与您问题相关的知识。请尝试换个方式提问，或者联系管理员补充相关知识。"
 
         top_doc = context[0]
-        return f"根据知识库中的相关内容，关于您提到的"{query[:30]}"，我找到了以下信息：\n\n{top_doc.get('content', '')[:300]}\n\n这来自于知识库中的相关文档。如需更详细的信息，请告诉我具体想了解哪方面。"
+        return f"根据知识库中的相关内容，关于您提到的“{query[:30]}”，我找到了以下信息：\n\n{top_doc.get('content', '')[:300]}\n\n这来自于知识库中的相关文档。如需更详细的信息，请告诉我具体想了解哪方面。"
 
 
 generator = ResponseGenerator()

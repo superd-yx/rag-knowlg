@@ -1,221 +1,469 @@
 'use client';
 import React, { useState, useEffect, useRef } from 'react';
-import { Input, Button, List, Card, message, Space, Tag, Typography, Empty, Spin } from 'antd';
-import { SendOutlined, PlusOutlined, LikeOutlined, DislikeOutlined, CopyOutlined } from '@ant-design/icons';
-import { chatApi } from '@/services/api';
-import { ChatSession, ChatMessage } from '@/types';
-import ReactMarkdown from 'react-markdown';
+import { Input, Button, Card, message, Space, Tag, Typography, Upload } from 'antd';
+import { SendOutlined, FireOutlined, PaperClipOutlined, CloseOutlined, FileTextOutlined, PictureOutlined } from '@ant-design/icons';
+import { chatApi, analyticsApi } from '@/services/api';
+import { ChatSession, ChatMessage, HotQuestion } from '@/types';
+import { useChatStore } from '@/stores';
+import SessionList from '@/components/chat/SessionList';
+import MessageList from '@/components/chat/MessageList';
+import HotQuestions from '@/components/chat/HotQuestions';
+import SourceDrawer, { SourceItem } from '@/components/chat/SourceDrawer';
 
 const { TextArea } = Input;
-const { Text, Title } = Typography;
+const { Text, Title, Paragraph } = Typography;
 
 export default function ChatPage() {
-  const [sessions, setSessions] = useState<ChatSession[]>([]);
-  const [activeSession, setActiveSession] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const { sessions, activeSessionId, messages, setSessions, setActiveSession, setMessages, addMessage, updateLastMessage, removeSession, updateSession } = useChatStore();
   const [inputValue, setInputValue] = useState('');
   const [loading, setLoading] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [hotQuestions, setHotQuestions] = useState<HotQuestion[]>([]);
+  // 附件：已上传到服务端，存元信息 {id, name, type}
+  const [attachments, setAttachments] = useState<Array<{id: string; name: string; type: string}>>([]);
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
+  const [activeSource, setActiveSource] = useState<SourceItem | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  // B2: 流式优化 — AbortController（切换/删除会话时中断旧流）+ token RAF 节流
+  const abortRef = useRef<AbortController | null>(null);
+  const tokenBufferRef = useRef<string>('');
+  const rafIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     loadSessions();
+    loadHotQuestions();
   }, []);
 
+  // B2: 滚动改为 instant（smooth 在高频 token 更新时卡顿）
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [messages]);
+
+  // B2: 组件卸载时取消未完成的流 + RAF
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
+    };
+  }, []);
 
   const loadSessions = async () => {
     try {
-      const res = await chatApi.listSessions();
+      const res = await chatApi.listSessions({ page_size: 50 });
       setSessions(res.data.data.items || []);
-    } catch {}
+    } catch (err) {
+      console.error('Failed to load sessions:', err);
+    }
+  };
+
+  const loadHotQuestions = async () => {
+    try {
+      const res = await chatApi.getHotQuestions();
+      setHotQuestions(res.data.data?.items || []);
+    } catch (err) {
+      console.error('Failed to load hot questions:', err);
+    }
   };
 
   const loadMessages = async (sessionId: string) => {
     try {
       const res = await chatApi.getSession(sessionId);
       setMessages(res.data.data.messages || []);
-    } catch {}
-  };
-
-  const handleNewSession = async () => {
-    try {
-      const res = await chatApi.createSession('新对话');
-      const newId = res.data.data.session_id;
-      setActiveSession(newId);
-      setMessages([]);
-      await loadSessions();
-    } catch (err: any) {
-      message.error('创建会话失败');
+    } catch (err) {
+      console.error('Failed to load messages:', err);
     }
   };
 
+  const handleNewSession = () => {
+    // 重置到热门问题界面
+    setActiveSession(null);
+    setMessages([]);
+  };
+
   const handleSelectSession = (sessionId: string) => {
+    // B2: 切换会话时中断正在进行的旧流，避免 stale 写入
+    abortRef.current?.abort();
     setActiveSession(sessionId);
     loadMessages(sessionId);
   };
 
-  const handleSend = async () => {
-    if (!inputValue.trim()) return;
-    if (!activeSession) {
-      await handleNewSession();
-      return;
+  const handleRename = (session: ChatSession) => {
+    setRenamingId(session.id);
+    setRenameValue(session.title || '新对话');
+  };
+
+  const handleRenameSubmit = async (sessionId: string) => {
+    if (!renameValue.trim()) return;
+    try {
+      await chatApi.renameSession(sessionId, renameValue.trim());
+      updateSession(sessionId, renameValue.trim());
+      message.success('重命名成功');
+    } catch (err) {
+      message.error('重命名失败');
     }
+    setRenamingId(null);
+  };
 
-    const userMsg: ChatMessage = {
-      id: Date.now().toString(),
-      session_id: activeSession,
-      role: 'user',
-      content: inputValue,
-      sources: [],
-      intent: '',
-      tokens_used: 0,
-      created_at: new Date().toISOString(),
-    };
+  const handleDelete = async (sessionId: string) => {
+    try {
+      await chatApi.deleteSession(sessionId);
+      removeSession(sessionId);
+      if (activeSessionId === sessionId) {
+        // B2: 删除当前会话时中断流
+        abortRef.current?.abort();
+        setMessages([]);
+        setActiveSession(null);
+      }
+      message.success('删除成功');
+    } catch (err) {
+      console.error('删除会话失败:', err);
+      message.error('删除失败');
+    }
+  };
 
-    setMessages((prev) => [...prev, userMsg]);
-    setInputValue('');
+  const handleFileUpload = async (file: File) => {
+    const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+    if (file.size > MAX_FILE_SIZE) {
+      message.error(`文件大小不能超过 10MB，当前文件 ${(file.size / 1024 / 1024).toFixed(1)}MB`);
+      return false;
+    }
+    // 需要有活跃会话才能上传附件
+    if (!activeSessionId) {
+      message.error('请先选择或创建一个会话');
+      return false;
+    }
+    setUploadingAttachment(true);
+    try {
+      const resp = await chatApi.uploadAttachment(activeSessionId, file);
+      const data = resp.data.data;
+      setAttachments((prev) => [...prev, { id: data.attachment_id, name: data.file_name, type: data.file_type }]);
+      message.success(`附件 ${data.file_name} 上传成功`);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '附件上传失败');
+    } finally {
+      setUploadingAttachment(false);
+    }
+    return false;
+  };
+
+  const removeAttachment = (index: number) => {
+    setAttachments((prev) => prev.filter((_, i) => i !== index));
+  };
+
+  const sendMessage = async (text: string, sessionId: string) => {
+    // 附件已上传到服务端，发送 attachment_ids 让后端读取解析文本
+    const attachmentIds = attachments.map(a => a.id);
+    const attachmentNames = attachments.map(a => a.name);
+
+    addMessage({ id: 'temp-user-' + Date.now(), session_id: sessionId, role: 'user', content: text + (attachmentNames.length > 0 ? `\n\n📎 附件: ${attachmentNames.join(', ')}` : ''), sources: [], intent: '', tokens_used: 0, created_at: new Date().toISOString(), attachments: attachments.map(a => ({ attachment_id: a.id, file_name: a.name, file_type: a.type })) });
+    setAttachments([]);
     setLoading(true);
+
+    // B2: AbortController — 切换/删除会话时中断旧流
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    // B2: token RAF 节流状态
+    tokenBufferRef.current = '';
+    if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
+
+    // 埋点：发送消息
+    try {
+      analyticsApi.trackEvent({ event_type: 'chat_send_message', event_data: { session_id: sessionId } });
+    } catch {}
+
+    const flushTokenBuffer = () => {
+      rafIdRef.current = null;
+      if (tokenBufferRef.current) {
+        updateLastMessage(tokenBufferRef.current);
+      }
+    };
 
     try {
       const token = localStorage.getItem('access_token');
-      const response = await fetch(chatApi.getChatStreamUrl(activeSession), {
+      const response = await fetch(chatApi.getChatStreamUrl(sessionId), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ content: userMsg.content, attachments: [] }),
+        body: JSON.stringify({ content: text, attachment_ids: attachmentIds }),
+        signal: controller.signal,
       });
+
+      if (!response.ok) {
+        message.error(`发送消息失败 (HTTP ${response.status})`);
+        // 移除占位的 assistant 消息（store 不支持函数式更新，需读取最新状态）
+        setMessages(useChatStore.getState().messages.filter((m) => !m.id.startsWith('temp-assistant-')));
+        return;
+      }
 
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();
       let assistantContent = '';
+      // Phase B.5: SSE 缓冲解析，按 \n\n 分割完整事件，避免跨 chunk 的 data 行漏解析
+      let sseBuffer = '';
 
-      const assistantMsg: ChatMessage = {
-        id: (Date.now() + 1).toString(),
-        session_id: activeSession,
-        role: 'assistant',
-        content: '',
-        sources: [],
-        intent: '',
-        tokens_used: 0,
-        created_at: new Date().toISOString(),
-      };
-
-      setMessages((prev) => [...prev, assistantMsg]);
+      addMessage({ id: 'temp-assistant-' + Date.now(), session_id: sessionId, role: 'assistant', content: '', sources: [], intent: '', tokens_used: 0, created_at: new Date().toISOString() });
 
       while (reader) {
         const { done, value } = await reader.read();
         if (done) break;
 
-        const chunk = decoder.decode(value);
-        const lines = chunk.split('\n');
+        sseBuffer += decoder.decode(value, { stream: true });
+        // SSE 事件以空行(\n\n)分隔
+        const events = sseBuffer.split('\n\n');
+        // 最后一段可能不完整，保留到下次拼接
+        sseBuffer = events.pop() || '';
 
-        for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            try {
-              const data = JSON.parse(line.slice(6));
-              if (data.content) {
-                assistantContent += data.content;
-                setMessages((prev) => {
-                  const updated = [...prev];
-                  const last = updated[updated.length - 1];
-                  if (last.role === 'assistant') {
-                    last.content = assistantContent;
-                  }
-                  return [...updated];
-                });
-              }
-              if (data.sources) {
-                setMessages((prev) => {
-                  const updated = [...prev];
-                  const last = updated[updated.length - 1];
-                  if (last.role === 'assistant') {
-                    last.sources = data.sources;
-                  }
-                  return [...updated];
-                });
-              }
-            } catch {}
+        for (const evt of events) {
+          if (!evt.trim()) continue;
+          let eventType = '';
+          let dataStr = '';
+          for (const line of evt.split('\n')) {
+            if (line.startsWith('event: ')) {
+              eventType = line.slice(7).trim();
+            } else if (line.startsWith('data: ')) {
+              dataStr += line.slice(6);
+            }
           }
+          if (!dataStr) continue;
+          try {
+            const data = JSON.parse(dataStr);
+            if (eventType === 'token' && data.content) {
+              assistantContent += data.content;
+              // B2: RAF 节流 — 合并多次 token 为一帧一次 store 更新（~60fps）
+              tokenBufferRef.current = assistantContent;
+              if (rafIdRef.current === null) {
+                rafIdRef.current = requestAnimationFrame(flushTokenBuffer);
+              }
+            } else if (eventType === 'done') {
+              // B2: done 前确保最后一帧 token 已 flush
+              if (rafIdRef.current !== null) {
+                cancelAnimationFrame(rafIdRef.current);
+                rafIdRef.current = null;
+              }
+              if (tokenBufferRef.current) {
+                updateLastMessage(tokenBufferRef.current);
+              }
+              // Phase B.2: 用真实 message_id 回写最后一条 assistant 消息
+              const currentMessages = useChatStore.getState().messages;
+              const updated = [...currentMessages];
+              const last = updated[updated.length - 1];
+              if (last && last.role === 'assistant') {
+                updated[updated.length - 1] = {
+                  ...last,
+                  id: data.message_id || last.id,
+                  sources: data.sources || last.sources,
+                  tokens_used: data.tokens_used ?? last.tokens_used,
+                };
+              }
+              setMessages(updated);
+            } else if (eventType === 'retrieving' || eventType === 'thinking') {
+              // 阶段提示事件，可扩展为 UI 提示
+            } else if (data.content) {
+              // 兼容无 event 类型的 data
+              assistantContent += data.content;
+              tokenBufferRef.current = assistantContent;
+              if (rafIdRef.current === null) {
+                rafIdRef.current = requestAnimationFrame(flushTokenBuffer);
+              }
+            } else if (data.sources) {
+              const currentMessages = useChatStore.getState().messages;
+              const updated = [...currentMessages];
+              const last = updated[updated.length - 1];
+              if (last && last.role === 'assistant') {
+                updated[updated.length - 1] = { ...last, sources: data.sources };
+              }
+              setMessages(updated);
+            }
+          } catch {}
         }
       }
-    } catch (err) {
+    } catch (err: any) {
+      // B2: AbortError 是主动中断，不算错误
+      if (err?.name === 'AbortError') {
+        return;
+      }
       message.error('发送消息失败');
     } finally {
+      // B2: 清理 RAF
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
       setLoading(false);
-      loadSessions();
+      // B2: 会话列表 refetch 改为 fire-and-forget（不阻塞 loading 关闭）
+      chatApi.listSessions({ page_size: 50 }).then((res) => {
+        setSessions(res.data.data.items || []);
+      }).catch(() => {});
     }
+  };
+
+  const createSessionAndGetId = async (): Promise<string | null> => {
+    try {
+      const res = await chatApi.createSession();
+      const sessionId = res.data.data.session_id || res.data.data.id;
+      const newSession = { id: sessionId, title: '新对话', message_count: 0, created_at: new Date().toISOString(), updated_at: new Date().toISOString() } as ChatSession;
+      setSessions([newSession, ...sessions]);
+      setActiveSession(sessionId);
+      return sessionId;
+    } catch (err) {
+      message.error('创建会话失败');
+      return null;
+    }
+  };
+
+  const handleSend = async () => {
+    if (!inputValue.trim() && attachments.length === 0) return;
+
+    // 如果没有活跃会话，先创建一个
+    let sessionId = activeSessionId;
+    if (!sessionId) {
+      sessionId = await createSessionAndGetId();
+      if (!sessionId) return;
+    }
+
+    const text = inputValue.trim();
+    setInputValue('');
+    await sendMessage(text, sessionId);
+  };
+
+  const handleHotQuestion = async (question: string) => {
+    let sessionId = activeSessionId;
+    if (!sessionId) {
+      sessionId = await createSessionAndGetId();
+      if (!sessionId) return;
+    }
+    await sendMessage(question, sessionId);
+  };
+
+  const handleSourceClick = (source: any) => {
+    setActiveSource(source);
+    setSourceDrawerOpen(true);
+  };
+
+  const handleFeedback = async (messageId: string, isHelpful: boolean, comment?: string) => {
+    try {
+      await chatApi.submitFeedback({ message_id: messageId, is_helpful: isHelpful, comment });
+      const currentMessages = useChatStore.getState().messages;
+      setMessages(currentMessages.map(m => m.id === messageId ? { ...m, feedback: isHelpful ? 'like' : 'dislike' as 'like' | 'dislike' } : m));
+      message.success(isHelpful ? '感谢反馈' : (comment ? '已记录您的反馈意见' : '已记录您的反馈'));
+    } catch (e) {
+      message.error('反馈提交失败');
+    }
+  };
+
+  const getFileIcon = (file: { name: string; type: string }) => {
+    if (['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(file.type)) return <PictureOutlined />;
+    return <FileTextOutlined />;
   };
 
   return (
     <div style={{ display: 'flex', height: 'calc(100vh - 112px)', gap: 16 }}>
-      <Card title="会话列表" style={{ width: 260 }} bodyStyle={{ padding: 0 }}
-        extra={<Button type="text" icon={<PlusOutlined />} onClick={handleNewSession} aria-label="新建会话" />}>
-        <List
-          dataSource={sessions}
-          renderItem={(item) => (
-            <List.Item
-              onClick={() => handleSelectSession(item.id)}
-              style={{
-                padding: '12px 16px',
-                cursor: 'pointer',
-                background: activeSession === item.id ? '#e6f4ff' : 'transparent',
-              }}
-            >
-              <Text ellipsis>{item.title}</Text>
-            </List.Item>
-          )}
-          locale={{ emptyText: <Empty description="暂无会话" /> }}
-        />
-      </Card>
+      <SessionList
+        sessions={sessions}
+        activeSessionId={activeSessionId}
+        renamingId={renamingId}
+        renameValue={renameValue}
+        onSelect={handleSelectSession}
+        onDelete={handleDelete}
+        onRename={handleRename}
+        onNewSession={handleNewSession}
+        onRenameValueChange={setRenameValue}
+        onRenameSubmit={handleRenameSubmit}
+      />
 
       <Card style={{ flex: 1 }} bodyStyle={{ padding: 0, display: 'flex', flexDirection: 'column', height: '100%' }}>
-        {!activeSession ? (
-          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <Empty description="选择或创建一个会话开始对话">
-              <Button type="primary" onClick={handleNewSession}>新建对话</Button>
-            </Empty>
+        {!activeSessionId ? (
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+            <div style={{ textAlign: 'center', marginBottom: 32 }}>
+              <Title level={3} style={{ marginBottom: 8 }}>
+                <FireOutlined style={{ color: '#ff4d4f', marginRight: 8 }} />
+                制造业知识智能助手
+              </Title>
+              <Text type="secondary">基于 RAG 技术，为您提供专业的制造业知识问答服务</Text>
+            </div>
+            <HotQuestions questions={hotQuestions} onSelect={handleHotQuestion} />
+            <div style={{ width: '100%', maxWidth: 640, marginTop: 24 }}>
+              <div style={{ display: 'flex', width: '100%', gap: 0, alignItems: 'flex-end' }}>
+                <Upload
+                  showUploadList={false}
+                  beforeUpload={handleFileUpload}
+                  accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg,.gif,.webp"
+                  multiple
+                  disabled={uploadingAttachment}
+                >
+                  <Button
+                    icon={<PaperClipOutlined />}
+                    size="large"
+                    loading={uploadingAttachment}
+                    style={{ height: 40, borderRadius: '6px 0 0 6px', flexShrink: 0 }}
+                  />
+                </Upload>
+                <TextArea
+                  value={inputValue}
+                  onChange={(e) => setInputValue(e.target.value)}
+                  onPressEnter={(e) => { if (!e.shiftKey) { e.preventDefault(); handleSend(); } }}
+                  placeholder="您的问题，按 Enter 发送…"
+                  autoSize={{ minRows: 1, maxRows: 4 }}
+                  disabled={loading}
+                  autoComplete="off"
+                  size="large"
+                  style={{ flex: 1, minHeight: 40, resize: 'none', borderRadius: 0 }}
+                />
+                <Button
+                  type="primary"
+                  icon={<SendOutlined />}
+                  onClick={handleSend}
+                  loading={loading}
+                  size="large"
+                  style={{ height: 40, borderRadius: '0 6px 6px 0', flexShrink: 0 }}
+                />
+              </div>
+              <div style={{ marginTop: 4, color: '#999', fontSize: 12 }}>
+                支持格式: TXT/CSV/JSON/MD/PDF/DOCX/XLSX/图片(PNG/JPG/GIF/WEBP)，单个文件最大 10MB
+              </div>
+            </div>
           </div>
         ) : (
           <>
-            <div style={{ flex: 1, overflow: 'auto', padding: 16 }}>
-              {messages.map((msg) => (
-                <div key={msg.id} style={{ marginBottom: 16, display: 'flex', justifyContent: msg.role === 'user' ? 'flex-end' : 'flex-start' }}>
-                  <div style={{ maxWidth: '80%' }}>
-                    <div style={{
-                      padding: '10px 16px',
-                      borderRadius: 12,
-                      background: msg.role === 'user' ? '#1677ff' : '#f5f5f5',
-                      color: msg.role === 'user' ? '#fff' : '#000',
-                    }}>
-                      <ReactMarkdown>{msg.content}</ReactMarkdown>
-                    </div>
-                    {msg.sources && msg.sources.length > 0 && (
-                      <div style={{ marginTop: 8 }}>
-                        <Text type="secondary" style={{ fontSize: 12 }}>参考来源：</Text>
-                        {msg.sources.map((s: any, i: number) => (
-                          <Tag key={i} style={{ fontSize: 11 }}>{s.title}</Tag>
-                        ))}
-                      </div>
-                    )}
-                    {msg.role === 'assistant' && (
-                      <Space style={{ marginTop: 4 }}>
-                        <Button type="text" size="small" icon={<LikeOutlined />} aria-label="有用" />
-                        <Button type="text" size="small" icon={<DislikeOutlined />} aria-label="无用" />
-                        <Button type="text" size="small" icon={<CopyOutlined />} aria-label="复制" />
-                      </Space>
-                    )}
-                  </div>
-                </div>
-              ))}
-              {loading && <Spin tip="思考中…" style={{ display: 'block', margin: '16px auto' }} />}
-              <div ref={messagesEndRef} />
-            </div>
+            <MessageList
+              messages={messages}
+              loading={loading}
+              onFeedback={handleFeedback}
+              onSourceClick={handleSourceClick}
+              messagesEndRef={messagesEndRef}
+            />
+            {/* 附件预览 */}
+            {attachments.length > 0 && (
+              <div style={{ padding: '4px 16px', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                {attachments.map((file, idx) => (
+                  <Tag key={idx} closable closeIcon={<CloseOutlined />} onClose={() => removeAttachment(idx)} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                    {getFileIcon(file)}
+                    <span style={{ maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{file.name}</span>
+                  </Tag>
+                ))}
+              </div>
+            )}
             <div style={{ padding: '12px 16px', borderTop: '1px solid #f0f0f0' }}>
-              <Space.Compact style={{ width: '100%' }}>
+              <div style={{ display: 'flex', width: '100%', gap: 0, alignItems: 'flex-end' }}>
+                <Upload
+                  showUploadList={false}
+                  beforeUpload={handleFileUpload}
+                  accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg,.gif,.webp"
+                  multiple
+                  disabled={uploadingAttachment}
+                >
+                  <Button
+                    icon={<PaperClipOutlined />}
+                    size="large"
+                    loading={uploadingAttachment}
+                    style={{ height: 40, borderRadius: '6px 0 0 6px', flexShrink: 0 }}
+                  />
+                </Upload>
                 <TextArea
                   value={inputValue}
                   onChange={(e) => setInputValue(e.target.value)}
@@ -224,13 +472,29 @@ export default function ChatPage() {
                   autoSize={{ minRows: 1, maxRows: 4 }}
                   disabled={loading}
                   autoComplete="off"
+                  size="large"
+                  style={{ flex: 1, minHeight: 40, resize: 'none', borderRadius: 0 }}
                 />
-                <Button type="primary" icon={<SendOutlined />} onClick={handleSend} loading={loading} />
-              </Space.Compact>
+                <Button
+                  type="primary"
+                  icon={<SendOutlined />}
+                  onClick={handleSend}
+                  loading={loading}
+                  size="large"
+                  style={{ height: 40, borderRadius: '0 6px 6px 0', flexShrink: 0 }}
+                />
+              </div>
+              <div style={{ marginTop: 4, color: '#999', fontSize: 12 }}>
+                支持格式: TXT/CSV/JSON/MD/PDF/DOCX/XLSX/图片(PNG/JPG/GIF/WEBP)，单个文件最大 10MB
+              </div>
             </div>
           </>
         )}
       </Card>
-    </div>
+
+      {/* 溯源 Drawer */}
+      <SourceDrawer open={sourceDrawerOpen} source={activeSource} onClose={() => setSourceDrawerOpen(false)} />
+
+      </div>
   );
 }

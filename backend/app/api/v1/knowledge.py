@@ -1,22 +1,173 @@
 """
 知识库管理 API
 """
+import os
 import uuid
+import difflib
+import aiofiles
+from datetime import datetime
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Header
+from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, or_
+from sqlalchemy.orm import aliased
 from app.core.database import get_db
-from app.core.security import get_current_user
-from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk, QAPair
+from app.core.security import get_current_user, verify_file_access_token
+from app.models.knowledge import (
+    KnowledgeBase, KnowledgeItem, DocumentChunk, QAPair, KnowledgeVersion,
+    KnowledgeBaseMember, DocumentAccessToken,
+)
+from app.models.approval import ApprovalWorkflow, ApprovalRequest
 from app.models.user import User
 from app.schemas import (
     KnowledgeBaseCreate, KnowledgeBaseUpdate, KnowledgeBaseResponse,
     KnowledgeItemCreate, KnowledgeItemUpdate, KnowledgeItemResponse,
-    QAPairResponse, ApiResponse, PaginatedResponse
+    KnowledgeVersionResponse,
+    QAPairResponse, QAPairCreate, QAPairBatchImport, QAPairUpdate,
+    KnowledgeBaseMemberCreate, KnowledgeBaseMemberUpdate, KnowledgeBaseMemberResponse,
+    DocumentAccessRequest,
+    ApiResponse, PaginatedResponse
 )
 
 router = APIRouter()
+
+
+def _check_tenant_access(resource_tenant_id, current_user):
+    """S-5: 租户归属校验，越权返回 404（不泄露存在性）"""
+    if current_user.get("role") == "super_admin":
+        return
+    user_tenant = current_user.get("tenant_id")
+    if user_tenant is None or str(resource_tenant_id) != str(user_tenant):
+        raise HTTPException(status_code=404, detail="资源不存在")
+
+
+def _user_tenant_filter(current_user):
+    """S-5: 获取当前用户的租户 UUID；非 super_admin 且无租户时返回 None（用于过滤空集）"""
+    if current_user.get("role") == "super_admin":
+        return None
+    user_tenant = current_user.get("tenant_id")
+    if user_tenant is None:
+        return None
+    return uuid.UUID(user_tenant)
+
+
+# ==================== 模块 A：KB 权限校验辅助 ====================
+
+# 全局角色可绕过 KB 成员校验
+_GLOBAL_ADMIN_ROLES = {"super_admin", "admin"}
+
+
+async def _check_kb_admin(db: AsyncSession, kb_id: uuid.UUID, current_user: dict) -> KnowledgeBase:
+    """校验当前用户是该 KB 的管理员（kb_admin）或全局 admin/super_admin；不通过抛 403"""
+    result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
+    kb = result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识库不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+    if current_user.get("role") in _GLOBAL_ADMIN_ROLES:
+        return kb
+    member_result = await db.execute(
+        select(KnowledgeBaseMember).where(
+            KnowledgeBaseMember.kb_id == kb_id,
+            KnowledgeBaseMember.user_id == uuid.UUID(current_user["user_id"]),
+        )
+    )
+    member = member_result.scalar_one_or_none()
+    if not member or member.role != "kb_admin":
+        raise HTTPException(status_code=403, detail="需要知识库管理员权限")
+    return kb
+
+
+async def _check_kb_member(
+    db: AsyncSession, kb_id: uuid.UUID, current_user: dict
+) -> Optional[KnowledgeBaseMember]:
+    """返回当前用户在该 KB 的成员关系；非成员返回 None（全局 admin 返回虚拟 admin）"""
+    if current_user.get("role") in _GLOBAL_ADMIN_ROLES:
+        # 虚拟 admin 关系，不落库
+        return KnowledgeBaseMember(
+            kb_id=kb_id,
+            user_id=uuid.UUID(current_user["user_id"]),
+            role="kb_admin",
+        )
+    member_result = await db.execute(
+        select(KnowledgeBaseMember).where(
+            KnowledgeBaseMember.kb_id == kb_id,
+            KnowledgeBaseMember.user_id == uuid.UUID(current_user["user_id"]),
+        )
+    )
+    return member_result.scalar_one_or_none()
+
+
+async def _get_active_access_token(
+    db: AsyncSession,
+    item_id: uuid.UUID,
+    user_id: uuid.UUID,
+    access_type: str,
+) -> Optional[DocumentAccessToken]:
+    """查询当前用户对该条目指定访问类型的有效令牌"""
+    result = await db.execute(
+        select(DocumentAccessToken).where(
+            DocumentAccessToken.knowledge_id == item_id,
+            DocumentAccessToken.user_id == user_id,
+            DocumentAccessToken.access_type == access_type,
+            DocumentAccessToken.status == "active",
+            DocumentAccessToken.expires_at > datetime.utcnow(),
+        ).order_by(DocumentAccessToken.expires_at.desc()).limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+async def _check_document_access_permission(
+    db: AsyncSession,
+    item: KnowledgeItem,
+    kb: KnowledgeBase,
+    current_user: dict,
+    access_type: str,
+) -> None:
+    """模块 A：根据密级 + KB 策略 + 成员权限校验；不通过抛 403（带 need_approval 标识）"""
+    classification = item.classification or "internal"
+    # public/internal：租户内可见，直接通过
+    if classification in ("public", "internal"):
+        return
+
+    # 机密/绝密：先看 KB 策略是否允许直接访问
+    if classification == "confidential":
+        allowed = (
+            kb.allow_confidential_preview if access_type == "preview"
+            else kb.allow_confidential_download
+        )
+    else:  # secret
+        allowed = (
+            kb.allow_secret_preview if access_type == "preview"
+            else kb.allow_secret_download
+        )
+
+    if allowed:
+        # 策略允许直接访问，但仍需是 KB 成员或全局 admin
+        member = await _check_kb_member(db, kb.id, current_user)
+        if member is not None:
+            return
+        raise HTTPException(403, "非该知识库成员，无法访问机密/绝密文档")
+
+    # 策略不允许直接访问：检查是否有有效临时令牌
+    token = await _get_active_access_token(
+        db, item.id, uuid.UUID(current_user["user_id"]), access_type
+    )
+    if token is not None:
+        return  # 有临时令牌，允许访问
+
+    # 都没有：返回 403 + 提示发起访问审批
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "message": "该文档为机密/绝密，需发起访问审批",
+            "need_approval": True,
+            "knowledge_id": str(item.id),
+            "classification": classification,
+            "access_type": access_type,
+        },
+    )
 
 
 # ==================== 知识库 CRUD ====================
@@ -30,7 +181,12 @@ async def list_knowledge_bases(
     db: AsyncSession = Depends(get_db),
 ):
     """获取知识库列表"""
-    query = select(KnowledgeBase)
+    creator = aliased(User)
+    query = select(
+        KnowledgeBase,
+        creator.username.label("created_by_username"),
+        creator.display_name.label("created_by_display"),
+    ).outerjoin(creator, KnowledgeBase.created_by == creator.id)
     if status:
         query = query.where(KnowledgeBase.status == status)
 
@@ -38,12 +194,44 @@ async def list_knowledge_bases(
     if status:
         count_query = count_query.where(KnowledgeBase.status == status)
 
+    # S-5: 非超管只能查看本租户知识库
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+        count_query = count_query.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        # 无租户的非超管返回空集
+        query = query.where(False)
+        count_query = count_query.where(False)
+
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(KnowledgeBase.created_at.desc()))
-    bases = result.scalars().all()
+    rows = result.all()
+
+    items = []
+    for row in rows:
+        kb = row[0]
+        created_by_name = f"{row.created_by_display} {row.created_by_username}" if row.created_by_display else (row.created_by_username or None)
+        items.append({
+            "id": str(kb.id),
+            "name": kb.name,
+            "description": kb.description,
+            "category": kb.category,
+            "chunk_strategy": kb.chunk_strategy,
+            "status": kb.status,
+            "doc_count": kb.doc_count,
+            "chunk_count": kb.chunk_count,
+            "default_classification": kb.default_classification or "internal",
+            "allow_confidential_preview": kb.allow_confidential_preview,
+            "allow_confidential_download": kb.allow_confidential_download,
+            "allow_secret_preview": kb.allow_secret_preview,
+            "allow_secret_download": kb.allow_secret_download,
+            "created_by_name": created_by_name,
+            "created_at": kb.created_at.isoformat() if kb.created_at else None,
+        })
 
     return ApiResponse(data={
-        "items": [KnowledgeBaseResponse.model_validate(b).model_dump(mode="json") for b in bases],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -58,15 +246,29 @@ async def create_knowledge_base(
     db: AsyncSession = Depends(get_db),
 ):
     """创建知识库"""
+    # S-5: 必须有所属租户
+    if not current_user.get("tenant_id"):
+        raise HTTPException(status_code=403, detail="当前用户无所属租户，无法创建知识库")
     kb = KnowledgeBase(
+        tenant_id=uuid.UUID(current_user["tenant_id"]),
         name=data.name,
         description=data.description,
         category=data.category,
         chunk_strategy=data.chunk_strategy,
         embedding_model=data.embedding_model,
+        default_classification=data.default_classification or "internal",
+        created_by=uuid.UUID(current_user["user_id"]),
     )
     db.add(kb)
     await db.flush()
+    # 模块 A：创建者自动成为该 KB 的 kb_admin
+    creator_member = KnowledgeBaseMember(
+        kb_id=kb.id,
+        user_id=uuid.UUID(current_user["user_id"]),
+        role="kb_admin",
+        granted_by=uuid.UUID(current_user["user_id"]),
+    )
+    db.add(creator_member)
     return ApiResponse(message="知识库创建成功", data={"id": str(kb.id)})
 
 
@@ -81,6 +283,8 @@ async def get_knowledge_base(
     kb = result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
+    # S-5: 租户归属校验
+    _check_tenant_access(kb.tenant_id, current_user)
     return ApiResponse(data=KnowledgeBaseResponse.model_validate(kb).model_dump(mode="json"))
 
 
@@ -96,8 +300,22 @@ async def update_knowledge_base(
     kb = result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
+    # S-5: 租户归属校验
+    _check_tenant_access(kb.tenant_id, current_user)
 
     update_data = data.model_dump(exclude_unset=True)
+    # 模块 A：密级策略字段仅 kb_admin / super_admin / admin 可修改
+    _POLICY_FIELDS = {
+        "default_classification",
+        "allow_confidential_preview",
+        "allow_confidential_download",
+        "allow_secret_preview",
+        "allow_secret_download",
+    }
+    if update_data.keys() & _POLICY_FIELDS:
+        # 需 KB 管理员权限
+        await _check_kb_admin(db, kb_id, current_user)
+
     for key, value in update_data.items():
         setattr(kb, key, value)
     await db.flush()
@@ -115,6 +333,8 @@ async def delete_knowledge_base(
     kb = result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
+    # S-5: 租户归属校验
+    _check_tenant_access(kb.tenant_id, current_user)
     await db.delete(kb)
     return ApiResponse(message="知识库已删除")
 
@@ -127,25 +347,87 @@ async def list_knowledge_items(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     status: Optional[str] = None,
+    classification: Optional[str] = Query(None, description="密级筛选，多值用逗号分隔，如 confidential,secret"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """获取知识条目列表"""
-    query = select(KnowledgeItem)
-    count_base = select(func.count()).select_from(KnowledgeItem)
+    creator = aliased(User)
+    updater = aliased(User)
+    approver = aliased(User)
+
+    query = select(
+        KnowledgeItem,
+        creator.username.label("created_by_username"),
+        creator.display_name.label("created_by_display"),
+        updater.username.label("updated_by_username"),
+        updater.display_name.label("updated_by_display"),
+        approver.username.label("approved_by_username"),
+        approver.display_name.label("approved_by_display"),
+        KnowledgeBase.name.label("kb_name"),
+    ).outerjoin(creator, KnowledgeItem.created_by == creator.id
+    ).outerjoin(updater, KnowledgeItem.updated_by == updater.id
+    ).outerjoin(approver, KnowledgeItem.approved_by == approver.id
+    ).join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+
+    count_base = select(func.count()).select_from(KnowledgeItem).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
     if kb_id:
         query = query.where(KnowledgeItem.kb_id == kb_id)
         count_base = count_base.where(KnowledgeItem.kb_id == kb_id)
     if status:
         query = query.where(KnowledgeItem.status == status)
         count_base = count_base.where(KnowledgeItem.status == status)
+    # 模块 A：按密级筛选（多值）
+    if classification:
+        cls_list = [c.strip() for c in classification.split(",") if c.strip()]
+        if cls_list:
+            query = query.where(KnowledgeItem.classification.in_(cls_list))
+            count_base = count_base.where(KnowledgeItem.classification.in_(cls_list))
+
+    # S-5: 非超管仅查看本租户知识条目
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+        count_base = count_base.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        query = query.where(False)
+        count_base = count_base.where(False)
 
     total = (await db.execute(count_base)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(KnowledgeItem.created_at.desc()))
-    items = result.scalars().all()
+    rows = result.all()
+
+    items = []
+    for row in rows:
+        item = row[0]
+        created_by_name = f"{row.created_by_display} {row.created_by_username}" if row.created_by_display else (row.created_by_username or None)
+        updated_by_name = f"{row.updated_by_display} {row.updated_by_username}" if row.updated_by_display else (row.updated_by_username or None)
+        approved_by_name = f"{row.approved_by_display} {row.approved_by_username}" if row.approved_by_display else (row.approved_by_username or None)
+
+        items.append({
+            "id": str(item.id),
+            "kb_id": str(item.kb_id),
+            "kb_name": row.kb_name,
+            "title": item.title,
+            "content": item.content,
+            "content_type": item.content_type,
+            "file_type": item.file_type,
+            "file_size": item.file_size,
+            "tags": item.tags or [],
+            "status": item.status,
+            "version": item.version,
+            "classification": item.classification or "internal",
+            "created_by_name": created_by_name,
+            "updated_by_name": updated_by_name,
+            "approved_by_name": approved_by_name,
+            "created_at": item.created_at.isoformat() if item.created_at else None,
+            "updated_at": item.updated_at.isoformat() if item.updated_at else None,
+        })
 
     return ApiResponse(data={
-        "items": [KnowledgeItemResponse.model_validate(i).model_dump(mode="json") for i in items],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -160,6 +442,20 @@ async def create_knowledge_item(
     db: AsyncSession = Depends(get_db),
 ):
     """创建知识条目（手动录入）"""
+    # S-5: 先校验目标知识库的租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == data.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识库不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # 模块 A：KB 权限隔离 — 仅 KB 成员（kb_admin/kb_editor）可创建条目
+    member = await _check_kb_member(db, data.kb_id, current_user)
+    if member is None:
+        raise HTTPException(status_code=403, detail="您不是该知识库的成员，无权操作")
+    if member.role not in ("kb_admin", "kb_editor"):
+        raise HTTPException(status_code=403, detail="需要知识库编辑者或管理员权限才能创建知识条目")
+
     item = KnowledgeItem(
         kb_id=data.kb_id,
         title=data.title,
@@ -167,16 +463,14 @@ async def create_knowledge_item(
         content_type=data.content_type or "manual",
         tags=data.tags,
         extra_meta=data.extra_meta,
+        classification=data.classification or kb.default_classification or "internal",
         created_by=uuid.UUID(current_user["user_id"]),
     )
     db.add(item)
     await db.flush()
 
     # 更新知识库文档计数
-    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == data.kb_id))
-    kb = kb_result.scalar_one_or_none()
-    if kb:
-        kb.doc_count = (kb.doc_count or 0) + 1
+    kb.doc_count = (kb.doc_count or 0) + 1
 
     return ApiResponse(message="知识条目创建成功", data={"id": str(item.id)})
 
@@ -192,6 +486,12 @@ async def get_knowledge_item(
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
     return ApiResponse(data=KnowledgeItemResponse.model_validate(item).model_dump(mode="json"))
 
 
@@ -207,13 +507,40 @@ async def update_knowledge_item(
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
 
-    update_data = data.model_dump(exclude_unset=True)
+    # 模块 A：KB 权限隔离 — 仅 KB 成员（kb_admin/kb_editor）可更新条目
+    member = await _check_kb_member(db, item.kb_id, current_user)
+    if member is None:
+        raise HTTPException(status_code=403, detail="您不是该知识库的成员，无权操作")
+    if member.role not in ("kb_admin", "kb_editor"):
+        raise HTTPException(status_code=403, detail="需要知识库编辑者或管理员权限才能更新知识条目")
+
+    # Task 13.3: 先把当前内容作为旧版本快照写入 KnowledgeVersion
+    old_version = KnowledgeVersion(
+        item_id=item.id,
+        version=item.version,
+        title=item.title,
+        content=item.content,
+        tags=list(item.tags) if item.tags else [],
+        changed_by=uuid.UUID(current_user["user_id"]),
+        change_reason=data.change_reason,
+    )
+    db.add(old_version)
+
+    # 排除 change_reason，不写入 item 字段
+    update_data = data.model_dump(exclude_unset=True, exclude={"change_reason"})
     for key, value in update_data.items():
         setattr(item, key, value)
     item.version += 1
+    item.updated_by = uuid.UUID(current_user["user_id"])
     await db.flush()
-    return ApiResponse(message="知识条目更新成功")
+    return ApiResponse(message="知识条目更新成功", data={"id": str(item.id), "version": item.version})
 
 
 @router.delete("/items/{item_id}", response_model=ApiResponse)
@@ -227,8 +554,300 @@ async def delete_knowledge_item(
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # 模块 A：KB 权限隔离 — 仅 KB 管理员（kb_admin）可删除条目
+    member = await _check_kb_member(db, item.kb_id, current_user)
+    if member is None or member.role != "kb_admin":
+        raise HTTPException(status_code=403, detail="需要知识库管理员权限才能删除")
     await db.delete(item)
     return ApiResponse(message="知识条目已删除")
+
+
+# ==================== 文件下载 (Part A) ====================
+
+# Part A: file_type -> media_type 映射
+_MEDIA_TYPE_BY_FILE_TYPE = {
+    "pdf": "application/pdf",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "txt": "text/plain",
+    "csv": "text/csv",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
+
+async def _get_user_from_header_or_token(
+    authorization: Optional[str] = Header(None),
+    token: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Part A Task 2.2: 文件下载鉴权双模式
+    - 优先 Authorization: Bearer xxx header -> get_current_user
+    - header 空时退而求其次用 ?token=xxx 短期文件访问 token -> 查 User 构造 current_user dict
+    """
+    # 1) 优先 Bearer header
+    if authorization and authorization.lower().startswith("bearer "):
+        bearer_token = authorization.split(" ", 1)[1].strip()
+        return await get_current_user(bearer_token)
+
+    # 2) 退而求其次：?token= 短期文件访问 token
+    if token:
+        user_id = verify_file_access_token(token)  # 失败抛 401 "文件访问 token 已过期"
+        try:
+            user_uuid = uuid.UUID(user_id)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=401, detail="文件访问 token 已过期")
+        result = await db.execute(select(User).where(User.id == user_uuid))
+        user = result.scalar_one_or_none()
+        if not user or user.status != "active":
+            raise HTTPException(status_code=401, detail="文件访问 token 已过期")
+        return {
+            "user_id": str(user.id),
+            "tenant_id": str(user.tenant_id) if user.tenant_id else None,
+            "role": user.role,
+        }
+
+    # 3) 都没有 -> 401
+    raise HTTPException(status_code=401, detail="未提供认证信息")
+
+
+@router.get("/items/{item_id}/file")
+async def download_item_file(
+    item_id: uuid.UUID,
+    current_user: dict = Depends(_get_user_from_header_or_token),
+    db: AsyncSession = Depends(get_db),
+):
+    """Part A Task 2: 下载知识条目原文件
+    - 鉴权双模式：Bearer header 优先，否则 ?token= 短期文件访问 token
+    - 租户校验复用 _get_item_with_tenant_check（不存在/跨租户统一 404 不泄露）
+    - 模块 A：机密/绝密文档需通过 _check_document_access_permission 校验
+    - 返回 FileResponse，media_type 按 file_type 推断
+    """
+    # 复用 _get_item_with_tenant_check 完成加载 + 租户校验
+    item = await _get_item_with_tenant_check(item_id, current_user, db)
+
+    # 审批人预览权限豁免：如果当前用户是该条目的审批人，跳过密级权限校验
+    from app.models.approval import ApprovalRequest, ApprovalAssignee
+    is_approver = await db.execute(
+        select(func.count()).select_from(ApprovalRequest).where(
+            ApprovalRequest.knowledge_id == item_id,
+            ApprovalRequest.status == "pending",
+            or_(
+                ApprovalRequest.current_assignee_id == uuid.UUID(current_user["user_id"]),
+                ApprovalRequest.submitter_id == uuid.UUID(current_user["user_id"]),
+            ),
+        )
+    )
+    if (is_approver.scalar() or 0) > 0:
+        # 审批人/提交人预览，跳过密级校验
+        pass
+    else:
+        # 正常密级校验
+        kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+        kb = kb_result.scalar_one_or_none()
+        if kb:
+            await _check_document_access_permission(db, item, kb, current_user, "download")
+
+    # 文件路径为空：无原文件
+    if not item.file_path:
+        raise HTTPException(status_code=404, detail="该条目无原文件")
+
+    # 文件磁盘丢失
+    if not os.path.isfile(item.file_path):
+        raise HTTPException(status_code=404, detail="文件不存在或已被删除")
+
+    media_type = _MEDIA_TYPE_BY_FILE_TYPE.get((item.file_type or "").lower(), "application/octet-stream")
+    return FileResponse(
+        item.file_path,
+        media_type=media_type,
+        filename=item.title,
+        content_disposition_type="inline",
+    )
+
+
+# ==================== 知识版本管理 (Task 13 / Task 14) ====================
+
+async def _get_item_with_tenant_check(item_id: uuid.UUID, current_user: dict, db: AsyncSession) -> KnowledgeItem:
+    """加载知识条目并完成租户校验，供版本相关接口复用"""
+    result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == item_id))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+    return item
+
+
+@router.get("/items/{item_id}/versions", response_model=ApiResponse)
+async def list_item_versions(
+    item_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Task 13.4: 列出知识条目的版本历史（按 version 降序，当前版本在前）"""
+    item = await _get_item_with_tenant_check(item_id, current_user, db)
+
+    result = await db.execute(
+        select(KnowledgeVersion, User.display_name, User.employee_no)
+        .outerjoin(User, KnowledgeVersion.changed_by == User.id)
+        .where(KnowledgeVersion.item_id == item_id)
+        .order_by(KnowledgeVersion.version.desc())
+    )
+    rows = result.all()
+    items = []
+    for version, display_name, employee_no in rows:
+        d = KnowledgeVersionResponse.model_validate(version).model_dump(mode="json")
+        d["changed_by_name"] = display_name
+        d["changed_by_employee_no"] = employee_no
+        items.append(d)
+
+    # 在列表最前面补充当前版本（未写入历史快照的当前内容），便于前端展示
+    # Query current user info for the snapshot
+    current_user_result = await db.execute(
+        select(User.display_name, User.employee_no).where(User.id == uuid.UUID(current_user["user_id"]))
+    )
+    current_user_info = current_user_result.first()
+    current_user_name = current_user_info[0] if current_user_info else None
+    current_user_emp = current_user_info[1] if current_user_info else None
+    current_snapshot = {
+        "id": None,
+        "item_id": str(item.id),
+        "version": item.version,
+        "title": item.title,
+        "content": item.content,
+        "tags": list(item.tags) if item.tags else [],
+        "changed_by": str(item.updated_by) if item.updated_by else (str(item.created_by) if item.created_by else None),
+        "changed_by_name": current_user_name,
+        "changed_by_employee_no": current_user_emp,
+        "change_reason": "当前版本",
+        "created_at": item.updated_at.isoformat() if item.updated_at else (item.created_at.isoformat() if item.created_at else None),
+    }
+    return ApiResponse(data={"items": [current_snapshot] + items, "current_version": item.version})
+
+
+@router.post("/items/{item_id}/rollback", response_model=ApiResponse)
+async def rollback_item_version(
+    item_id: uuid.UUID,
+    version: int = Query(..., ge=1, description="要回滚到的目标版本号"),
+    change_reason: Optional[str] = Query(None, max_length=500),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Task 13.5: 回滚到指定历史版本
+
+    - 先把当前内容存为新的 KnowledgeVersion（version=当前 item.version）
+    - 再将 item 的 title/content/tags 恢复为目标版本的内容
+    - item.version += 1
+    """
+    item = await _get_item_with_tenant_check(item_id, current_user, db)
+
+    target_result = await db.execute(
+        select(KnowledgeVersion).where(
+            KnowledgeVersion.item_id == item_id,
+            KnowledgeVersion.version == version,
+        )
+    )
+    target = target_result.scalar_one_or_none()
+    if not target:
+        raise HTTPException(status_code=404, detail=f"版本 {version} 不存在")
+
+    # 1) 把当前内容存为新的历史快照
+    current_snapshot = KnowledgeVersion(
+        item_id=item.id,
+        version=item.version,
+        title=item.title,
+        content=item.content,
+        tags=list(item.tags) if item.tags else [],
+        changed_by=uuid.UUID(current_user["user_id"]),
+        change_reason=change_reason or f"回滚到版本 {version} 前的快照",
+    )
+    db.add(current_snapshot)
+
+    # 2) 恢复目标版本内容到 item
+    item.title = target.title
+    item.content = target.content
+    item.tags = list(target.tags) if target.tags else []
+    item.version += 1
+    item.updated_by = uuid.UUID(current_user["user_id"])
+
+    await db.flush()
+    return ApiResponse(
+        message=f"已回滚到版本 {version}",
+        data={"id": str(item.id), "version": item.version, "rolled_back_from": version},
+    )
+
+
+@router.get("/items/{item_id}/diff", response_model=ApiResponse)
+async def diff_item_versions(
+    item_id: uuid.UUID,
+    from_version: str = Query(..., description="起始版本号，可为整数或 'current'"),
+    to_version: str = Query(..., description="目标版本号，可为整数或 'current'"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Task 14.1: 计算两个版本之间的内容差异
+
+    返回 { from_version, to_version, from_content, to_content, diff: [行数组], html_diff: str }
+    """
+    item = await _get_item_with_tenant_check(item_id, current_user, db)
+
+    async def _resolve(version_str: str):
+        if version_str == "current":
+            return item.version, item.title, item.content
+        try:
+            v_int = int(version_str)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"非法版本号: {version_str}")
+        if v_int == item.version:
+            return item.version, item.title, item.content
+        v_result = await db.execute(
+            select(KnowledgeVersion).where(
+                KnowledgeVersion.item_id == item_id,
+                KnowledgeVersion.version == v_int,
+            )
+        )
+        v = v_result.scalar_one_or_none()
+        if not v:
+            raise HTTPException(status_code=404, detail=f"版本 {v_int} 不存在")
+        return v.version, v.title, v.content
+
+    from_v, _, from_content = await _resolve(from_version)
+    to_v, _, to_content = await _resolve(to_version)
+
+    from_lines = (from_content or "").splitlines()
+    to_lines = (to_content or "").splitlines()
+
+    diff_lines = list(difflib.unified_diff(
+        from_lines,
+        to_lines,
+        fromfile=f"v{from_v}",
+        tofile=f"v{to_v}",
+        lineterm="",
+    ))
+    try:
+        html_diff = difflib.HtmlDiff().make_table(from_lines, to_lines, f"v{from_v}", f"v{to_v}")
+    except Exception:
+        html_diff = ""
+
+    return ApiResponse(data={
+        "from_version": from_v,
+        "to_version": to_v,
+        "from_content": from_content,
+        "to_content": to_content,
+        "diff": diff_lines,
+        "html_diff": html_diff,
+    })
 
 
 # ==================== 文档上传 ====================
@@ -237,15 +856,34 @@ async def delete_knowledge_item(
 async def upload_document(
     kb_id: uuid.UUID,
     file: UploadFile = File(...),
+    classification: Optional[str] = Form(None, description="密级 public/internal/confidential/secret；为空时取 KB.default_classification"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """上传文档到知识库"""
+    """上传文档到知识库（异步处理）
+
+    改为异步：保存文件 -> 创建 KnowledgeItem(status=pending) -> 触发 Celery 任务链
+    parse_document_task -> embed_chunks_task，立即返回 task_id。
+    """
     # 验证知识库存在
     kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
     kb = kb_result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
+    # S-5: 租户归属校验
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # 模块 A：KB 权限隔离 — 仅 KB 成员（kb_admin/kb_editor）可上传
+    member = await _check_kb_member(db, kb_id, current_user)
+    if member is None:
+        raise HTTPException(status_code=403, detail="您不是该知识库的成员，无法上传文档")
+    if member.role not in ("kb_admin", "kb_editor"):
+        raise HTTPException(status_code=403, detail="需要知识库编辑者或管理员权限才能上传文档")
+
+    # 模块 A：归一化 classification
+    _classification = classification or kb.default_classification or "internal"
+    if _classification not in ("public", "internal", "confidential", "secret"):
+        raise HTTPException(status_code=400, detail="无效的密级取值")
 
     # 验证文件扩展名
     from app.core.config import settings
@@ -253,50 +891,189 @@ async def upload_document(
     if ext not in settings.ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"不支持的文件类型: {ext}")
 
-    # 读取文件内容
+    # 读取文件内容 + 大小校验
     content_bytes = await file.read()
     if len(content_bytes) > settings.MAX_UPLOAD_SIZE:
         raise HTTPException(status_code=400, detail="文件大小超过限制(50MB)")
 
-    # 解析文档内容
-    text_content = await parse_document_content(content_bytes, ext, file.filename)
+    # 检测同名条目：若存在则覆盖+创建新版本快照，否则创建新条目
+    existing_result = await db.execute(
+        select(KnowledgeItem).where(
+            KnowledgeItem.kb_id == kb_id,
+            KnowledgeItem.title == file.filename,
+        )
+    )
+    existing_item = existing_result.scalar_one_or_none()
 
-    # 创建知识条目
+    upload_dir = "data/uploads"
+    os.makedirs(upload_dir, exist_ok=True)
+
+    if existing_item:
+        # 同名覆盖：先把当前内容存为历史版本快照
+        old_version = KnowledgeVersion(
+            item_id=existing_item.id,
+            version=existing_item.version,
+            title=existing_item.title,
+            content=existing_item.content,
+            tags=list(existing_item.tags) if existing_item.tags else [],
+            changed_by=uuid.UUID(current_user["user_id"]),
+            change_reason=f"同名文件重新上传覆盖（v{existing_item.version} -> v{existing_item.version + 1}）",
+        )
+        db.add(old_version)
+
+        # 覆盖文件落盘（沿用原 item_id 保持路径稳定）
+        file_path = f"{upload_dir}/{existing_item.id}.{ext}"
+        async with aiofiles.open(file_path, "wb") as f:
+            await f.write(content_bytes)
+
+        # 更新条目字段
+        existing_item.content = None  # 重置内容，等待异步解析
+        existing_item.file_type = ext
+        existing_item.file_path = file_path
+        existing_item.file_size = len(content_bytes)
+        existing_item.version += 1
+        existing_item.status = "pending"
+        existing_item.classification = _classification
+        existing_item.updated_by = uuid.UUID(current_user["user_id"])
+        existing_item.updated_at = datetime.utcnow()
+        await db.flush()
+
+        # 重置已有 pending 审批请求的 current_step；无则创建新的
+        existing_req_result = await db.execute(
+            select(ApprovalRequest).where(
+                ApprovalRequest.knowledge_id == existing_item.id,
+                ApprovalRequest.status == "pending",
+                ApprovalRequest.request_type == "knowledge_item",
+            ).order_by(ApprovalRequest.created_at.desc()).limit(1)
+        )
+        existing_req = existing_req_result.scalar_one_or_none()
+        # 模块 A：机密/绝密文档 stricter 审批：标记需要安全审查
+        _security_flag = _classification in ("confidential", "secret")
+        if existing_req:
+            existing_req.current_step = 1
+            existing_req.submitter_id = uuid.UUID(current_user["user_id"])
+            existing_req.updated_at = datetime.utcnow()
+            if _security_flag:
+                _acr = dict(existing_req.auto_check_result or {})
+                _acr["requires_security_review"] = True
+                _acr["classification"] = _classification
+                existing_req.auto_check_result = _acr
+        else:
+            wf_result = await db.execute(select(ApprovalWorkflow).limit(1))
+            workflow = wf_result.scalar_one_or_none()
+            if workflow:
+                _auto_check = {"passed": True, "issues": []}
+                if _security_flag:
+                    _auto_check["requires_security_review"] = True
+                    _auto_check["classification"] = _classification
+                db.add(ApprovalRequest(
+                    workflow_id=workflow.id,
+                    knowledge_id=existing_item.id,
+                    submitter_id=uuid.UUID(current_user["user_id"]),
+                    status="pending",
+                    current_step=1,
+                    request_type="knowledge_item",
+                    auto_check_result=_auto_check,
+                ))
+
+        await db.flush()
+        item_id = existing_item.id
+        # 不增加 kb.doc_count（条目未新增）
+
+        # 触发 Celery 异步任务链
+        from app.workers.document_parser import parse_document_task
+        task = parse_document_task.delay(str(item_id), file_path, ext)
+
+        return ApiResponse(
+            message=f"检测到同名文件，已覆盖并创建新版本 v{existing_item.version}，正在异步解析",
+            data={
+                "knowledge_item_id": str(item_id),
+                "task_id": task.id,
+                "status": "pending",
+                "is_overwrite": True,
+                "new_version": existing_item.version,
+            }
+        )
+
+    # 无同名条目：创建新条目
+    item_id = uuid.uuid4()
+    file_path = f"{upload_dir}/{item_id}.{ext}"
+    async with aiofiles.open(file_path, "wb") as f:
+        await f.write(content_bytes)
+
+    # 创建知识条目（status='pending' 等待异步解析）
+    # 标题去除文件后缀，仅保留文件名（避免展示层出现 "xxx.pdf"）
+    import os
+    _filename_no_ext = os.path.splitext(file.filename)[0] if file.filename else file.filename
     item = KnowledgeItem(
+        id=item_id,
         kb_id=kb_id,
-        title=file.filename,
-        content=text_content,
+        title=_filename_no_ext,
+        content=None,
         content_type="document",
         file_type=ext,
-        file_path=file.filename,
+        file_path=file_path,
         file_size=len(content_bytes),
+        classification=_classification,
         created_by=uuid.UUID(current_user["user_id"]),
-        status="draft",
+        status="pending",
     )
     db.add(item)
     await db.flush()
 
-    # 切片处理
-    chunks = chunk_document(text_content, kb.chunk_strategy)
-    for i, chunk_text in enumerate(chunks):
-        chunk = DocumentChunk(
+    # 自动创建审批请求（保持与原同步逻辑一致）
+    # 模块 A：机密/绝密文档 stricter 审批：标记 requires_security_review
+    _security_flag = _classification in ("confidential", "secret")
+    wf_result = await db.execute(select(ApprovalWorkflow).limit(1))
+    workflow = wf_result.scalar_one_or_none()
+    if workflow:
+        _auto_check = {"passed": True, "issues": []}
+        if _security_flag:
+            _auto_check["requires_security_review"] = True
+            _auto_check["classification"] = _classification
+        approval_req = ApprovalRequest(
+            workflow_id=workflow.id,
             knowledge_id=item.id,
-            chunk_index=i,
-            content=chunk_text,
-            token_count=len(chunk_text),
+            submitter_id=uuid.UUID(current_user["user_id"]),
+            status="pending",
+            current_step=1,
+            request_type="knowledge_item",
+            auto_check_result=_auto_check,
         )
-        db.add(chunk)
+        db.add(approval_req)
 
     kb.doc_count = (kb.doc_count or 0) + 1
-    kb.chunk_count = (kb.chunk_count or 0) + len(chunks)
     await db.flush()
 
+    # 触发 Celery 异步任务链：parse_document_task -> (任务内部触发) embed_chunks_task
+    from app.workers.document_parser import parse_document_task
+    task = parse_document_task.delay(str(item.id), file_path, ext)
+
     return ApiResponse(
-        message="文档上传成功",
+        message="文档已上传，正在异步解析",
         data={
-            "item_id": str(item.id),
-            "chunk_count": len(chunks),
-            "file_size": len(content_bytes),
+            "knowledge_item_id": str(item.id),
+            "task_id": task.id,
+            "status": "pending",
+        }
+    )
+
+
+@router.get("/upload-status/{task_id}", response_model=ApiResponse)
+async def get_upload_status(
+    task_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """查询文档异步处理 Celery 任务状态（PENDING/STARTED/SUCCESS/FAILURE）"""
+    from celery.result import AsyncResult
+    from app.workers.celery_app import celery_app
+    result = AsyncResult(task_id, app=celery_app)
+    return ApiResponse(
+        data={
+            "task_id": task_id,
+            "status": result.status,
+            "result": result.result if result.successful() else None,
+            "error": str(result.result) if result.failed() else None,
         }
     )
 
@@ -306,17 +1083,38 @@ async def upload_document(
 @router.get("/qa-pairs", response_model=ApiResponse)
 async def list_qa_pairs(
     knowledge_id: Optional[uuid.UUID] = None,
+    kb_id: Optional[uuid.UUID] = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """获取问答对列表"""
-    query = select(QAPair)
-    count_base = select(func.count()).select_from(QAPair)
+    query = select(QAPair).join(
+        KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
+    count_base = select(func.count()).select_from(QAPair).join(
+        KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
     if knowledge_id:
         query = query.where(QAPair.knowledge_id == knowledge_id)
         count_base = count_base.where(QAPair.knowledge_id == knowledge_id)
+    if kb_id:
+        query = query.where(KnowledgeItem.kb_id == kb_id)
+        count_base = count_base.where(KnowledgeItem.kb_id == kb_id)
+
+    # S-5: 非超管仅查看本租户问答对
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+        count_base = count_base.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        query = query.where(False)
+        count_base = count_base.where(False)
 
     total = (await db.execute(count_base)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(QAPair.created_at.desc()))
@@ -342,6 +1140,12 @@ async def generate_qa_pairs(
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
 
     if not item.content:
         raise HTTPException(status_code=400, detail="知识条目内容为空")
@@ -352,24 +1156,373 @@ async def generate_qa_pairs(
     )
     chunks = chunks_result.scalars().all()
 
-    # 简单问答对生成（基于内容拆分）
+    # 使用QAGenerator生成高质量问答对
+    from app.rag.qa_generator import qa_generator
     generated_count = 0
+    generated_qas = []
     for chunk in chunks:
-        # 基于切片内容生成简单问答对
-        qa = QAPair(
-            knowledge_id=item_id,
-            question=f"关于 {item.title} 的内容摘要",
-            answer=chunk.content[:500],
-            qa_type="factual",
-            quality_score=0.7,
-            source_chunk_id=chunk.id,
-            status="pending_review",
-        )
-        db.add(qa)
-        generated_count += 1
+        metadata = {"title": item.title}
+        pairs = await qa_generator.generate_qa_pairs(chunk.content, metadata)
+        for pair in pairs:
+            qa = QAPair(
+                knowledge_id=item_id,
+                question=pair["question"],
+                answer=pair["answer"],
+                qa_type='auto',
+                quality_score=pair.get("quality_score", 0.7),
+                source_chunk_id=chunk.id,
+                status="pending_review",
+            )
+            db.add(qa)
+            generated_qas.append(qa)
+            generated_count += 1
+
+    # Phase D: 智能生成的 QA 对也需提交审批流（与手动创建行为一致）
+    if generated_count > 0:
+        approval_req = await _get_or_create_qa_approval_request(item_id, current_user, db)
+        for qa in generated_qas:
+            qa.approval_request_id = approval_req.id
+        await _update_qa_count(approval_req, db)
 
     await db.flush()
     return ApiResponse(message=f"已生成 {generated_count} 个问答对", data={"generated_count": generated_count})
+
+
+@router.post("/qa-pairs", response_model=ApiResponse)
+async def create_qa_pair(
+    data: QAPairCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """手动创建问答对
+
+    Phase D：自动创建/复用同知识条目下 pending 的 qa_pairs 类型审批请求，
+    使新 QA 对立即出现在审批工作台。
+    """
+    # 验证知识条目存在
+    result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == data.knowledge_id))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # Phase D: 获取或创建 qa_pairs 类型的 ApprovalRequest
+    approval_req = await _get_or_create_qa_approval_request(
+        data.knowledge_id, current_user, db
+    )
+
+    qa = QAPair(
+        knowledge_id=data.knowledge_id,
+        question=data.question,
+        answer=data.answer,
+        qa_type=data.qa_type or "manual",
+        quality_score=0.8,
+        status="pending_review",
+        approval_request_id=approval_req.id,
+    )
+    db.add(qa)
+    await db.flush()
+
+    # 更新审批请求的 QA 数量
+    await _update_qa_count(approval_req, db)
+
+    return ApiResponse(
+        message="问答对创建成功，已加入审批流",
+        data={"id": str(qa.id), "approval_request_id": str(approval_req.id)},
+    )
+
+
+@router.post("/qa-pairs/batch", response_model=ApiResponse)
+async def batch_import_qa_pairs(
+    data: QAPairBatchImport,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """批量导入问答对
+
+    Phase D：所有 QA 对合并到同一条 qa_pairs 类型审批请求。
+    """
+    result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == data.knowledge_id))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    # S-5: 通过所属知识库校验租户归属
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # Phase D: 获取或创建 qa_pairs 类型的 ApprovalRequest
+    approval_req = await _get_or_create_qa_approval_request(
+        data.knowledge_id, current_user, db
+    )
+
+    count = 0
+    for pair in data.pairs:
+        qa = QAPair(
+            knowledge_id=data.knowledge_id,
+            question=pair.question,
+            answer=pair.answer,
+            qa_type='manual',
+            quality_score=0.8,
+            status="pending_review",
+            approval_request_id=approval_req.id,
+        )
+        db.add(qa)
+        count += 1
+
+    await db.flush()
+    await _update_qa_count(approval_req, db)
+
+    return ApiResponse(
+        message=f"成功导入 {count} 个问答对，已合并到审批流",
+        data={"imported_count": count, "approval_request_id": str(approval_req.id)},
+    )
+
+
+async def _get_or_create_qa_approval_request(
+    knowledge_id: uuid.UUID,
+    current_user: dict,
+    db: AsyncSession,
+) -> ApprovalRequest:
+    """获取或创建 qa_pairs 类型的 ApprovalRequest
+
+    同一知识条目下若已有 pending 的 qa_pairs 审批请求则复用，否则创建新的。
+    """
+    existing = await db.execute(
+        select(ApprovalRequest).where(
+            ApprovalRequest.knowledge_id == knowledge_id,
+            ApprovalRequest.request_type == "qa_pairs",
+            ApprovalRequest.status == "pending",
+            ApprovalRequest.submitter_id == uuid.UUID(current_user["user_id"]),  # 按发起人分流：同一知识条目不同用户的 QA 对分别走独立审批流
+        ).limit(1)
+    )
+    approval_req = existing.scalar_one_or_none()
+    if approval_req is not None:
+        return approval_req
+
+    # 创建新的 qa_pairs 类型审批请求
+    wf_result = await db.execute(
+        select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
+    )
+    workflow = wf_result.scalar_one_or_none()
+    approval_req = ApprovalRequest(
+        workflow_id=workflow.id if workflow else None,
+        knowledge_id=knowledge_id,
+        submitter_id=uuid.UUID(current_user["user_id"]),
+        status="pending",
+        current_step=0,
+        request_type="qa_pairs",
+        auto_check_result={"passed": True, "issues": [], "qa_count": 0},
+    )
+    db.add(approval_req)
+    await db.flush()
+    return approval_req
+
+
+async def _update_qa_count(approval_req: ApprovalRequest, db: AsyncSession) -> None:
+    """更新审批请求 auto_check_result 中的 qa_count 字段"""
+    count_result = await db.execute(
+        select(func.count()).select_from(QAPair).where(
+            QAPair.approval_request_id == approval_req.id
+        )
+    )
+    qa_count = count_result.scalar() or 0
+    existing = approval_req.auto_check_result or {}
+    approval_req.auto_check_result = {**existing, "qa_count": qa_count}
+
+
+@router.put("/qa-pairs/{qa_id}", response_model=ApiResponse)
+async def update_qa_pair(
+    qa_id: uuid.UUID,
+    data: QAPairUpdate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新问答对"""
+    result = await db.execute(select(QAPair).where(QAPair.id == qa_id))
+    qa = result.scalar_one_or_none()
+    if not qa:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    # S-5: 通过所属知识条目→知识库校验租户归属
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == qa.knowledge_id))
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    if data.question is not None:
+        qa.question = data.question
+    if data.answer is not None:
+        qa.answer = data.answer
+    if data.qa_type is not None:
+        qa.qa_type = data.qa_type
+    if data.status is not None:
+        qa.status = data.status
+
+    await db.commit()
+    return ApiResponse(message="问答对更新成功")
+
+
+@router.delete("/qa-pairs/{qa_id}", response_model=ApiResponse)
+async def delete_qa_pair(
+    qa_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除问答对"""
+    result = await db.execute(select(QAPair).where(QAPair.id == qa_id))
+    qa = result.scalar_one_or_none()
+    if not qa:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    # S-5: 通过所属知识条目→知识库校验租户归属
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == qa.knowledge_id))
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # 已审批通过的 QA 对删除需走审批流程
+    if qa.status == "approved":
+        # 创建 QA 删除审批请求
+        wf_result = await db.execute(
+            select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
+        )
+        workflow = wf_result.scalar_one_or_none()
+        deletion_req = ApprovalRequest(
+            workflow_id=workflow.id if workflow else None,
+            knowledge_id=qa.knowledge_id,
+            submitter_id=uuid.UUID(current_user["user_id"]),
+            status="pending",
+            current_step=0,
+            request_type="qa_deletion",
+            auto_check_result={"passed": True, "issues": [], "qa_id": str(qa.id), "question": qa.question[:100]},
+        )
+        db.add(deletion_req)
+        await db.flush()
+        # 标记 QA 对为待删除（不直接删除，等审批通过后再删）
+        qa.status = "pending_deletion"
+        await db.flush()
+        return ApiResponse(message="该问答对已审批通过，删除请求已提交审批", data={"approval_request_id": str(deletion_req.id), "needs_approval": True})
+
+    await db.delete(qa)
+    await db.commit()
+    return ApiResponse(message="问答对删除成功")
+
+
+@router.post("/qa-pairs/batch-delete", response_model=ApiResponse)
+async def batch_delete_qa_pairs(
+    data: dict,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """批量删除问答对"""
+    ids = data.get("ids", [])
+    if not ids:
+        raise HTTPException(status_code=400, detail="请提供要删除的问答对ID列表")
+    # S-5: 通过知识条目→知识库过滤本租户的问答对
+    query = select(QAPair).where(QAPair.id.in_([uuid.UUID(i) for i in ids])).join(
+        KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        # 非超管无租户：禁止删除任何记录
+        return ApiResponse(message="成功删除 0 个问答对", data={"deleted_count": 0})
+    result = await db.execute(query)
+    pairs = result.scalars().all()
+    deleted_count = 0
+    pending_deletion_count = 0
+    # 已审批通过的 QA 对删除需走审批流程；非已审批的直接删除
+    approved_pairs = [p for p in pairs if p.status == "approved"]
+    non_approved_pairs = [p for p in pairs if p.status != "approved"]
+    if approved_pairs:
+        wf_result = await db.execute(
+            select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
+        )
+        workflow = wf_result.scalar_one_or_none()
+        for qa in approved_pairs:
+            deletion_req = ApprovalRequest(
+                workflow_id=workflow.id if workflow else None,
+                knowledge_id=qa.knowledge_id,
+                submitter_id=uuid.UUID(current_user["user_id"]),
+                status="pending",
+                current_step=0,
+                request_type="qa_deletion",
+                auto_check_result={"passed": True, "issues": [], "qa_id": str(qa.id), "question": qa.question[:100]},
+            )
+            db.add(deletion_req)
+            qa.status = "pending_deletion"
+            pending_deletion_count += 1
+    for qa in non_approved_pairs:
+        await db.delete(qa)
+        deleted_count += 1
+    await db.flush()
+    await db.commit()
+    return ApiResponse(message=f"成功删除 {deleted_count} 个问答对，{pending_deletion_count} 个已提交删除审批", data={"deleted_count": deleted_count, "pending_deletion_count": pending_deletion_count})
+
+
+@router.get("/qa-pairs/search", response_model=ApiResponse)
+async def search_qa_pairs(
+    keyword: str = Query(..., min_length=1),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """搜索问答对"""
+    query = select(QAPair).where(
+        (QAPair.question.ilike(f"%{keyword}%")) | (QAPair.answer.ilike(f"%{keyword}%"))
+    ).join(
+        KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
+    count_base = select(func.count()).select_from(QAPair).where(
+        (QAPair.question.ilike(f"%{keyword}%")) | (QAPair.answer.ilike(f"%{keyword}%"))
+    ).join(
+        KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
+
+    # S-5: 非超管仅搜索本租户问答对
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+        count_base = count_base.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        query = query.where(False)
+        count_base = count_base.where(False)
+
+    total = (await db.execute(count_base)).scalar()
+    result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(QAPair.ask_count.desc()))
+    pairs = result.scalars().all()
+
+    return ApiResponse(data={
+        "items": [QAPairResponse.model_validate(p).model_dump(mode="json") for p in pairs],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+    })
 
 
 @router.post("/search", response_model=ApiResponse)
@@ -384,9 +1537,18 @@ async def search_knowledge(
     """知识搜索（关键词）"""
     query = select(KnowledgeItem).where(
         KnowledgeItem.title.ilike(f"%{keyword}%") | KnowledgeItem.content.ilike(f"%{keyword}%")
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
     )
     if kb_id:
         query = query.where(KnowledgeItem.kb_id == kb_id)
+
+    # S-5: 非超管仅搜索本租户知识条目
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        query = query.where(False)
 
     total = (await db.execute(select(func.count()).select_from(query.subquery()))).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size))
@@ -397,6 +1559,288 @@ async def search_knowledge(
         "total": total,
         "page": page,
         "page_size": page_size,
+    })
+
+
+# ==================== 模块 A：知识库成员管理 ====================
+
+@router.get("/bases/{kb_id}/members", response_model=ApiResponse)
+async def list_kb_members(
+    kb_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """列出 KB 成员（kb_admin / super_admin / admin 可查看）"""
+    kb = await _check_kb_admin(db, kb_id, current_user)
+    result = await db.execute(
+        select(
+            KnowledgeBaseMember,
+            User.username.label("username"),
+            User.display_name.label("display_name"),
+        ).outerjoin(User, KnowledgeBaseMember.user_id == User.id).where(
+            KnowledgeBaseMember.kb_id == kb_id
+        ).order_by(KnowledgeBaseMember.granted_at.desc())
+    )
+    rows = result.all()
+    items = []
+    for row in rows:
+        m = row[0]
+        items.append({
+            "id": str(m.id),
+            "kb_id": str(m.kb_id),
+            "user_id": str(m.user_id),
+            "role": m.role,
+            "granted_at": m.granted_at.isoformat() if m.granted_at else None,
+            "granted_by": str(m.granted_by) if m.granted_by else None,
+            "username": row.username,
+            "display_name": row.display_name,
+        })
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
+@router.post("/bases/{kb_id}/members", response_model=ApiResponse)
+async def add_kb_member(
+    kb_id: uuid.UUID,
+    data: KnowledgeBaseMemberCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """添加 KB 成员（kb_admin / super_admin / admin）"""
+    await _check_kb_admin(db, kb_id, current_user)
+    # 校验 user 存在
+    user_result = await db.execute(select(User).where(User.id == data.user_id))
+    if not user_result.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="用户不存在")
+    # 检查是否已存在
+    existing_result = await db.execute(
+        select(KnowledgeBaseMember).where(
+            KnowledgeBaseMember.kb_id == kb_id,
+            KnowledgeBaseMember.user_id == data.user_id,
+        )
+    )
+    if existing_result.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="该用户已是知识库成员")
+    member = KnowledgeBaseMember(
+        kb_id=kb_id,
+        user_id=data.user_id,
+        role=data.role,
+        granted_by=uuid.UUID(current_user["user_id"]),
+    )
+    db.add(member)
+    await db.flush()
+    return ApiResponse(message="成员添加成功", data={"id": str(member.id)})
+
+
+@router.put("/bases/{kb_id}/members/{user_id}", response_model=ApiResponse)
+async def update_kb_member(
+    kb_id: uuid.UUID,
+    user_id: uuid.UUID,
+    data: KnowledgeBaseMemberUpdate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新成员角色（kb_admin / super_admin / admin）"""
+    await _check_kb_admin(db, kb_id, current_user)
+    result = await db.execute(
+        select(KnowledgeBaseMember).where(
+            KnowledgeBaseMember.kb_id == kb_id,
+            KnowledgeBaseMember.user_id == user_id,
+        )
+    )
+    member = result.scalar_one_or_none()
+    if not member:
+        raise HTTPException(status_code=404, detail="成员不存在")
+    member.role = data.role
+    await db.flush()
+    return ApiResponse(message="成员角色更新成功")
+
+
+@router.delete("/bases/{kb_id}/members/{user_id}", response_model=ApiResponse)
+async def delete_kb_member(
+    kb_id: uuid.UUID,
+    user_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """移除 KB 成员（kb_admin / super_admin / admin）"""
+    await _check_kb_admin(db, kb_id, current_user)
+    # 防止自删：若 KB 创建者是该 user，禁止移除
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if kb and kb.created_by == user_id:
+        raise HTTPException(status_code=400, detail="不能移除知识库创建者")
+    result = await db.execute(
+        select(KnowledgeBaseMember).where(
+            KnowledgeBaseMember.kb_id == kb_id,
+            KnowledgeBaseMember.user_id == user_id,
+        )
+    )
+    member = result.scalar_one_or_none()
+    if not member:
+        raise HTTPException(status_code=404, detail="成员不存在")
+    await db.delete(member)
+    await db.flush()
+    return ApiResponse(message="成员已移除")
+
+
+@router.get("/bases/{kb_id}/my-permission", response_model=ApiResponse)
+async def get_my_kb_permission(
+    kb_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """查询当前用户在该 KB 的角色（任意 KB 成员可查）"""
+    result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
+    kb = result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识库不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+    # 全局 admin/super_admin 直接返回 kb_admin
+    if current_user.get("role") in _GLOBAL_ADMIN_ROLES:
+        return ApiResponse(data={"role": "kb_admin", "is_member": True})
+    member = await _check_kb_member(db, kb_id, current_user)
+    if member is None:
+        return ApiResponse(data={"role": None, "is_member": False})
+    return ApiResponse(data={"role": member.role, "is_member": True})
+
+
+# ==================== 模块 A：文档访问审批 ====================
+
+@router.post("/items/{item_id}/request-access", response_model=ApiResponse)
+async def request_document_access(
+    item_id: uuid.UUID,
+    data: DocumentAccessRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """发起文档访问审批
+    - body: {access_type: 'preview'|'download'}
+    - 若已有有效令牌：直接返回 token 信息
+    - 若已有 pending 审批：返回已有 request_id
+    - 否则创建 ApprovalRequest(request_type='document_access')
+    """
+    item = await _get_item_with_tenant_check(item_id, current_user, db)
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+
+    classification = item.classification or "internal"
+    if classification in ("public", "internal"):
+        raise HTTPException(status_code=400, detail="该文档为公开/内部，无需访问审批")
+
+    user_uuid = uuid.UUID(current_user["user_id"])
+
+    # 1) 已有有效令牌
+    existing_token = await _get_active_access_token(db, item.id, user_uuid, data.access_type)
+    if existing_token:
+        return ApiResponse(
+            message="已有有效访问令牌",
+            data={
+                "has_token": True,
+                "expires_at": existing_token.expires_at.isoformat(),
+                "access_type": existing_token.access_type,
+            },
+        )
+
+    # 2) 已有 pending 审批
+    existing_req_result = await db.execute(
+        select(ApprovalRequest).where(
+            ApprovalRequest.knowledge_id == item.id,
+            ApprovalRequest.submitter_id == user_uuid,
+            ApprovalRequest.request_type == "document_access",
+            ApprovalRequest.status == "pending",
+        ).limit(1)
+    )
+    existing_req = existing_req_result.scalar_one_or_none()
+    if existing_req:
+        return ApiResponse(
+            message="已有待审批的访问申请",
+            data={"has_token": False, "request_id": str(existing_req.id), "status": "pending"},
+        )
+
+    # 3) 创建新的 document_access 审批
+    wf_result = await db.execute(
+        select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
+    )
+    workflow = wf_result.scalar_one_or_none()
+    if not workflow:
+        raise HTTPException(status_code=500, detail="未配置审批工作流")
+
+    # 当前处理人 = KB 的第一个 kb_admin
+    admin_member_result = await db.execute(
+        select(KnowledgeBaseMember).where(
+            KnowledgeBaseMember.kb_id == kb.id,
+            KnowledgeBaseMember.role == "kb_admin",
+        ).order_by(KnowledgeBaseMember.granted_at.asc()).limit(1)
+    )
+    admin_member = admin_member_result.scalar_one_or_none()
+
+    approval_req = ApprovalRequest(
+        workflow_id=workflow.id,
+        knowledge_id=item.id,
+        submitter_id=user_uuid,
+        status="pending",
+        current_step=1,
+        request_type="document_access",
+        current_assignee_id=admin_member.user_id if admin_member else None,
+        auto_check_result={
+            "access_type": data.access_type,
+            "classification": classification,
+            "item_title": item.title,
+        },
+    )
+    db.add(approval_req)
+    await db.flush()
+    return ApiResponse(
+        message="访问审批已发起",
+        data={"has_token": False, "request_id": str(approval_req.id), "status": "pending"},
+    )
+
+
+@router.get("/items/{item_id}/access-status", response_model=ApiResponse)
+async def get_document_access_status(
+    item_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """查询当前用户对该条目的访问状态（含令牌/审批进度）"""
+    item = await _get_item_with_tenant_check(item_id, current_user, db)
+    classification = item.classification or "internal"
+    if classification in ("public", "internal"):
+        return ApiResponse(data={
+            "classification": classification,
+            "preview": {"allowed": True},
+            "download": {"allowed": True},
+        })
+    user_uuid = uuid.UUID(current_user["user_id"])
+
+    async def _status_for(at: str) -> dict:
+        token = await _get_active_access_token(db, item.id, user_uuid, at)
+        if token:
+            return {"allowed": True, "has_token": True, "expires_at": token.expires_at.isoformat()}
+        req_result = await db.execute(
+            select(ApprovalRequest).where(
+                ApprovalRequest.knowledge_id == item.id,
+                ApprovalRequest.submitter_id == user_uuid,
+                ApprovalRequest.request_type == "document_access",
+                ApprovalRequest.auto_check_result["access_type"].astext == at,
+            ).order_by(ApprovalRequest.created_at.desc()).limit(1)
+        )
+        req = req_result.scalar_one_or_none()
+        if req:
+            return {
+                "allowed": False,
+                "has_token": False,
+                "request_id": str(req.id),
+                "request_status": req.status,
+            }
+        return {"allowed": False, "has_token": False, "need_approval": True}
+
+    return ApiResponse(data={
+        "classification": classification,
+        "preview": await _status_for("preview"),
+        "download": await _status_for("download"),
     })
 
 
@@ -434,7 +1878,15 @@ async def parse_document_content(content_bytes: bytes, ext: str, filename: str) 
 
 
 def chunk_document(text: str, strategy: str = "default") -> list:
-    """文档切片"""
+    """文档切片（带语义边界对齐）
+
+    在字符数切片基础上，在 chunk_size 附近搜索最近的句子边界（。；！？\n 或 markdown ##），
+    在边界处切断，避免在句中或步骤中间断开。
+    """
+    import re as _re
+    # 句子边界正则：句号/分号/感叹号/问号/换行/markdown标题
+    _SENTENCE_BOUNDARY = _re.compile(r'[。；！？\n]|(?=##\s)')
+
     CHUNK_STRATEGIES = {
         "sop": {"chunk_size": 800, "chunk_overlap": 150},
         "technical_spec": {"chunk_size": 1000, "chunk_overlap": 200},
@@ -449,8 +1901,17 @@ def chunk_document(text: str, strategy: str = "default") -> list:
     start = 0
     while start < len(text):
         end = min(start + chunk_size, len(text))
+        if end < len(text):
+            # 语义边界对齐：在 [end-100, end+100] 范围内找最近的句子边界
+            search_start = max(start + 1, end - 100)
+            search_end = min(len(text), end + 100)
+            boundary_matches = list(_SENTENCE_BOUNDARY.finditer(text, search_start, search_end))
+            if boundary_matches:
+                # 取离 end 最近的位置
+                best = min(boundary_matches, key=lambda m: abs(m.end() - end))
+                end = best.end()
         chunks.append(text[start:end])
         if end >= len(text):
             break
-        start = end - overlap
+        start = max(start + 1, end - overlap)
     return chunks

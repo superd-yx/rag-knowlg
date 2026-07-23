@@ -1,20 +1,67 @@
 """
 认证 API 接口
 """
-from fastapi import APIRouter, Depends, HTTPException, status
+import os
+import uuid
+import aiofiles
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.core.database import get_db
+from app.core.config import settings
 from app.core.security import (
     hash_password, verify_password, create_access_token,
-    create_refresh_token, decode_token, get_current_user
+    create_refresh_token, decode_token, get_current_user,
+    validate_password_strength, check_account_lockout,
+    record_login_failure, clear_login_failures, blacklist_token,
+    # Task 15: MFA
+    create_mfa_token, generate_totp_secret, generate_totp_qrcode_data_uri,
+    generate_totp_uri, verify_totp,
+    # Task 17: LDAP
+    ldap_authenticate,
+    # Task 16: SSO
+    sso_is_configured, generate_sp_metadata_xml, parse_saml_response,
+    # Part A: 文件访问短期 token
+    create_file_access_token,
 )
+from app.core.logging import logger
 from app.models.user import User, Tenant
 from app.schemas import (
-    UserCreate, UserLogin, TokenResponse, RefreshTokenRequest, UserResponse, ApiResponse
+    UserCreate, UserLogin, TokenResponse, RefreshTokenRequest, UserResponse,
+    ChangePasswordRequest, UpdateProfileRequest, ApiResponse,
+    # Task 15 / 16
+    MFAVerifyRequest, MFALoginRequest, SSOCallbackRequest,
 )
 
 router = APIRouter()
+
+
+def _user_public_dict(user: User) -> dict:
+    """构造对外的用户信息 dict (避免泄露密码 hash)"""
+    return {
+        "id": str(user.id),
+        "username": user.username,
+        "email": user.email,
+        "role": user.role,
+        "display_name": user.display_name,
+        "avatar": user.avatar,
+        "mfa_enabled": bool(user.mfa_enabled),
+        "employee_no": user.employee_no,
+    }
+
+
+def _issue_tokens(user: User) -> dict:
+    """为用户签发 access_token + refresh_token"""
+    token_data = {
+        "sub": str(user.id),
+        "tenant_id": str(user.tenant_id) if user.tenant_id else None,
+        "role": user.role,
+    }
+    return {
+        "access_token": create_access_token(token_data),
+        "refresh_token": create_refresh_token(token_data),
+        "token_type": "bearer",
+    }
 
 
 @router.post("/register", response_model=ApiResponse)
@@ -23,6 +70,8 @@ async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(User).where(User.username == user_data.username))
     if result.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="用户名已存在")
+
+    validate_password_strength(user_data.password)  # S-9: 密码强度校验
 
     user = User(
         username=user_data.username,
@@ -38,37 +87,133 @@ async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
 
 @router.post("/login", response_model=ApiResponse)
 async def login(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
-    """用户登录"""
+    """
+    用户登录
+    - Task 17: 支持 auth_type=local (默认) / ldap (AD 域账号)
+    - Task 15: 若用户已启用 MFA, 返回 mfa_required + mfa_token, 由 /auth/login/mfa 完成登录
+    """
+    auth_type = (login_data.auth_type or "local").lower()
+
+    # S-9: 登录前检查账号是否已被锁定
+    await check_account_lockout(login_data.username)
+
+    if auth_type == "ldap":
+        # ===== Task 17: LDAP / AD 域账号登录 =====
+        if not settings.LDAP_ENABLED:
+            raise HTTPException(status_code=400, detail="LDAP 域认证未启用")
+        ldap_info = ldap_authenticate(login_data.username, login_data.password)
+        if not ldap_info:
+            await record_login_failure(login_data.username)
+            raise HTTPException(status_code=401, detail="域账号认证失败")
+        # 查找/创建本地用户
+        result = await db.execute(select(User).where(User.username == login_data.username))
+        user = result.scalar_one_or_none()
+        if not user:
+            user = User(
+                username=login_data.username,
+                hashed_password=None,  # LDAP 用户不在本地存密码
+                email=ldap_info.get("email"),
+                display_name=ldap_info.get("display_name") or login_data.username,
+                role=settings.LDAP_DEFAULT_ROLE,
+                status="active",
+            )
+            db.add(user)
+            await db.flush()
+        if user.status != "active":
+            raise HTTPException(status_code=403, detail="账号已被禁用")
+        await clear_login_failures(login_data.username)
+        from datetime import datetime
+        user.last_login_at = datetime.utcnow()
+        await db.commit()
+        # LDAP 用户默认不走 MFA (域账号已有第二因子策略)
+        tokens = _issue_tokens(user)
+        return ApiResponse(
+            message="域账号登录成功",
+            data={**tokens, "user": _user_public_dict(user), "auth_type": "ldap"},
+        )
+
+    # ===== Task 17: 本地账号登录 =====
     result = await db.execute(select(User).where(User.username == login_data.username))
     user = result.scalar_one_or_none()
 
-    if not user or not verify_password(login_data.password, user.hashed_password):
+    if not user or not user.hashed_password or not verify_password(login_data.password, user.hashed_password):
+        # S-9: 密码错误时记录失败次数
+        await record_login_failure(login_data.username)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
     if user.status != "active":
         raise HTTPException(status_code=403, detail="账号已被禁用")
 
-    # 更新最后登录时间
-    from datetime import datetime, timezone
-    user.last_login_at = datetime.now(timezone.utc)
+    # S-9: 登录成功后清除失败计数
+    await clear_login_failures(login_data.username)
 
-    token_data = {"sub": str(user.id), "tenant_id": str(user.tenant_id) if user.tenant_id else None, "role": user.role}
-    access_token = create_access_token(token_data)
-    refresh_token = create_refresh_token(token_data)
+    # Task 15: 若用户启用 MFA, 不直接下发 access_token, 改发短期 mfa_token
+    if user.mfa_enabled and user.mfa_secret:
+        mfa_token = create_mfa_token({
+            "sub": str(user.id),
+            "tenant_id": str(user.tenant_id) if user.tenant_id else None,
+            "role": user.role,
+            "purpose": "mfa_login",
+        })
+        return ApiResponse(
+            message="需要 MFA 二步验证",
+            data={
+                "mfa_required": True,
+                "mfa_token": mfa_token,
+                "username": user.username,
+            },
+        )
 
+    # 更新最后登录时间 (数据库字段为 TIMESTAMP WITHOUT TIME ZONE, 须用 naive datetime)
+    from datetime import datetime
+    user.last_login_at = datetime.utcnow()
+    await db.commit()
+
+    tokens = _issue_tokens(user)
     return ApiResponse(
         message="登录成功",
-        data={
-            "access_token": access_token,
-            "refresh_token": refresh_token,
-            "token_type": "bearer",
-            "user": {
-                "id": str(user.id),
-                "username": user.username,
-                "email": user.email,
-                "role": user.role,
-            }
-        }
+        data={**tokens, "user": _user_public_dict(user), "auth_type": "local"},
+    )
+
+
+@router.post("/login/mfa", response_model=ApiResponse)
+async def login_with_mfa(data: MFALoginRequest, db: AsyncSession = Depends(get_db)):
+    """Task 15: MFA 二步登录 - 用 mfa_token + totp_code 完成登录"""
+    payload = decode_token(data.mfa_token)
+    if payload.get("type") != "mfa":
+        raise HTTPException(status_code=401, detail="无效的 MFA 令牌")
+    if payload.get("purpose") != "mfa_login":
+        raise HTTPException(status_code=401, detail="MFA 令牌用途不正确")
+
+    user_id = payload.get("sub")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="MFA 令牌缺少用户信息")
+
+    try:
+        user_uuid = uuid.UUID(user_id)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=401, detail="MFA 令牌用户信息无效")
+
+    result = await db.execute(select(User).where(User.id == user_uuid))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if user.status != "active":
+        raise HTTPException(status_code=403, detail="账号已被禁用")
+    if not user.mfa_enabled or not user.mfa_secret:
+        raise HTTPException(status_code=400, detail="用户未启用 MFA")
+
+    if not verify_totp(data.totp_code, user.mfa_secret):
+        raise HTTPException(status_code=401, detail="MFA 验证码不正确")
+
+    from datetime import datetime
+    user.last_login_at = datetime.utcnow()
+    await db.commit()
+
+    tokens = _issue_tokens(user)
+    return ApiResponse(
+        message="登录成功",
+        data={**tokens, "user": _user_public_dict(user), "auth_type": "local"},
     )
 
 
@@ -103,11 +248,350 @@ async def get_me(current_user: dict = Depends(get_current_user), db: AsyncSessio
         "email": user.email,
         "role": user.role,
         "status": user.status,
+        "display_name": user.display_name,
+        "avatar": user.avatar,
         "created_at": user.created_at.isoformat() if user.created_at else None,
     })
 
 
+@router.put("/me/password", response_model=ApiResponse)
+async def change_password(
+    data: ChangePasswordRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """修改密码"""
+    result = await db.execute(select(User).where(User.id == uuid.UUID(current_user["user_id"])))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+
+    if not user.hashed_password or not verify_password(data.old_password, user.hashed_password):
+        raise HTTPException(status_code=400, detail="原密码不正确")
+
+    validate_password_strength(data.new_password)  # S-9: 新密码强度校验
+
+    user.hashed_password = hash_password(data.new_password)
+    await db.commit()
+    return ApiResponse(message="密码修改成功")
+
+
+@router.put("/me/profile", response_model=ApiResponse)
+async def update_profile(
+    data: UpdateProfileRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新个人信息"""
+    result = await db.execute(select(User).where(User.id == uuid.UUID(current_user["user_id"])))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+
+    if data.display_name is not None:
+        user.display_name = data.display_name
+    if data.email is not None:
+        user.email = data.email
+
+    await db.commit()
+    return ApiResponse(message="个人信息更新成功", data={
+        "display_name": user.display_name,
+        "email": user.email,
+    })
+
+
+@router.post("/me/avatar", response_model=ApiResponse)
+async def upload_avatar(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """上传头像"""
+    # 验证文件类型
+    allowed_types = {"image/jpeg", "image/png", "image/gif", "image/webp"}
+    if file.content_type not in allowed_types:
+        raise HTTPException(status_code=400, detail="仅支持 JPG/PNG/GIF/WebP 格式")
+
+    # 验证文件大小 (5MB)
+    content = await file.read()
+    if len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="文件大小不能超过5MB")
+
+    # 保存文件
+    upload_dir = "data/avatars"
+    os.makedirs(upload_dir, exist_ok=True)
+    EXT_BY_CONTENT_TYPE = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
+    file_ext = EXT_BY_CONTENT_TYPE.get(file.content_type, "png")  # S-13: 扩展名由 content_type 决定，忽略用户 filename
+    file_path = f"{upload_dir}/{current_user['user_id']}.{file_ext}"
+
+    async with aiofiles.open(file_path, "wb") as f:
+        await f.write(content)
+
+    # 更新用户头像路径
+    result = await db.execute(select(User).where(User.id == uuid.UUID(current_user["user_id"])))
+    user = result.scalar_one_or_none()
+    if user:
+        user.avatar = f"/{file_path}"
+        await db.commit()
+
+    return ApiResponse(message="头像上传成功", data={"avatar": f"/{file_path}"})
+
+
 @router.post("/logout")
-async def logout(current_user: dict = Depends(get_current_user)):
-    """登出（客户端清除 token 即可）"""
+async def logout(request: Request, current_user: dict = Depends(get_current_user)):
+    """登出：将当前 access token 加入黑名单使其失效 (S-10)"""
+    token = request.headers.get("Authorization", "").replace("Bearer ", "")
+    payload = decode_token(token) if token else {}
+    jti = payload.get("jti")
+    exp = payload.get("exp")
+    await blacklist_token(jti, exp)  # S-10: 注销令牌加入黑名单
     return ApiResponse(message="已登出")
+
+
+@router.post("/file-token", response_model=ApiResponse)
+async def get_file_access_token(current_user: dict = Depends(get_current_user)):
+    """Part A: 签发 5 分钟有效文件访问 token，供 GET /knowledge/items/{id}/file 通过 ?token= 鉴权"""
+    token = create_file_access_token(current_user["user_id"])
+    return ApiResponse(data={"token": token, "expires_in": 300})
+
+
+# ========== Task 15: MFA 多因子认证管理 ==========
+@router.post("/mfa/setup", response_model=ApiResponse)
+async def mfa_setup(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Task 15: MFA 启用第一步 - 生成 TOTP secret 并保存 (未启用状态), 返回 QR code data URI。
+    用户需用 Authenticator 扫码, 再调用 /auth/mfa/verify 输入 6 位码完成启用。
+    """
+    result = await db.execute(select(User).where(User.id == uuid.UUID(current_user["user_id"])))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+
+    if user.mfa_enabled:
+        raise HTTPException(status_code=400, detail="MFA 已启用, 无需重复设置")
+
+    secret = generate_totp_secret()
+    user.mfa_secret = secret  # 保存但 mfa_enabled 仍为 False, 验证通过后才启用
+    await db.commit()
+
+    try:
+        qr_data_uri = generate_totp_qrcode_data_uri(
+            secret=secret,
+            username=user.username,
+            issuer=settings.MFA_ISSUER_NAME,
+        )
+    except HTTPException:
+        # qrcode 未安装时降级返回 otpauth URI, 由前端自行生成二维码
+        qr_data_uri = None
+    otpauth_uri = generate_totp_uri(
+        secret=secret,
+        username=user.username,
+        issuer=settings.MFA_ISSUER_NAME,
+    )
+
+    return ApiResponse(
+        message="MFA 设置已初始化, 请扫码并输入验证码完成启用",
+        data={
+            "secret": secret,
+            "qr_code": qr_data_uri,
+            "otpauth_uri": otpauth_uri,
+            "mfa_enabled": False,
+        },
+    )
+
+
+@router.post("/mfa/verify", response_model=ApiResponse)
+async def mfa_verify(
+    data: MFAVerifyRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Task 15: MFA 启用第二步 - 验证 TOTP 码, 验证成功后置 mfa_enabled=True"""
+    result = await db.execute(select(User).where(User.id == uuid.UUID(current_user["user_id"])))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+
+    if user.mfa_enabled:
+        raise HTTPException(status_code=400, detail="MFA 已启用")
+
+    if not user.mfa_secret:
+        raise HTTPException(status_code=400, detail="请先调用 /auth/mfa/setup 生成 MFA 密钥")
+
+    if not verify_totp(data.code, user.mfa_secret):
+        raise HTTPException(status_code=401, detail="验证码不正确")
+
+    user.mfa_enabled = True
+    await db.commit()
+
+    return ApiResponse(message="MFA 已成功启用", data={"mfa_enabled": True})
+
+
+@router.post("/mfa/disable", response_model=ApiResponse)
+async def mfa_disable(
+    data: MFAVerifyRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Task 15: 禁用 MFA - 需再次验证 TOTP 码, 验证成功后清空 mfa_secret"""
+    result = await db.execute(select(User).where(User.id == uuid.UUID(current_user["user_id"])))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+
+    if not user.mfa_enabled:
+        raise HTTPException(status_code=400, detail="MFA 未启用")
+
+    if not user.mfa_secret or not verify_totp(data.code, user.mfa_secret):
+        raise HTTPException(status_code=401, detail="验证码不正确")
+
+    user.mfa_enabled = False
+    user.mfa_secret = None
+    await db.commit()
+
+    return ApiResponse(message="MFA 已禁用", data={"mfa_enabled": False})
+
+
+@router.get("/mfa/status", response_model=ApiResponse)
+async def mfa_status(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Task 15: 查询当前用户 MFA 启用状态 (供个人设置页展示)"""
+    result = await db.execute(select(User).where(User.id == uuid.UUID(current_user["user_id"])))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    return ApiResponse(data={"mfa_enabled": bool(user.mfa_enabled)})
+
+
+# ========== Task 16: SSO 单点登录 (SAML 2.0) ==========
+@router.get("/sso/config", response_model=ApiResponse)
+async def sso_config():
+    """Task 16: 返回 SSO 启用状态, 供前端决定是否显示 SSO 登录按钮"""
+    return ApiResponse(data={
+        "enabled": bool(settings.SSO_ENABLED),
+        "configured": sso_is_configured(),
+        "providers": ["saml"] if settings.SSO_ENABLED else [],
+    })
+
+
+@router.get("/sso/metadata")
+async def sso_metadata():
+    """Task 16: 返回 SP 元数据 XML, 供 IdP 导入"""
+    if not sso_is_configured():
+        raise HTTPException(status_code=503, detail="SSO 未配置, 无法生成元数据")
+    xml = generate_sp_metadata_xml()
+    return Response(content=xml, media_type="application/xml")
+
+
+@router.get("/sso/{provider}")
+async def sso_login(provider: str, request: Request):
+    """
+    Task 16: 发起 SAML 登录, 重定向到 IdP。
+    本框架未实现 AuthnRequest 签名生成, 需 IdP 配置时返回 redirect_url 供前端跳转。
+    未配置或未安装 pysaml2 时返回 503。
+    """
+    if not sso_is_configured():
+        raise HTTPException(status_code=503, detail="SSO 未配置或不可用")
+    try:
+        from saml2 import BINDING_HTTP_REDIRECT  # type: ignore
+        from saml2.client import Saml2Client  # type: ignore
+        from saml2.config import Config as Saml2Config  # type: ignore
+    except ImportError:
+        raise HTTPException(status_code=503, detail="SSO 依赖 pysaml2 未安装")
+
+    try:
+        config = {
+            "entityid": settings.SSO_SP_ENTITY_ID,
+            "metadata": {
+                "remote": [{
+                    "entityid": settings.SSO_IDP_ENTITY_ID,
+                    "name": "IdP",
+                    "single_sign_on_service": {
+                        (settings.SSO_IDP_SSO_URL, BINDING_HTTP_REDIRECT),
+                    },
+                }],
+            },
+            "service": {
+                "sp": {
+                    "endpoints": {
+                        "assertion_consumer_service": [
+                            (settings.SSO_SP_ACS_URL, BINDING_HTTP_REDIRECT),
+                        ],
+                    },
+                    "allow_unsolicited": True,
+                },
+            },
+        }
+        sp_config = Saml2Config()
+        sp_config.load(config)
+        client = Saml2Client(config=sp_config)
+        req_id, info = client.prepare_for_authenticate(relay_state=provider)
+        redirect_url = info.get("headers", [])[0][1] if info.get("headers") else None
+        if not redirect_url:
+            raise HTTPException(status_code=500, detail="无法生成 SAML AuthnRequest")
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse(url=redirect_url)
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[SSO] 发起 SAML 登录失败: {exc}")
+        raise HTTPException(status_code=503, detail="SSO 登录暂不可用")
+
+
+@router.post("/sso/callback", response_model=ApiResponse)
+async def sso_callback(data: SSOCallbackRequest, db: AsyncSession = Depends(get_db)):
+    """
+    Task 16: SAML ACS 端点 - 解析 SAML Response, 查找/创建用户并签发 JWT。
+    未配置/未安装 pysaml2/解析失败时返回 503。
+    """
+    if not sso_is_configured():
+        raise HTTPException(status_code=503, detail="SSO 未配置")
+
+    saml_info = parse_saml_response(data.SAMLResponse)
+    if not saml_info:
+        raise HTTPException(status_code=401, detail="SAML Response 解析失败或 SSO 不可用")
+
+    name_id = saml_info.get("name_id") or ""
+    attrs = saml_info.get("attributes") or {}
+    if not name_id:
+        raise HTTPException(status_code=401, detail="SAML Response 缺少用户标识")
+
+    # 以 name_id 作为 username (若为邮箱则取本地名), 也可取 attrs 中的 uid
+    username = name_id.split("@")[0] if "@" in name_id else name_id
+    email = attrs.get("email") or attrs.get("mail") or (name_id if "@" in name_id else None)
+    if isinstance(email, list):
+        email = email[0] if email else None
+    display_name = attrs.get("displayName") or attrs.get("cn") or username
+    if isinstance(display_name, list):
+        display_name = display_name[0] if display_name else None
+
+    result = await db.execute(select(User).where(User.username == username))
+    user = result.scalar_one_or_none()
+    if not user:
+        user = User(
+            username=username,
+            hashed_password=None,  # SSO 用户不在本地存密码
+            email=email if isinstance(email, str) else None,
+            display_name=display_name if isinstance(display_name, str) else username,
+            role="viewer",
+            status="active",
+        )
+        db.add(user)
+        await db.flush()
+    if user.status != "active":
+        raise HTTPException(status_code=403, detail="账号已被禁用")
+
+    from datetime import datetime
+    user.last_login_at = datetime.utcnow()
+    await db.commit()
+
+    tokens = _issue_tokens(user)
+    return ApiResponse(
+        message="SSO 登录成功",
+        data={**tokens, "user": _user_public_dict(user), "auth_type": "sso"},
+    )

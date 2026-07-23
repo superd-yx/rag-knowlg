@@ -27,6 +27,9 @@ class EmbeddingManager:
 
     async def embed_texts(self, texts: List[str]) -> List[List[float]]:
         """批量文本向量化"""
+        # 懒加载：API 进程未在启动时预热也能在首次调用时加载模型
+        if self._model is None:
+            await self.load_model()
         if self._model:
             embeddings = self._model.encode(texts, normalize_embeddings=True)
             return embeddings.tolist()

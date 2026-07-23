@@ -2,6 +2,8 @@
 Celery 异步任务配置
 """
 from celery import Celery
+from celery.schedules import crontab
+
 from app.core.config import settings
 
 celery_app = Celery(
@@ -12,6 +14,8 @@ celery_app = Celery(
         "app.workers.document_parser",
         "app.workers.embedding_task",
         "app.workers.analytics_task",
+        "app.workers.ops_task",
+        "app.workers.audit_task",
     ],
 )
 
@@ -27,8 +31,63 @@ celery_app.conf.update(
         "analytics": {"exchange": "analytics", "routing_key": "analytics"},
     },
     task_routes={
-        "app.workers.document_parser.*": {"queue": "document"},
-        "app.workers.embedding_task.*": {"queue": "embedding"},
-        "app.workers.analytics_task.*": {"queue": "analytics"},
+        # 注意：task 名称由各 task 装饰器 name= 参数指定（非 import 路径）
+        # 文档解析（parse_document / generate_qa_pairs）
+        "parse_document": {"queue": "document"},
+        "generate_qa_pairs": {"queue": "document"},
+        # embedding（embed_chunks / embed_qa_pairs / rebuild_index）
+        "embed_chunks": {"queue": "embedding"},
+        "embed_qa_pairs": {"queue": "embedding"},
+        "rebuild_index": {"queue": "embedding"},
+        # 数据分析 + 审计 + 运维 + 通用任务统一进 analytics 队列
+        "daily_report": {"queue": "analytics"},
+        "cleanup_old_events": {"queue": "analytics"},
+        "cleanup_expired_query_cache": {"queue": "analytics"},
+        "audit.anomaly_check": {"queue": "analytics"},
+        "audit.retention_cleanup": {"queue": "analytics"},
+        "audit.report_daily": {"queue": "analytics"},
+        "audit.report_weekly": {"queue": "analytics"},
+        "audit.report_monthly": {"queue": "analytics"},
+        "ops.deploy": {"queue": "analytics"},
+        "ops.run_tests": {"queue": "analytics"},
+    },
+    # celery-beat 定时任务（Asia/Shanghai 时区）
+    beat_schedule={
+        "daily-report": {
+            "task": "daily_report",
+            "schedule": crontab(hour=2, minute=0),  # 每日 02:00
+        },
+        "cleanup-events": {
+            "task": "cleanup_old_events",
+            "schedule": crontab(hour=3, minute=0, day_of_week=0),  # 每周日 03:00
+        },
+        "cleanup-expired-query-cache": {
+            "task": "cleanup_expired_query_cache",
+            "schedule": crontab(minute=0),  # 每小时整点
+        },
+        # 注：update-business-metrics 已迁移到 backend 进程内 asyncio 后台 task
+        # （见 app/main.py lifespan + app/workers/business_metrics_collector.py）
+        # 原因：celery-worker 进程内的 Gauge 对 Prometheus 不可见（只 scrape backend:8000）
+        # === 审计日志增强定时任务（Phase 14-16） ===
+        "audit-anomaly-check": {
+            "task": "audit.anomaly_check",
+            "schedule": crontab(minute="*/5"),  # 每 5 分钟
+        },
+        "audit-retention-cleanup": {
+            "task": "audit.retention_cleanup",
+            "schedule": crontab(hour=3, minute=30),  # 每日 03:30
+        },
+        "audit-report-daily": {
+            "task": "audit.report_daily",
+            "schedule": crontab(hour=8, minute=0),  # 每日 08:00
+        },
+        "audit-report-weekly": {
+            "task": "audit.report_weekly",
+            "schedule": crontab(hour=8, minute=0, day_of_week=1),  # 每周一 08:00
+        },
+        "audit-report-monthly": {
+            "task": "audit.report_monthly",
+            "schedule": crontab(hour=8, minute=0, day_of_month=1),  # 每月 1 日 08:00
+        },
     },
 )

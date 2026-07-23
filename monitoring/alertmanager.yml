@@ -1,0 +1,69 @@
+# Alertmanager 配置模板（通过 envsubst 包装注入 SMTP 凭据）
+#
+# 部署时通过 monitoring/alertmanager-entrypoint.sh 调用 envsubst 替换以下变量：
+#   ${SMTP_SMARTHOST}       SMTP 服务器地址（如 smtp.example.com:587）
+#   ${SMTP_FROM}            发件人地址
+#   ${SMTP_AUTH_USERNAME}   SMTP 用户名
+#   ${SMTP_AUTH_PASSWORD}   SMTP 密码
+#   ${ALERT_EMAIL_TO}       告警收件人
+global:
+  smtp_smarthost: '${SMTP_SMARTHOST}'
+  smtp_from: '${SMTP_FROM}'
+  smtp_auth_username: '${SMTP_AUTH_USERNAME}'
+  smtp_auth_password: '${SMTP_AUTH_PASSWORD}'
+  smtp_require_tls: true
+
+route:
+  group_by: ['alertname', 'severity']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  receiver: 'email-default'
+  routes:
+    # critical 告警：立即发送（group_wait=0s）+ 缩短 repeat_interval 避免遗漏
+    - matchers:
+        - severity="critical"
+      receiver: 'email-critical'
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1h
+      continue: false
+    # warning 告警：聚合后发送，4h 内不重复
+    - matchers:
+        - severity="warning"
+      receiver: 'email-warning'
+      group_wait: 5m
+      group_interval: 30m
+      repeat_interval: 4h
+      continue: false
+
+receivers:
+  - name: 'email-default'
+    email_configs:
+      - to: '${ALERT_EMAIL_TO}'
+        send_resolved: true
+        headers:
+          Subject: '[{{ .Status | toUpper }}] {{ .CommonLabels.alert }}'
+
+  - name: 'email-critical'
+    email_configs:
+      - to: '${ALERT_EMAIL_TO}'
+        send_resolved: true
+        headers:
+          Subject: '[CRITICAL][{{ .Status | toUpper }}] {{ .CommonLabels.alert }} - {{ .CommonLabels.severity }}'
+
+  - name: 'email-warning'
+    email_configs:
+      - to: '${ALERT_EMAIL_TO}'
+        send_resolved: true
+        headers:
+          Subject: '[WARNING][{{ .Status | toUpper }}] {{ .CommonLabels.alert }}'
+
+inhibit_rules:
+  # Alertmanager v0.22+ 推荐使用 source_matchers / target_matchers（list 语法）
+  # 原 source_match / target_match 已弃用但 v0.27 仍兼容
+  - source_matchers:
+      - severity="critical"
+    target_matchers:
+      - severity="warning"
+    equal: ['alertname']

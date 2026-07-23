@@ -9,6 +9,7 @@ aiosqlite==0.20.0
 asyncpg==0.29.0
 alembic==1.13.0
 psycopg2-binary==2.9.9
+pgvector==0.3.6  # 语义缓存向量存储（query_cache 表）
 
 # Redis
 redis==5.0.0
@@ -23,10 +24,33 @@ minio==7.2.0
 # 搜索引擎
 elasticsearch==8.14.0
 
+# 知识图谱（Neo4j）
+neo4j==5.20.0
+
+# 中文分词（实体抽取）
+jieba==0.42.1
+
 # 认证
 python-jose[cryptography]==3.3.0
 passlib[bcrypt]==1.7.4
+bcrypt==4.0.1  # 固定: passlib 1.7.4 与 bcrypt>=4.1 不兼容 (detect_wrap_bug 自检 ValueError)
 python-multipart==0.0.9
+
+# Task 15: MFA 多因子认证
+pyotp==2.9.0
+qrcode[pil]==7.4.2
+
+# Task 17: LDAP/AD 域认证
+ldap3==2.9.1
+
+# Task 16: SSO 单点登录 (SAML 2.0)
+# 注: pysaml2 在 Windows 上依赖 xmlsec1 原生库, 安装困难。如需启用 SSO, 在 Linux/容器环境中安装。
+# 代码中对 pysaml2 做了 lazy import + 友好降级, 未安装时 SSO 接口返回 503。
+# pysaml2==7.5.0
+
+# 数据安全 (Task 18: AES-256-GCM 加密/解密)
+# python-jose[cryptography] 已传递依赖, 此处显式声明以便直接使用
+cryptography>=42.0.0
 
 # 数据验证
 pydantic==2.9.0
@@ -37,6 +61,7 @@ langchain==0.3.0
 langchain-openai==0.2.0
 langchain-community==0.3.0
 sentence-transformers==3.0.0
+transformers==4.44.0
 huggingface-hub==0.25.0
 
 # 文档处理
@@ -49,7 +74,14 @@ Pillow==10.4.0
 httpx==0.27.0
 aiofiles==24.1.0
 
+# 运维监控：Docker 容器健康状态与日志查询
+aiodocker==0.23.0
+
 # 工具
 python-dotenv==1.0.0
 loguru==0.7.0
-tenacity==9.0.0
+tenacity>=8.1.0,<9.0.0
+
+# 监控指标（Prometheus）
+prometheus-fastapi-instrumentator==7.0.0
+prometheus-client==0.21.1

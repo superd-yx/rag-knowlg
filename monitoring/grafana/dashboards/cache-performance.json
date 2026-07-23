@@ -1,0 +1,131 @@
+{
+  "annotations": { "list": [] },
+  "title": "缓存性能",
+  "uid": "cache-performance",
+  "schemaVersion": 39,
+  "version": 3,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "tenant_id",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "Prometheus" },
+        "query": "label_values(chat_cache_hits_total, tenant_id)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "current": { "selected": true, "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "缓存命中速率（按类型）",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "sum(rate(chat_cache_hits_total{tenant_id=~\"$tenant_id\"}[5m])) by (cache_type)", "legendFormat": "{{cache_type}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "缓存命中累计",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "sum(chat_cache_hits_total{tenant_id=~\"$tenant_id\"})", "legendFormat": "total" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "待审批数（按租户）",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "approval_pending_count{tenant_id=~\"$tenant_id\"}", "legendFormat": "{{tenant_id}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "缓存命中率（命中/总缓存请求）",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 0.1 },
+              { "color": "green", "value": 0.3 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum(rate(chat_cache_hits_total{tenant_id=~\"$tenant_id\"}[5m])) / clamp_min(sum(rate(chat_cache_requests_total{tenant_id=~\"$tenant_id\"}[5m])), 1)",
+          "legendFormat": "hit_rate"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Celery 队列积压",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 16 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 50 },
+              { "color": "red", "value": 100 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "expr": "celery_queue_length", "legendFormat": "{{queue}}" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "DB 活跃连接数",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 50 },
+              { "color": "red", "value": 80 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "expr": "db_active_connections", "legendFormat": "active" }
+      ]
+    }
+  ]
+}

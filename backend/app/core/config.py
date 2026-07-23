@@ -2,17 +2,48 @@
 应用配置管理
 """
 from pydantic_settings import BaseSettings
-from typing import Optional
+from pydantic import field_validator
+from typing import Optional, List
 
 
 class Settings(BaseSettings):
     # 应用
-    APP_NAME: str = "制造业知识库Agent"
+    APP_NAME: str = "企业知识库Agent"
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
 
+    # 跨域允许来源 (CORS) - 环境变量须用 JSON 数组格式, 例如: ["http://localhost","https://kb.example.com"]
+    # .env 文件中写: CORS_ALLOWED_ORIGINS=["http://localhost"]
+    CORS_ALLOWED_ORIGINS: List[str] = []
+
+    @field_validator("CORS_ALLOWED_ORIGINS", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, v):
+        """支持 JSON 数组(来自环境变量) 或 逗号分隔字符串(来自 .env 默认值) 两种格式"""
+        if isinstance(v, str):
+            v = v.strip()
+            if v.startswith("["):
+                import json
+                try:
+                    return json.loads(v)
+                except Exception:
+                    pass
+            return [origin.strip() for origin in v.split(",") if origin.strip()]
+        return v
+
+    # 登录安全策略
+    LOGIN_MAX_FAILURES: int = 5
+    LOGIN_LOCK_MINUTES: int = 15
+    PASSWORD_MIN_LENGTH: int = 8
+
+    # 速率限制 (每分钟每 IP 请求数)
+    RATE_LIMIT_GLOBAL: int = 100
+    RATE_LIMIT_LOGIN: int = 10
+
     # 数据库
     DATABASE_URL: str = "postgresql+asyncpg://rag_user:rag_password@localhost:5432/rag_knowlg"
+    # DB_PASSWORD 单独维护, 与 DATABASE_URL 中的密码须保持一致; 启动时由 secrets_check.py 校验
+    DB_PASSWORD: str = ""
 
     # Redis
     REDIS_URL: str = "redis://localhost:6379/0"
@@ -30,6 +61,8 @@ class Settings(BaseSettings):
 
     # Elasticsearch
     ELASTICSEARCH_URL: str = "http://localhost:9200"
+    ES_USER: str = "elastic"
+    ELASTIC_PASSWORD: str = ""
 
     # JWT
     JWT_SECRET_KEY: str = "change-me-in-production"
@@ -37,11 +70,85 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
+    # Task 15: MFA - 短期 MFA 令牌有效期 (分钟), 登录二步验证时下发
+    MFA_TOKEN_EXPIRE_MINUTES: int = 5
+    MFA_ISSUER_NAME: str = "RAG-Knowlg"
+
+    # Task 16: SSO (SAML 2.0) 单点登录
+    # 默认全部关闭, 配置 IdP 后启用
+    SSO_ENABLED: bool = False
+    SSO_IDP_SSO_URL: Optional[str] = None      # IdP 单点登录 URL, SAML AuthnRequest 目标
+    SSO_IDP_ENTITY_ID: Optional[str] = None    # IdP 实体 ID
+    SSO_SP_ENTITY_ID: str = "rag-knowlg-sp"    # SP 实体 ID
+    SSO_SP_ACS_URL: Optional[str] = None       # SP ACS 回调 URL, 例如 https://kb.example.com/api/v1/auth/sso/callback
+    SSO_X509_CERT: Optional[str] = None        # IdP 公钥证书 (PEM 内容), 用于校验 SAML Response 签名
+
+    # Task 17: LDAP / AD 域认证
+    # 默认全部关闭, 配置 LDAP 服务器后启用
+    LDAP_ENABLED: bool = False
+    LDAP_SERVER: Optional[str] = None                       # 例如 "ldap://dc01.example.com:389"
+    LDAP_BIND_DN: Optional[str] = None                      # 管理员 bind DN (用于搜索用户, 可选)
+    LDAP_BIND_PASSWORD: str = ""                            # 管理员密码 (从环境变量读, 不写入文件)
+    LDAP_USER_SEARCH_BASE: Optional[str] = None             # 例如 "ou=users,dc=example,dc=com"
+    LDAP_USER_DN_TEMPLATE: Optional[str] = None             # 例如 "uid={username},ou=users,dc=example,dc=com"
+    LDAP_USE_SSL: bool = False
+    LDAP_DEFAULT_ROLE: str = "viewer"                       # LDAP 首次登录自动创建用户的角色
+
     # LLM
     LLM_PROVIDER: str = "openai"
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "gpt-4"
     LLM_BASE_URL: Optional[str] = None
+    # 生成参数（控制回答一致性 + 流式超时）
+    LLM_TEMPERATURE: float = 0.0          # 0=确定性输出，消除回答不一致
+    LLM_SEED: Optional[int] = 42          # 配合 temperature=0 固定采样
+    LLM_MAX_TOKENS: int = 1024            # 单次回答最大 token 数
+    LLM_REQUEST_TIMEOUT: int = 60         # LLM 整体请求超时（秒）
+    LLM_STREAM_CHUNK_TIMEOUT: int = 30    # 流式单 chunk 超时（秒）
+
+    # RAG 检索参数
+    RAG_RETRIEVAL_TOP_K: int = 10         # 各路检索召回数（融合前）
+    RAG_RERANK_TOP_K: int = 5             # Reranker 重排后保留数
+    RAG_FINAL_TOP_K: int = 3              # 最终返回给前端的来源数
+    RAG_ENABLE_RERANKER: bool = True      # 是否启用 BGE-Reranker
+    RAG_MIN_RELEVANCE_SCORE: float = 0.65  # 最低相关度阈值，低于此值的检索结果过滤掉（避免 LLM 基于低相关度 context 幻觉；0.65 确保闲聊问题被过滤走兜底）
+    RAG_QA_BOOST: float = 1.3  # QA chunk 在 RRF 融合中的 boost 系数（1.0=关闭，QA 切片因精度更高获得加权）
+    # 知识图谱检索（Neo4j）
+    RAG_ENABLE_GRAPH: bool = True         # 是否启用知识图谱检索（False 时降级两路检索）
+    RAG_GRAPH_TOP_K: int = 5              # 知识图谱检索召回数
+
+    # 意图识别
+    INTENT_USE_LLM_FALLBACK: bool = True  # 规则未命中时是否调 LLM 兜底分类（GPU 推理 ~180ms）
+    INTENT_CACHE_TTL: int = 600           # 意图识别 LLM 结果 Redis 缓存 TTL（秒，默认 10 分钟）
+    INTENT_LLM_TIMEOUT: int = 5           # 意图识别 LLM 调用超时（秒）
+
+    # QA 生成 LLM 兜底（规则提取不足时调用本地 Qwen2.5-1.5B 补充生成）
+    QA_LLM_FALLBACK_ENABLED: bool = True       # 开关，关闭则走纯规则路径
+    QA_LLM_FALLBACK_MIN_RULE_QA: int = 2       # 规则提取 <此值 且 chunk >200 字时触发 LLM 兜底
+    QA_LLM_FALLBACK_MAX_PER_CHUNK: int = 3     # LLM 每个 chunk 最多生成 QA 对数
+
+    # 查询改写
+    QUERY_REWRITE_ENABLED: bool = True    # 是否启用查询改写（仅多轮触发）
+    QUERY_REWRITE_CACHE_TTL: int = 300    # 改写结果 Redis 缓存 TTL（秒，默认 5 分钟）
+    QUERY_REWRITE_LLM_TIMEOUT: int = 8    # 改写 LLM 调用超时（秒）
+    QUERY_REWRITE_MAX_TOKENS: int = 64    # 改写输出最大 token 数
+
+    # 知识图谱（Neo4j）
+    NEO4J_URI: str = "bolt://neo4j:7687"
+    NEO4J_USER: str = "neo4j"
+    NEO4J_PASSWORD: str = "rag_knowlg_2026"
+
+    # 对话答案缓存（Redis）
+    CHAT_ANSWER_CACHE_ENABLED: bool = True
+    CHAT_ANSWER_CACHE_TTL: int = 3600  # 缓存 TTL（秒），默认 1 小时
+    SEMANTIC_CACHE_ENABLED: bool = True
+    SEMANTIC_CACHE_THRESHOLD: float = 0.95  # 余弦相似度阈值
+    SEMANTIC_CACHE_MAX_ENTRIES: int = 10000  # 每租户+每个 fingerprint 最大缓存条数
+    SEMANTIC_CACHE_GLOBAL_MAX_ENTRIES: int = 20000  # A6: 每租户全局最大缓存条数（跨 fingerprint）
+    # A1: 负缓存（Negative Cache）防热点 miss 雪崩
+    # RAG 召回为空或 LLM 异常时，将 query 标记为"近期 miss"，TTL 内相同 query 直接返回降级响应
+    CHAT_NEGATIVE_CACHE_ENABLED: bool = True
+    CHAT_NEGATIVE_CACHE_TTL: int = 30  # 负缓存 TTL（秒），短 TTL 避免脏数据
 
     # Embedding
     EMBEDDING_MODEL: str = "BAAI/bge-m3"
@@ -50,9 +157,39 @@ class Settings(BaseSettings):
     # 安全
     ENCRYPTION_KEY: str = "change-me-32-bytes-key-here-!!"
 
+    # 数据安全 (Task 18: DataSecurityManager)
+    # base64 编码的 32 字节密钥; 生成方式:
+    #   python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"
+    # 未配置时启动打印警告, 加密降级为明文(带 PLAIN: 前缀), 不强制失败
+    DATA_ENCRYPTION_KEY: Optional[str] = None
+    # 默认敏感字段, 用于 encrypt_dict / decrypt_dict
+    SENSITIVE_DATA_FIELDS: List[str] = ["phone", "id_card", "email", "bank_card"]
+    # 审计日志开关; 关闭后 audit_log 直接跳过
+    AUDIT_LOG_ENABLED: bool = True
+
     # 文件上传
     MAX_UPLOAD_SIZE: int = 50 * 1024 * 1024  # 50MB
     ALLOWED_EXTENSIONS: list = ["pdf", "docx", "doc", "xlsx", "xls", "txt", "csv", "png", "jpg", "jpeg"]
+
+    # Ops Console（运维管控平台）
+    # GitHub Actions API 集成（需 PAT with actions:read + actions:write scope）
+    GITHUB_TOKEN: str = ""
+    GITHUB_OWNER: str = ""
+    GITHUB_REPO: str = ""
+    # CD 部署目标
+    DOCKER_REGISTRY: str = ""
+    DEPLOY_SSH_HOST: str = ""
+    DEPLOY_SSH_USER: str = "deploy"
+    DEPLOY_SSH_KEY_PATH: str = "/app/keys/deploy_id_rsa"
+    # 监控栈内部 URL（Prometheus / Alertmanager）
+    # Alertmanager 启动参数 --web.route-prefix=/alertmanager，所有 API 路径需带该前缀
+    PROMETHEUS_URL: str = "http://prometheus:9090"
+    ALERTMANAGER_URL: str = "http://alertmanager:9093/alertmanager"
+
+    # 审计日志增强（Phase 14-16）
+    AUDIT_REALTIME_PUSH_ENABLED: bool = True       # 是否启用 Redis pubsub 实时推送
+    AUDIT_ANOMALY_CHECK_INTERVAL_SEC: int = 300    # 异常检测轮询间隔（秒，默认 5 分钟）
+    AUDIT_REPORT_OUTPUT_DIR: str = "/tmp/audit-reports"  # 报表归档目录
 
     class Config:
         env_file = ".env"

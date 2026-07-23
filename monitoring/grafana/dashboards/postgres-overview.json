@@ -1,0 +1,128 @@
+{
+  "annotations": { "list": [] },
+  "title": "PostgreSQL 概览",
+  "uid": "postgres-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "datname",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "Prometheus" },
+        "query": "label_values(pg_stat_database_tup_returned, datname)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "current": { "selected": true, "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "PostgreSQL 状态",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } }, "type": "value" }
+          ]
+        }
+      },
+      "targets": [
+        { "expr": "pg_up", "legendFormat": "pg_up" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "活跃连接数（按库）",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 6, "w": 18, "x": 6, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 50 },
+              { "color": "red", "value": 80 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "expr": "sum by (datname) (pg_stat_activity_count{datname=~\"$datname\"})", "legendFormat": "{{datname}}" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "事务速率（提交/回滚）",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "targets": [
+        { "expr": "sum by (datname) (rate(pg_stat_database_xact_commit{datname=~\"$datname\"}[5m]))", "legendFormat": "commit {{datname}}" },
+        { "expr": "sum by (datname) (rate(pg_stat_database_xact_rollback{datname=~\"$datname\"}[5m]))", "legendFormat": "rollback {{datname}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "元组读/写速率",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "targets": [
+        { "expr": "sum by (datname) (rate(pg_stat_database_tup_returned{datname=~\"$datname\"}[5m]))", "legendFormat": "read {{datname}}" },
+        { "expr": "sum by (datname) (rate(pg_stat_database_tup_inserted{datname=~\"$datname\"}[5m]))", "legendFormat": "insert {{datname}}" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Buffer Cache 命中率",
+      "type": "gauge",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 14 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 0.85 },
+              { "color": "green", "value": 0.95 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "expr": "sum(pg_stat_database_blks_hit{datname=~\"$datname\"}) / clamp_min(sum(pg_stat_database_blks_hit{datname=~\"$datname\"}) + sum(pg_stat_database_blks_read{datname=~\"$datname\"}), 1)", "legendFormat": "hit_rate" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "DB 容量（按库）",
+      "type": "bargauge",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 16, "x": 8, "y": 14 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        }
+      },
+      "targets": [
+        { "expr": "pg_database_size_bytes{datname=~\"$datname\"}", "legendFormat": "{{datname}}" }
+      ]
+    }
+  ]
+}

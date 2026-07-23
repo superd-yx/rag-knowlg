@@ -1,16 +1,45 @@
 """
 检索器模块：混合检索策略
+
+设计要点（Phase A 优化）：
+1. 并行检索：asyncio.gather 并行执行向量+关键词检索，节省 ~200ms
+2. Reranker 接入：RRF 融合后调用 BGE-Reranker Cross-Encoder 重排
+3. 分数归一化：min-max 归一化到 [0,1]，写入 relevance_score 字段
+4. 文档位置行数：基于 chunk_index 估算 start_line/end_line
+5. 链路追踪：last_trace 记录 embedding/vector_search/keyword_search/rerank 4 子步骤耗时与状态
 """
-from typing import List, Dict, Any
+import asyncio
+import time
+from typing import List, Dict, Any, Optional
+
+from app.core.config import settings
 from app.core.logging import logger
+from app.rag.reranker import reranker
+
+# 每个 chunk 估算每行字符数（用于动态计算文档位置行号）
+# 语义边界对齐后 chunk 长度不均，改为按 token_count / 32 动态估算
+_CHARS_PER_LINE = 32
 
 
 class HybridRetriever:
-    """混合检索器：向量检索 + 关键词检索"""
+    """混合检索器：向量检索 + 关键词检索 + Reranker 重排"""
 
     def __init__(self):
         self._milvus_client = None
         self._es_client = None
+        # 链路追踪：最近一次 retrieve 的 4 个子步骤耗时与状态
+        # 由 chat.py _TraceCollector 读取后写入 ChatTrace 表
+        self.last_trace: Dict[str, Dict[str, Any]] = {}
+
+    def _reset_trace(self):
+        """重置 last_trace，开始一次新的检索追踪"""
+        self.last_trace = {
+            "embedding": {"status": "skipped", "duration_ms": None, "error": None},
+            "vector_search": {"status": "skipped", "duration_ms": None, "error": None, "count": 0},
+            "keyword_search": {"status": "skipped", "duration_ms": None, "error": None, "count": 0},
+            "graph_search": {"status": "skipped", "duration_ms": None, "error": None, "count": 0},
+            "rerank": {"status": "skipped", "duration_ms": None, "error": None},
+        }
 
     async def retrieve(
         self,
@@ -18,60 +47,481 @@ class HybridRetriever:
         top_k: int = 10,
         use_vector: bool = True,
         use_keyword: bool = True,
+        query_embedding: Optional[List[float]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        混合检索
-        - 向量检索（语义相似度）
-        - 关键词检索（BM25）
+        混合检索流程：
+        1. 并行执行向量检索 + 关键词检索
+        2. RRF 融合
+        3. Reranker 重排（若启用）
+        4. 分数归一化
+        5. 补齐文档位置行数
         """
-        results = []
+        self._reset_trace()
 
+        # ===== 子步骤 1: embedding（仅在需要向量检索且无传入 embedding 时测量）=====
+        emb_start = time.time()
+        local_embedding = query_embedding
+        if use_vector and local_embedding is None:
+            try:
+                from app.rag.embedding import embedding_manager
+                if embedding_manager._model is None:
+                    await embedding_manager.load_model()
+                local_embedding = await embedding_manager.embed_query(query)
+                self.last_trace["embedding"] = {
+                    "status": "success",
+                    "duration_ms": int((time.time() - emb_start) * 1000),
+                    "error": None,
+                }
+            except Exception as e:
+                self.last_trace["embedding"] = {
+                    "status": "failed",
+                    "duration_ms": int((time.time() - emb_start) * 1000),
+                    "error": str(e),
+                }
+                local_embedding = None
+        elif use_vector and local_embedding is not None:
+            # embedding 已由上游计算，标记为 skipped（耗时不计入本检索器）
+            self.last_trace["embedding"] = {
+                "status": "skipped",
+                "duration_ms": None,
+                "error": None,
+            }
+
+        # ===== 子步骤 2 & 3: 向量检索 + 关键词检索（并行）=====
+        async def _vector_with_trace():
+            vs_start = time.time()
+            try:
+                result = await self.vector_search(query, settings.RAG_RETRIEVAL_TOP_K, local_embedding)
+                self.last_trace["vector_search"] = {
+                    "status": "success",
+                    "duration_ms": int((time.time() - vs_start) * 1000),
+                    "error": None,
+                    "count": len(result),
+                }
+                return result
+            except Exception as e:
+                self.last_trace["vector_search"] = {
+                    "status": "failed",
+                    "duration_ms": int((time.time() - vs_start) * 1000),
+                    "error": str(e),
+                    "count": 0,
+                }
+                return []
+
+        async def _keyword_with_trace():
+            ks_start = time.time()
+            try:
+                result = await self.keyword_search(query, settings.RAG_RETRIEVAL_TOP_K)
+                self.last_trace["keyword_search"] = {
+                    "status": "success",
+                    "duration_ms": int((time.time() - ks_start) * 1000),
+                    "error": None,
+                    "count": len(result),
+                }
+                return result
+            except Exception as e:
+                self.last_trace["keyword_search"] = {
+                    "status": "failed",
+                    "duration_ms": int((time.time() - ks_start) * 1000),
+                    "error": str(e),
+                    "count": 0,
+                }
+                return []
+
+        async def _graph_with_trace():
+            gs_start = time.time()
+            try:
+                result = await self.graph_search(query, settings.RAG_GRAPH_TOP_K)
+                self.last_trace["graph_search"] = {
+                    "status": "success",
+                    "duration_ms": int((time.time() - gs_start) * 1000),
+                    "error": None,
+                    "count": len(result),
+                }
+                return result
+            except Exception as e:
+                self.last_trace["graph_search"] = {
+                    "status": "failed",
+                    "duration_ms": int((time.time() - gs_start) * 1000),
+                    "error": str(e),
+                    "count": 0,
+                }
+                return []
+
+        tasks = []
         if use_keyword:
-            keyword_results = await self.keyword_search(query, top_k)
-            results.extend(keyword_results)
-
+            tasks.append(_keyword_with_trace())
         if use_vector:
-            vector_results = await self.vector_search(query, top_k)
-            results.extend(vector_results)
+            tasks.append(_vector_with_trace())
+        # 知识图谱检索（默认启用，可通过 RAG_ENABLE_GRAPH=false 关闭）
+        if settings.RAG_ENABLE_GRAPH:
+            tasks.append(_graph_with_trace())
+
+        results: List[Dict[str, Any]] = []
+        if tasks:
+            gathered = await asyncio.gather(*tasks, return_exceptions=True)
+            for r in gathered:
+                if isinstance(r, list):
+                    results.extend(r)
+                elif isinstance(r, Exception):
+                    logger.warning(f"检索子任务失败: {r}")
+
+        if not results:
+            return []
+
+        # 向量检索结果无 content，统一回查 PostgreSQL 补充 content
+        results = await self._enrich_content(results)
 
         # RRF 融合排序
         merged = self._rrf_fusion(results)
-        return merged[:top_k]
 
-    async def vector_search(self, query: str, top_k: int = 10) -> List[Dict[str, Any]]:
-        """向量检索"""
-        from app.rag.embedding import embedding_manager
+        # ===== 子步骤 4: Reranker 重排 =====
+        if settings.RAG_ENABLE_RERANKER and len(merged) > 0:
+            rr_start = time.time()
+            try:
+                merged = await reranker.rerank(query, merged, top_k=settings.RAG_RERANK_TOP_K)
+                self.last_trace["rerank"] = {
+                    "status": "success",
+                    "duration_ms": int((time.time() - rr_start) * 1000),
+                    "error": None,
+                }
+            except Exception as e:
+                self.last_trace["rerank"] = {
+                    "status": "failed",
+                    "duration_ms": int((time.time() - rr_start) * 1000),
+                    "error": str(e),
+                }
+                logger.warning(f"Reranker 失败，使用 RRF 结果: {e}")
+        else:
+            self.last_trace["rerank"] = {
+                "status": "skipped",
+                "duration_ms": None,
+                "error": None,
+            }
+
+        # 分数归一化
+        merged = self._normalize_scores(merged)
+
+        # 补齐文档位置行数
+        merged = self._attach_line_numbers(merged)
+
+        # 相关度阈值过滤：低于阈值的检索结果丢弃，避免 LLM 基于低相关度 context 幻觉
+        min_score = settings.RAG_MIN_RELEVANCE_SCORE
+        before_count = len(merged)
+        merged = [r for r in merged if r.get("relevance_score", 0.0) >= min_score]
+        filtered_count = before_count - len(merged)
+        if filtered_count > 0:
+            logger.info(f"相关度阈值过滤：丢弃 {filtered_count} 条低于 {min_score} 的结果")
+
+        return merged[:settings.RAG_RERANK_TOP_K]
+
+    async def vector_search(self, query: str, top_k: int = 10, query_embedding: Optional[List[float]] = None) -> List[Dict[str, Any]]:
+        """向量检索：返回 chunk_id + score（无 content，由 retrieve 统一回查 DB）
+
+        注：embedding 已由 retrieve() 上层测量，本方法不再重复测量。
+        """
         try:
-            query_embedding = await embedding_manager.embed_query(query)
-            # TODO: 实际调用 Milvus 检索
-            return []
+            # embedding 模型未加载时返回零向量，跳过向量检索避免无意义召回
+            if query_embedding is None:
+                # 兜底：若上层未传 embedding 也不在上层测量，则此处懒加载
+                from app.rag.embedding import embedding_manager
+                if embedding_manager._model is None:
+                    await embedding_manager.load_model()
+                query_embedding = await embedding_manager.embed_query(query)
+            if not any(query_embedding):
+                return []
+            from app.rag.milvus_client import milvus_client
+            return milvus_client.search(query_embedding, top_k=top_k)
         except Exception as e:
             logger.warning(f"向量检索失败: {e}")
             return []
 
     async def keyword_search(self, query: str, top_k: int = 10) -> List[Dict[str, Any]]:
         """关键词检索"""
-        # TODO: 实际调用 Elasticsearch
-        return []
+        try:
+            from app.rag.es_client import es_client
+            return es_client.search(query, top_k=top_k)
+        except Exception as e:
+            logger.warning(f"关键词检索失败: {e}")
+            return []
+
+    async def graph_search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
+        """知识图谱检索：从 query 抽取实体后查询 Neo4j 关联的知识项
+
+        返回格式与 vector_search/keyword_search 一致（含 id/title/score/source）。
+        content 为空，由 _enrich_content 回查 PG 补全。
+        """
+        try:
+            from app.rag.entity_extractor import entity_extractor
+            from app.rag.graph_client import graph_client
+
+            # 1. 抽取实体
+            entities = entity_extractor.extract(query)
+            if not entities:
+                return []
+
+            entity_names = [e.name for e in entities]
+
+            # 2. 查询 Neo4j
+            results = await graph_client.search_by_entities(entity_names, top_k=top_k)
+            if not results:
+                return []
+
+            # 3. 转换为统一格式
+            # graph_search 返回的是知识项 ID（不是 chunk_id），
+            # 这里需要回查 PG 取该知识项的第一个 chunk 作为代表
+            return [
+                {
+                    "id": r["id"],
+                    "chunk_id": r["id"],  # 复用 id 字段，_enrich_content 会回查
+                    "title": r["title"],
+                    "content": None,  # 由 _enrich_content 回查
+                    "score": r["score"],
+                    "source": "graph",
+                    "entity_hits": r.get("entity_hits", 0),
+                }
+                for r in results
+            ]
+        except Exception as e:
+            logger.warning(f"知识图谱检索失败: {e}")
+            return []
+
+    async def _enrich_content(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """对缺少 content 的检索结果回查 PostgreSQL 补充 content/title/chunk_index
+
+        同时为所有结果补齐 id 字段（保持与既有调用方约定的返回结构一致）。
+        支持两种来源：
+        - chunk_id（向量/关键词检索）：回查 DocumentChunk.id
+        - knowledge_id（图谱检索 source=graph）：回查 KnowledgeItem.id，取其首个 chunk
+        """
+        # 统一补齐 id 字段
+        for r in results:
+            if not r.get("id") and r.get("chunk_id") is not None:
+                r["id"] = str(r["chunk_id"])
+
+        # 分离两类：chunk_id（向量/关键词）和 knowledge_id（图谱）
+        chunk_ids_missing = []
+        knowledge_ids_missing = []
+        for r in results:
+            if r.get("content") is None or r.get("title") is None:
+                if r.get("source") == "graph" and r.get("chunk_id") is not None:
+                    knowledge_ids_missing.append(r["chunk_id"])
+                elif r.get("chunk_id") is not None:
+                    chunk_ids_missing.append(r["chunk_id"])
+
+        if not chunk_ids_missing and not knowledge_ids_missing:
+            return results
+
+        try:
+            import uuid
+            from sqlalchemy import select
+            from app.core.database import async_session_factory
+            from app.models.knowledge import DocumentChunk, KnowledgeItem
+
+            # 1. 回查 chunk_id（向量/关键词检索）
+            if chunk_ids_missing:
+                uuid_ids: List[uuid.UUID] = []
+                for cid in chunk_ids_missing:
+                    try:
+                        uuid_ids.append(uuid.UUID(str(cid)))
+                    except Exception:
+                        pass
+                if uuid_ids:
+                    async with async_session_factory() as session:
+                        rows = await session.execute(
+                            select(DocumentChunk, KnowledgeItem)
+                            .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
+                            .where(DocumentChunk.id.in_(uuid_ids))
+                        )
+                        content_map: Dict[str, Dict[str, Any]] = {}
+                        for chunk, item in rows.all():
+                            content_map[str(chunk.id)] = {
+                                "content": chunk.content,
+                                "title": item.title,
+                                "chunk_index": chunk.chunk_index,
+                                "token_count": chunk.token_count,
+                                "chunk_meta": chunk.chunk_meta,
+                            }
+                    for r in results:
+                        if r.get("source") == "graph":
+                            continue
+                        cid = str(r["chunk_id"]) if r.get("chunk_id") is not None else None
+                        if cid and cid in content_map:
+                            info = content_map[cid]
+                            if r.get("content") is None:
+                                r["content"] = info["content"]
+                            if not r.get("title"):
+                                r["title"] = info.get("title")
+                            if r.get("chunk_index") is None:
+                                r["chunk_index"] = info.get("chunk_index")
+                            if r.get("token_count") is None:
+                                r["token_count"] = info.get("token_count")
+                            if r.get("chunk_meta") is None:
+                                r["chunk_meta"] = info.get("chunk_meta")
+
+            # 2. 回查 knowledge_id（图谱检索），取每个知识项的第一个 chunk
+            if knowledge_ids_missing:
+                uuid_kids: List[uuid.UUID] = []
+                for kid in knowledge_ids_missing:
+                    try:
+                        uuid_kids.append(uuid.UUID(str(kid)))
+                    except Exception:
+                        pass
+                if uuid_kids:
+                    async with async_session_factory() as session:
+                        # 取每个知识项 chunk_index 最小的 chunk（首个 chunk 作为代表）
+                        rows = await session.execute(
+                            select(DocumentChunk, KnowledgeItem)
+                            .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
+                            .where(DocumentChunk.knowledge_id.in_(uuid_kids))
+                            .order_by(DocumentChunk.knowledge_id, DocumentChunk.chunk_index)
+                        )
+                        # 每个 knowledge_id 取第一条
+                        knowledge_map: Dict[str, Dict[str, Any]] = {}
+                        for chunk, item in rows.all():
+                            kid_str = str(chunk.knowledge_id)
+                            if kid_str not in knowledge_map:
+                                knowledge_map[kid_str] = {
+                                    "content": chunk.content,
+                                    "title": item.title,
+                                    "chunk_index": chunk.chunk_index,
+                                    "token_count": chunk.token_count,
+                                    "chunk_meta": chunk.chunk_meta,
+                                    "chunk_id": str(chunk.id),
+                                }
+                    for r in results:
+                        if r.get("source") != "graph":
+                            continue
+                        kid = str(r["chunk_id"]) if r.get("chunk_id") is not None else None
+                        if kid and kid in knowledge_map:
+                            info = knowledge_map[kid]
+                            if r.get("content") is None:
+                                r["content"] = info["content"]
+                            if not r.get("title"):
+                                r["title"] = info.get("title")
+                            if r.get("chunk_index") is None:
+                                r["chunk_index"] = info.get("chunk_index")
+                            if r.get("token_count") is None:
+                                r["token_count"] = info.get("token_count")
+                            if r.get("chunk_meta") is None:
+                                r["chunk_meta"] = info.get("chunk_meta")
+                            # 更新 chunk_id 为真实 DocumentChunk.id（便于后续引用追溯）
+                            r["chunk_id"] = info["chunk_id"]
+                            r["id"] = info["chunk_id"]
+        except Exception as e:
+            logger.warning(f"回查 content/title 失败: {e}")
+
+        return results
 
     def _rrf_fusion(self, results: List[Dict], k: int = 60) -> List[Dict]:
-        """RRF (Reciprocal Rank Fusion) 融合排序"""
+        """RRF (Reciprocal Rank Fusion) 融合排序
+
+        Phase A 改动：不再原地改写 item["score"]，改为新增 rrf_score 字段，
+        保留上游原始分数（向量 L2 距离、ES BM25 _score）。
+
+        Phase B 改动：QA chunk（chunk_meta.source_type='qa'）在 RRF 融合中获得 boost 加权，
+        因 QA 切片精度更高（精炼问答对），boost 系数由 RAG_QA_BOOST 配置（默认 1.3，1.0=关闭）。
+        """
         if not results:
             return []
 
+        qa_boost = settings.RAG_QA_BOOST
         scored = {}
         for rank, item in enumerate(results):
-            doc_id = item.get("id", str(rank))
-            if doc_id not in scored:
-                scored[doc_id] = {"item": item, "score": 0}
-            scored[doc_id]["score"] += 1.0 / (k + rank + 1)
-            scored[doc_id]["item"]["score"] = scored[doc_id]["score"]
+            doc_id = item.get("chunk_id") or item.get("id") or str(rank)
+            key = str(doc_id)
+            if key not in scored:
+                # 浅拷贝避免污染上游
+                scored[key] = {"item": dict(item), "score": 0.0}
+            # QA chunk 加权：source_type='qa' 的 chunk 乘 boost 系数
+            chunk_meta = item.get("chunk_meta") or {}
+            is_qa = chunk_meta.get("source_type") == "qa"
+            boost = qa_boost if is_qa else 1.0
+            scored[key]["score"] += boost / (k + rank + 1)
+            scored[key]["item"]["rrf_score"] = scored[key]["score"]
 
         return sorted(
             [v["item"] for v in scored.values()],
-            key=lambda x: x.get("score", 0),
+            key=lambda x: x.get("rrf_score", 0),
             reverse=True,
         )
+
+    def _normalize_scores(self, results: List[Dict]) -> List[Dict]:
+        """分数归一化到 [0, 1]，写入 relevance_score 字段
+
+        优先使用 rerank_score（Cross-Encoder 输出），其次使用 rrf_score。
+        保留原 score 字段不动。
+        """
+        if not results:
+            return results
+
+        # 选择归一化源字段
+        scores = []
+        for r in results:
+            s = r.get("rerank_score")
+            if s is None:
+                s = r.get("rrf_score")
+            if s is None:
+                s = r.get("score", 0.0)
+            try:
+                scores.append(float(s))
+            except (TypeError, ValueError):
+                scores.append(0.0)
+
+        if not scores:
+            return results
+
+        min_s = min(scores)
+        max_s = max(scores)
+        range_s = max_s - min_s
+
+        for r, s in zip(results, scores):
+            if range_s > 0:
+                normalized = (s - min_s) / range_s
+            else:
+                normalized = 1.0 if s > 0 else 0.0
+            r["relevance_score"] = round(normalized, 4)
+
+        return results
+
+    def _attach_line_numbers(self, results: List[Dict]) -> List[Dict]:
+        """为每个检索结果补齐 start_line / end_line（基于 chunk_index 动态估算）
+
+        语义边界对齐后 chunk 长度不均，用 token_count 动态估算每个 chunk 的行数：
+        - chunk_lines = max(1, token_count / _CHARS_PER_LINE)
+        - start_line = chunk_index * chunk_lines + 1
+        - end_line = (chunk_index + 1) * chunk_lines
+
+        QA 对 chunk_index = -1（标记为非文档切片），不计算行号，置为 None。
+        """
+        for r in results:
+            chunk_index = r.get("chunk_index")
+            if chunk_index is None:
+                r.setdefault("start_line", None)
+                r.setdefault("end_line", None)
+                continue
+            try:
+                idx = int(chunk_index)
+            except (TypeError, ValueError):
+                r.setdefault("start_line", None)
+                r.setdefault("end_line", None)
+                continue
+            # QA 对 chunk_index = -1，不算行号
+            if idx < 0:
+                r["start_line"] = None
+                r["end_line"] = None
+                continue
+            # 动态估算：用当前 chunk 的 token_count 推算行数，退化为固定值
+            token_count = r.get("token_count") or 0
+            try:
+                token_count = int(token_count)
+            except (TypeError, ValueError):
+                token_count = 800  # 退化为默认 chunk_size
+            chunk_lines = max(1, token_count // _CHARS_PER_LINE)
+            r["start_line"] = idx * chunk_lines + 1
+            r["end_line"] = (idx + 1) * chunk_lines
+        return results
 
 
 retriever = HybridRetriever()

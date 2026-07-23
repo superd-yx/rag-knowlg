@@ -1,9 +1,14 @@
 'use client';
-import React, { useState, useEffect } from 'react';
-import { Card, Table, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs } from 'antd';
-import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined } from '@ant-design/icons';
-import { knowledgeApi } from '@/services/api';
-import { KnowledgeBase, KnowledgeItem } from '@/types';
+import React, { useState, useEffect, useMemo } from 'react';
+import { Card, Table, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer } from 'antd';
+import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined, SettingOutlined } from '@ant-design/icons';
+import { knowledgeApi, analyticsApi, API_BASE } from '@/services/api';
+import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff, CLASSIFICATION_LABELS } from '@/types';
+import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
+import KnowledgeTable from '@/components/knowledge/KnowledgeTable';
+import VersionDrawer from '@/components/knowledge/VersionDrawer';
+import KbManageDrawer from '@/components/knowledge/KbManageDrawer';
+import QAPairsTab from './qa-pairs-tab';
 
 export default function KnowledgePage() {
   const [bases, setBases] = useState<KnowledgeBase[]>([]);
@@ -13,7 +18,24 @@ export default function KnowledgePage() {
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [selectedBase, setSelectedBase] = useState<string | null>(null);
   const [searchKeyword, setSearchKeyword] = useState('');
+  const [baseSearchKeyword, setBaseSearchKeyword] = useState('');
   const [form] = Form.useForm();
+  const [editModalOpen, setEditModalOpen] = useState(false);
+  const [editingItem, setEditingItem] = useState<KnowledgeItem | null>(null);
+  const [editForm] = Form.useForm();
+  // Task 13.6: 版本历史抽屉相关状态
+  const [versionDrawerOpen, setVersionDrawerOpen] = useState(false);
+  const [versionItem, setVersionItem] = useState<KnowledgeItem | null>(null);
+  const [versions, setVersions] = useState<KnowledgeVersion[]>([]);
+  const [versionsLoading, setVersionsLoading] = useState(false);
+  const [diffModalOpen, setDiffModalOpen] = useState(false);
+  const [diffData, setDiffData] = useState<VersionDiff | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffTitle, setDiffTitle] = useState('');
+  // 模块 A：上传文档时密级选择 + KB 管理抽屉
+  const [uploadClassification, setUploadClassification] = useState<string>('internal');
+  const [kbManageOpen, setKbManageOpen] = useState(false);
+  const [managingKb, setManagingKb] = useState<KnowledgeBase | null>(null);
 
   useEffect(() => {
     loadBases();
@@ -25,6 +47,58 @@ export default function KnowledgePage() {
       const res = await knowledgeApi.listBases();
       setBases(res.data.data.items || []);
     } catch {}
+  };
+
+  const [editBaseModalOpen, setEditBaseModalOpen] = useState(false);
+  const [editingBase, setEditingBase] = useState<KnowledgeBase | null>(null);
+  const [editBaseForm] = Form.useForm();
+
+  const handleEditBase = (record: KnowledgeBase) => {
+    setEditingBase(record);
+    editBaseForm.setFieldsValue({
+      name: record.name,
+      description: record.description,
+      category: record.category,
+      chunk_strategy: record.chunk_strategy,
+    });
+    setEditBaseModalOpen(true);
+  };
+
+  const handleEditBaseSubmit = async () => {
+    if (!editingBase) return;
+    try {
+      const values = await editBaseForm.validateFields();
+      await knowledgeApi.updateBase(editingBase.id, values);
+      message.success('更新成功');
+      setEditBaseModalOpen(false);
+      setEditingBase(null);
+      loadBases();
+    } catch (err: any) {
+      if (err.response?.data?.detail) {
+        message.error(err.response.data.detail);
+      }
+    }
+  };
+
+  const handleDeleteBase = (record: KnowledgeBase) => {
+    Modal.confirm({
+      title: '确认删除',
+      icon: <ExclamationCircleOutlined />,
+      content: `确定要删除知识库"${record.name}"吗？该操作不可恢复。`,
+      okText: '确认删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await knowledgeApi.deleteBase(record.id);
+          message.success('删除成功');
+          loadBases();
+          loadItems();
+        } catch (err: any) {
+          message.error(err.response?.data?.detail || '删除失败');
+        }
+      },
+    });
   };
 
   const loadItems = async (kbId?: string) => {
@@ -45,7 +119,15 @@ export default function KnowledgePage() {
       setCreateModalOpen(false);
       form.resetFields();
       loadBases();
-    } catch {}
+    } catch (err: any) {
+      if (err.response?.data?.detail) {
+        message.error(err.response.data.detail);
+      } else if (err.errorFields) {
+        // form validation error, ignore
+      } else {
+        message.error('操作失败');
+      }
+    }
   };
 
   const handleUpload = async (file: File) => {
@@ -54,8 +136,12 @@ export default function KnowledgePage() {
       return;
     }
     try {
-      const res = await knowledgeApi.uploadDocument(selectedBase, file);
+      const res = await knowledgeApi.uploadDocument(selectedBase, file, uploadClassification);
       message.success(`上传成功，切片数: ${res.data.data.chunk_count}`);
+      // 埋点：上传文档
+      try {
+        analyticsApi.trackEvent({ event_type: 'knowledge_upload', event_data: { base_id: selectedBase } });
+      } catch {}
       setUploadModalOpen(false);
       loadBases();
       loadItems(selectedBase);
@@ -69,88 +155,211 @@ export default function KnowledgePage() {
       await knowledgeApi.deleteItem(id);
       message.success('删除成功');
       loadItems();
-    } catch {}
-  };
-
-  const handleSearch = async () => {
-    if (!searchKeyword) {
-      loadItems();
-      return;
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '删除失败');
     }
+  };
+
+  const handleDownload = async (record: KnowledgeItem) => {
     try {
-      const res = await knowledgeApi.search(searchKeyword);
-      setItems(res.data.data.items || []);
-    } catch {}
+      const token = localStorage.getItem('access_token');
+      const response = await fetch(`${API_BASE}/api/v1/knowledge/items/${record.id}/file`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (response.status === 403) {
+        const errData = await response.json().catch(() => ({}));
+        const detail = errData.detail;
+        if (detail && typeof detail === 'object' && detail.need_approval) {
+          Modal.confirm({
+            title: '需要审批才能下载',
+            content: `该文档密级为${CLASSIFICATION_LABELS[detail.classification as keyof typeof CLASSIFICATION_LABELS] || detail.classification}，需要发起访问审批才能下载。是否现在发起审批？`,
+            okText: '发起审批',
+            cancelText: '取消',
+            onOk: async () => {
+              try {
+                await knowledgeApi.requestDocumentAccess(record.id, 'download');
+                message.success('访问审批已发起，请等待审批通过后下载');
+              } catch (err: any) {
+                message.error(err.response?.data?.detail || '发起审批失败');
+              }
+            },
+          });
+          return;
+        }
+        message.error(detail?.message || (typeof detail === 'string' ? detail : '没有下载权限'));
+        return;
+      }
+      if (!response.ok) {
+        message.error(`下载失败 (HTTP ${response.status})`);
+        return;
+      }
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const fileName = record.title || record.id;
+      const fileType = record.file_type || '';
+      a.download = fileType ? `${fileName}.${fileType}` : fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      message.error('下载失败');
+    }
   };
 
-  const statusColor: Record<string, string> = {
-    draft: 'default', pending_review: 'processing', approved: 'success', rejected: 'error', archived: 'warning',
+  const handleEdit = (record: KnowledgeItem) => {
+    setEditingItem(record);
+    editForm.setFieldsValue({
+      title: record.title,
+      content: record.content,
+    });
+    setEditModalOpen(true);
   };
 
-  const columns = [
-    { title: '标题', dataIndex: 'title', key: 'title', ellipsis: true },
-    { title: '类型', dataIndex: 'content_type', key: 'content_type', width: 100 },
-    { title: '文件类型', dataIndex: 'file_type', key: 'file_type', width: 80 },
-    { title: '状态', dataIndex: 'status', key: 'status', width: 100,
-      render: (s: string) => <Tag color={statusColor[s] || 'default'}>{s}</Tag> },
-    { title: '版本', dataIndex: 'version', key: 'version', width: 60 },
-    { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 180,
-      render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
-    { title: '操作', key: 'actions', width: 120,
-      render: (_: any, record: KnowledgeItem) => (
-        <Space>
-          <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" />
-          <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteItem(record.id)} aria-label="删除" />
-        </Space>
-      ),
-    },
-  ];
+  const handleEditSubmit = async () => {
+    if (!editingItem) return;
+    try {
+      const values = await editForm.validateFields();
+      await knowledgeApi.updateItem(editingItem.id, values);
+      message.success('更新成功');
+      setEditModalOpen(false);
+      setEditingItem(null);
+      loadItems();
+    } catch (err: any) {
+      if (err.response?.data?.detail) {
+        message.error(err.response.data.detail);
+      }
+    }
+  };
+
+  // Task 13.6: 版本历史
+  const handleViewVersions = async (record: KnowledgeItem) => {
+    setVersionItem(record);
+    setVersionDrawerOpen(true);
+    setVersionsLoading(true);
+    try {
+      const res = await knowledgeApi.listVersions(record.id);
+      setVersions(res.data.data.items || []);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '加载版本历史失败');
+      setVersions([]);
+    } finally {
+      setVersionsLoading(false);
+    }
+  };
+
+  const handleViewDiff = async (record: KnowledgeItem, version: KnowledgeVersion) => {
+    // 对比：指定版本 -> 当前版本
+    setDiffModalOpen(true);
+    setDiffLoading(true);
+    setDiffTitle(`版本差异：v${version.version} → 当前(v${record.version})`);
+    setDiffData(null);
+    try {
+      const res = await knowledgeApi.getDiff(record.id, String(version.version), 'current');
+      setDiffData(res.data.data);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '加载差异失败');
+    } finally {
+      setDiffLoading(false);
+    }
+  };
+
+  const handleRollback = async (record: KnowledgeItem, version: KnowledgeVersion) => {
+    try {
+      await knowledgeApi.rollback(record.id, version.version);
+      message.success(`已回滚到版本 ${version.version}`);
+      // 刷新版本列表与条目列表
+      handleViewVersions(record);
+      loadItems();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '回滚失败');
+    }
+  };
+
+  const filteredItems = useMemo(() => {
+    if (!searchKeyword.trim()) return items;
+    const kw = searchKeyword.trim().toLowerCase();
+    return items.filter((item) =>
+      (item.title || '').toLowerCase().includes(kw) ||
+      (item.content || '').toLowerCase().includes(kw) ||
+      (item.id || '').toLowerCase().includes(kw)
+    );
+  }, [items, searchKeyword]);
+
+  const filteredBases = useMemo(() => {
+    if (!baseSearchKeyword.trim()) return bases;
+    const kw = baseSearchKeyword.trim().toLowerCase();
+    return bases.filter((b) =>
+      (b.name || '').toLowerCase().includes(kw) ||
+      (b.description || '').toLowerCase().includes(kw) ||
+      (b.category || '').toLowerCase().includes(kw)
+    );
+  }, [bases, baseSearchKeyword]);
 
   return (
     <div>
       <Tabs defaultActiveKey="items">
         <Tabs.TabPane tab="知识条目" key="items">
-          <Card>
-            <Space style={{ marginBottom: 16 }}>
-              <Select
-                placeholder="选择知识库筛选…"
-                allowClear
-                style={{ width: 200 }}
-                onChange={(val) => { setSelectedBase(val); loadItems(val); }}
-                options={bases.map((b) => ({ label: b.name, value: b.id }))}
-              />
-              <Input.Search
-                placeholder="搜索知识…"
-                value={searchKeyword}
-                onChange={(e) => setSearchKeyword(e.target.value)}
-                onSearch={handleSearch}
-                style={{ width: 300 }}
-              />
-              <Button type="primary" icon={<UploadOutlined />} onClick={() => setUploadModalOpen(true)}>
-                上传文档
-              </Button>
-            </Space>
-            <Table columns={columns} dataSource={items} rowKey="id" loading={loading}
-              pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }} />
-          </Card>
+          <KnowledgeTable
+            items={filteredItems}
+            loading={loading}
+            bases={bases}
+            selectedBase={selectedBase}
+            searchKeyword={searchKeyword}
+            onBaseChange={(val) => { setSelectedBase(val); loadItems(val); }}
+            onSearchChange={setSearchKeyword}
+            onUploadClick={() => setUploadModalOpen(true)}
+            onEdit={handleEdit}
+            onViewVersions={handleViewVersions}
+            onDelete={handleDeleteItem}
+            onDownload={handleDownload}
+          />
         </Tabs.TabPane>
         <Tabs.TabPane tab="知识库管理" key="bases">
           <Card extra={<Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalOpen(true)}>新建知识库</Button>}>
+            <Space style={{ marginBottom: 16 }}>
+              <Input.Search
+                placeholder="搜索知识库…"
+                value={baseSearchKeyword}
+                onChange={(e) => setBaseSearchKeyword(e.target.value)}
+                prefix={<SearchOutlined />}
+                style={{ width: 300 }}
+              />
+            </Space>
             <Table
-              dataSource={bases}
+              dataSource={filteredBases}
               rowKey="id"
               columns={[
+                { title: '知识库ID', dataIndex: 'id', key: 'id', width: 280, ellipsis: true, render: (id: string) => id || '-' },
                 { title: '名称', dataIndex: 'name', key: 'name' },
                 { title: '分类', dataIndex: 'category', key: 'category' },
+                { title: '默认密级', dataIndex: 'default_classification', key: 'default_classification', width: 100,
+                  render: (c: string) => c ? <Tag color={c === 'secret' ? 'red' : c === 'confidential' ? 'orange' : c === 'public' ? 'green' : 'blue'}>{CLASSIFICATION_LABELS[c as keyof typeof CLASSIFICATION_LABELS] || c}</Tag> : <Tag color="blue">内部公开</Tag>,
+                },
                 { title: '文档数', dataIndex: 'doc_count', key: 'doc_count' },
                 { title: '切片数', dataIndex: 'chunk_count', key: 'chunk_count' },
                 { title: '状态', dataIndex: 'status', key: 'status',
                   render: (s: string) => <Tag color={s === 'active' ? 'green' : 'default'}>{s}</Tag> },
+                { title: '创建者', dataIndex: 'created_by_name', key: 'created_by_name', width: 140, render: (text: string) => text || '-' },
                 { title: '创建时间', dataIndex: 'created_at', key: 'created_at',
                   render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
+                { title: '操作', key: 'actions', width: 160,
+                  render: (_: any, record: KnowledgeBase) => (
+                    <Space>
+                      <Button type="text" size="small" icon={<SettingOutlined />} aria-label="管理" title="成员与密级策略" onClick={() => { setManagingKb(record); setKbManageOpen(true); }} />
+                      <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => handleEditBase(record)} />
+                      <Button type="text" size="small" danger icon={<DeleteOutlined />} aria-label="删除" onClick={() => handleDeleteBase(record)} />
+                    </Space>
+                  ),
+                },
               ]}
             />
           </Card>
+        </Tabs.TabPane>
+        <Tabs.TabPane tab="知识问答对" key="qa">
+          <QAPairsTab />
         </Tabs.TabPane>
       </Tabs>
 
@@ -178,27 +387,128 @@ export default function KnowledgePage() {
               { label: '法规标准', value: 'regulation' },
             ]} />
           </Form.Item>
+          <Form.Item name="default_classification" label="默认密级" initialValue="internal" tooltip="新建条目未指定密级时取此默认值；可在管理抽屉中修改">
+            <Select options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))} />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal title="编辑知识库" open={editBaseModalOpen} onOk={handleEditBaseSubmit} onCancel={() => { setEditBaseModalOpen(false); setEditingBase(null); }}>
+        <Form form={editBaseForm} layout="vertical">
+          <Form.Item name="name" label="名称" rules={[{ required: true }]}>
+            <Input placeholder="知识库名称" />
+          </Form.Item>
+          <Form.Item name="description" label="描述">
+            <Input.TextArea rows={3} />
+          </Form.Item>
+          <Form.Item name="category" label="分类">
+            <Select options={[
+              { label: '标准作业程序(SOP)', value: 'sop' },
+              { label: '技术规格书', value: 'technical_spec' },
+              { label: '法规标准', value: 'regulation' },
+              { label: '通用知识', value: 'general' },
+            ]} />
+          </Form.Item>
+          <Form.Item name="chunk_strategy" label="切片策略">
+            <Select options={[
+              { label: '默认', value: 'default' },
+              { label: 'SOP专用', value: 'sop' },
+              { label: '技术规格', value: 'technical_spec' },
+              { label: '法规标准', value: 'regulation' },
+            ]} />
+          </Form.Item>
         </Form>
       </Modal>
 
       <Modal title="上传文档" open={uploadModalOpen} onCancel={() => setUploadModalOpen(false)} footer={null} styles={{ body: { overscrollBehavior: 'contain' } }}>
-        <Form.Item label="目标知识库" required>
-          <Select
-            placeholder="选择知识库"
-            style={{ width: '100%' }}
-            onChange={(val) => setSelectedBase(val)}
-            options={bases.map((b) => ({ label: b.name, value: b.id }))}
-          />
-        </Form.Item>
-        <Upload.Dragger
-          accept=".pdf,.docx,.doc,.xlsx,.xls,.txt,.csv,.png,.jpg,.jpeg"
-          beforeUpload={(file) => { handleUpload(file); return false; }}
-          showUploadList={false}
-        >
-          <p><UploadOutlined style={{ fontSize: 48, color: '#1677ff' }} /></p>
-          <p>点击或拖拽文件到此区域上传</p>
-          <p style={{ color: '#999' }}>支持 PDF, Word, Excel, TXT, 图片等格式</p>
-        </Upload.Dragger>
+        <Form layout="vertical">
+          <Form.Item label="目标知识库" required>
+            <Select
+              placeholder="选择知识库"
+              style={{ width: '100%' }}
+              onChange={(val) => {
+                setSelectedBase(val);
+                // 自动取该 KB 的 default_classification 作为默认密级
+                const kb = bases.find((b) => b.id === val);
+                setUploadClassification(kb?.default_classification || 'internal');
+              }}
+              options={bases.map((b) => ({ label: b.name, value: b.id }))}
+            />
+          </Form.Item>
+          <Form.Item label="密级" required tooltip="机密/绝密文档需走访问审批或 stricter 审批流程">
+            <Select
+              value={uploadClassification}
+              onChange={setUploadClassification}
+              options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))}
+            />
+          </Form.Item>
+          <Upload.Dragger
+            accept=".pdf,.docx,.doc,.xlsx,.xls,.txt,.csv,.png,.jpg,.jpeg"
+            beforeUpload={(file) => { handleUpload(file); return false; }}
+            showUploadList={false}
+          >
+            <p><UploadOutlined style={{ fontSize: 48, color: '#1677ff' }} /></p>
+            <p>点击或拖拽文件到此区域上传</p>
+            <p style={{ color: '#999' }}>支持 PDF, Word, Excel, TXT, 图片等格式</p>
+          </Upload.Dragger>
+        </Form>
+      </Modal>
+
+      <Modal title="编辑知识条目" open={editModalOpen} onOk={handleEditSubmit} onCancel={() => { setEditModalOpen(false); setEditingItem(null); }} width={600}>
+        <Form form={editForm} layout="vertical">
+          <Form.Item label="标题" name="title" rules={[{ required: true, message: '请输入标题' }]}>
+            <Input placeholder="知识条目标题" />
+          </Form.Item>
+          <Form.Item label="内容" name="content">
+            <Input.TextArea rows={8} placeholder="知识条目内容" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Task 13.6: 版本历史抽屉 */}
+      <VersionDrawer
+        open={versionDrawerOpen}
+        item={versionItem}
+        versions={versions}
+        loading={versionsLoading}
+        onClose={() => { setVersionDrawerOpen(false); setVersionItem(null); setVersions([]); }}
+        onViewDiff={handleViewDiff}
+        onRollback={handleRollback}
+      />
+
+      {/* 模块 A：知识库管理抽屉（成员管理 + 密级策略） */}
+      <KbManageDrawer
+        open={kbManageOpen}
+        kb={managingKb}
+        onClose={() => { setKbManageOpen(false); setManagingKb(null); }}
+        onUpdated={() => loadBases()}
+      />
+
+      {/* Task 14.2 / 14.3: 版本差异展示 Modal */}
+      <Modal
+        title={diffTitle}
+        open={diffModalOpen}
+        onCancel={() => { setDiffModalOpen(false); setDiffData(null); }}
+        footer={null}
+        width={900}
+        styles={{ body: { maxHeight: '70vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
+      >
+        {diffLoading ? (
+          <div style={{ textAlign: 'center', padding: 40, color: '#999' }}>加载中…</div>
+        ) : diffData ? (
+          <div>
+            <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>
+              从 <Tag color="blue">v{diffData.from_version}</Tag> 到 <Tag color="green">v{diffData.to_version}</Tag> 的差异：
+            </div>
+            <VersionDiffViewer
+              fromContent={diffData.from_content}
+              toContent={diffData.to_content}
+              diffLines={diffData.diff}
+            />
+          </div>
+        ) : (
+          <div style={{ color: '#999', padding: 16 }}>无差异</div>
+        )}
       </Modal>
     </div>
   );

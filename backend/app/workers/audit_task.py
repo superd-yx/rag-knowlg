@@ -1,0 +1,708 @@
+"""审计日志增强异步任务
+
+包含 5 个 Celery 任务：
+- anomaly_check: 异常检测轮询（5 分钟）
+- retention_cleanup: 保留策略归档清理（每日 03:30）
+- report_daily / report_weekly / report_monthly: 合规报表生成 + 邮件通知
+
+设计要点：
+- 复用 sync_session_scope（同步 DB session）
+- 异常检测规则按 rule_type 分发到不同检测函数
+- 检测到异常后：写 audit_alerts + 调用 notify.push_audit_alert + Redis pubsub 发布
+- 报表归档为 JSON 文件，audit_reports 表记录元数据
+- 所有任务容错：失败不影响其他任务
+"""
+import asyncio
+import json
+import os
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from sqlalchemy import select, func, and_, delete, text, Integer
+
+from app.workers.celery_app import celery_app
+from app.workers.db import sync_session_scope
+from app.core.logging import logger
+from app.core.config import settings
+from app.models.analytics import AuditLog
+from app.models.audit import AuditRule, AuditAlert, AuditReport
+# 导入 User 模型以注册 users 表元数据（AuditAlert.acknowledged_by / AuditReport.generated_by 外键依赖）
+from app.models.user import User  # noqa: F401
+from app.models.ops import OpsConfig
+
+
+# ==================== 异常检测 ====================
+
+
+@celery_app.task(name="audit.anomaly_check")
+def anomaly_check_task():
+    """每 5 分钟轮询：扫描启用的 AuditRule，按 rule_type 检测异常
+
+    检测到异常后：
+    1. 写入 audit_alerts 表
+    2. 调用 notify.push_audit_alert 推送 Alertmanager
+    3. Redis pubsub 发布到 ops:audit:alerts 通道（前端 SSE 订阅）
+    """
+    logger.info("[audit.anomaly_check] 开始异常检测")
+    started_at = time.time()
+    triggered_count = 0
+
+    with sync_session_scope() as db:
+        # 检查总开关
+        anomaly_enabled = _get_audit_config_value(db, "anomaly_check_enabled", True)
+        if not anomaly_enabled:
+            logger.info("[audit.anomaly_check] 异常检测已禁用，跳过")
+            return
+
+        # 加载所有启用的规则
+        rules = db.execute(
+            select(AuditRule).where(AuditRule.enabled.is_(True))
+        ).scalars().all()
+
+        if not rules:
+            logger.info("[audit.anomaly_check] 无启用规则，跳过")
+            return
+
+        for rule in rules:
+            try:
+                alerts_data = _check_rule(db, rule)
+                for alert_data in alerts_data:
+                    # 写 audit_alerts 表
+                    alert = AuditAlert(
+                        rule_id=rule.id,
+                        rule_name=rule.name,
+                        severity=alert_data["severity"],
+                        title=alert_data["title"],
+                        description=alert_data.get("description", ""),
+                        context=alert_data.get("context", {}),
+                        status="open",
+                    )
+                    db.add(alert)
+                    db.flush()  # 取 alert.id
+
+                    # 更新规则最后触发时间
+                    rule.last_triggered_at = datetime.now(timezone.utc)
+
+                    # 异步推送（Celery 同步任务中调用 async 函数）
+                    asyncio.run(_notify_and_publish(alert, alert_data))
+                    triggered_count += 1
+            except Exception as e:
+                logger.error(f"[audit.anomaly_check] 规则 {rule.name}({rule.rule_type}) 检测失败: {e}")
+
+        db.commit()
+
+    logger.info(
+        f"[audit.anomaly_check] 异常检测完成 triggered={triggered_count} "
+        f"elapsed={time.time() - started_at:.2f}s"
+    )
+
+
+def _check_rule(db, rule: AuditRule) -> list:
+    """根据 rule_type 分发到具体检测函数"""
+    dispatch = {
+        "failure_rate_spike": _check_failure_rate_spike,
+        "ip_concentration": _check_ip_concentration,
+        "user_frequency_spike": _check_user_frequency_spike,
+        "off_hours_sensitive": _check_off_hours_sensitive,
+    }
+    handler = dispatch.get(rule.rule_type)
+    if not handler:
+        logger.warning(f"[audit.anomaly_check] 未知 rule_type: {rule.rule_type}")
+        return []
+    return handler(db, rule)
+
+
+def _check_failure_rate_spike(db, rule: AuditRule) -> list:
+    """失败率突增检测
+
+    config: {window_minutes, threshold, min_total}
+    - window_minutes: 统计窗口（默认 5 分钟）
+    - threshold: 失败率阈值（默认 0.5，即 50%）
+    - min_total: 最小总操作数（默认 10，避免小样本误报）
+    """
+    cfg = rule.config or {}
+    window_minutes = cfg.get("window_minutes", 5)
+    threshold = cfg.get("threshold", 0.5)
+    min_total = cfg.get("min_total", 10)
+
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    window_start = now_naive - timedelta(minutes=window_minutes)
+
+    # 总操作数
+    try:
+        total = db.execute(
+            select(func.count()).select_from(AuditLog).where(
+                AuditLog.created_at >= window_start
+            )
+        ).scalar() or 0
+    except Exception:
+        total = 0
+
+    if total < min_total:
+        return []
+
+    # 失败数（status >= 400）
+    # detail 是 JSON，需先用 as_string() 转 TEXT（即 PostgreSQL ->>），再 cast 为 INTEGER
+    failed = 0
+    try:
+        failed = db.execute(
+            select(func.count()).select_from(AuditLog).where(
+                and_(
+                    AuditLog.created_at >= window_start,
+                    func.cast(AuditLog.detail["status"].as_string(), Integer) >= 400,
+                )
+            )
+        ).scalar() or 0
+    except Exception:
+        pass
+
+    failure_rate = failed / total if total > 0 else 0
+    if failure_rate < threshold:
+        return []
+
+    return [{
+        "severity": "critical" if failure_rate >= 0.8 else "warning",
+        "title": f"失败率突增: {failure_rate:.1%}（窗口 {window_minutes} 分钟）",
+        "description": f"规则 '{rule.name}' 触发：窗口内 {failed}/{total} 操作失败（阈值 {threshold:.0%}）",
+        "context": {
+            "rule_type": "failure_rate_spike",
+            "window_minutes": window_minutes,
+            "total": total,
+            "failed": failed,
+            "failure_rate": round(failure_rate, 4),
+            "threshold": threshold,
+        },
+    }]
+
+
+def _check_ip_concentration(db, rule: AuditRule) -> list:
+    """IP 集中访问检测
+
+    config: {window_minutes, max_unique_users, min_operations}
+    - window_minutes: 统计窗口（默认 10 分钟）
+    - max_unique_users: 单 IP 关联的最大不同用户数（默认 5）
+    - min_operations: 单 IP 最小操作数（默认 20）
+    """
+    cfg = rule.config or {}
+    window_minutes = cfg.get("window_minutes", 10)
+    max_unique_users = cfg.get("max_unique_users", 5)
+    min_operations = cfg.get("min_operations", 20)
+
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    window_start = now_naive - timedelta(minutes=window_minutes)
+
+    # 按 IP 聚合：操作数 + 不同用户数
+    rows = db.execute(
+        select(
+            AuditLog.ip_address,
+            func.count().label("op_count"),
+            func.count(func.distinct(AuditLog.user_id)).label("user_count"),
+        ).where(
+            and_(
+                AuditLog.created_at >= window_start,
+                AuditLog.ip_address.isnot(None),
+            )
+        ).group_by(AuditLog.ip_address)
+    ).all()
+
+    alerts = []
+    for r in rows:
+        if r.op_count >= min_operations and r.user_count >= max_unique_users:
+            alerts.append({
+                "severity": "warning",
+                "title": f"IP 集中访问: {r.ip_address}（{r.op_count} 操作 / {r.user_count} 用户）",
+                "description": (
+                    f"规则 '{rule.name}' 触发：IP {r.ip_address} 在 {window_minutes} 分钟内"
+                    f"执行 {r.op_count} 次操作，关联 {r.user_count} 个不同用户"
+                ),
+                "context": {
+                    "rule_type": "ip_concentration",
+                    "ip_address": r.ip_address,
+                    "op_count": int(r.op_count),
+                    "user_count": int(r.user_count),
+                    "window_minutes": window_minutes,
+                },
+            })
+    return alerts
+
+
+def _check_user_frequency_spike(db, rule: AuditRule) -> list:
+    """用户操作频率突增检测
+
+    config: {window_minutes, threshold, min_operations}
+    - window_minutes: 统计窗口（默认 5 分钟）
+    - threshold: 单用户操作数阈值（默认 50）
+    - min_operations: 最小操作数（默认 50）
+    """
+    cfg = rule.config or {}
+    window_minutes = cfg.get("window_minutes", 5)
+    threshold = cfg.get("threshold", 50)
+
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    window_start = now_naive - timedelta(minutes=window_minutes)
+
+    rows = db.execute(
+        select(
+            AuditLog.user_id,
+            func.count().label("op_count"),
+        ).where(
+            and_(
+                AuditLog.created_at >= window_start,
+                AuditLog.user_id.isnot(None),
+            )
+        ).group_by(AuditLog.user_id)
+    ).all()
+
+    alerts = []
+    for r in rows:
+        if r.op_count >= threshold:
+            alerts.append({
+                "severity": "warning",
+                "title": f"用户操作频率突增: {r.user_id}（{r.op_count} 操作 / {window_minutes} 分钟）",
+                "description": (
+                    f"规则 '{rule.name}' 触发：用户 {r.user_id} 在 {window_minutes} 分钟内"
+                    f"执行 {r.op_count} 次操作（阈值 {threshold}）"
+                ),
+                "context": {
+                    "rule_type": "user_frequency_spike",
+                    "user_id": str(r.user_id),
+                    "op_count": int(r.op_count),
+                    "window_minutes": window_minutes,
+                    "threshold": threshold,
+                },
+            })
+    return alerts
+
+
+def _check_off_hours_sensitive(db, rule: AuditRule) -> list:
+    """非工作时间敏感操作检测
+
+    config: {actions, severity}
+    - actions: 敏感操作列表（默认 ["delete", "deploy", "config_update"]）
+    - severity: 告警级别（默认 "info"）
+    """
+    cfg = rule.config or {}
+    actions = cfg.get("actions", ["delete", "deploy", "config_update"])
+    severity = cfg.get("severity", "info")
+
+    # 读取非工作时间配置
+    off_hours_start = _get_audit_config_value(db, "off_hours_start", "22:00")
+    off_hours_end = _get_audit_config_value(db, "off_hours_end", "06:00")
+
+    # 检查当前是否在非工作时间
+    now_local = datetime.now()  # Celery beat 时区为 Asia/Shanghai
+    current_time_str = now_local.strftime("%H:%M")
+    in_off_hours = _is_in_time_range(current_time_str, off_hours_start, off_hours_end)
+
+    if not in_off_hours:
+        return []
+
+    # 查询最近 5 分钟内的敏感操作
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    window_start = now_naive - timedelta(minutes=5)
+
+    rows = db.execute(
+        select(
+            AuditLog.action,
+            AuditLog.user_id,
+            func.count().label("op_count"),
+        ).where(
+            and_(
+                AuditLog.created_at >= window_start,
+                AuditLog.action.in_(actions),
+            )
+        ).group_by(AuditLog.action, AuditLog.user_id)
+    ).all()
+
+    alerts = []
+    for r in rows:
+        alerts.append({
+            "severity": severity,
+            "title": f"非工作时间敏感操作: {r.action} by {r.user_id}",
+            "description": (
+                f"规则 '{rule.name}' 触发：用户 {r.user_id} 在非工作时间"
+                f"（{off_hours_start}~{off_hours_end}）执行 {r.op_count} 次 {r.action} 操作"
+            ),
+            "context": {
+                "rule_type": "off_hours_sensitive",
+                "user_id": str(r.user_id) if r.user_id else None,
+                "action": r.action,
+                "op_count": int(r.op_count),
+                "off_hours_start": off_hours_start,
+                "off_hours_end": off_hours_end,
+                "current_time": current_time_str,
+            },
+        })
+    return alerts
+
+
+def _is_in_time_range(current: str, start: str, end: str) -> bool:
+    """判断当前时间是否在 [start, end] 范围内（支持跨午夜）"""
+    if start <= end:
+        return start <= current <= end
+    # 跨午夜，如 22:00 ~ 06:00
+    return current >= start or current <= end
+
+
+def _get_audit_config_value(db, key: str, default: Any = None) -> Any:
+    """从 ops_config 表读取 audit 类配置"""
+    row = db.execute(
+        select(OpsConfig.value).where(
+            and_(OpsConfig.category == "audit", OpsConfig.key == key)
+        )
+    ).scalar_one_or_none()
+    return row if row is not None else default
+
+
+async def _notify_and_publish(alert: AuditAlert, alert_data: dict):
+    """异步：推送 Alertmanager + 发布 Redis pubsub"""
+    # 1. 推送 Alertmanager
+    try:
+        from app.core.notify import push_audit_alert
+        await push_audit_alert(
+            rule_name=alert.rule_name,
+            severity=alert.severity,
+            title=alert.title,
+            description=alert.description or "",
+            context=alert.context or {},
+        )
+    except Exception as e:
+        logger.warning(f"[audit.anomaly_check] 推送 Alertmanager 失败: {e}")
+
+    # 2. Redis pubsub 发布到 ops:audit:alerts 通道
+    try:
+        import redis.asyncio as aioredis
+        event = {
+            "id": str(alert.id),
+            "rule_id": str(alert.rule_id) if alert.rule_id else None,
+            "rule_name": alert.rule_name,
+            "severity": alert.severity,
+            "title": alert.title,
+            "description": alert.description,
+            "context": alert.context,
+            "status": alert.status,
+            "created_at": alert.created_at.isoformat() if alert.created_at else None,
+        }
+        r = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+        try:
+            await r.publish("ops:audit:alerts", json.dumps(event, ensure_ascii=False))
+        finally:
+            await r.close()
+    except Exception as e:
+        logger.warning(f"[audit.anomaly_check] Redis pubsub 发布失败: {e}")
+
+
+# ==================== 保留策略清理 ====================
+
+
+@celery_app.task(name="audit.retention_cleanup")
+def retention_cleanup_task():
+    """每日 03:30：按 ops_config.audit.retention_days 清理过期审计日志
+
+    - 超过保留期的 audit_logs 记录归档到 JSON 文件
+    - 归档文件路径记录到 audit_reports 表（period_type='archive'）
+    - 归档后从 audit_logs 表删除
+    """
+    logger.info("[audit.retention_cleanup] 开始保留策略清理")
+    started_at = time.time()
+
+    with sync_session_scope() as db:
+        retention_days = _get_audit_config_value(db, "retention_days", 90)
+        if not retention_days or retention_days <= 0:
+            logger.info(f"[audit.retention_cleanup] 保留天数无效 ({retention_days})，跳过")
+            return
+
+        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+        cutoff = now_naive - timedelta(days=retention_days)
+
+        # 查询过期日志（分批处理，每批 5000 条）
+        batch_size = 5000
+        total_archived = 0
+        archive_file_path = None
+
+        while True:
+            rows = db.execute(
+                select(AuditLog).where(AuditLog.created_at < cutoff).limit(batch_size)
+            ).scalars().all()
+
+            if not rows:
+                break
+
+            # 归档到文件
+            if archive_file_path is None:
+                os.makedirs(settings.AUDIT_REPORT_OUTPUT_DIR, exist_ok=True)
+                archive_file_path = os.path.join(
+                    settings.AUDIT_REPORT_OUTPUT_DIR,
+                    f"archive_{now_naive.strftime('%Y%m%d_%H%M%S')}.json",
+                )
+                # 写入文件头
+                with open(archive_file_path, "w", encoding="utf-8") as f:
+                    f.write('[\n')
+
+            # 追加写入（注意 JSON 数组逗号分隔）
+            with open(archive_file_path, "a", encoding="utf-8") as f:
+                for log in rows:
+                    if total_archived > 0:
+                        f.write(',\n')
+                    f.write(json.dumps({
+                        "id": str(log.id),
+                        "user_id": str(log.user_id) if log.user_id else None,
+                        "tenant_id": str(log.tenant_id) if log.tenant_id else None,
+                        "action": log.action,
+                        "resource_type": log.resource_type,
+                        "resource_id": str(log.resource_id) if log.resource_id else None,
+                        "detail": log.detail,
+                        "ip_address": log.ip_address,
+                        "user_agent": log.user_agent,
+                        "created_at": log.created_at.isoformat() if log.created_at else None,
+                    }, ensure_ascii=False, default=str))
+
+            # 删除已归档记录
+            ids_to_delete = [r.id for r in rows]
+            db.execute(delete(AuditLog).where(AuditLog.id.in_(ids_to_delete)))
+            db.commit()
+            total_archived += len(rows)
+
+            if len(rows) < batch_size:
+                break
+
+        # 关闭 JSON 数组
+        if archive_file_path:
+            with open(archive_file_path, "a", encoding="utf-8") as f:
+                f.write('\n]\n')
+
+            # 写 audit_reports 元数据
+            period_end = cutoff
+            period_start = datetime(2020, 1, 1)  # 占位起始时间
+            report = AuditReport(
+                period_type="archive",
+                period_start=period_start,
+                period_end=period_end,
+                summary={
+                    "archived_count": total_archived,
+                    "retention_days": retention_days,
+                    "cutoff_date": cutoff.isoformat(),
+                },
+                file_path=archive_file_path,
+            )
+            db.add(report)
+            db.commit()
+
+    logger.info(
+        f"[audit.retention_cleanup] 清理完成 archived={total_archived} "
+        f"retention_days={retention_days} elapsed={time.time() - started_at:.2f}s"
+    )
+
+
+# ==================== 合规报表生成 ====================
+
+
+@celery_app.task(name="audit.report_daily")
+def report_daily_task():
+    """每日 08:00：生成昨日合规报表"""
+    _generate_period_report("daily")
+
+
+@celery_app.task(name="audit.report_weekly")
+def report_weekly_task():
+    """每周一 08:00：生成上周合规报表"""
+    _generate_period_report("weekly")
+
+
+@celery_app.task(name="audit.report_monthly")
+def report_monthly_task():
+    """每月 1 日 08:00：生成上月合规报表"""
+    _generate_period_report("monthly")
+
+
+def _generate_period_report(period_type: str):
+    """生成合规报表并推送通知"""
+    logger.info(f"[audit.report] 开始生成 {period_type} 报表")
+    started_at = time.time()
+
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    if period_type == "daily":
+        period_end = now_naive.replace(hour=0, minute=0, second=0, microsecond=0)
+        period_start = period_end - timedelta(days=1)
+    elif period_type == "weekly":
+        period_end = now_naive.replace(hour=0, minute=0, second=0, microsecond=0)
+        period_start = period_end - timedelta(days=7)
+    elif period_type == "monthly":
+        period_end = now_naive.replace(hour=0, minute=0, second=0, microsecond=0)
+        # 上月 1 日
+        if now_naive.month == 1:
+            period_start = now_naive.replace(year=now_naive.year - 1, month=12, day=1,
+                                             hour=0, minute=0, second=0, microsecond=0)
+        else:
+            period_start = now_naive.replace(month=now_naive.month - 1, day=1,
+                                              hour=0, minute=0, second=0, microsecond=0)
+    else:
+        logger.error(f"[audit.report] 未知 period_type: {period_type}")
+        return
+
+    with sync_session_scope() as db:
+        summary = _build_report_summary(db, period_start, period_end)
+
+        # 写入 audit_reports 表
+        report = AuditReport(
+            period_type=period_type,
+            period_start=period_start,
+            period_end=period_end,
+            summary=summary,
+        )
+        db.add(report)
+        db.commit()
+        db.refresh(report)
+
+        # 生成归档文件
+        os.makedirs(settings.AUDIT_REPORT_OUTPUT_DIR, exist_ok=True)
+        file_path = os.path.join(
+            settings.AUDIT_REPORT_OUTPUT_DIR,
+            f"report_{period_type}_{period_start.strftime('%Y%m%d')}.json",
+        )
+        with open(file_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "report_id": str(report.id),
+                "period_type": period_type,
+                "period_start": period_start.isoformat(),
+                "period_end": period_end.isoformat(),
+                "summary": summary,
+                "generated_at": report.generated_at.isoformat() if report.generated_at else None,
+            }, f, ensure_ascii=False, indent=2, default=str)
+
+        report.file_path = file_path
+        db.commit()
+
+    # 推送通知（异步）
+    asyncio.run(_push_report_notification(period_type, period_start, period_end, summary))
+
+    logger.info(
+        f"[audit.report] {period_type} 报表生成完成 "
+        f"period={period_start.date()}~{period_end.date()} "
+        f"elapsed={time.time() - started_at:.2f}s"
+    )
+
+
+def _build_report_summary(db, period_start, period_end) -> dict:
+    """构建报表摘要"""
+    # 总操作数
+    total = db.execute(
+        select(func.count()).select_from(AuditLog).where(
+            and_(AuditLog.created_at >= period_start, AuditLog.created_at < period_end)
+        )
+    ).scalar() or 0
+
+    # 失败操作数
+    # detail 是 JSON，需先用 as_string() 转 TEXT（即 PostgreSQL ->>），再 cast 为 INTEGER
+    failed = 0
+    try:
+        failed = db.execute(
+            select(func.count()).select_from(AuditLog).where(
+                and_(
+                    AuditLog.created_at >= period_start,
+                    AuditLog.created_at < period_end,
+                    func.cast(AuditLog.detail["status"].as_string(), Integer) >= 400,
+                )
+            )
+        ).scalar() or 0
+    except Exception:
+        pass
+
+    # 活跃用户数
+    active_users = db.execute(
+        select(func.count(func.distinct(AuditLog.user_id))).where(
+            and_(
+                AuditLog.created_at >= period_start,
+                AuditLog.created_at < period_end,
+                AuditLog.user_id.isnot(None),
+            )
+        )
+    ).scalar() or 0
+
+    # 按 action 统计
+    action_rows = db.execute(
+        select(AuditLog.action, func.count().label("cnt")).where(
+            and_(AuditLog.created_at >= period_start, AuditLog.created_at < period_end)
+        ).group_by(AuditLog.action).order_by(func.count().desc()).limit(10)
+    ).all()
+    by_action = [{"action": r.action, "count": int(r.cnt)} for r in action_rows]
+
+    # 按资源类型统计
+    resource_rows = db.execute(
+        select(AuditLog.resource_type, func.count().label("cnt")).where(
+            and_(AuditLog.created_at >= period_start, AuditLog.created_at < period_end)
+        ).group_by(AuditLog.resource_type).order_by(func.count().desc()).limit(10)
+    ).all()
+    by_resource = [{"resource_type": r.resource_type, "count": int(r.cnt)} for r in resource_rows]
+
+    # TOP 10 活跃用户
+    # failed_cnt 用 CASE WHEN 统计（PostgreSQL 不支持 CAST(boolean AS INTEGER)）
+    from sqlalchemy import case
+    status_int = func.cast(AuditLog.detail["status"].as_string(), Integer)
+    user_rows = db.execute(
+        select(
+            AuditLog.user_id,
+            func.count().label("cnt"),
+            func.sum(
+                case((status_int >= 400, 1), else_=0)
+            ).label("failed_cnt"),
+        ).where(
+            and_(
+                AuditLog.created_at >= period_start,
+                AuditLog.created_at < period_end,
+                AuditLog.user_id.isnot(None),
+            )
+        ).group_by(AuditLog.user_id).order_by(func.count().desc()).limit(10)
+    ).all()
+    top_users = [{
+        "user_id": str(r.user_id),
+        "op_count": int(r.cnt),
+        "failed_count": int(r.failed_cnt or 0),
+    } for r in user_rows]
+
+    # 异常告警数
+    anomaly_count = db.execute(
+        select(func.count()).select_from(AuditAlert).where(
+            and_(AuditAlert.created_at >= period_start, AuditAlert.created_at < period_end)
+        )
+    ).scalar() or 0
+
+    # 按日分布
+    day_rows = db.execute(
+        select(
+            func.date_trunc("day", AuditLog.created_at).label("day"),
+            func.count().label("cnt"),
+        ).where(
+            and_(AuditLog.created_at >= period_start, AuditLog.created_at < period_end)
+        ).group_by("day").order_by("day")
+    ).all()
+    by_day = [{"day": r.day.isoformat() if r.day else "", "count": int(r.cnt)} for r in day_rows]
+
+    return {
+        "total": int(total),
+        "failed": int(failed),
+        "active_users": int(active_users),
+        "anomaly_count": int(anomaly_count),
+        "by_action": by_action,
+        "by_resource": by_resource,
+        "top_users": top_users,
+        "by_day": by_day,
+    }
+
+
+async def _push_report_notification(period_type: str, period_start, period_end, summary: dict):
+    """推送报表生成完成通知"""
+    try:
+        from app.core.notify import push_report_notification
+        await push_report_notification(
+            period_type=period_type,
+            period_start=period_start.isoformat(),
+            period_end=period_end.isoformat(),
+            summary=summary,
+            download_url="",  # 前端登录后可通过 /api/v1/ops/audit/reports/{id}/download 下载
+        )
+    except Exception as e:
+        logger.warning(f"[audit.report] 推送报表通知失败: {e}")

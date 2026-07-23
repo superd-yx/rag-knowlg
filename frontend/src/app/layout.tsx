@@ -5,13 +5,13 @@ import zhCN from 'antd/locale/zh_CN';
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="zh-CN">
+    <html lang="zh-CN" suppressHydrationWarning>
       <head>
         <meta name="viewport" content="width=device-width, initial-scale=1" />
         <meta name="theme-color" content="#1677ff" />
         <meta name="color-scheme" content="light" />
         <link rel="icon" href="/favicon.ico" />
-        <title>制造业知识库 Agent 系统</title>
+        <title>企业知识库 Agent 系统</title>
       </head>
       <body style={{ margin: 0 }}>
         <ConfigProvider

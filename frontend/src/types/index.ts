@@ -6,7 +6,10 @@ export interface User {
   email: string;
   role: string;
   status: string;
+  display_name?: string;
+  avatar?: string;
   created_at: string;
+  employee_no?: string;
 }
 
 export interface KnowledgeBase {
@@ -18,12 +21,20 @@ export interface KnowledgeBase {
   status: string;
   doc_count: number;
   chunk_count: number;
+  // 模块 A：KB 级密级策略
+  default_classification?: string;
+  allow_confidential_preview?: boolean;
+  allow_confidential_download?: boolean;
+  allow_secret_preview?: boolean;
+  allow_secret_download?: boolean;
+  created_by_name?: string;
   created_at: string;
 }
 
 export interface KnowledgeItem {
   id: string;
   kb_id: string;
+  kb_name?: string;
   title: string;
   content: string;
   content_type: string;
@@ -32,7 +43,80 @@ export interface KnowledgeItem {
   tags: string[];
   status: string;
   version: number;
+  // 模块 A：条目密级 public/internal/confidential/secret
+  classification?: string;
+  created_by_name?: string;
+  updated_by_name?: string;
+  approved_by_name?: string;
   created_at: string;
+  updated_at?: string;
+}
+
+// 模块 A：密级类型与展示映射
+export type KnowledgeClassification = 'public' | 'internal' | 'confidential' | 'secret';
+
+export const CLASSIFICATION_LABELS: Record<KnowledgeClassification, string> = {
+  public: '外部公开',
+  internal: '内部公开',
+  confidential: '机密',
+  secret: '绝密',
+};
+
+export const CLASSIFICATION_COLORS: Record<KnowledgeClassification, string> = {
+  public: 'green',
+  internal: 'blue',
+  confidential: 'orange',
+  secret: 'red',
+};
+
+// 模块 A：KB 成员
+export interface KnowledgeBaseMember {
+  id: string;
+  kb_id: string;
+  user_id: string;
+  role: 'kb_admin' | 'kb_editor' | 'kb_viewer';
+  granted_at?: string;
+  granted_by?: string;
+  username?: string;
+  display_name?: string;
+}
+
+export const KB_MEMBER_ROLE_LABELS: Record<string, string> = {
+  kb_admin: '知识库管理员',
+  kb_editor: '编辑者',
+  kb_viewer: '只读者',
+};
+
+// 模块 A：文档访问审批
+export interface DocumentAccessToken {
+  id?: string;
+  request_id?: string;
+  user_id?: string;
+  knowledge_id?: string;
+  access_type: 'preview' | 'download';
+  expires_at?: string;
+  used_at?: string;
+  status?: 'active' | 'used' | 'expired';
+}
+
+export interface DocumentAccessStatus {
+  classification: string;
+  preview: {
+    allowed: boolean;
+    has_token?: boolean;
+    expires_at?: string;
+    request_id?: string;
+    request_status?: string;
+    need_approval?: boolean;
+  };
+  download: {
+    allowed: boolean;
+    has_token?: boolean;
+    expires_at?: string;
+    request_id?: string;
+    request_status?: string;
+    need_approval?: boolean;
+  };
 }
 
 export interface ChatSession {
@@ -50,18 +134,93 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | 'system';
   content: string;
   sources: any[];
+  attachments?: Array<{ attachment_id: string; file_name: string; file_type: string }>;
   intent: string;
   tokens_used: number;
   created_at: string;
+  feedback?: 'like' | 'dislike' | null;
 }
 
 export interface ApprovalRequest {
   id: string;
+  ticket_id?: string;  // 审批电子流 ID（含时间戳，格式 APR{YYYYMMDDHHmmss}{6位hash}）
   workflow_id: string;
   knowledge_id: string;
   submitter_id: string;
   status: string;
   current_step: number;
+  submitter_name?: string;
+  knowledge_title?: string;
+  current_step_name?: string;
+  workflow_steps?: any[];
+  workflow_name?: string;
+  request_type?: string;  // 'knowledge_item' | 'qa_pairs' | 'document_access'
+  qa_count?: number;      // 关联 QA 对数量（仅 qa_pairs 类型）
+  // 模块 A：document_access 类型字段
+  access_type?: 'preview' | 'download';
+  doc_classification?: string;
+  doc_item_title?: string;
+  created_at: string;
+  updated_at?: string;
+  current_assignee_id?: string;
+  current_assignee_name?: string;
+  current_assignee_employee_no?: string;
+}
+
+export interface ApprovalStep {
+  name?: string;
+  role?: string;
+  approver_ids?: string[];
+  approvers?: { id: string; name: string; employee_no: string }[];
+  [key: string]: any;
+}
+
+export interface ApprovalRecordItem {
+  id: string;
+  approver_name: string;
+  approver_employee_no?: string;
+  step: number;
+  action: 'approve' | 'reject' | 'delegate';
+  comment?: string;
+  delegate_to_name?: string;
+  delegate_to_employee_no?: string;
+  delegate_reason?: string;
+  created_at: string;
+}
+
+export interface KnowledgeVersion {
+  id: string | null;
+  item_id: string;
+  version: number;
+  title?: string;
+  content?: string;
+  tags: any[];
+  changed_by?: string | null;
+  changed_by_name?: string | null;
+  changed_by_employee_no?: string | null;
+  change_reason?: string | null;
+  created_at: string;
+}
+
+export interface VersionDiff {
+  from_version: number;
+  to_version: number;
+  from_content: string | null;
+  to_content: string | null;
+  diff: string[];
+  html_diff: string;
+}
+
+export interface QAPair {
+  id: string;
+  knowledge_id: string;
+  question: string;
+  answer: string;
+  qa_type: string;
+  quality_score: number;
+  status: string;
+  ask_count: number;
+  approval_request_id?: string;
   created_at: string;
 }
 
@@ -69,6 +228,14 @@ export interface AnalyticsOverview {
   knowledge: { total_bases: number; total_items: number; pending_review: number };
   chat: { total_sessions: number; today_messages: number };
   users: { total_users: number };
+  quality?: {
+    recall_rate: number;
+    hit_rate: number;
+    satisfaction_rate: number;
+    accuracy_rate: number;
+    avg_latency_ms: number;
+    avg_ttft_ms: number;
+  };
 }
 
 export interface ApiResponse<T = any> {
@@ -83,4 +250,41 @@ export interface PaginatedData<T> {
   page: number;
   page_size: number;
   total_pages: number;
+}
+
+export interface HotQuestion {
+  id: string;
+  question: string;
+  category?: string;
+  sort_order: number;
+}
+
+// ========== 对话链路追踪 ==========
+export interface ChatTraceNode {
+  id: string;
+  node_name: string;
+  node_label: string;
+  node_order: number;
+  status: 'success' | 'failed' | 'skipped';
+  duration_ms?: number;
+  error_message?: string;
+  node_metadata?: any;
+  created_at?: string;
+  user_query?: string;
+  intent?: string;
+}
+
+export interface ChatTraceSummary {
+  trace_id: string;
+  session_id: string;
+  message_id?: string;
+  node_count: number;
+  failed_count: number;
+  skipped_count: number;
+  success_count: number;
+  total_duration_ms?: number;
+  first_created_at: string;
+  status_summary: Record<string, number>;
+  user_query?: string;
+  intent?: string;
 }

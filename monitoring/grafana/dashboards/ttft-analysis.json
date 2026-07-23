@@ -1,0 +1,78 @@
+{
+  "annotations": { "list": [] },
+  "title": "TTFT 分析",
+  "uid": "ttft-analysis",
+  "schemaVersion": 39,
+  "version": 2,
+  "refresh": "30s",
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "tenant_id",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "Prometheus" },
+        "query": "label_values(rag_ttft_seconds_bucket, tenant_id)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "current": { "selected": true, "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "TTFT P95 趋势（按租户）",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 3 },
+              { "color": "red", "value": 5 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "expr": "histogram_quantile(0.95, sum by (le, tenant_id) (rate(rag_ttft_seconds_bucket{tenant_id=~\"$tenant_id\"}[5m])))", "legendFormat": "{{tenant_id}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "TTFT 分布直方图",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "rate(rag_ttft_seconds_bucket{tenant_id=~\"$tenant_id\"}[5m])", "legendFormat": "{{le}}" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "缓存命中数（按类型）",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "sum(rate(chat_cache_hits_total{tenant_id=~\"$tenant_id\"}[5m])) by (cache_type)", "legendFormat": "{{cache_type}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "对话消息数（按角色）",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "sum(rate(chat_messages_total{tenant_id=~\"$tenant_id\"}[5m])) by (role)", "legendFormat": "{{role}}" }
+      ]
+    }
+  ]
+}
