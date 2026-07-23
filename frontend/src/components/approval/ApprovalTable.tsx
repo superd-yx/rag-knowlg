@@ -1,7 +1,7 @@
 'use client';
 import React from 'react';
 import { Table, Tag, Button, Space, Tooltip } from 'antd';
-import { CheckOutlined, CloseOutlined, EyeOutlined } from '@ant-design/icons';
+import { CheckOutlined, CloseOutlined, EyeOutlined, UndoOutlined } from '@ant-design/icons';
 import { ApprovalRequest, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
 import { useAuthStore } from '@/stores';
 
@@ -11,6 +11,7 @@ export interface ApprovalTableProps {
   showActions?: boolean;
   onAction?: (record: ApprovalRequest, action: 'approve' | 'reject') => void;
   onPreview?: (record: ApprovalRequest) => void;
+  onWithdraw?: (record: ApprovalRequest) => void;
 }
 
 /**
@@ -18,9 +19,9 @@ export interface ApprovalTableProps {
  * - 预览文件按钮：始终显示（只要传入 onPreview）
  * - 通过/驳回按钮：仅当当前登录用户是该请求的当前处理人时显示
  */
-export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview }: ApprovalTableProps) {
+export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview, onWithdraw }: ApprovalTableProps) {
   const statusColor: Record<string, string> = {
-    pending: 'processing', approved: 'success', rejected: 'error', recalled: 'warning',
+    pending: 'processing', approved: 'success', rejected: 'error', recalled: 'warning', withdrawn: 'default',
   };
   // 当前登录用户，用于判断是否为当前处理人
   const currentUser = useAuthStore((s) => s.user);
@@ -29,15 +30,16 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
     // 审批电子流 ID（完整显示，过长时 antd Table ellipsis + Tooltip 自动悬浮展示）
     { title: '审批电子流ID', dataIndex: 'ticket_id', key: 'ticket_id', width: 220, ellipsis: true,
       render: (ticketId: string, record: any) => ticketId || (record.id || '-'), },
-    // Phase D: 新增"类型"列，区分知识条目审批 / QA 对批量审批 / 文档访问审批
+    // Phase D: 新增"类型"列，区分知识条目审批 / QA 对批量审批 / 文档访问审批 / QA对删除审批
     { title: '类型', dataIndex: 'request_type', key: 'request_type', width: 110,
       render: (t: string) => {
         if (t === 'qa_pairs') return <Tag color="purple">QA对批量</Tag>;
+        if (t === 'qa_deletion') return <Tag color="red">QA对删除</Tag>;
         if (t === 'document_access') return <Tag color="magenta">文档访问</Tag>;
         return <Tag color="blue">知识条目</Tag>;
       } },
     { title: '知识条目/QA对所属', dataIndex: 'knowledge_title', key: 'knowledge_title', width: 200, ellipsis: true,
-      render: (text: string, record: any) => text || (record.knowledge_id ? record.knowledge_id.substring(0, 8) + '...' : '-') },
+      render: (text: string, record: any) => text || record.knowledge_id || '-' },
     // Phase D: 新增"QA数量"列，仅 qa_pairs 类型有值
     { title: 'QA数量', dataIndex: 'qa_count', key: 'qa_count', width: 90,
       render: (v: number) => v != null ? v : '-' },
@@ -56,7 +58,7 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
         return <Tag color={color}>{label}</Tag>;
       } },
     { title: '提交人', dataIndex: 'submitter_name', key: 'submitter_name', width: 140,
-      render: (text: string, record: any) => text || (record.submitter_id ? record.submitter_id.substring(0, 8) + '...' : '-') },
+      render: (text: string, record: any) => text || record.submitter_id || '-' },
     { title: '状态', dataIndex: 'status', key: 'status', width: 100,
       render: (s: string) => <Tag color={statusColor[s] || 'default'}>{s}</Tag> },
     { title: '当前步骤', dataIndex: 'current_step_name', key: 'current_step_name', width: 120,
@@ -93,9 +95,16 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
     return record.current_assignee_name != null;
   };
 
-  // 操作列：预览按钮始终显示，通过/驳回仅当前处理人可见
+  // 判断当前登录用户是否为某条请求的提交人（用于撤回按钮权限）
+  const isSubmitter = (record: ApprovalRequest): boolean => {
+    if (!currentUser) return false;
+    if (currentUser.role === 'super_admin') return true;
+    return record.submitter_id === currentUser.id;
+  };
+
+  // 操作列：预览按钮始终显示，通过/驳回仅当前处理人可见，撤回仅提交人可见
   columns.push({
-    title: '操作', key: 'actions', width: 240,
+    title: '操作', key: 'actions', width: 280,
     render: (_: any, record: ApprovalRequest) => (
       <Space>
         {onPreview && (
@@ -109,10 +118,13 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
             <Button danger size="small" icon={<CloseOutlined />} onClick={() => onAction(record, 'reject')}>驳回</Button>
           </>
         )}
-        {showActions && onAction && record.status === 'pending' && !isCurrentAssignee(record) && (
+        {showActions && onAction && record.status === 'pending' && !isCurrentAssignee(record) && !isSubmitter(record) && (
           <Tooltip title="您不是当前处理人，无法操作">
             <Tag color="default">非当前处理人</Tag>
           </Tooltip>
+        )}
+        {onWithdraw && record.status === 'pending' && isSubmitter(record) && (
+          <Button size="small" icon={<UndoOutlined />} onClick={() => onWithdraw(record)}>撤回</Button>
         )}
       </Space>
     ),

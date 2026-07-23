@@ -1,6 +1,6 @@
 # 代码安全审查最终报告 / Security Best Practices Review Report
 
-> **项目**：制造业知识库 Agent（FastAPI + Next.js 14 + React 18）
+> **项目**：企业知识库 Agent（FastAPI + Next.js 14 + React 18）
 > **审查范围**：后端 Python/FastAPI 代码 + 前端 Next.js 代码 + Docker Compose 部署编排 + Nginx 配置
 > **审查依据**：`security-best-practices` skill 通用 Python/FastAPI/Next.js 安全最佳实践
 > **关联 spec**：`.trae/specs/enterprise-prod-deploy-security/`

@@ -41,8 +41,15 @@ export default function VersionDrawer({ open, item, versions, loading, onClose, 
             ) },
           { title: '变更原因', dataIndex: 'change_reason', key: 'change_reason', ellipsis: true,
             render: (t: string) => t || '-' },
-          { title: '变更人', dataIndex: 'changed_by', key: 'changed_by', width: 120, ellipsis: true,
-            render: (t: string) => t ? t.substring(0, 8) + '...' : '-' },
+          { title: '变更人', dataIndex: 'changed_by_name', key: 'changed_by', width: 160, ellipsis: true,
+            render: (_: any, record: KnowledgeVersion) => {
+              if (record.changed_by_name) {
+                return record.changed_by_employee_no
+                  ? `${record.changed_by_name}（${record.changed_by_employee_no}）`
+                  : record.changed_by_name;
+              }
+              return '-';
+            } },
           { title: '时间', dataIndex: 'created_at', key: 'created_at', width: 160,
             render: (t: string) => t ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) : '-' },
           { title: '操作', key: 'actions', width: 200,

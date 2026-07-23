@@ -20,7 +20,9 @@ export default function ChatPage() {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [hotQuestions, setHotQuestions] = useState<HotQuestion[]>([]);
-  const [attachments, setAttachments] = useState<File[]>([]);
+  // 附件：已上传到服务端，存元信息 {id, name, type}
+  const [attachments, setAttachments] = useState<Array<{id: string; name: string; type: string}>>([]);
+  const [uploadingAttachment, setUploadingAttachment] = useState(false);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
   const [activeSource, setActiveSource] = useState<SourceItem | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -121,31 +123,41 @@ export default function ChatPage() {
     }
   };
 
-  const parseFileContent = (file: File): Promise<string> => {
-    return new Promise((resolve) => {
-      if (file.type.startsWith('image/')) {
-        resolve(`[图片文件: ${file.name}]`);
-      } else {
-        const reader = new FileReader();
-        reader.onload = (e) => {
-          const text = e.target?.result as string;
-          resolve(`[文件: ${file.name}]\n${text.slice(0, 2000)}`);
-        };
-        reader.onerror = () => resolve(`[文件: ${file.name}]`);
-        reader.readAsText(file);
-      }
-    });
+  const handleFileUpload = async (file: File) => {
+    const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
+    if (file.size > MAX_FILE_SIZE) {
+      message.error(`文件大小不能超过 10MB，当前文件 ${(file.size / 1024 / 1024).toFixed(1)}MB`);
+      return false;
+    }
+    // 需要有活跃会话才能上传附件
+    if (!activeSessionId) {
+      message.error('请先选择或创建一个会话');
+      return false;
+    }
+    setUploadingAttachment(true);
+    try {
+      const resp = await chatApi.uploadAttachment(activeSessionId, file);
+      const data = resp.data.data;
+      setAttachments((prev) => [...prev, { id: data.attachment_id, name: data.file_name, type: data.file_type }]);
+      message.success(`附件 ${data.file_name} 上传成功`);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '附件上传失败');
+    } finally {
+      setUploadingAttachment(false);
+    }
+    return false;
+  };
+
+  const removeAttachment = (index: number) => {
+    setAttachments((prev) => prev.filter((_, i) => i !== index));
   };
 
   const sendMessage = async (text: string, sessionId: string) => {
-    // 解析附件内容
-    let fullContent = text;
-    if (attachments.length > 0) {
-      const fileContents = await Promise.all(attachments.map(parseFileContent));
-      fullContent = `${text}\n\n附件内容:\n${fileContents.join('\n\n')}`;
-    }
+    // 附件已上传到服务端，发送 attachment_ids 让后端读取解析文本
+    const attachmentIds = attachments.map(a => a.id);
+    const attachmentNames = attachments.map(a => a.name);
 
-    addMessage({ id: 'temp-user-' + Date.now(), session_id: sessionId, role: 'user', content: text + (attachments.length > 0 ? `\n\n📎 附件: ${attachments.map(f => f.name).join(', ')}` : ''), sources: [], intent: '', tokens_used: 0, created_at: new Date().toISOString() });
+    addMessage({ id: 'temp-user-' + Date.now(), session_id: sessionId, role: 'user', content: text + (attachmentNames.length > 0 ? `\n\n📎 附件: ${attachmentNames.join(', ')}` : ''), sources: [], intent: '', tokens_used: 0, created_at: new Date().toISOString(), attachments: attachments.map(a => ({ attachment_id: a.id, file_name: a.name, file_type: a.type })) });
     setAttachments([]);
     setLoading(true);
 
@@ -177,7 +189,7 @@ export default function ChatPage() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ content: fullContent, attachments: [] }),
+        body: JSON.stringify({ content: text, attachment_ids: attachmentIds }),
         signal: controller.signal,
       });
 
@@ -344,17 +356,8 @@ export default function ChatPage() {
     }
   };
 
-  const handleFileUpload = (file: File) => {
-    setAttachments((prev) => [...prev, file]);
-    return false;
-  };
-
-  const removeAttachment = (index: number) => {
-    setAttachments((prev) => prev.filter((_, i) => i !== index));
-  };
-
-  const getFileIcon = (file: File) => {
-    if (file.type.startsWith('image/')) return <PictureOutlined />;
+  const getFileIcon = (file: { name: string; type: string }) => {
+    if (['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(file.type)) return <PictureOutlined />;
     return <FileTextOutlined />;
   };
 
@@ -391,10 +394,12 @@ export default function ChatPage() {
                   beforeUpload={handleFileUpload}
                   accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg,.gif,.webp"
                   multiple
+                  disabled={uploadingAttachment}
                 >
                   <Button
                     icon={<PaperClipOutlined />}
                     size="large"
+                    loading={uploadingAttachment}
                     style={{ height: 40, borderRadius: '6px 0 0 6px', flexShrink: 0 }}
                   />
                 </Upload>
@@ -417,6 +422,9 @@ export default function ChatPage() {
                   size="large"
                   style={{ height: 40, borderRadius: '0 6px 6px 0', flexShrink: 0 }}
                 />
+              </div>
+              <div style={{ marginTop: 4, color: '#999', fontSize: 12 }}>
+                支持格式: TXT/CSV/JSON/MD/PDF/DOCX/XLSX/图片(PNG/JPG/GIF/WEBP)，单个文件最大 10MB
               </div>
             </div>
           </div>
@@ -447,10 +455,12 @@ export default function ChatPage() {
                   beforeUpload={handleFileUpload}
                   accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg,.gif,.webp"
                   multiple
+                  disabled={uploadingAttachment}
                 >
                   <Button
                     icon={<PaperClipOutlined />}
                     size="large"
+                    loading={uploadingAttachment}
                     style={{ height: 40, borderRadius: '6px 0 0 6px', flexShrink: 0 }}
                   />
                 </Upload>
@@ -473,6 +483,9 @@ export default function ChatPage() {
                   size="large"
                   style={{ height: 40, borderRadius: '0 6px 6px 0', flexShrink: 0 }}
                 />
+              </div>
+              <div style={{ marginTop: 4, color: '#999', fontSize: 12 }}>
+                支持格式: TXT/CSV/JSON/MD/PDF/DOCX/XLSX/图片(PNG/JPG/GIF/WEBP)，单个文件最大 10MB
               </div>
             </div>
           </>

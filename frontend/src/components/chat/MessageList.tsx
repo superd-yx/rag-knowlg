@@ -1,9 +1,10 @@
 'use client';
 import React, { useState } from 'react';
 import { Button, Space, Tag, Typography, Spin, message, Modal, Input } from 'antd';
-import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined } from '@ant-design/icons';
+import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined, PaperClipOutlined, CloudUploadOutlined } from '@ant-design/icons';
 import { ChatMessage } from '@/types';
 import ReactMarkdown from 'react-markdown';
+import PromoteModal, { PromoteAttachmentMeta } from './PromoteModal';
 
 const { Text: TextTypography } = Typography;
 
@@ -32,6 +33,24 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
   const [dislikeModalOpen, setDislikeModalOpen] = useState(false);
   const [dislikeMessageId, setDislikeMessageId] = useState<string | null>(null);
   const [dislikeComment, setDislikeComment] = useState('');
+
+  // 附件转知识库 PromoteModal 状态
+  const [promoteOpen, setPromoteOpen] = useState(false);
+  const [promoteAttachments, setPromoteAttachments] = useState<PromoteAttachmentMeta[]>([]);
+  const [promotedIds, setPromotedIds] = useState<Set<string>>(new Set());
+
+  const openPromote = (atts: PromoteAttachmentMeta[]) => {
+    setPromoteAttachments(atts);
+    setPromoteOpen(true);
+  };
+
+  const onPromoteSuccess = (attachmentId: string) => {
+    setPromotedIds((prev) => {
+      const next = new Set(prev);
+      next.add(attachmentId);
+      return next;
+    });
+  };
 
   const handleCopy = (content: string) => {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -86,7 +105,7 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
 
   return (
     <div style={{ flex: 1, overflow: 'auto', padding: 16 }}>
-      {messages.map((msg) => (
+      {messages.map((msg, idx) => (
         <div key={msg.id} style={{ marginBottom: 16, display: 'flex', justifyContent: msg.role === 'user' ? 'flex-end' : 'flex-start' }}>
           <div style={{ maxWidth: '80%' }}>
             <div style={{
@@ -96,6 +115,15 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
               color: msg.role === 'user' ? '#fff' : '#000',
             }}>
               <ReactMarkdown>{msg.content}</ReactMarkdown>
+              {msg.role === 'user' && msg.attachments && msg.attachments.length > 0 && (
+                <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                  {msg.attachments.map((att, i) => (
+                    <Tag key={i} style={{ fontSize: 11, background: 'rgba(255,255,255,0.2)', border: 'none', color: '#fff' }}>
+                      <PaperClipOutlined /> {att.file_name}
+                    </Tag>
+                  ))}
+                </div>
+              )}
             </div>
             {msg.sources && msg.sources.length > 0 && (
               <div style={{ marginTop: 8 }}>
@@ -140,6 +168,29 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                   aria-label="复制"
                   onClick={() => handleCopy(msg.content)}
                 />
+                {(() => {
+                  // 仅当上一条 user 消息含附件时显示"上传到知识库"按钮
+                  if (msg.role !== 'assistant' || idx <= 0) return null;
+                  const prev = messages[idx - 1];
+                  if (prev.role !== 'user' || !prev.attachments || prev.attachments.length === 0) return null;
+                  const atts: PromoteAttachmentMeta[] = prev.attachments.map((a) => ({
+                    attachment_id: a.attachment_id,
+                    file_name: a.file_name,
+                    file_type: a.file_type,
+                  }));
+                  const allPromoted = atts.every((a) => promotedIds.has(a.attachment_id));
+                  return (
+                    <Button
+                      size="small"
+                      type="text"
+                      icon={<CloudUploadOutlined />}
+                      disabled={allPromoted}
+                      onClick={() => openPromote(atts)}
+                    >
+                      {allPromoted ? '已上传' : '上传到知识库'}
+                    </Button>
+                  );
+                })()}
               </Space>
             )}
           </div>
@@ -172,6 +223,14 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
           autoFocus
         />
       </Modal>
+
+      {/* 附件转知识库 PromoteModal */}
+      <PromoteModal
+        open={promoteOpen}
+        attachments={promoteAttachments}
+        onClose={() => setPromoteOpen(false)}
+        onSuccess={onPromoteSuccess}
+      />
     </div>
   );
 }

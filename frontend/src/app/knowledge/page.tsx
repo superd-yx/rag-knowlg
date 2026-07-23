@@ -2,7 +2,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Card, Table, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer } from 'antd';
 import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined, SettingOutlined } from '@ant-design/icons';
-import { knowledgeApi, analyticsApi } from '@/services/api';
+import { knowledgeApi, analyticsApi, API_BASE } from '@/services/api';
 import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff, CLASSIFICATION_LABELS } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import KnowledgeTable from '@/components/knowledge/KnowledgeTable';
@@ -160,6 +160,55 @@ export default function KnowledgePage() {
     }
   };
 
+  const handleDownload = async (record: KnowledgeItem) => {
+    try {
+      const token = localStorage.getItem('access_token');
+      const response = await fetch(`${API_BASE}/api/v1/knowledge/items/${record.id}/file`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (response.status === 403) {
+        const errData = await response.json().catch(() => ({}));
+        const detail = errData.detail;
+        if (detail && typeof detail === 'object' && detail.need_approval) {
+          Modal.confirm({
+            title: '需要审批才能下载',
+            content: `该文档密级为${CLASSIFICATION_LABELS[detail.classification as keyof typeof CLASSIFICATION_LABELS] || detail.classification}，需要发起访问审批才能下载。是否现在发起审批？`,
+            okText: '发起审批',
+            cancelText: '取消',
+            onOk: async () => {
+              try {
+                await knowledgeApi.requestDocumentAccess(record.id, 'download');
+                message.success('访问审批已发起，请等待审批通过后下载');
+              } catch (err: any) {
+                message.error(err.response?.data?.detail || '发起审批失败');
+              }
+            },
+          });
+          return;
+        }
+        message.error(detail?.message || (typeof detail === 'string' ? detail : '没有下载权限'));
+        return;
+      }
+      if (!response.ok) {
+        message.error(`下载失败 (HTTP ${response.status})`);
+        return;
+      }
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const fileName = record.title || record.id;
+      const fileType = record.file_type || '';
+      a.download = fileType ? `${fileName}.${fileType}` : fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      message.error('下载失败');
+    }
+  };
+
   const handleEdit = (record: KnowledgeItem) => {
     setEditingItem(record);
     editForm.setFieldsValue({
@@ -265,6 +314,7 @@ export default function KnowledgePage() {
             onEdit={handleEdit}
             onViewVersions={handleViewVersions}
             onDelete={handleDeleteItem}
+            onDownload={handleDownload}
           />
         </Tabs.TabPane>
         <Tabs.TabPane tab="知识库管理" key="bases">
@@ -282,7 +332,7 @@ export default function KnowledgePage() {
               dataSource={filteredBases}
               rowKey="id"
               columns={[
-                { title: '知识库ID', dataIndex: 'id', key: 'id', width: 120, ellipsis: true, render: (id: string) => id ? id.substring(0, 8) + '...' : '-' },
+                { title: '知识库ID', dataIndex: 'id', key: 'id', width: 280, ellipsis: true, render: (id: string) => id || '-' },
                 { title: '名称', dataIndex: 'name', key: 'name' },
                 { title: '分类', dataIndex: 'category', key: 'category' },
                 { title: '默认密级', dataIndex: 'default_classification', key: 'default_classification', width: 100,

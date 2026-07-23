@@ -64,7 +64,15 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
   };
 
   // Task 5.1: 挂载时获取短期 token + 访问状态
+  // 注意：若 fileUrl 已自带 token（审批预览场景），则跳过获取 token，直接可用
+  const fileUrlHasToken = fileUrl && fileUrl.includes('?');
   useEffect(() => {
+    // fileUrl 已含 query string（如 ?token=xxx）时无需再申请 token
+    if (fileUrlHasToken) {
+      setLoading(false);
+      loadAccessStatus();
+      return;
+    }
     const loadToken = async () => {
       try {
         const resp = await authApi.getFileToken();
@@ -77,7 +85,7 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
     };
     loadToken();
     loadAccessStatus();
-  }, [itemId]);
+  }, [itemId, fileUrlHasToken]);
 
   // 模块 A：发起访问审批
   const handleRequestAccess = async (accessType: 'preview' | 'download') => {
@@ -101,7 +109,21 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
   };
 
   // Task 5.4: 构造完整 URL（拼接 API_BASE，避免相对路径在前端 host 上 404）
-  const fullUrl = fileToken ? `${API_BASE}${fileUrl}?token=${encodeURIComponent(fileToken)}` : '';
+  // - 若 fileUrl 已含 query string（审批场景自带 token），直接拼接 API_BASE
+  // - 否则追加 ?token=xxx
+  const fullUrl = (() => {
+    if (!fileUrl) return '';
+    // fileUrl 已含 token（审批预览场景）：直接拼接 API_BASE
+    if (fileUrlHasToken) {
+      return `${API_BASE}${fileUrl}`;
+    }
+    // 常规知识库预览场景：拼接自己申请的 fileToken
+    if (fileToken) {
+      const sep = fileUrl.includes('?') ? '&' : '?';
+      return `${API_BASE}${fileUrl}${sep}token=${encodeURIComponent(fileToken)}`;
+    }
+    return '';
+  })();
 
   // 模块 A：若访问状态显示 preview 不允许且需要审批，渲染申请访问 UI
   if (accessStatus && !accessStatus.preview.allowed) {
@@ -176,10 +198,13 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
         if (blob.size === 0) throw new Error('文件为空');
         import('docx-preview').then(({ renderAsync }) => {
           if (cancelled || !containerRef.current) return;
+          // 闭包捕获当前 container 元素引用，避免 React 重新渲染后 containerRef.current 指向新元素
+          const containerEl = containerRef.current;
           // 清空容器并渲染
-          containerRef.current.innerHTML = '';
-          // docx-preview v0.3.x API: renderAsync(blob, container, options)
-          // 注意：用 as any 绕过 TS 类型定义不完整的问题
+          containerEl.innerHTML = '';
+          // docx-preview v0.3.x API: renderAsync(document, bodyContainer, styleContainer?, options?)
+          // 第三个参数是 styleContainer (HTMLElement)，传 null 表示使用 bodyContainer
+          // 第四个参数才是 options
           const opts = {
             className: 'docx-content',
             inWrapper: true,
@@ -187,12 +212,20 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
             ignoreHeight: false,
             breakPages: true,
           } as any;
-          renderAsync(blob, containerRef.current, opts).then(() => {
+          renderAsync(blob, containerEl, containerEl, opts).then(() => {
             setDocxRendering(false);
           }).catch((err) => {
-            console.error('docx 渲染失败:', err);
-            setDocxError(`Word 文档渲染失败: ${err?.message || err}`);
-            setDocxRendering(false);
+            // docx-preview 的异步任务（如嵌入字体加载、编号图片加载）可能失败并 reject，
+            // 但同步渲染部分（段落、标题、表格）通常已成功完成。
+            // 仅当容器中无任何渲染内容时才视为真正失败。
+            const hasContent = containerEl && containerEl.children.length > 0;
+            console.warn('docx renderAsync rejected (hasContent=' + hasContent + '):', err?.message || err, err?.stack || '');
+            if (hasContent) {
+              setDocxRendering(false);
+            } else {
+              setDocxError(`Word 文档渲染失败: ${err?.message || err}`);
+              setDocxRendering(false);
+            }
           });
         }).catch((err) => {
           console.error('docx-preview 模块加载失败:', err);
@@ -239,7 +272,9 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
   }, [fileType, fullUrl]);
 
   // Task 5.5: loading / error 状态
-  if (loading) {
+  // 注意：若 fullUrl 已就绪（审批场景 fileUrl 自带 token），即使 loading=true 也继续渲染，
+  // 确保 docx/xlsx 等格式的容器 ref 能挂载，useEffect 才能正确触发渲染
+  if (loading && !fullUrl) {
     return <Spin />;
   }
   if (error) {

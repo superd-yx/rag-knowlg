@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, delete
 from sqlalchemy.orm import aliased
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_current_user, create_file_access_token
 from app.core.logging import logger
 from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalRecord, ApprovalAssignee
 from app.models.knowledge import KnowledgeItem, KnowledgeBase, QAPair
@@ -459,13 +459,22 @@ async def get_request_knowledge_item(
         raise HTTPException(status_code=404, detail="知识条目不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
+    # Generate a short-lived file access token for the approver to preview the file
+    file_url = None
+    if item.file_path:
+        try:
+            file_token = create_file_access_token(uuid.UUID(current_user["user_id"]))
+            file_url = f"/api/v1/knowledge/items/{item.id}/file?token={file_token}"
+        except Exception:
+            file_url = f"/api/v1/knowledge/items/{item.id}/file"
+
     return ApiResponse(data={
         "id": str(item.id),
         "title": item.title,
         "content": item.content,
         "file_type": item.file_type,
         "file_size": item.file_size,
-        "file_url": f"/api/v1/knowledge/items/{item.id}/file" if item.file_path else None,
+        "file_url": file_url,
         "kb_name": kb_name,
         "kb_id": str(item.kb_id),
         "version": item.version,
@@ -550,6 +559,14 @@ async def approve_request(
             # 触发 QA 对向量化（异步，不阻塞审批响应）
             if approved_qa_ids:
                 _trigger_qa_vectorization(approval_req.knowledge_id, approved_qa_ids)
+        elif approval_req.request_type == "qa_deletion":
+            # QA 删除审批通过：执行删除
+            qa_id_str = (approval_req.auto_check_result or {}).get("qa_id")
+            if qa_id_str:
+                qa_result = await db.execute(select(QAPair).where(QAPair.id == uuid.UUID(qa_id_str)))
+                qa_to_delete = qa_result.scalar_one_or_none()
+                if qa_to_delete:
+                    await db.delete(qa_to_delete)
         elif approval_req.request_type == "document_access":
             # 模块 A：文档访问审批通过，生成 30 分钟有效的 DocumentAccessToken
             from app.models.knowledge import DocumentAccessToken
@@ -755,6 +772,60 @@ async def delegate_approval(
         "request_id": str(approval_req.id),
         "current_assignee_id": str(delegate_to_id),
     })
+
+
+class WithdrawRequest(BaseModel):
+    comment: Optional[str] = None
+
+
+@router.post("/{request_id}/withdraw", response_model=ApiResponse)
+async def withdraw_request(
+    request_id: uuid.UUID,
+    data: WithdrawRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """撤回/终止审批请求（仅提交人可操作，仅 pending 状态可撤回）"""
+    result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
+    approval_req = result.scalar_one_or_none()
+    if not approval_req:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    if approval_req.status != "pending":
+        raise HTTPException(status_code=400, detail="该审批已处理，无法撤回")
+    # 仅提交人或 super_admin 可撤回
+    if (approval_req.submitter_id != uuid.UUID(current_user["user_id"])
+            and current_user.get("role") != "super_admin"):
+        raise HTTPException(status_code=403, detail="仅提交人可撤回审批请求")
+
+    approval_req.status = "withdrawn"
+    approval_req.current_assignee_id = None
+    # 清理审批人列表
+    await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == request_id))
+
+    record = ApprovalRecord(
+        request_id=request_id,
+        approver_id=uuid.UUID(current_user["user_id"]),
+        step=approval_req.current_step,
+        action="withdraw",
+        comment=data.comment or "提交人撤回审批",
+    )
+    db.add(record)
+
+    # 恢复关联 QA 对状态为 pending_review（如果是 QA 审批）
+    if approval_req.request_type in ("qa_pairs", "qa_deletion"):
+        qa_result = await db.execute(
+            select(QAPair).where(QAPair.approval_request_id == request_id)
+        )
+        for qa in qa_result.scalars().all():
+            if approval_req.request_type == "qa_deletion":
+                # 删除审批撤回：恢复 QA 状态为 approved
+                qa.status = "approved"
+            else:
+                # QA 审批撤回：恢复为 pending_review
+                qa.status = "pending_review"
+
+    await db.flush()
+    return ApiResponse(message="审批已撤回")
 
 
 @router.get("/{request_id}/records", response_model=ApiResponse)

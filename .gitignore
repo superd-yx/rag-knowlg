@@ -65,3 +65,6 @@ docker-compose.override.yml
 
 # TRAE internal
 .trae/
+
+# 项目文档（不提交到远程）
+docs/

@@ -145,6 +145,26 @@ export default function ApprovalPage() {
     }
   };
 
+  const handleWithdraw = (record: ApprovalRequest) => {
+    Modal.confirm({
+      title: '确认撤回',
+      content: `确定要撤回审批电子流 ${record.ticket_id || record.id} 吗？撤回后该审批将终止。`,
+      okText: '确认撤回',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await approvalApi.withdraw(record.id);
+          message.success('审批已撤回');
+          loadPending();
+          loadHistory();
+        } catch (err: any) {
+          message.error(err.response?.data?.detail || '撤回失败');
+        }
+      },
+    });
+  };
+
   const confirmAction = async () => {
     if (!currentId || !currentAction) return;
     try {
@@ -211,12 +231,12 @@ export default function ApprovalPage() {
       <Tabs defaultActiveKey="pending">
         <Tabs.TabPane tab={`待审批 (${pending.length})`} key="pending">
           <Card>
-            <ApprovalTable dataSource={pending} loading={loading} showActions onAction={handleAction} onPreview={handlePreviewFile} />
+            <ApprovalTable dataSource={pending} loading={loading} showActions onAction={handleAction} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} />
           </Card>
         </Tabs.TabPane>
         <Tabs.TabPane tab="审批历史" key="history">
           <Card>
-            <ApprovalTable dataSource={history} onPreview={handlePreviewFile} />
+            <ApprovalTable dataSource={history} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} />
           </Card>
         </Tabs.TabPane>
       </Tabs>

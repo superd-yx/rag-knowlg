@@ -11,7 +11,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <meta name="theme-color" content="#1677ff" />
         <meta name="color-scheme" content="light" />
         <link rel="icon" href="/favicon.ico" />
-        <title>制造业知识库 Agent 系统</title>
+        <title>企业知识库 Agent 系统</title>
       </head>
       <body style={{ margin: 0 }}>
         <ConfigProvider

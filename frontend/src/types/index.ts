@@ -134,6 +134,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | 'system';
   content: string;
   sources: any[];
+  attachments?: Array<{ attachment_id: string; file_name: string; file_type: string }>;
   intent: string;
   tokens_used: number;
   created_at: string;
@@ -195,6 +196,8 @@ export interface KnowledgeVersion {
   content?: string;
   tags: any[];
   changed_by?: string | null;
+  changed_by_name?: string | null;
+  changed_by_employee_no?: string | null;
   change_reason?: string | null;
   created_at: string;
 }

@@ -8,7 +8,7 @@ from typing import Optional, List
 
 class Settings(BaseSettings):
     # 应用
-    APP_NAME: str = "制造业知识库Agent"
+    APP_NAME: str = "企业知识库Agent"
     DEBUG: bool = False
     LOG_LEVEL: str = "INFO"
 
@@ -112,6 +112,7 @@ class Settings(BaseSettings):
     RAG_FINAL_TOP_K: int = 3              # 最终返回给前端的来源数
     RAG_ENABLE_RERANKER: bool = True      # 是否启用 BGE-Reranker
     RAG_MIN_RELEVANCE_SCORE: float = 0.65  # 最低相关度阈值，低于此值的检索结果过滤掉（避免 LLM 基于低相关度 context 幻觉；0.65 确保闲聊问题被过滤走兜底）
+    RAG_QA_BOOST: float = 1.3  # QA chunk 在 RRF 融合中的 boost 系数（1.0=关闭，QA 切片因精度更高获得加权）
     # 知识图谱检索（Neo4j）
     RAG_ENABLE_GRAPH: bool = True         # 是否启用知识图谱检索（False 时降级两路检索）
     RAG_GRAPH_TOP_K: int = 5              # 知识图谱检索召回数
@@ -120,6 +121,11 @@ class Settings(BaseSettings):
     INTENT_USE_LLM_FALLBACK: bool = True  # 规则未命中时是否调 LLM 兜底分类（GPU 推理 ~180ms）
     INTENT_CACHE_TTL: int = 600           # 意图识别 LLM 结果 Redis 缓存 TTL（秒，默认 10 分钟）
     INTENT_LLM_TIMEOUT: int = 5           # 意图识别 LLM 调用超时（秒）
+
+    # QA 生成 LLM 兜底（规则提取不足时调用本地 Qwen2.5-1.5B 补充生成）
+    QA_LLM_FALLBACK_ENABLED: bool = True       # 开关，关闭则走纯规则路径
+    QA_LLM_FALLBACK_MIN_RULE_QA: int = 2       # 规则提取 <此值 且 chunk >200 字时触发 LLM 兜底
+    QA_LLM_FALLBACK_MAX_PER_CHUNK: int = 3     # LLM 每个 chunk 最多生成 QA 对数
 
     # 查询改写
     QUERY_REWRITE_ENABLED: bool = True    # 是否启用查询改写（仅多轮触发）

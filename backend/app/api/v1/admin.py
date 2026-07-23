@@ -218,7 +218,7 @@ async def list_audit_logs(
 async def get_settings(current_user: dict = Depends(PermissionChecker(["system:config"]))):  # S-3: 管理接口强制授权
     """获取系统配置"""
     return ApiResponse(data={
-        "app_name": "制造业知识库Agent",
+        "app_name": "企业知识库Agent",
         "version": "1.0.0",
         "max_upload_size": "50MB",
         "allowed_extensions": ["pdf", "docx", "doc", "xlsx", "xls", "txt", "csv", "png", "jpg", "jpeg"],

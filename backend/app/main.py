@@ -78,7 +78,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=settings.APP_NAME,
-    description="制造业知识库 Agent 系统 API",
+    description="企业知识库 Agent 系统 API",
     version="1.0.0",
     lifespan=lifespan,
     docs_url="/docs" if settings.DEBUG else None,         # S-8: 生产关闭文档

@@ -2485,7 +2485,7 @@ async def download_audit_report(
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """下载报表归档文件"""
+    """下载报表归档文件（文件不存在时从 summary 重建）"""
     try:
         rid = uuid.UUID(report_id)
     except ValueError:
@@ -2495,15 +2495,49 @@ async def download_audit_report(
     )).scalar_one_or_none()
     if not report:
         raise HTTPException(status_code=404, detail="报表不存在")
-    if not report.file_path or not os.path.exists(report.file_path):
-        raise HTTPException(status_code=404, detail="报表文件不存在或已被清理")
 
-    filename = os.path.basename(report.file_path)
-    return FileResponse(
-        report.file_path,
-        media_type="application/json",
-        filename=filename,
-    )
+    # 文件存在：直接返回
+    if report.file_path and os.path.exists(report.file_path):
+        filename = os.path.basename(report.file_path)
+        return FileResponse(
+            report.file_path,
+            media_type="application/json",
+            filename=filename,
+        )
+
+    # 文件不存在但有 summary：从 summary 重建文件
+    if report.summary:
+        import json
+        import tempfile
+        content = json.dumps({
+            "report_id": str(report.id),
+            "period_type": report.period_type,
+            "period_start": report.period_start.isoformat() if report.period_start else None,
+            "period_end": report.period_end.isoformat() if report.period_end else None,
+            "summary": report.summary,
+            "generated_at": report.generated_at.isoformat() if report.generated_at else None,
+            "generated_by": str(report.generated_by) if report.generated_by else None,
+        }, ensure_ascii=False, indent=2, default=str)
+
+        # 写入临时文件
+        output_dir = settings.AUDIT_REPORT_OUTPUT_DIR
+        os.makedirs(output_dir, exist_ok=True)
+        filename = f"audit_report_{report.period_type}_{report.id}.json"
+        temp_path = os.path.join(output_dir, filename)
+        with open(temp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        # 更新 DB 中的 file_path
+        report.file_path = temp_path
+        await db.commit()
+
+        return FileResponse(
+            temp_path,
+            media_type="application/json",
+            filename=filename,
+        )
+
+    raise HTTPException(status_code=404, detail="报表文件不存在且无摘要数据可重建")
 
 
 @router.post("/audit/reports/generate", response_model=ApiResponse)

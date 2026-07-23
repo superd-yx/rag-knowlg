@@ -6,15 +6,16 @@ import uuid
 import json
 import time
 import hashlib
+import os
 from typing import Optional, List
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import get_current_user, get_redis
-from app.models.chat import ChatSession, ChatMessage, ChatFeedback, HotQuestion
+from app.models.chat import ChatSession, ChatMessage, ChatFeedback, HotQuestion, ChatAttachment
 from app.models.knowledge import QueryCache
 from app.schemas import (
     ChatSessionCreate, ChatMessageRequest, ChatSessionResponse,
@@ -565,6 +566,86 @@ async def rename_session(
     return ApiResponse(message="会话重命名成功", data={"title": session.title})
 
 
+# ==================== 附件上传 ====================
+
+# 对话附件允许的文件类型
+_CHAT_ATTACHMENT_EXTS = {"txt", "csv", "json", "md", "pdf", "docx", "doc", "xlsx", "xls"}
+# 单附件解析文本上限（字符）
+_CHAT_ATTACHMENT_MAX_TEXT = 50000
+
+
+@router.post("/sessions/{session_id}/attachments", response_model=ApiResponse)
+async def upload_chat_attachment(
+    session_id: uuid.UUID,
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """上传对话附件（服务端解析，持久化到 chat_attachments 表）
+
+    - 支持格式：txt/csv/json/md/pdf/docx/doc/xlsx/xls
+    - 文件落盘到 data/uploads/chat/{attachment_id}.{ext}
+    - 服务端调用 parse_document_content 解析为纯文本（截断 50000 字符）
+    - 返回 attachment_id 供后续发送消息时引用
+    """
+    # 校验会话存在 + 归属
+    result = await db.execute(select(ChatSession).where(ChatSession.id == session_id))
+    session = result.scalar_one_or_none()
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    _check_session_owner(session, current_user)
+
+    # 校验扩展名
+    ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
+    if ext not in _CHAT_ATTACHMENT_EXTS:
+        raise HTTPException(status_code=400, detail=f"不支持的附件类型: {ext}，支持: {', '.join(sorted(_CHAT_ATTACHMENT_EXTS))}")
+
+    # 读取文件内容 + 大小校验（10MB）
+    content_bytes = await file.read()
+    max_size = 10 * 1024 * 1024
+    if len(content_bytes) > max_size:
+        raise HTTPException(status_code=400, detail="附件大小超过限制(10MB)")
+
+    # 服务端解析文件内容
+    from app.api.v1.knowledge import parse_document_content
+    parsed_text = await parse_document_content(content_bytes, ext, file.filename)
+    parsed_text = parsed_text[:_CHAT_ATTACHMENT_MAX_TEXT]
+
+    # 落盘
+    attachment_id = uuid.uuid4()
+    upload_dir = "data/uploads/chat"
+    os.makedirs(upload_dir, exist_ok=True)
+    file_path = f"{upload_dir}/{attachment_id}.{ext}"
+    import aiofiles
+    async with aiofiles.open(file_path, "wb") as f:
+        await f.write(content_bytes)
+
+    # 写入数据库
+    attachment = ChatAttachment(
+        id=attachment_id,
+        session_id=session_id,
+        message_id=None,  # 发送消息时回填
+        user_id=uuid.UUID(current_user["user_id"]),
+        file_name=file.filename,
+        file_type=ext,
+        file_size=len(content_bytes),
+        file_path=file_path,
+        parsed_text=parsed_text,
+    )
+    db.add(attachment)
+    await db.commit()
+
+    logger.info(f"对话附件上传成功: attachment_id={attachment_id}, file={file.filename}, size={len(content_bytes)}")
+
+    return ApiResponse(message="附件上传成功", data={
+        "attachment_id": str(attachment_id),
+        "file_name": file.filename,
+        "file_type": ext,
+        "file_size": len(content_bytes),
+        "parsed_preview": parsed_text[:200],
+    })
+
+
 # ==================== 消息发送 ====================
 
 @router.post("/sessions/{session_id}/messages")
@@ -616,6 +697,42 @@ async def send_message(
     await db.flush()
     chat_messages_total.labels(tenant_id=str(session.tenant_id) if session.tenant_id else "global", role="user").inc()
 
+    # 处理附件：从 chat_attachments 表读取解析文本，回填 message_id
+    # 意图识别和 RAG 检索使用原始 data.content（不含附件文本，避免污染）
+    # 附件文本作为独立上下文段送入 generator（与 RAG 参考文档分开）
+    query = data.content  # 意图识别 / RAG 检索 / LLM 用户问题段均使用原始问题
+    attachment_texts: List[str] = []
+    attachment_meta: list = []  # [{attachment_id, file_name, file_type}]
+    attachment_ids = data.attachment_ids or []
+    legacy_attachments = data.attachments or []  # 兼容旧前端纯文本
+
+    if attachment_ids:
+        # 从数据库读取已上传的附件
+        att_result = await db.execute(
+            select(ChatAttachment).where(
+                ChatAttachment.id.in_([uuid.UUID(aid) for aid in attachment_ids]),
+                ChatAttachment.session_id == session_id,
+            )
+        )
+        atts = att_result.scalars().all()
+        for att in atts:
+            # 回填 message_id
+            att.message_id = user_msg.id
+            attachment_texts.append(att.parsed_text)
+            attachment_meta.append({
+                "attachment_id": str(att.id),
+                "file_name": att.file_name,
+                "file_type": att.file_type,
+            })
+        await db.flush()
+    elif legacy_attachments:
+        # 兼容旧前端：直接使用纯文本作为附件上下文
+        attachment_texts = legacy_attachments
+
+    # 将附件元信息写入用户消息（持久化，供历史会话复现）
+    if attachment_meta:
+        user_msg.attachments = attachment_meta
+
     # ===== 链路追踪：节点 2 intent_recognition =====
     # 提前查 history（供意图识别 + 查询改写 + LLM 生成复用）
     history_result = await db.execute(
@@ -630,7 +747,7 @@ async def send_message(
     from app.rag.intent import intent_classifier, INTENT_CHITCHAT, INTENT_OTHER, INTENT_KNOWLEDGE_QA
     try:
         ir_start = time.time()
-        intent_result = await intent_classifier.classify(data.content, history_dicts)
+        intent_result = await intent_classifier.classify(query, history_dicts)
         await trace.record("intent_recognition", "success",
                            duration_ms=intent_result.duration_ms,
                            metadata={
@@ -675,7 +792,7 @@ async def send_message(
             设计要点：
             - 不调 LLM 生成，TTFT <50ms（极快）
             - 统一兜底话术，回复稳定一致，避免 LLM 闲聊回复质量不稳定
-            - 引导用户提出制造业知识库相关问题
+            - 引导用户提出企业知识库相关问题
             """
             # 闲聊固定兜底话术
             full_response = (
@@ -732,7 +849,8 @@ async def send_message(
     cached = None
     query_embedding = None
     tenant_label = str(tenant_id) if tenant_id else "global"
-    if settings.CHAT_ANSWER_CACHE_ENABLED:
+    # 附件查询不走缓存：答案与附件内容强绑定，相同 query 配不同附件应产生不同答案
+    if settings.CHAT_ANSWER_CACHE_ENABLED and not attachment_ids:
         fingerprint = await _knowledge_fingerprint(db, tenant_id)
         # ===== 链路追踪：节点 2 cache_exact =====
         ce_start = time.time()
@@ -776,14 +894,15 @@ async def send_message(
             await trace.record("cache_semantic", "skipped",
                                metadata={"reason": "exact_hit" if cached else "semantic_cache_disabled"})
     else:
-        # 缓存未启用
-        await trace.record("cache_exact", "skipped", metadata={"reason": "cache_disabled"})
-        await trace.record("cache_semantic", "skipped", metadata={"reason": "cache_disabled"})
+        # 缓存未启用 或 用户上传了附件（附件答案不可复用，跳过缓存）
+        skip_reason = "has_attachments" if (attachment_ids or attachment_texts) else "cache_disabled"
+        await trace.record("cache_exact", "skipped", metadata={"reason": skip_reason})
+        await trace.record("cache_semantic", "skipped", metadata={"reason": skip_reason})
 
     # A1: 负缓存检查 - 精确+语义未命中时，若近期该 query 已被标记为 miss，直接返回降级响应
     # 避免 RAG 召回为空或 LLM 异常时热点 query 反复触发全链路
     negative_hit = False
-    if cached is None and settings.CHAT_NEGATIVE_CACHE_ENABLED and fingerprint is not None:
+    if cached is None and settings.CHAT_NEGATIVE_CACHE_ENABLED and fingerprint is not None and not attachment_ids:
         negative_hit = await _get_negative_cache(tenant_id, data.content, fingerprint)
 
     # A3: 缓存请求埋点（exact_hit / semantic_hit / miss / negative_hit）
@@ -939,7 +1058,7 @@ async def send_message(
     # history_dicts 已在 intent_recognition 节点提前查询（行 617-622），此处直接复用
     # TTFT 优化：若 embedding 未在 cache_semantic 路径计算（query_embedding is None），
     # 则与 query_rewrite 并行执行（节省 ~80ms embedding 耗时）
-    search_query = data.content  # 默认用原 query
+    search_query = query  # 默认用原 query（含附件上下文）
     need_rewrite = (bool(history_dicts) and intent_label == "knowledge_qa"
                     and settings.QUERY_REWRITE_ENABLED)
     need_embedding = query_embedding is None  # cache_semantic 未启用或未触发时为 True
@@ -1070,7 +1189,8 @@ async def send_message(
                            metadata={"retrieved_count": len(retrieved_docs)})
 
     # A1: RAG 召回为空时写入负缓存，TTL 内相同 query 直接返回降级响应，避免热点 miss 雪崩
-    if not retrieved_docs and settings.CHAT_NEGATIVE_CACHE_ENABLED and fingerprint is not None:
+    # 附件场景下 RAG 召回为空属正常（走附件 LLM 生成），不应写入负缓存
+    if not retrieved_docs and settings.CHAT_NEGATIVE_CACHE_ENABLED and fingerprint is not None and not attachment_ids:
         await _set_negative_cache(tenant_id, data.content, fingerprint, settings.CHAT_NEGATIVE_CACHE_TTL)
 
     # 构建引用来源（供 SSE 推送与助手消息保存）
@@ -1104,7 +1224,8 @@ async def send_message(
         yield f"event: retrieving\ndata: {json.dumps({'status': 'retrieving', 'sources_count': len(sources)})}\n\n"
 
         # ===== 兜底 1：RAG 检索为空时，直接返回统一兜底话术，不让 LLM 基于空 context 幻觉 =====
-        if not sources:
+        # 例外：若用户上传了附件，仍走 LLM 生成（基于附件内容回答）
+        if not sources and not attachment_texts:
             llm_start = time.time()
             # 统一兜底话术（与 chitchat 链路一致）
             full_response = (
@@ -1156,7 +1277,7 @@ async def send_message(
 
         try:
             async for token_chunk in generator.generate_stream(
-                data.content, sources, history_dicts
+                query, sources, history_dicts, attachments=attachment_texts
             ):
                 if first_token_time is None:
                     first_token_time = time.time()
@@ -1220,15 +1341,15 @@ async def send_message(
             persist_failed = True
             persist_error = str(e)
 
-        # 回写答案缓存
-        if settings.CHAT_ANSWER_CACHE_ENABLED and fingerprint is not None and full_response:
+        # 回写答案缓存（附件场景跳过：答案与附件强绑定，不可复用）
+        if settings.CHAT_ANSWER_CACHE_ENABLED and fingerprint is not None and full_response and not attachment_ids:
             await _set_cached_answer(tenant_id, data.content, fingerprint, {
                 "answer": full_response,
                 "sources": sources_for_client,
             }, settings.CHAT_ANSWER_CACHE_TTL)
 
         # 语义缓存回写（A1：使用独立 session，避免使用已随端点返回关闭的注入 db）
-        if settings.CHAT_ANSWER_CACHE_ENABLED and settings.SEMANTIC_CACHE_ENABLED and fingerprint is not None and full_response:
+        if settings.CHAT_ANSWER_CACHE_ENABLED and settings.SEMANTIC_CACHE_ENABLED and fingerprint is not None and full_response and not attachment_ids:
             # 若 send_message 阶段已计算 query_embedding 则复用，否则现在计算
             emb_to_store = query_embedding if query_embedding is not None else await embedding_manager.embed_query(data.content)
             try:
@@ -1265,6 +1386,176 @@ async def send_message(
         yield f"event: done\ndata: {json.dumps({'message_id': assistant_msg_id, 'sources': sources_for_client, 'tokens_used': len(full_response), 'latency_ms': latency_ms, 'ttft_ms': ttft_ms, 'rag_ms': rag_ms})}\n\n"
 
     return StreamingResponse(generate_stream(), media_type="text/event-stream")
+
+
+# ==================== 附件转知识库入库 ====================
+
+from pydantic import BaseModel as PydBaseModel
+
+
+class PromoteAttachmentRequest(PydBaseModel):
+    """附件转知识库入库请求"""
+    kb_id: str
+    classification: str = "internal"
+    title: Optional[str] = None
+
+
+@router.post("/attachments/{attachment_id}/promote", response_model=ApiResponse)
+async def promote_attachment_to_knowledge(
+    attachment_id: uuid.UUID,
+    data: PromoteAttachmentRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """将对话附件上传到知识库并提交审批
+
+    流程：
+    1. 校验附件归属（session 属于当前用户）
+    2. 校验目标知识库存在 + 租户归属 + KB 成员权限
+    3. 从附件落盘文件复制到知识库上传目录
+    4. 创建 KnowledgeItem(status=draft) + 触发 Celery 解析向量化
+    5. 提交审批（复用 approval 的核心逻辑）
+    6. 返回 knowledge_id + approval_request_id + ticket_id
+    """
+    import shutil
+    from app.api.v1.knowledge import _check_tenant_access, _check_kb_member
+    from app.api.v1.approval import (
+        auto_check_item, _find_first_manual_step, _resolve_next_assignees,
+        _generate_ticket_id,
+    )
+    from app.models.knowledge import KnowledgeItem, KnowledgeBase
+    from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalAssignee
+    from app.workers.document_parser import parse_document_task
+
+    # 1. 校验附件归属
+    att_result = await db.execute(select(ChatAttachment).where(ChatAttachment.id == attachment_id))
+    attachment = att_result.scalar_one_or_none()
+    if not attachment:
+        raise HTTPException(status_code=404, detail="附件不存在")
+    # 通过 session 校验归属
+    sess_result = await db.execute(select(ChatSession).where(ChatSession.id == attachment.session_id))
+    sess = sess_result.scalar_one_or_none()
+    if not sess:
+        raise HTTPException(status_code=404, detail="附件不存在")
+    _check_session_owner(sess, current_user)
+
+    # 2. 校验目标知识库
+    kb_id = uuid.UUID(data.kb_id)
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识库不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+    member = await _check_kb_member(db, kb_id, current_user)
+    if member is None:
+        raise HTTPException(status_code=403, detail="您不是该知识库的成员，无法上传文档")
+    if member.role not in ("kb_admin", "kb_editor"):
+        raise HTTPException(status_code=403, detail="需要知识库编辑者或管理员权限才能上传文档")
+
+    # 校验密级
+    _classification = data.classification or kb.default_classification or "internal"
+    if _classification not in ("public", "internal", "confidential", "secret"):
+        raise HTTPException(status_code=400, detail="无效的密级取值")
+
+    # 3. 从附件落盘文件复制到知识库上传目录
+    new_item_id = uuid.uuid4()
+    ext = attachment.file_type or ""
+    src_path = attachment.file_path
+    upload_dir = "data/uploads"
+    os.makedirs(upload_dir, exist_ok=True)
+    dst_path = f"{upload_dir}/{new_item_id}.{ext}" if ext else f"{upload_dir}/{new_item_id}"
+    if os.path.exists(src_path):
+        shutil.copy2(src_path, dst_path)
+    else:
+        # 落盘文件丢失，用 parsed_text 重建 txt
+        import aiofiles
+        dst_path = f"{upload_dir}/{new_item_id}.txt"
+        async with aiofiles.open(dst_path, "w", encoding="utf-8") as f:
+            await f.write(attachment.parsed_text)
+        ext = "txt"
+
+    # 4. 创建 KnowledgeItem(status=draft)
+    title = data.title or attachment.file_name
+    new_item = KnowledgeItem(
+        id=new_item_id,
+        kb_id=kb_id,
+        title=title,
+        content=attachment.parsed_text,  # 已有解析文本，异步任务会覆盖为切片
+        file_type=ext,
+        file_path=dst_path,
+        file_size=attachment.file_size,
+        version=1,
+        status="draft",
+        classification=_classification,
+        created_by=uuid.UUID(current_user["user_id"]),
+        updated_by=uuid.UUID(current_user["user_id"]),
+    )
+    db.add(new_item)
+    await db.flush()
+
+    # 5. 触发 Celery 解析+向量化任务（异步，不阻塞响应）
+    try:
+        parse_document_task.delay(str(new_item_id))
+        logger.info(f"已触发知识库文档解析: item_id={new_item_id}")
+    except Exception as e:
+        logger.warning(f"触发文档解析失败（不阻塞审批提交）: {e}")
+
+    # 6. 提交审批（复用 approval 核心逻辑）
+    # 获取默认审批流
+    wf_result = await db.execute(select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1))
+    workflow = wf_result.scalar_one_or_none()
+    if not workflow:
+        # 无审批流时直接保持 draft 状态，不提交审批
+        await db.commit()
+        return ApiResponse(message="已上传到知识库（无可用审批流，未提交审批）", data={
+            "knowledge_id": str(new_item_id),
+            "approval_request_id": None,
+            "ticket_id": None,
+        })
+
+    auto_check = await auto_check_item(new_item)
+    steps: list = list(workflow.steps) if (workflow and workflow.steps) else []
+    initial_step = 0
+    if steps:
+        first_manual = _find_first_manual_step(steps)
+        if first_manual >= 0:
+            initial_step = first_manual
+
+    approval_req = ApprovalRequest(
+        workflow_id=workflow.id,
+        knowledge_id=new_item_id,
+        submitter_id=uuid.UUID(current_user["user_id"]),
+        status="pending",
+        current_step=initial_step,
+        auto_check_result=auto_check,
+    )
+    db.add(approval_req)
+    new_item.status = "pending_review"
+    await db.flush()
+
+    # 初始化当前步骤的 assignees
+    if steps:
+        current_assignee_id, assignee_user_ids = await _resolve_next_assignees(
+            db, steps, initial_step, kb.tenant_id
+        )
+        approval_req.current_assignee_id = current_assignee_id
+        for uid in assignee_user_ids:
+            db.add(ApprovalAssignee(
+                request_id=approval_req.id,
+                step=initial_step,
+                user_id=uid,
+            ))
+
+    await db.commit()
+
+    ticket_id = _generate_ticket_id(str(approval_req.id), approval_req.created_at)
+    logger.info(f"附件转知识库成功: attachment_id={attachment_id}, knowledge_id={new_item_id}, approval_id={approval_req.id}, ticket={ticket_id}")
+
+    return ApiResponse(message="已上传到知识库并提交审批", data={
+        "knowledge_id": str(new_item_id),
+        "approval_request_id": str(approval_req.id),
+        "ticket_id": ticket_id,
+    })
 
 
 # ==================== 反馈 ====================

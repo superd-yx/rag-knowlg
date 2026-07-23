@@ -1,7 +1,7 @@
 'use client';
 import React from 'react';
 import { Card, Table, Button, Input, Select, Tag, Space } from 'antd';
-import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined } from '@ant-design/icons';
+import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined } from '@ant-design/icons';
 import { KnowledgeBase, KnowledgeItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
 
 export interface KnowledgeTableProps {
@@ -16,6 +16,7 @@ export interface KnowledgeTableProps {
   onEdit: (record: KnowledgeItem) => void;
   onViewVersions: (record: KnowledgeItem) => void;
   onDelete: (id: string) => void;
+  onDownload: (record: KnowledgeItem) => void;
 }
 
 /**
@@ -34,13 +35,14 @@ export default function KnowledgeTable({
   onEdit,
   onViewVersions,
   onDelete,
+  onDownload,
 }: KnowledgeTableProps) {
   const statusColor: Record<string, string> = {
     draft: 'default', pending_review: 'processing', approved: 'success', rejected: 'error', archived: 'warning',
   };
 
   const columns = [
-    { title: '知识条目ID', dataIndex: 'id', key: 'id', width: 120, ellipsis: true, render: (id: string) => id ? id.substring(0, 8) + '...' : '-' },
+    { title: '知识条目ID', dataIndex: 'id', key: 'id', width: 280, ellipsis: true, render: (id: string) => id || '-' },
     { title: '知识条目名称', dataIndex: 'title', key: 'title', ellipsis: true, width: 200, render: (text: string) => text || '-' },
     { title: '所属知识库', dataIndex: 'kb_name', key: 'kb_name', width: 140, ellipsis: true, render: (text: string) => text || '-' },
     { title: '密级', dataIndex: 'classification', key: 'classification', width: 90,
@@ -62,9 +64,10 @@ export default function KnowledgeTable({
       render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
     { title: '最后修改时间', dataIndex: 'updated_at', key: 'updated_at', width: 180,
       render: (text: string) => text ? new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(text)) : '-' },
-    { title: '操作', key: 'actions', width: 160,
+    { title: '操作', key: 'actions', width: 200,
       render: (_: any, record: KnowledgeItem) => (
         <Space>
+          <Button type="text" size="small" icon={<DownloadOutlined />} aria-label="下载" title="下载" onClick={() => onDownload(record)} />
           <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => onEdit(record)} />
           <Button type="text" size="small" icon={<HistoryOutlined />} aria-label="版本历史" onClick={() => onViewVersions(record)} />
           <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => onDelete(record.id)} aria-label="删除" />

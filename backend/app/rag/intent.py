@@ -235,10 +235,10 @@ class IntentClassifier:
                 role = msg.get("role", "")
                 content = (msg.get("content") or "")[:100]
                 history_text += f"{role}: {content}\n"
-        return f"""你是制造业知识库助手的意图分类器。请将用户查询分类为以下意图之一，仅输出标签：
+        return f"""你是企业知识库助手的意图分类器。请将用户查询分类为以下意图之一，仅输出标签：
 
 - knowledge_qa: 知识问答（询问制造业专业知识，如设备维护、工艺流程、操作规程、故障诊断、安全生产等）
-- chitchat: 闲聊（与制造业知识库无关的所有话题）
+- chitchat: 闲聊（与企业知识库无关的所有话题）
 - data_query: 数据查询（统计、数量、排名、列表展示等）
 - calculation: 计算推理（数学计算、公式求值、百分比等）
 - other: 其他

@@ -177,6 +177,17 @@ export const chatApi = {
   getHotQuestions: () => api.get('/chat/hot-questions'),
   getChatStreamUrl: (sessionId: string) => `${API_BASE}/api/v1/chat/sessions/${sessionId}/messages`,
   submitFeedback: (data: any) => api.post('/chat/feedback', data),
+  // 上传对话附件（服务端解析，返回 attachment_id）
+  uploadAttachment: (sessionId: string, file: File) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    return api.post(`/chat/sessions/${sessionId}/attachments`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+  },
+  // 附件转知识库入库（提交审批）
+  promoteAttachment: (attachmentId: string, data: { kb_id: string; classification?: string; title?: string }) =>
+    api.post(`/chat/attachments/${attachmentId}/promote`, data),
 };
 
 // ========== 审批 ==========
@@ -194,6 +205,8 @@ export const approvalApi = {
   delegate: (requestId: string, delegateToId: string, reason: string) =>
     api.post(`/approval/${requestId}/delegate`, { delegate_to_id: delegateToId, reason }),
   getRecords: (requestId: string) => api.get(`/approval/${requestId}/records`),
+  withdraw: (requestId: string, comment?: string) =>
+    api.post(`/approval/${requestId}/withdraw`, { comment }),
 };
 
 // ========== 数据分析 ==========

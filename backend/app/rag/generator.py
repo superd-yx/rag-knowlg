@@ -82,14 +82,18 @@ class ResponseGenerator:
         query: str,
         context: List[Dict[str, Any]],
         history: List[Dict[str, Any]] = None,
+        attachments: List[str] = None,
     ) -> AsyncGenerator[str, None]:
         """流式生成回复：逐 chunk yield，支持首 token 快速返回
 
         用法：
-            async for chunk in generator.generate_stream(query, context, history):
+            async for chunk in generator.generate_stream(query, context, history, attachments):
                 yield chunk
+
+        attachments: 用户上传附件的解析文本列表，作为独立"用户上传附件"上下文段
+        （与 RAG 参考文档段分开），让 LLM 基于附件内容回答。
         """
-        prompt = self._build_prompt(query, context, history)
+        prompt = self._build_prompt(query, context, history, attachments)
 
         if not self.api_key or self._llm is None:
             # 降级：一次性返回 fallback 文本
@@ -118,7 +122,7 @@ class ResponseGenerator:
 
         设计要点：
         - 先直接回应用户闲聊（无法回答的坦诚说明，如天气/时间）
-        - 简要介绍系统能力（制造业知识库问答）
+        - 简要介绍系统能力（企业知识库问答）
         - 简短回复（max_tokens 限制）
         """
         prompt = self._build_chitchat_prompt(query, history)
@@ -149,7 +153,7 @@ class ResponseGenerator:
 
         回复策略：
         1. 先直接回应用户闲聊（如无法回答天气/时间，坦诚说明）
-        2. 简要介绍系统能力（制造业知识库问答、文档检索等）
+        2. 简要介绍系统能力（企业知识库问答、文档检索等）
         3. 简短友好（不超过 150 字）
         """
         history_text = ""
@@ -159,7 +163,7 @@ class ResponseGenerator:
                 role = "用户" if msg.get("role") == "user" else "助手"
                 history_text += f"{role}: {msg.get('content', '')[:120]}\n"
 
-        return f"""你是制造业知识库助手。对于闲聊问题，请按以下要求回复：
+        return f"""你是企业知识库助手。对于闲聊问题，请按以下要求回复：
 
 1. 先直接回应用户的闲聊（如果是天气/时间等你无法获取的信息，坦诚说明你无法查询）
 2. 简要介绍你能提供的功能（如：制造业知识问答、设备维护规程查询、工艺流程咨询等）
@@ -174,7 +178,7 @@ class ResponseGenerator:
 
     def _chitchat_fallback(self, query: str) -> str:
         """闲聊降级回复（LLM 不可用时）"""
-        return ("您好，我是制造业知识库助手，无法查询天气/时间等实时信息。"
+        return ("您好，我是企业知识库助手，无法查询天气/时间等实时信息。"
                 "我可以为您解答制造业相关知识，如设备维护、工艺流程、操作规程等。"
                 "请问有什么知识库相关的问题想了解吗？")
 
@@ -183,11 +187,13 @@ class ResponseGenerator:
         query: str,
         context: List[Dict[str, Any]],
         history: List[Dict[str, Any]] = None,
+        attachments: List[str] = None,
     ) -> str:
         """构建提示词
 
         - 限制参考文档数量为 RAG_FINAL_TOP_K（默认 3）
         - 在每个文档引用块标注相关度百分比
+        - 附件内容作为独立"用户上传附件"段，与 RAG 参考文档分开
         """
         top_k = settings.RAG_FINAL_TOP_K
         context_text = ""
@@ -203,6 +209,17 @@ class ResponseGenerator:
                 label = f"[参考文档 {i+1}]"
             context_text += f"\n{label}: {doc.get('content', '')[:300]}\n"
 
+        # 附件上下文段：独立于 RAG 参考文档，每个附件截断到 8000 字符
+        attachment_section = ""
+        if attachments:
+            attachment_text = ""
+            for i, att in enumerate(attachments):
+                attachment_text += f"\n[用户上传附件 {i+1}]:\n{att[:8000]}\n"
+            attachment_section = f"""
+用户上传附件：
+{attachment_text}
+"""
+
         history_text = ""
         if history:
             recent = history[-3:]
@@ -210,17 +227,17 @@ class ResponseGenerator:
                 role = "用户" if msg.get("role") == "user" else "助手"
                 history_text += f"{role}: {msg.get('content', '')[:120]}\n"
 
-        prompt = f"""你是制造业知识库助手，请基于以下参考文档回答用户问题。
+        prompt = f"""你是企业知识库助手，请基于以下参考文档回答用户问题。
 
 参考文档：
 {context_text}
-
+{attachment_section}
 历史对话：
 {history_text}
 
 用户问题：{query}
 
-请基于参考文档给出准确、专业的回答。如果参考文档中没有相关信息，请如实说明。回答中请标注引用来源。"""
+请基于参考文档和用户上传附件给出准确、专业的回答。如果参考文档和附件中没有相关信息，请如实说明。回答中请标注引用来源。"""
 
         return prompt
 

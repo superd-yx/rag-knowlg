@@ -5,7 +5,7 @@ import uuid
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
 from app.core.logging import logger
-from app.models.knowledge import KnowledgeItem, DocumentChunk, QAPair
+from app.models.knowledge import KnowledgeItem, DocumentChunk, QAPair, KnowledgeBase
 from app.api.v1.knowledge import parse_document_content, chunk_document
 from app.rag.qa_generator import qa_generator
 
@@ -33,8 +33,16 @@ def parse_document_task(document_id: str, file_path: str, file_type: str):
         ext = (file_type or "").lower()
         text = asyncio.run(parse_document_content(content_bytes, ext, file_path))
 
-        # 3. 切片
-        chunks_text = chunk_document(text, strategy="default")
+        # 3. 切片（读取知识库配置的切片策略，未配置则走 default）
+        with sync_session_scope() as db:
+            item = db.get(KnowledgeItem, item_id)
+            if item is None:
+                raise ValueError(f"KnowledgeItem 不存在: {document_id}")
+            kb = db.get(KnowledgeBase, item.kb_id) if item.kb_id else None
+            strategy = (kb.chunk_strategy if kb and kb.chunk_strategy else "default")
+
+        chunks_text = chunk_document(text, strategy=strategy)
+        logger.info(f"文档 {document_id} 使用切片策略: {strategy}, 切片数: {len(chunks_text)}")
 
         # 4. 写入 document_chunks + 更新 KnowledgeItem 状态
         with sync_session_scope() as db:

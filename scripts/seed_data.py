@@ -1,5 +1,5 @@
 """
-种子数据脚本：预设制造业知识库数据
+种子数据脚本：预设企业知识库数据
 运行方式: python scripts/seed_data.py
 """
 import asyncio
@@ -356,7 +356,7 @@ async def seed_data():
                 file_type=data["file_type"],
                 file_size=len(data["content"].encode("utf-8")),
                 tags=["制造业", "设备维护", "操作规程"],
-                extra_meta={"author": "制造业知识库", "source": "内部文档"},
+                extra_meta={"author": "企业知识库", "source": "内部文档"},
                 status="approved",
                 version=1,
                 created_by=admin_id,

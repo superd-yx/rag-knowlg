@@ -16,8 +16,9 @@ from app.core.config import settings
 from app.core.logging import logger
 from app.rag.reranker import reranker
 
-# 每个 chunk 估算行数（用于计算文档位置行号）
-_ESTIMATED_LINES_PER_CHUNK = 25
+# 每个 chunk 估算每行字符数（用于动态计算文档位置行号）
+# 语义边界对齐后 chunk 长度不均，改为按 token_count / 32 动态估算
+_CHARS_PER_LINE = 32
 
 
 class HybridRetriever:
@@ -340,6 +341,7 @@ class HybridRetriever:
                                 "title": item.title,
                                 "chunk_index": chunk.chunk_index,
                                 "token_count": chunk.token_count,
+                                "chunk_meta": chunk.chunk_meta,
                             }
                     for r in results:
                         if r.get("source") == "graph":
@@ -355,6 +357,8 @@ class HybridRetriever:
                                 r["chunk_index"] = info.get("chunk_index")
                             if r.get("token_count") is None:
                                 r["token_count"] = info.get("token_count")
+                            if r.get("chunk_meta") is None:
+                                r["chunk_meta"] = info.get("chunk_meta")
 
             # 2. 回查 knowledge_id（图谱检索），取每个知识项的第一个 chunk
             if knowledge_ids_missing:
@@ -383,6 +387,7 @@ class HybridRetriever:
                                     "title": item.title,
                                     "chunk_index": chunk.chunk_index,
                                     "token_count": chunk.token_count,
+                                    "chunk_meta": chunk.chunk_meta,
                                     "chunk_id": str(chunk.id),
                                 }
                     for r in results:
@@ -399,6 +404,8 @@ class HybridRetriever:
                                 r["chunk_index"] = info.get("chunk_index")
                             if r.get("token_count") is None:
                                 r["token_count"] = info.get("token_count")
+                            if r.get("chunk_meta") is None:
+                                r["chunk_meta"] = info.get("chunk_meta")
                             # 更新 chunk_id 为真实 DocumentChunk.id（便于后续引用追溯）
                             r["chunk_id"] = info["chunk_id"]
                             r["id"] = info["chunk_id"]
@@ -412,10 +419,14 @@ class HybridRetriever:
 
         Phase A 改动：不再原地改写 item["score"]，改为新增 rrf_score 字段，
         保留上游原始分数（向量 L2 距离、ES BM25 _score）。
+
+        Phase B 改动：QA chunk（chunk_meta.source_type='qa'）在 RRF 融合中获得 boost 加权，
+        因 QA 切片精度更高（精炼问答对），boost 系数由 RAG_QA_BOOST 配置（默认 1.3，1.0=关闭）。
         """
         if not results:
             return []
 
+        qa_boost = settings.RAG_QA_BOOST
         scored = {}
         for rank, item in enumerate(results):
             doc_id = item.get("chunk_id") or item.get("id") or str(rank)
@@ -423,7 +434,11 @@ class HybridRetriever:
             if key not in scored:
                 # 浅拷贝避免污染上游
                 scored[key] = {"item": dict(item), "score": 0.0}
-            scored[key]["score"] += 1.0 / (k + rank + 1)
+            # QA chunk 加权：source_type='qa' 的 chunk 乘 boost 系数
+            chunk_meta = item.get("chunk_meta") or {}
+            is_qa = chunk_meta.get("source_type") == "qa"
+            boost = qa_boost if is_qa else 1.0
+            scored[key]["score"] += boost / (k + rank + 1)
             scored[key]["item"]["rrf_score"] = scored[key]["score"]
 
         return sorted(
@@ -471,11 +486,12 @@ class HybridRetriever:
         return results
 
     def _attach_line_numbers(self, results: List[Dict]) -> List[Dict]:
-        """为每个检索结果补齐 start_line / end_line（基于 chunk_index 估算）
+        """为每个检索结果补齐 start_line / end_line（基于 chunk_index 动态估算）
 
-        估算公式：每个 chunk 约 25 行
-        - start_line = chunk_index * 25 + 1
-        - end_line = (chunk_index + 1) * 25
+        语义边界对齐后 chunk 长度不均，用 token_count 动态估算每个 chunk 的行数：
+        - chunk_lines = max(1, token_count / _CHARS_PER_LINE)
+        - start_line = chunk_index * chunk_lines + 1
+        - end_line = (chunk_index + 1) * chunk_lines
 
         QA 对 chunk_index = -1（标记为非文档切片），不计算行号，置为 None。
         """
@@ -496,8 +512,15 @@ class HybridRetriever:
                 r["start_line"] = None
                 r["end_line"] = None
                 continue
-            r["start_line"] = idx * _ESTIMATED_LINES_PER_CHUNK + 1
-            r["end_line"] = (idx + 1) * _ESTIMATED_LINES_PER_CHUNK
+            # 动态估算：用当前 chunk 的 token_count 推算行数，退化为固定值
+            token_count = r.get("token_count") or 0
+            try:
+                token_count = int(token_count)
+            except (TypeError, ValueError):
+                token_count = 800  # 退化为默认 chunk_size
+            chunk_lines = max(1, token_count // _CHARS_PER_LINE)
+            r["start_line"] = idx * chunk_lines + 1
+            r["end_line"] = (idx + 1) * chunk_lines
         return results
 
 

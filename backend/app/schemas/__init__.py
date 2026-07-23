@@ -198,13 +198,15 @@ class DocumentAccessRequest(BaseModel):
 
 class KnowledgeVersionResponse(BaseModel):
     """知识条目历史版本快照"""
-    id: UUID
+    id: Optional[UUID] = None
     item_id: UUID
     version: int
     title: Optional[str] = None
     content: Optional[str] = None
     tags: List[Any] = []
     changed_by: Optional[UUID] = None
+    changed_by_name: Optional[str] = None
+    changed_by_employee_no: Optional[str] = None
     change_reason: Optional[str] = None
     created_at: datetime
 
@@ -258,6 +260,8 @@ class ChatSessionUpdate(BaseModel):
 
 class ChatMessageRequest(BaseModel):
     content: str
+    attachment_ids: List[str] = []
+    # 兼容旧前端的 attachments 字段（纯文本列表，已 deprecated）
     attachments: List[str] = []
 
 
@@ -267,6 +271,7 @@ class ChatMessageResponse(BaseModel):
     role: str
     content: str
     sources: List[Any]
+    attachments: List[Any] = []
     intent: Optional[str]
     tokens_used: Optional[int]
     latency_ms: Optional[int]

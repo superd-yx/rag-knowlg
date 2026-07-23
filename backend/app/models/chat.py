@@ -34,6 +34,8 @@ class ChatMessage(Base):
     role: Mapped[str] = mapped_column(String(20), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     sources: Mapped[list] = mapped_column(JSON, default=list)
+    # 附件元信息列表：[{attachment_id, file_name, file_type}]
+    attachments: Mapped[list] = mapped_column(JSON, default=list)
     intent: Mapped[str] = mapped_column(String(50), nullable=True)
     tokens_used: Mapped[int] = mapped_column(Integer, nullable=True)
     latency_ms: Mapped[int] = mapped_column(Integer, nullable=True)
@@ -47,6 +49,31 @@ class ChatMessage(Base):
     feedbacks: Mapped[list["ChatFeedback"]] = relationship(
         back_populates="message", cascade="all, delete-orphan"
     )
+
+
+class ChatAttachment(Base):
+    """对话附件：持久化用户在智能对话中上传的附件文件元信息 + 解析后全文文本
+
+    - file_path: 落盘路径 data/uploads/chat/{id}.{ext}，用于后续 promote 到知识库时复用
+    - parsed_text: 服务端解析后的全文文本（截断到 50000 字符），作为 LLM 附件上下文段
+    - message_id: 关联的用户消息；上传时为空，发送消息时回填
+    """
+    __tablename__ = "chat_attachments"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    message_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
+    file_name: Mapped[str] = mapped_column(String(500), nullable=False)
+    file_type: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    file_size: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    file_path: Mapped[str] = mapped_column(String(1000), nullable=False)
+    parsed_text: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
 class ChatFeedback(Base):
