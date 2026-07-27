@@ -435,13 +435,19 @@ async def get_request_knowledge_item(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取审批请求关联的知识条目完整内容（供审批人查看）"""
+    """获取审批请求关联的内容（供审批人查看）
+
+    按 request_type 分流：
+    - knowledge_item / document_access：返回知识条目完整内容
+    - qa_pairs：返回待审批 QA 对列表 + 所属知识条目信息（仅作上下文展示）
+    - qa_deletion：返回待删除 QA 对列表 + 所属知识条目信息（仅作上下文展示，不删除条目）
+    """
     result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
     approval_req = result.scalar_one_or_none()
     if not approval_req:
         raise HTTPException(status_code=404, detail="审批请求不存在")
 
-    # 查询知识条目 + 知识库名
+    # 查询知识条目 + 知识库名（qa_pairs / qa_deletion 也需要所属条目作为上下文）
     item_result = await db.execute(
         select(KnowledgeItem, KnowledgeBase.name.label("kb_name"))
         .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
@@ -459,6 +465,49 @@ async def get_request_knowledge_item(
         raise HTTPException(status_code=404, detail="知识条目不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
+    # qa_pairs / qa_deletion 类型：返回 QA 对列表 + 所属知识条目信息
+    # 审批对象是 QA 对，知识条目仅作为上下文（不会删除知识条目）
+    if approval_req.request_type in ("qa_pairs", "qa_deletion"):
+        # qa_deletion 只查 pending_deletion 状态；qa_pairs 查关联的所有 QA 对
+        if approval_req.request_type == "qa_deletion":
+            qa_query = select(QAPair).where(
+                QAPair.approval_request_id == request_id,
+                QAPair.status == "pending_deletion",
+            )
+        else:
+            qa_query = select(QAPair).where(
+                QAPair.approval_request_id == request_id,
+            )
+        qa_result = await db.execute(qa_query.order_by(QAPair.created_at))
+        qa_pairs = qa_result.scalars().all()
+        return ApiResponse(data={
+            "request_type": approval_req.request_type,
+            "knowledge_item": {
+                "id": str(item.id),
+                "title": item.title,
+                "kb_name": kb_name,
+                "kb_id": str(item.kb_id),
+                "version": item.version,
+                "status": item.status,
+                "file_type": item.file_type,
+            },
+            "qa_pairs": [
+                {
+                    "id": str(qa.id),
+                    "knowledge_id": str(qa.knowledge_id),
+                    "question": qa.question,
+                    "answer": qa.answer,
+                    "qa_type": qa.qa_type,
+                    "quality_score": qa.quality_score,
+                    "status": qa.status,
+                    "created_at": to_utc_iso(qa.created_at),
+                }
+                for qa in qa_pairs
+            ],
+            "qa_count": len(qa_pairs),
+        })
+
+    # 其他类型（knowledge_item / document_access）：返回知识条目完整内容
     # Generate a short-lived file access token for the approver to preview the file
     file_url = None
     if item.file_path:
@@ -560,13 +609,19 @@ async def approve_request(
             if approved_qa_ids:
                 _trigger_qa_vectorization(approval_req.knowledge_id, approved_qa_ids)
         elif approval_req.request_type == "qa_deletion":
-            # QA 删除审批通过：执行删除
-            qa_id_str = (approval_req.auto_check_result or {}).get("qa_id")
-            if qa_id_str:
-                qa_result = await db.execute(select(QAPair).where(QAPair.id == uuid.UUID(qa_id_str)))
-                qa_to_delete = qa_result.scalar_one_or_none()
-                if qa_to_delete:
-                    await db.delete(qa_to_delete)
+            # QA 删除审批通过：批量删除所有关联的 pending_deletion 状态 QA 对
+            # 仅删除 QA 对本身，不删除关联的知识条目
+            qa_result = await db.execute(
+                select(QAPair).where(
+                    QAPair.approval_request_id == request_id,
+                    QAPair.status == "pending_deletion",
+                )
+            )
+            deleted_qa_count = 0
+            for qa_to_delete in qa_result.scalars().all():
+                await db.delete(qa_to_delete)
+                deleted_qa_count += 1
+            msg = f"审批已通过（流程完成），已删除 {deleted_qa_count} 个问答对"
         elif approval_req.request_type == "document_access":
             # 模块 A：文档访问审批通过，生成 30 分钟有效的 DocumentAccessToken
             from app.models.knowledge import DocumentAccessToken
@@ -681,6 +736,16 @@ async def reject_request(
         )
         for qa in qa_result.scalars().all():
             qa.status = "rejected"
+    elif approval_req.request_type == "qa_deletion":
+        # QA 删除审批驳回：恢复关联 QA 对状态为 approved（取消删除标记）
+        # 仅恢复 QA 对状态，不修改知识条目
+        qa_result = await db.execute(
+            select(QAPair).where(QAPair.approval_request_id == request_id)
+        )
+        for qa in qa_result.scalars().all():
+            qa.status = "approved"
+            # 清除审批请求关联，避免后续混淆
+            qa.approval_request_id = None
     else:
         # 知识条目审批：更新 KnowledgeItem 状态
         item.status = "rejected"
@@ -811,18 +876,20 @@ async def withdraw_request(
     )
     db.add(record)
 
-    # 恢复关联 QA 对状态为 pending_review（如果是 QA 审批）
+    # 恢复关联 QA 对状态（如果是 QA 审批）
     if approval_req.request_type in ("qa_pairs", "qa_deletion"):
         qa_result = await db.execute(
             select(QAPair).where(QAPair.approval_request_id == request_id)
         )
         for qa in qa_result.scalars().all():
             if approval_req.request_type == "qa_deletion":
-                # 删除审批撤回：恢复 QA 状态为 approved
+                # 删除审批撤回：恢复 QA 状态为 approved（取消删除标记）
                 qa.status = "approved"
             else:
                 # QA 审批撤回：恢复为 pending_review
                 qa.status = "pending_review"
+            # 清除审批请求关联
+            qa.approval_request_id = None
 
     await db.flush()
     return ApiResponse(message="审批已撤回")

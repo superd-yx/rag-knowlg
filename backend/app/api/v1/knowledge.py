@@ -1337,6 +1337,59 @@ async def _update_qa_count(approval_req: ApprovalRequest, db: AsyncSession) -> N
     approval_req.auto_check_result = {**existing, "qa_count": qa_count}
 
 
+async def _get_or_create_qa_deletion_request(
+    knowledge_id: uuid.UUID,
+    current_user: dict,
+    db: AsyncSession,
+) -> ApprovalRequest:
+    """获取或创建 qa_deletion 类型的 ApprovalRequest
+
+    同一知识条目下若已有当前用户发起的 pending 的 qa_deletion 审批请求则复用，否则创建新的。
+    用于已审批 QA 对的批量删除审批（仅删除 QA 对，不删除关联知识条目）。
+    """
+    existing = await db.execute(
+        select(ApprovalRequest).where(
+            ApprovalRequest.knowledge_id == knowledge_id,
+            ApprovalRequest.request_type == "qa_deletion",
+            ApprovalRequest.status == "pending",
+            ApprovalRequest.submitter_id == uuid.UUID(current_user["user_id"]),
+        ).limit(1)
+    )
+    approval_req = existing.scalar_one_or_none()
+    if approval_req is not None:
+        return approval_req
+
+    wf_result = await db.execute(
+        select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
+    )
+    workflow = wf_result.scalar_one_or_none()
+    approval_req = ApprovalRequest(
+        workflow_id=workflow.id if workflow else None,
+        knowledge_id=knowledge_id,
+        submitter_id=uuid.UUID(current_user["user_id"]),
+        status="pending",
+        current_step=0,
+        request_type="qa_deletion",
+        auto_check_result={"passed": True, "issues": [], "qa_count": 0},
+    )
+    db.add(approval_req)
+    await db.flush()
+    return approval_req
+
+
+async def _update_qa_deletion_count(approval_req: ApprovalRequest, db: AsyncSession) -> None:
+    """更新 qa_deletion 审批请求 auto_check_result 中的 qa_count 字段"""
+    count_result = await db.execute(
+        select(func.count()).select_from(QAPair).where(
+            QAPair.approval_request_id == approval_req.id,
+            QAPair.status == "pending_deletion",
+        )
+    )
+    qa_count = count_result.scalar() or 0
+    existing = approval_req.auto_check_result or {}
+    approval_req.auto_check_result = {**existing, "qa_count": qa_count}
+
+
 @router.put("/qa-pairs/{qa_id}", response_model=ApiResponse)
 async def update_qa_pair(
     qa_id: uuid.UUID,
@@ -1395,28 +1448,18 @@ async def delete_qa_pair(
         raise HTTPException(status_code=404, detail="问答对不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
-    # 已审批通过的 QA 对删除需走审批流程
+    # 已审批通过的 QA 对删除需走审批流程（仅删除 QA 对本身，不删除关联知识条目）
     if qa.status == "approved":
-        # 创建 QA 删除审批请求
-        wf_result = await db.execute(
-            select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
-        )
-        workflow = wf_result.scalar_one_or_none()
-        deletion_req = ApprovalRequest(
-            workflow_id=workflow.id if workflow else None,
-            knowledge_id=qa.knowledge_id,
-            submitter_id=uuid.UUID(current_user["user_id"]),
-            status="pending",
-            current_step=0,
-            request_type="qa_deletion",
-            auto_check_result={"passed": True, "issues": [], "qa_id": str(qa.id), "question": qa.question[:100]},
-        )
-        db.add(deletion_req)
-        await db.flush()
-        # 标记 QA 对为待删除（不直接删除，等审批通过后再删）
+        # 同一知识条目下若已有 pending 的 qa_deletion 审批请求则复用，否则创建新的
+        deletion_req = await _get_or_create_qa_deletion_request(qa.knowledge_id, current_user, db)
+        # 回填 approval_request_id，便于撤回/拒绝时通过该字段查询并恢复状态
+        qa.approval_request_id = deletion_req.id
         qa.status = "pending_deletion"
-        await db.flush()
-        return ApiResponse(message="该问答对已审批通过，删除请求已提交审批", data={"approval_request_id": str(deletion_req.id), "needs_approval": True})
+        await _update_qa_deletion_count(deletion_req, db)
+        return ApiResponse(
+            message="该问答对已审批通过，删除请求已提交审批（仅删除问答对，不影响知识条目）",
+            data={"approval_request_id": str(deletion_req.id), "needs_approval": True},
+        )
 
     await db.delete(qa)
     await db.commit()
@@ -1450,32 +1493,33 @@ async def batch_delete_qa_pairs(
     deleted_count = 0
     pending_deletion_count = 0
     # 已审批通过的 QA 对删除需走审批流程；非已审批的直接删除
+    # 仅删除 QA 对本身，不删除关联的知识条目
     approved_pairs = [p for p in pairs if p.status == "approved"]
     non_approved_pairs = [p for p in pairs if p.status != "approved"]
-    if approved_pairs:
-        wf_result = await db.execute(
-            select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
-        )
-        workflow = wf_result.scalar_one_or_none()
-        for qa in approved_pairs:
-            deletion_req = ApprovalRequest(
-                workflow_id=workflow.id if workflow else None,
-                knowledge_id=qa.knowledge_id,
-                submitter_id=uuid.UUID(current_user["user_id"]),
-                status="pending",
-                current_step=0,
-                request_type="qa_deletion",
-                auto_check_result={"passed": True, "issues": [], "qa_id": str(qa.id), "question": qa.question[:100]},
+    # 按知识条目分组：同一知识条目下的多个 QA 对合并为一条 qa_deletion 审批请求
+    approval_req_map: dict = {}
+    for qa in approved_pairs:
+        if qa.knowledge_id not in approval_req_map:
+            approval_req_map[qa.knowledge_id] = await _get_or_create_qa_deletion_request(
+                qa.knowledge_id, current_user, db
             )
-            db.add(deletion_req)
-            qa.status = "pending_deletion"
-            pending_deletion_count += 1
+        deletion_req = approval_req_map[qa.knowledge_id]
+        # 回填 approval_request_id，便于撤回/拒绝时通过该字段查询并恢复状态
+        qa.approval_request_id = deletion_req.id
+        qa.status = "pending_deletion"
+        pending_deletion_count += 1
+    # 更新各审批请求关联的 QA 对数量
+    for deletion_req in approval_req_map.values():
+        await _update_qa_deletion_count(deletion_req, db)
     for qa in non_approved_pairs:
         await db.delete(qa)
         deleted_count += 1
     await db.flush()
     await db.commit()
-    return ApiResponse(message=f"成功删除 {deleted_count} 个问答对，{pending_deletion_count} 个已提交删除审批", data={"deleted_count": deleted_count, "pending_deletion_count": pending_deletion_count})
+    return ApiResponse(
+        message=f"成功删除 {deleted_count} 个问答对，{pending_deletion_count} 个已提交删除审批（仅删除问答对，不影响知识条目）",
+        data={"deleted_count": deleted_count, "pending_deletion_count": pending_deletion_count},
+    )
 
 
 @router.get("/qa-pairs/search", response_model=ApiResponse)

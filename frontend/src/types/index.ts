@@ -154,7 +154,7 @@ export interface ApprovalRequest {
   current_step_name?: string;
   workflow_steps?: any[];
   workflow_name?: string;
-  request_type?: string;  // 'knowledge_item' | 'qa_pairs' | 'document_access'
+  request_type?: string;  // 'knowledge_item' | 'qa_pairs' | 'qa_deletion' | 'document_access'
   qa_count?: number;      // 关联 QA 对数量（仅 qa_pairs 类型）
   // 模块 A：document_access 类型字段
   access_type?: 'preview' | 'download';

@@ -28,6 +28,22 @@ export interface KnowledgeItemPreview {
   file_url?: string | null;
 }
 
+// qa_deletion 类型：待删除 QA 对列表 + 所属知识条目上下文
+export interface QaDeletionPreview {
+  request_type: 'qa_deletion';
+  knowledge_item: {
+    id: string;
+    title: string;
+    kb_name: string;
+    kb_id: string;
+    version: number;
+    status: string;
+    file_type: string | null;
+  };
+  qa_pairs: QAPair[];
+  qa_count: number;
+}
+
 export interface ApproveModalProps {
   open: boolean;
   action: 'approve' | 'reject' | null;
@@ -46,6 +62,9 @@ export interface ApproveModalProps {
   // B4: 知识条目内容预览（knowledge 类型审批用）
   itemData: KnowledgeItemPreview | null;
   itemLoading: boolean;
+  // qa_deletion 类型：待删除 QA 对 + 所属知识条目
+  qaDeletionData: QaDeletionPreview | null;
+  qaDeletionLoading: boolean;
   // Task 17: 转审成功回调（刷新列表 + 关闭主 Modal）
   onSuccess?: () => void;
 }
@@ -79,6 +98,8 @@ export default function ApproveModal({
   qaPairsLoading,
   itemData,
   itemLoading,
+  qaDeletionData,
+  qaDeletionLoading,
   onSuccess,
 }: ApproveModalProps) {
   // 当前登录用户（用于文件预览水印）
@@ -87,6 +108,7 @@ export default function ApproveModal({
     ? `${currentUser.display_name || currentUser.username}（${currentUser.employee_no || currentUser.username}）`
     : '';
   const isQaPairs = request?.request_type === 'qa_pairs';
+  const isQaDeletion = request?.request_type === 'qa_deletion';
   const isDocumentAccess = request?.request_type === 'document_access';
   const [contentExpanded, setContentExpanded] = useState(false);
   // Task 17: 转审相关 state
@@ -115,6 +137,9 @@ export default function ApproveModal({
   const modalTitle = (() => {
     if (isQaPairs) {
       return action === 'approve' ? '批量审批 QA 对' : '驳回 QA 对审批';
+    }
+    if (isQaDeletion) {
+      return action === 'approve' ? '审批删除 QA 对' : '驳回删除 QA 对审批';
     }
     if (isDocumentAccess) {
       return action === 'approve' ? '审批文档访问申请' : '驳回文档访问申请';
@@ -166,7 +191,7 @@ export default function ApproveModal({
       open={open}
       onOk={onOk}
       onCancel={onCancel}
-      width={isQaPairs ? 900 : (isDocumentAccess ? 720 : (action === 'approve' ? 900 : 520))}
+      width={isQaPairs || isQaDeletion ? 900 : (isDocumentAccess ? 720 : (action === 'approve' ? 900 : 520))}
       styles={{ body: { maxHeight: '65vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
       footer={[
         <Button key="cancel" onClick={onCancel}>取消</Button>,
@@ -221,6 +246,59 @@ export default function ApproveModal({
               pagination={qaPairs.length > 10 ? { pageSize: 10 } : false}
             />
           )}
+        </div>
+      ) : isQaDeletion ? (
+        <div style={{ marginBottom: 16 }}>
+          <Alert
+            type="warning"
+            message="QA 对删除审批"
+            description="审批通过后将删除以下问答对（仅删除问答对本身，不会删除关联的知识条目）。"
+            style={{ marginBottom: 16 }}
+            showIcon
+          />
+          {/* 所属知识条目上下文 */}
+          {qaDeletionData?.knowledge_item && (
+            <div style={{ marginBottom: 16, padding: 12, background: '#fafafa', borderRadius: 4, border: '1px solid #f0f0f0' }}>
+              <div style={{ marginBottom: 8, color: '#666', fontSize: 13, fontWeight: 500 }}>
+                所属知识条目（仅供参考，不会被删除）：
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                <Text strong style={{ fontSize: 13 }}>{qaDeletionData.knowledge_item.title}</Text>
+                {qaDeletionData.knowledge_item.file_type && <Tag>{qaDeletionData.knowledge_item.file_type}</Tag>}
+                <Tag color="blue">v{qaDeletionData.knowledge_item.version}</Tag>
+                {qaDeletionData.knowledge_item.kb_name && (
+                  <Tag color="geekblue">{qaDeletionData.knowledge_item.kb_name}</Tag>
+                )}
+                <Tag color={qaDeletionData.knowledge_item.status === 'approved' ? 'green' : 'orange'}>
+                  {qaDeletionData.knowledge_item.status}
+                </Tag>
+              </div>
+            </div>
+          )}
+          {/* 待删除 QA 对列表 */}
+          <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>
+            待删除 QA 对（共 {qaDeletionData?.qa_count ?? 0} 条，批量{action === 'approve' ? '删除' : '驳回'}将作用于全部）：
+          </div>
+          {qaDeletionLoading ? (
+            <div style={{ textAlign: 'center', padding: 24 }}>
+              <Spin tip="加载待删除 QA 对…" />
+            </div>
+          ) : qaDeletionData && qaDeletionData.qa_pairs.length > 0 ? (
+            <Table
+              columns={qaColumns}
+              dataSource={qaDeletionData.qa_pairs}
+              rowKey="id"
+              size="small"
+              pagination={qaDeletionData.qa_pairs.length > 10 ? { pageSize: 10 } : false}
+            />
+          ) : (
+            <div style={{ color: '#999', padding: 16, background: '#fafafa', borderRadius: 4 }}>
+              暂无待删除的 QA 对
+            </div>
+          )}
+          <p style={{ marginTop: 12 }}>
+            {action === 'approve' ? '确认删除以上问答对？此操作不可撤销。' : '确认驳回此删除申请？驳回后问答对将保持原状。'}
+          </p>
         </div>
       ) : isDocumentAccess ? (
         <>

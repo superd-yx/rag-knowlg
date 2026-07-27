@@ -109,7 +109,7 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
       <Space>
         {onPreview && (
           <Button size="small" icon={<EyeOutlined />} onClick={() => onPreview(record)}>
-            预览文件
+            {record.request_type === 'qa_deletion' ? '查看 QA 对' : (record.request_type === 'qa_pairs' ? '查看 QA 对' : '预览文件')}
           </Button>
         )}
         {showActions && onAction && record.status === 'pending' && isCurrentAssignee(record) && (
