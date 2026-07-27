@@ -112,7 +112,8 @@ def run_tests_task(test_run_id: str, scope: str, scripts: list = None):
             failures = sum(s.get("failures", 0) for s in report["testsuites"])
             skipped = sum(s.get("skipped", 0) for s in report["testsuites"])
             errors = sum(s.get("errors", 0) for s in report["testsuites"])
-            # test_cases 模式下，无脚本的用例数计入 skipped
+            # test_cases 模式下，无脚本的用例数（API 层记录的 run.skipped）累加到 skipped
+            # 注意：API 层已把无脚本用例数写入 run.skipped，task 层在此累加一次即可，避免重复
             if scope == "test_cases" and run.skipped:
                 skipped += run.skipped
             run.total = total + (run.skipped if scope == "test_cases" else 0)
@@ -120,7 +121,13 @@ def run_tests_task(test_run_id: str, scope: str, scripts: list = None):
             run.failed = failures + errors
             run.skipped = skipped
             run.report_json = report
-            run.status = "success" if run.failed == 0 else "failed"
+            # 状态判定：无可执行脚本（total==0）记为 skipped；有可执行且 failed==0 记为 success；否则 failed
+            if scope == "test_cases" and run.total == 0:
+                run.status = "skipped"
+            elif run.failed == 0:
+                run.status = "success"
+            else:
+                run.status = "failed"
             logger.info(
                 f"[ops.run_tests] 测试完成 test_run_id={test_run_id} "
                 f"total={run.total} passed={run.passed} failed={run.failed} skipped={run.skipped}"
@@ -133,6 +140,12 @@ def run_tests_task(test_run_id: str, scope: str, scripts: list = None):
             run.duration_ms = int((time.time() - started_at) * 1000)
             run.finished_at = datetime.now(timezone.utc)
             db.commit()
+            # 失败时发送邮件通知（SMTP 未配置时降级为 warning 日志）
+            if run.status == "failed":
+                try:
+                    _send_test_failure_email(run, report)
+                except Exception as e:
+                    logger.warning(f"[run_tests_task] 邮件通知失败: {e}", exc_info=True)
 
 
 def _run_backend_tests() -> dict:
@@ -245,3 +258,156 @@ def _parse_junit_xml(xml_path: str) -> dict:
     except ET.ParseError as e:
         logger.error(f"[ops.run_tests] JUnit XML 解析失败: {e}")
         return {"testsuites": []}
+
+
+def _send_test_failure_email(run, report: dict) -> None:
+    """测试失败时发送邮件通知。SMTP 未配置时仅 warning 不抛错。"""
+    import os
+    import smtplib
+    from email.mime.text import MIMEText
+    from email.mime.multipart import MIMEMultipart
+
+    smtp_host = os.getenv("SMTP_HOST")
+    smtp_port = int(os.getenv("SMTP_PORT", "587"))
+    smtp_user = os.getenv("SMTP_USER")
+    smtp_password = os.getenv("SMTP_PASSWORD")
+    smtp_from = os.getenv("SMTP_FROM", smtp_user or "noreply@example.com")
+    recipients = os.getenv("TEST_FAILURE_EMAIL_TO", "")
+
+    if not smtp_host or not recipients:
+        logger.warning("[test_failure_email] SMTP_HOST 或 TEST_FAILURE_EMAIL_TO 未配置，跳过邮件通知")
+        return
+
+    # 从 JUnit report 提取失败用例清单
+    failed_cases = []
+    for suite in report.get("testsuites", []):
+        for tc in suite.get("testcases", []):
+            if tc.get("status") in ("failed", "error"):
+                # 提取堆栈前 5 行
+                stack = tc.get("stack_trace") or tc.get("failure") or tc.get("error") or ""
+                stack_lines = stack.strip().split("\n")[:5]
+                failed_cases.append({
+                    "name": tc.get("name", "unknown"),
+                    "classname": tc.get("classname", ""),
+                    "status": tc.get("status"),
+                    "stack": "\n".join(stack_lines),
+                })
+
+    # 构造邮件正文
+    trigger_type = "定时" if (run.report_json or {}).get("trigger_type") == "scheduled" else "手动"
+    frontend_base = os.getenv("FRONTEND_BASE_URL", "http://localhost:3000")
+    report_link = f"{frontend_base}/ops/tests?tab=runs&run_id={run.id}"
+
+    body_lines = [
+        f"<h3>[测试失败] run #{run.id}</h3>",
+        f"<p><strong>触发方式：</strong>{trigger_type}</p>",
+        f"<p><strong>Scope：</strong>{run.scope}</p>",
+        f"<p><strong>统计：</strong>总计 {run.total} / 通过 {run.passed} / 失败 {run.failed} / 跳过 {run.skipped}</p>",
+        f"<p><strong>耗时：</strong>{run.duration_ms or 0} ms</p>",
+        f"<p><strong>开始时间：</strong>{run.started_at}</p>",
+        f"<p><strong>报告链接：</strong><a href=\"{report_link}\">{report_link}</a></p>",
+        f"<h4>失败用例清单（共 {len(failed_cases)} 个）：</h4>",
+    ]
+    for i, c in enumerate(failed_cases, 1):
+        body_lines.append(f"<h5>{i}. {c['name']}</h5>")
+        if c["classname"]:
+            body_lines.append(f"<p><em>{c['classname']}</em></p>")
+        body_lines.append(f"<pre style='background:#f5f5f5;padding:8px;'>{c['stack']}</pre>")
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = f"[测试失败] run #{run.id} - {run.failed}/{run.total} 失败"
+    msg["From"] = smtp_from
+    msg["To"] = recipients
+    msg.attach(MIMEText("\n".join(body_lines), "html"))
+
+    try:
+        with smtplib.SMTP(smtp_host, smtp_port) as server:
+            if smtp_user and smtp_password:
+                server.starttls()
+                server.login(smtp_user, smtp_password)
+            server.sendmail(smtp_from, recipients.split(","), msg.as_string())
+        logger.info(f"[test_failure_email] 邮件已发送至 {recipients}, run_id={run.id}")
+    except Exception as e:
+        logger.warning(f"[test_failure_email] 邮件发送失败: {e}", exc_info=True)
+
+
+@celery_app.task(name="ops.run_scheduled_tests")
+def run_scheduled_tests_task():
+    """定时批量执行测试用例（由 Celery beat 触发）。
+
+    从 OpsConfig 读取 tests_schedule 配置（enabled/cron/modules/priorities），
+    查询符合条件的 active+auto+script_path 用例，创建 TestRun 后调用 run_tests_task。
+    """
+    from app.models.ops import OpsConfig, TestCase
+
+    logger.info("[ops.run_scheduled_tests] 定时回归任务触发")
+
+    try:
+        with sync_session_scope() as db:
+            # 读取调度配置
+            config_row = db.query(OpsConfig).filter_by(category="tests_schedule").first()
+            if config_row and config_row.value:
+                cfg = config_row.value
+            else:
+                cfg = {"enabled": False, "cron": "0 2 * * *", "modules": [], "priorities": []}
+
+            if not cfg.get("enabled", False):
+                logger.info("[ops.run_scheduled_tests] 调度未启用，跳过")
+                return {"skipped": True, "reason": "schedule disabled"}
+
+            modules = cfg.get("modules") or []
+            priorities = cfg.get("priorities") or []
+
+            # 查询符合条件的用例
+            q = db.query(TestCase).filter(
+                TestCase.status == "active",
+                TestCase.auto == True,  # noqa: E712
+                TestCase.script_path.isnot(None),
+                TestCase.script_path != "",
+            )
+            if modules:
+                q = q.filter(TestCase.module.in_(modules))
+            if priorities:
+                q = q.filter(TestCase.priority.in_(priorities))
+
+            rows = q.all()
+            scripts = [tc.script_path for tc in rows]
+
+            if not scripts:
+                logger.warning("[ops.run_scheduled_tests] 无符合条件的可执行用例")
+                # 仍创建一条 TestRun 记录便于追溯
+                run = TestRun(
+                    scope="test_cases",
+                    status="skipped",
+                    total=0,
+                    passed=0,
+                    failed=0,
+                    skipped=0,
+                    report_json={"testsuites": [], "skipped_cases": [], "reason": "no eligible test cases"},
+                )
+                db.add(run)
+                db.commit()
+                db.refresh(run)
+                return {"test_run_id": str(run.id), "status": "skipped"}
+
+            # 创建 TestRun 记录
+            run = TestRun(
+                scope="test_cases",
+                status="pending",
+                total=len(scripts),
+                passed=0,
+                failed=0,
+                skipped=0,
+                report_json={"scripts": scripts, "trigger_type": "scheduled"},
+            )
+            db.add(run)
+            db.commit()
+            db.refresh(run)
+
+            # 派发给 run_tests_task 异步执行
+            run_tests_task.delay(str(run.id), "test_cases", scripts)
+            logger.info(f"[ops.run_scheduled_tests] 已派发 {len(scripts)} 个用例到 run_tests_task, run_id={run.id}")
+            return {"test_run_id": str(run.id), "scripts_count": len(scripts)}
+    except Exception as e:
+        logger.error(f"[ops.run_scheduled_tests] 任务执行失败: {e}", exc_info=True)
+        return {"error": str(e)}

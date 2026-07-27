@@ -10,7 +10,7 @@ from app.core.database import get_db
 from app.core.security import get_current_user, hash_password, PermissionChecker
 from app.models.user import User
 from app.models.analytics import AuditLog
-from app.schemas import UserCreate, UserResponse, ApiResponse
+from app.schemas import UserCreate, UserResponse, ApiResponse, to_utc_iso
 
 router = APIRouter()
 
@@ -52,8 +52,8 @@ async def list_users(
             "status": u.status,
             "display_name": u.display_name,
             "employee_no": u.employee_no,
-            "last_login_at": u.last_login_at.isoformat() if u.last_login_at else None,
-            "created_at": u.created_at.isoformat() if u.created_at else None,
+            "last_login_at": to_utc_iso(u.last_login_at),
+            "created_at": to_utc_iso(u.created_at),
         } for u in users],
         "total": total,
         "page": page,
@@ -204,7 +204,7 @@ async def list_audit_logs(
             "resource_id": str(log.resource_id) if log.resource_id else None,
             "detail": log.detail,
             "ip_address": log.ip_address,
-            "created_at": log.created_at.isoformat() if log.created_at else None,
+            "created_at": to_utc_iso(log.created_at),
         } for log in logs],
         "total": total,
         "page": page,
@@ -251,7 +251,7 @@ async def list_tenants(
         "code": t.code,
         "status": t.status,
         "semantic_cache_threshold": t.semantic_cache_threshold,  # A3: NULL 表示用全局默认
-        "created_at": t.created_at.isoformat() if t.created_at else None,
+        "created_at": to_utc_iso(t.created_at),
     } for t in tenants])
 
 

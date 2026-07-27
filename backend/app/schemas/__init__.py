@@ -1,10 +1,41 @@
 """
 Pydantic 请求/响应模式
 """
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
 from typing import Optional, List, Any
-from datetime import datetime
+from datetime import datetime, timezone
 from uuid import UUID
+
+
+def to_utc_iso(v: Optional[datetime]) -> Optional[str]:
+    """把 datetime 序列化为带 +00:00 后缀的 ISO 8601 字符串。
+
+    数据库 DateTime 列存 UTC 但无时区信息，这里显式补 UTC 时区标记，
+    保证 API 响应里所有 datetime 字段统一形如 `2026-07-26T08:42:58.085723+00:00`。
+    已带时区的 datetime 保留原时区输出。
+    """
+    if v is None:
+        return None
+    if v.tzinfo is None:
+        v = v.replace(tzinfo=timezone.utc)
+    return v.isoformat()
+
+
+class UTCSchema(BaseModel):
+    """所有 API 响应 schema 的基类。
+
+    - `from_attributes=True` 允许从 ORM 模型直接构造
+    - `@field_serializer('*')` 自动把声明为 datetime 的字段序列化为带 +00:00 后缀的 ISO 字符串
+    """
+    model_config = ConfigDict(from_attributes=True)
+
+    @field_serializer('*')
+    def _serialize_utc(self, value: Any) -> Any:
+        if isinstance(value, datetime):
+            if value.tzinfo is None:
+                return value.replace(tzinfo=timezone.utc).isoformat()
+            return value.isoformat()
+        return value
 
 
 # ========== 认证 ==========
@@ -35,7 +66,7 @@ class RefreshTokenRequest(BaseModel):
     refresh_token: str
 
 
-class UserResponse(BaseModel):
+class UserResponse(UTCSchema):
     id: UUID
     username: str
     email: Optional[str]
@@ -44,9 +75,6 @@ class UserResponse(BaseModel):
     display_name: Optional[str] = None
     avatar: Optional[str] = None
     created_at: datetime
-
-    class Config:
-        from_attributes = True
 
 
 class ChangePasswordRequest(BaseModel):
@@ -103,7 +131,7 @@ class KnowledgeBaseUpdate(BaseModel):
     allow_secret_download: Optional[bool] = None
 
 
-class KnowledgeBaseResponse(BaseModel):
+class KnowledgeBaseResponse(UTCSchema):
     id: UUID
     name: str
     description: Optional[str]
@@ -119,9 +147,6 @@ class KnowledgeBaseResponse(BaseModel):
     allow_secret_download: bool = False
     created_by_name: Optional[str] = None
     created_at: datetime
-
-    class Config:
-        from_attributes = True
 
 
 class KnowledgeItemCreate(BaseModel):
@@ -145,7 +170,7 @@ class KnowledgeItemUpdate(BaseModel):
     classification: Optional[str] = None
 
 
-class KnowledgeItemResponse(BaseModel):
+class KnowledgeItemResponse(UTCSchema):
     id: UUID
     kb_id: UUID
     title: str
@@ -163,9 +188,6 @@ class KnowledgeItemResponse(BaseModel):
     created_at: datetime
     updated_at: Optional[datetime] = None
 
-    class Config:
-        from_attributes = True
-
 
 # 模块 A：KB 成员管理 schema
 class KnowledgeBaseMemberCreate(BaseModel):
@@ -177,7 +199,7 @@ class KnowledgeBaseMemberUpdate(BaseModel):
     role: str = Field(..., pattern="^(kb_admin|kb_editor|kb_viewer)$")
 
 
-class KnowledgeBaseMemberResponse(BaseModel):
+class KnowledgeBaseMemberResponse(UTCSchema):
     id: UUID
     kb_id: UUID
     user_id: UUID
@@ -187,16 +209,13 @@ class KnowledgeBaseMemberResponse(BaseModel):
     username: Optional[str] = None
     display_name: Optional[str] = None
 
-    class Config:
-        from_attributes = True
-
 
 # 模块 A：文档访问审批请求 schema
 class DocumentAccessRequest(BaseModel):
     access_type: str = Field(..., pattern="^(preview|download)$")
 
 
-class KnowledgeVersionResponse(BaseModel):
+class KnowledgeVersionResponse(UTCSchema):
     """知识条目历史版本快照"""
     id: Optional[UUID] = None
     item_id: UUID
@@ -210,11 +229,8 @@ class KnowledgeVersionResponse(BaseModel):
     change_reason: Optional[str] = None
     created_at: datetime
 
-    class Config:
-        from_attributes = True
 
-
-class QAPairResponse(BaseModel):
+class QAPairResponse(UTCSchema):
     id: UUID
     knowledge_id: UUID
     question: str
@@ -225,9 +241,6 @@ class QAPairResponse(BaseModel):
     ask_count: int = 0
     approval_request_id: Optional[UUID] = None
     created_at: datetime
-
-    class Config:
-        from_attributes = True
 
 
 class QAPairCreate(BaseModel):
@@ -263,9 +276,11 @@ class ChatMessageRequest(BaseModel):
     attachment_ids: List[str] = []
     # 兼容旧前端的 attachments 字段（纯文本列表，已 deprecated）
     attachments: List[str] = []
+    # 引用历史消息继续提问：被引用消息的内容+附件作为额外上下文段送入 LLM
+    quoted_message_id: Optional[str] = None
 
 
-class ChatMessageResponse(BaseModel):
+class ChatMessageResponse(UTCSchema):
     id: UUID
     session_id: UUID
     role: str
@@ -277,20 +292,14 @@ class ChatMessageResponse(BaseModel):
     latency_ms: Optional[int]
     created_at: datetime
 
-    class Config:
-        from_attributes = True
 
-
-class ChatSessionResponse(BaseModel):
+class ChatSessionResponse(UTCSchema):
     id: UUID
     title: Optional[str]
     status: str
     message_count: int
     created_at: datetime
     updated_at: datetime
-
-    class Config:
-        from_attributes = True
 
 
 class ChatFeedbackCreate(BaseModel):
@@ -312,7 +321,7 @@ class HotQuestionResponse(BaseModel):
 
 
 # ========== 对话链路追踪 ==========
-class ChatTraceResponse(BaseModel):
+class ChatTraceResponse(UTCSchema):
     """对话链路追踪单节点响应"""
     id: UUID
     trace_id: UUID
@@ -327,12 +336,9 @@ class ChatTraceResponse(BaseModel):
     node_metadata: Optional[dict] = None
     created_at: datetime
 
-    class Config:
-        from_attributes = True
-
 
 # ========== 审批 ==========
-class ApprovalRequestResponse(BaseModel):
+class ApprovalRequestResponse(UTCSchema):
     id: UUID
     workflow_id: UUID
     knowledge_id: UUID
@@ -346,9 +352,6 @@ class ApprovalRequestResponse(BaseModel):
     qa_count: Optional[int] = None
     created_at: datetime
     updated_at: datetime
-
-    class Config:
-        from_attributes = True
 
 
 class ApprovalActionRequest(BaseModel):

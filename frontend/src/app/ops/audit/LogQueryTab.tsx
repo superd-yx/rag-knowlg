@@ -6,6 +6,7 @@ import {
 import { ReloadOutlined, DownloadOutlined, SearchOutlined } from '@ant-design/icons';
 import { Line, Pie, Column } from '@ant-design/charts';
 import dayjs from 'dayjs';
+import { nowBeijing } from '@/lib/time';
 import { opsApi, adminApi } from '@/services/api';
 
 const { RangePicker } = DatePicker;
@@ -104,7 +105,7 @@ export default function LogQueryTab() {
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `audit_logs_${dayjs().format('YYYYMMDD_HHmmss')}.csv`;
+      a.download = `audit_logs_${nowBeijing().format('YYYYMMDD_HHmmss')}.csv`;
       a.click();
       window.URL.revokeObjectURL(url);
       message.success('导出成功');

@@ -299,6 +299,14 @@ export const opsApi = {
   updateMonitoringConfig: (data: any) => api.put('/ops/config/monitoring', data),
   getPipelineConfig: () => api.get('/ops/config/pipeline'),
   updatePipelineConfig: (data: any) => api.put('/ops/config/pipeline', data),
+  // Prompt 模板配置
+  getPromptTemplates: () => api.get('/ops/config/prompts'),
+  updatePromptTemplate: (key: string, template: string) =>
+    api.put(`/ops/config/prompts/${key}`, { template }),
+  resetPromptTemplate: (key: string) =>
+    api.post(`/ops/config/prompts/${key}/reset`),
+  previewPromptTemplate: (key: string, template: string, variables: Record<string, any>) =>
+    api.post(`/ops/config/prompts/${key}/preview`, { template, variables }),
   // 审计日志（基础）
   getAuditLogs: (params?: any) => api.get('/ops/audit/logs', { params }),
   getAuditLog: (logId: string) => api.get(`/ops/audit/logs/${logId}`),
@@ -319,6 +327,10 @@ export const opsApi = {
   // 操作回放
   getReplayByUser: (userId: string, params?: any) =>
     api.get(`/ops/audit/replay/user/${userId}`, { params }),
+  getReplayRecent: (params?: { limit?: number; start_time?: string; end_time?: string }) =>
+    api.get('/ops/audit/replay/recent', { params }),
+  getReplayActiveUsers: (params?: { limit?: number }) =>
+    api.get('/ops/audit/replay/active-users', { params }),
   getReplaySessions: (params?: any) => api.get('/ops/audit/replay/sessions', { params }),
   getReplayByIpUa: (params: {
     ip: string;
@@ -331,6 +343,11 @@ export const opsApi = {
   getAuditReport: (id: string) => api.get(`/ops/audit/reports/${id}`),
   downloadAuditReport: (id: string) =>
     api.get(`/ops/audit/reports/${id}/download`, { responseType: 'blob' }),
+  exportAuditReport: (id: string, format: 'word' | 'pdf') =>
+    api.get(`/ops/audit/reports/${id}/export`, {
+      params: { format },
+      responseType: 'blob',
+    }),
   generateAuditReport: (data: {
     period_type: string;
     period_start: string;
@@ -344,6 +361,28 @@ export const opsApi = {
   updateRetention: (data: any) => api.put('/ops/audit/retention', data),
   archiveNow: (data: { before_date: string }) =>
     api.post('/ops/audit/retention/archive-now', data),
+  // 诉讼保留（Legal Hold）
+  getAuditHolds: (params?: {
+    page?: number;
+    page_size?: number;
+    hold_type?: 'user' | 'resource';
+    user_id?: string;
+    resource_type?: string;
+  }) => api.get('/ops/audit/holds', { params }),
+  createAuditHold: (data: {
+    hold_type: 'user' | 'resource';
+    user_id?: string;
+    resource_type?: string;
+    resource_id?: string;
+    reason?: string;
+    expires_at?: string;
+  }) => api.post('/ops/audit/holds', data),
+  deleteAuditHold: (id: string) => api.delete(`/ops/audit/holds/${id}`),
+  checkActiveHold: (params: {
+    user_id?: string;
+    resource_type?: string;
+    resource_id?: string;
+  }) => api.get('/ops/audit/holds/active-check', { params }),
   // ========== 对话链路追踪 ==========
   getChatTraces: (params?: any) => api.get('/ops/traces', { params }),
   getChatTrace: (traceId: string) => api.get(`/ops/traces/${traceId}`),

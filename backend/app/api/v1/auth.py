@@ -31,6 +31,7 @@ from app.schemas import (
     ChangePasswordRequest, UpdateProfileRequest, ApiResponse,
     # Task 15 / 16
     MFAVerifyRequest, MFALoginRequest, SSOCallbackRequest,
+    to_utc_iso,
 )
 
 router = APIRouter()
@@ -250,7 +251,7 @@ async def get_me(current_user: dict = Depends(get_current_user), db: AsyncSessio
         "status": user.status,
         "display_name": user.display_name,
         "avatar": user.avatar,
-        "created_at": user.created_at.isoformat() if user.created_at else None,
+        "created_at": to_utc_iso(user.created_at),
     })
 
 

@@ -27,7 +27,7 @@ from app.schemas import (
     QAPairResponse, QAPairCreate, QAPairBatchImport, QAPairUpdate,
     KnowledgeBaseMemberCreate, KnowledgeBaseMemberUpdate, KnowledgeBaseMemberResponse,
     DocumentAccessRequest,
-    ApiResponse, PaginatedResponse
+    ApiResponse, PaginatedResponse, to_utc_iso,
 )
 
 router = APIRouter()
@@ -227,7 +227,7 @@ async def list_knowledge_bases(
             "allow_secret_preview": kb.allow_secret_preview,
             "allow_secret_download": kb.allow_secret_download,
             "created_by_name": created_by_name,
-            "created_at": kb.created_at.isoformat() if kb.created_at else None,
+            "created_at": to_utc_iso(kb.created_at),
         })
 
     return ApiResponse(data={
@@ -422,8 +422,8 @@ async def list_knowledge_items(
             "created_by_name": created_by_name,
             "updated_by_name": updated_by_name,
             "approved_by_name": approved_by_name,
-            "created_at": item.created_at.isoformat() if item.created_at else None,
-            "updated_at": item.updated_at.isoformat() if item.updated_at else None,
+            "created_at": to_utc_iso(item.created_at),
+            "updated_at": to_utc_iso(item.updated_at),
         })
 
     return ApiResponse(data={
@@ -731,7 +731,7 @@ async def list_item_versions(
         "changed_by_name": current_user_name,
         "changed_by_employee_no": current_user_emp,
         "change_reason": "当前版本",
-        "created_at": item.updated_at.isoformat() if item.updated_at else (item.created_at.isoformat() if item.created_at else None),
+        "created_at": to_utc_iso(item.updated_at) or to_utc_iso(item.created_at),
     }
     return ApiResponse(data={"items": [current_snapshot] + items, "current_version": item.version})
 
@@ -1003,7 +1003,6 @@ async def upload_document(
 
     # 创建知识条目（status='pending' 等待异步解析）
     # 标题去除文件后缀，仅保留文件名（避免展示层出现 "xxx.pdf"）
-    import os
     _filename_no_ext = os.path.splitext(file.filename)[0] if file.filename else file.filename
     item = KnowledgeItem(
         id=item_id,
@@ -1590,7 +1589,7 @@ async def list_kb_members(
             "kb_id": str(m.kb_id),
             "user_id": str(m.user_id),
             "role": m.role,
-            "granted_at": m.granted_at.isoformat() if m.granted_at else None,
+            "granted_at": to_utc_iso(m.granted_at),
             "granted_by": str(m.granted_by) if m.granted_by else None,
             "username": row.username,
             "display_name": row.display_name,
@@ -1738,7 +1737,7 @@ async def request_document_access(
             message="已有有效访问令牌",
             data={
                 "has_token": True,
-                "expires_at": existing_token.expires_at.isoformat(),
+                "expires_at": to_utc_iso(existing_token.expires_at),
                 "access_type": existing_token.access_type,
             },
         )
@@ -1818,7 +1817,7 @@ async def get_document_access_status(
     async def _status_for(at: str) -> dict:
         token = await _get_active_access_token(db, item.id, user_uuid, at)
         if token:
-            return {"allowed": True, "has_token": True, "expires_at": token.expires_at.isoformat()}
+            return {"allowed": True, "has_token": True, "expires_at": to_utc_iso(token.expires_at)}
         req_result = await db.execute(
             select(ApprovalRequest).where(
                 ApprovalRequest.knowledge_id == item.id,

@@ -729,6 +729,69 @@ async def send_message(
         # 兼容旧前端：直接使用纯文本作为附件上下文
         attachment_texts = legacy_attachments
 
+    # 引用历史消息继续提问：把被引用消息关联的附件解析文本作为上下文段送入 LLM
+    quoted_message_id = data.quoted_message_id
+    quoted_meta: Optional[dict] = None  # {message_id, role, content_preview, attachments:[...]}
+    quoted_msg = None           # 被引用的消息对象（供后续 history 过滤使用）
+    source_msg_for_atts = None  # 附件来源消息（引用 assistant 时为其前一条 user 消息）
+    if quoted_message_id:
+        try:
+            qm_uuid = uuid.UUID(quoted_message_id)
+        except (ValueError, AttributeError):
+            qm_uuid = None
+        if qm_uuid is not None:
+            qm_result = await db.execute(
+                select(ChatMessage).where(
+                    ChatMessage.id == qm_uuid,
+                    ChatMessage.session_id == session_id,  # 同会话校验，防越权引用
+                )
+            )
+            quoted_msg = qm_result.scalar_one_or_none()
+            if quoted_msg is not None:
+                # 确定附件来源消息：
+                # - 引用 user 消息：直接取其 attachments
+                # - 引用 assistant 消息：取其前一条 user 消息的 attachments
+                #   （附件元信息只存在 user 消息上，assistant 消息没有 attachments 字段）
+                source_msg_for_atts = quoted_msg
+                if quoted_msg.role == "assistant":
+                    prev_user_result = await db.execute(
+                        select(ChatMessage).where(
+                            ChatMessage.session_id == session_id,
+                            ChatMessage.role == "user",
+                            ChatMessage.created_at < quoted_msg.created_at,
+                        ).order_by(ChatMessage.created_at.desc()).limit(1)
+                    )
+                    prev_user = prev_user_result.scalar_one_or_none()
+                    if prev_user:
+                        source_msg_for_atts = prev_user
+
+                src_atts = source_msg_for_atts.attachments or [] if source_msg_for_atts else []
+                quoted_att_ids = [a.get("attachment_id") for a in src_atts if a.get("attachment_id")]
+                if quoted_att_ids:
+                    qa_result = await db.execute(
+                        select(ChatAttachment).where(
+                            ChatAttachment.id.in_([uuid.UUID(aid) for aid in quoted_att_ids]),
+                            ChatAttachment.session_id == session_id,
+                        )
+                    )
+                    quoted_atts = qa_result.scalars().all()
+                    for qatt in quoted_atts:
+                        attachment_texts.append(qatt.parsed_text)
+                        attachment_meta.append({
+                            "attachment_id": str(qatt.id),
+                            "file_name": qatt.file_name,
+                            "file_type": qatt.file_type,
+                            "inherited": True,  # 标记为引用继承
+                        })
+                # 不注入被引用消息原文：history_dicts 已包含完整对话上下文，
+                # 注入答案原文会导致小模型复述历史答案而非根据新问题从附件中回答
+                quoted_meta = {
+                    "message_id": str(quoted_msg.id),
+                    "role": quoted_msg.role,
+                    "content_preview": (quoted_msg.content or "")[:80],
+                    "attachments": [a.get("file_name") for a in src_atts],
+                }
+
     # 将附件元信息写入用户消息（持久化，供历史会话复现）
     if attachment_meta:
         user_msg.attachments = attachment_meta
@@ -740,7 +803,19 @@ async def send_message(
     )
     history = history_result.scalars().all()
     history.reverse()
-    history_dicts = [{"role": m.role, "content": m.content} for m in history if m.id != user_msg.id]
+
+    # 引用对话场景下排除被引用消息（及其对应的 Q&A 对）：
+    # 小模型（Qwen2.5-1.5B）在历史上下文中看到被引用答案时，倾向于复述历史答案，
+    # 而非根据新问题从附件中重新提取信息。排除后强制 LLM 基于附件回答新问题。
+    excluded_msg_ids = {user_msg.id}
+    if quoted_msg is not None:
+        excluded_msg_ids.add(quoted_msg.id)
+        # 若引用 assistant 消息，同时排除其前一条 user 消息（source_msg_for_atts），
+        # 避免遗留旧问题干扰新问题作答
+        if quoted_msg.role == "assistant" and source_msg_for_atts is not None \
+                and source_msg_for_atts.id != quoted_msg.id:
+            excluded_msg_ids.add(source_msg_for_atts.id)
+    history_dicts = [{"role": m.role, "content": m.content} for m in history if m.id not in excluded_msg_ids]
 
     intent_result = None
     # 提前 import，确保 except 分支也能使用
@@ -850,7 +925,7 @@ async def send_message(
     query_embedding = None
     tenant_label = str(tenant_id) if tenant_id else "global"
     # 附件查询不走缓存：答案与附件内容强绑定，相同 query 配不同附件应产生不同答案
-    if settings.CHAT_ANSWER_CACHE_ENABLED and not attachment_ids:
+    if settings.CHAT_ANSWER_CACHE_ENABLED and not attachment_ids and not quoted_message_id:
         fingerprint = await _knowledge_fingerprint(db, tenant_id)
         # ===== 链路追踪：节点 2 cache_exact =====
         ce_start = time.time()
@@ -894,15 +969,20 @@ async def send_message(
             await trace.record("cache_semantic", "skipped",
                                metadata={"reason": "exact_hit" if cached else "semantic_cache_disabled"})
     else:
-        # 缓存未启用 或 用户上传了附件（附件答案不可复用，跳过缓存）
-        skip_reason = "has_attachments" if (attachment_ids or attachment_texts) else "cache_disabled"
+        # 缓存未启用 或 用户上传了附件（附件答案不可复用，跳过缓存）或引用了历史消息
+        if attachment_ids or quoted_message_id:
+            skip_reason = "has_attachments"
+        elif attachment_texts:
+            skip_reason = "has_attachments"
+        else:
+            skip_reason = "cache_disabled"
         await trace.record("cache_exact", "skipped", metadata={"reason": skip_reason})
         await trace.record("cache_semantic", "skipped", metadata={"reason": skip_reason})
 
     # A1: 负缓存检查 - 精确+语义未命中时，若近期该 query 已被标记为 miss，直接返回降级响应
     # 避免 RAG 召回为空或 LLM 异常时热点 query 反复触发全链路
     negative_hit = False
-    if cached is None and settings.CHAT_NEGATIVE_CACHE_ENABLED and fingerprint is not None and not attachment_ids:
+    if cached is None and settings.CHAT_NEGATIVE_CACHE_ENABLED and fingerprint is not None and not attachment_ids and not quoted_message_id:
         negative_hit = await _get_negative_cache(tenant_id, data.content, fingerprint)
 
     # A3: 缓存请求埋点（exact_hit / semantic_hit / miss / negative_hit）
@@ -1131,66 +1211,84 @@ async def send_message(
 
     # RAG 检索：向量 + 关键词混合检索（RRF 融合）
     # 注：embedding 用原 query 计算（保持语义缓存一致性），改写仅影响关键词检索与图谱实体抽取
+    # 有附件时（直接上传或引用继承）跳过 RAG 检索：
+    # 用户主动上传附件意图明确，应只用附件作为参考来源，避免知识库内容污染附件回答
     rag_start = time.time()
     retriever_inst = HybridRetriever()
-    try:
-        retrieved_docs = await retriever_inst.retrieve(search_query, top_k=10, query_embedding=query_embedding)
-        rag_status = "success" if retrieved_docs else "success"  # 召回为空不算失败
-    except Exception as e:
-        logger.warning(f"RAG 检索失败: {e}")
+    if attachment_texts:
+        # 附件场景：跳过 RAG 检索，只用附件作为参考来源
         retrieved_docs = []
-        rag_status = "failed"
-        await trace.record("rag_retrieval", "failed",
-                           duration_ms=int((time.time() - rag_start) * 1000),
-                           error_message=str(e))
-    rag_ms = int((time.time() - rag_start) * 1000)
+        rag_status = "success"
+        rag_ms = 0
+        # 记录链路追踪：RAG 检索相关节点 skipped（query_rewrite 已在前方记录，不重复）
+        await trace.record("embedding", "skipped", metadata={"reason": "attachment_scenario_skip_rag"})
+        await trace.record("vector_search", "skipped", metadata={"reason": "attachment_scenario_skip_rag", "count": 0})
+        await trace.record("keyword_search", "skipped", metadata={"reason": "attachment_scenario_skip_rag", "count": 0})
+        await trace.record("graph_search", "skipped", metadata={"reason": "attachment_scenario_skip_rag", "count": 0})
+        await trace.record("rerank", "skipped", metadata={"reason": "attachment_scenario_skip_rag"})
+        await trace.record("rag_retrieval", "skipped",
+                           metadata={"reason": "attachment_scenario", "retrieved_count": 0})
+    else:
+        try:
+            retrieved_docs = await retriever_inst.retrieve(search_query, top_k=10, query_embedding=query_embedding)
+            rag_status = "success" if retrieved_docs else "success"  # 召回为空不算失败
+        except Exception as e:
+            logger.warning(f"RAG 检索失败: {e}")
+            retrieved_docs = []
+            rag_status = "failed"
+            await trace.record("rag_retrieval", "failed",
+                               duration_ms=int((time.time() - rag_start) * 1000),
+                               error_message=str(e))
+        rag_ms = int((time.time() - rag_start) * 1000)
 
     # ===== 链路追踪：节点 4-8 从 retriever.last_trace 读取子步骤 =====
-    # 若 embedding 已在语义缓存路径计算，则节点 4 已记录，此处不覆盖
-    sub_trace = getattr(retriever_inst, "last_trace", {}) or {}
-    emb_trace = sub_trace.get("embedding")
-    if emb_trace and emb_trace.get("status") != "skipped":
-        # retriever 内部计算的 embedding（query_embedding 为 None 时）
-        await trace.record("embedding", emb_trace["status"],
-                           duration_ms=emb_trace.get("duration_ms"),
-                           error_message=emb_trace.get("error"),
-                           metadata={"path": "rag_retrieval"})
-    elif not query_embedding:
-        # 未经过缓存路径也未经过 retriever 计算（异常情况）
-        await trace.record("embedding", "skipped", metadata={"reason": "not_triggered"})
+    # 附件场景下已在上方记录所有 RAG 节点为 skipped，此处跳过避免重复
+    if not attachment_texts:
+        # 若 embedding 已在语义缓存路径计算，则节点 4 已记录，此处不覆盖
+        sub_trace = getattr(retriever_inst, "last_trace", {}) or {}
+        emb_trace = sub_trace.get("embedding")
+        if emb_trace and emb_trace.get("status") != "skipped":
+            # retriever 内部计算的 embedding（query_embedding 为 None 时）
+            await trace.record("embedding", emb_trace["status"],
+                               duration_ms=emb_trace.get("duration_ms"),
+                               error_message=emb_trace.get("error"),
+                               metadata={"path": "rag_retrieval"})
+        elif not query_embedding:
+            # 未经过缓存路径也未经过 retriever 计算（异常情况）
+            await trace.record("embedding", "skipped", metadata={"reason": "not_triggered"})
 
-    vs_trace = sub_trace.get("vector_search", {})
-    await trace.record("vector_search", vs_trace.get("status", "skipped"),
-                       duration_ms=vs_trace.get("duration_ms"),
-                       error_message=vs_trace.get("error"),
-                       metadata={"count": vs_trace.get("count", 0)})
+        vs_trace = sub_trace.get("vector_search", {})
+        await trace.record("vector_search", vs_trace.get("status", "skipped"),
+                           duration_ms=vs_trace.get("duration_ms"),
+                           error_message=vs_trace.get("error"),
+                           metadata={"count": vs_trace.get("count", 0)})
 
-    ks_trace = sub_trace.get("keyword_search", {})
-    await trace.record("keyword_search", ks_trace.get("status", "skipped"),
-                       duration_ms=ks_trace.get("duration_ms"),
-                       error_message=ks_trace.get("error"),
-                       metadata={"count": ks_trace.get("count", 0)})
+        ks_trace = sub_trace.get("keyword_search", {})
+        await trace.record("keyword_search", ks_trace.get("status", "skipped"),
+                           duration_ms=ks_trace.get("duration_ms"),
+                           error_message=ks_trace.get("error"),
+                           metadata={"count": ks_trace.get("count", 0)})
 
-    rr_trace = sub_trace.get("rerank", {})
-    await trace.record("rerank", rr_trace.get("status", "skipped"),
-                       duration_ms=rr_trace.get("duration_ms"),
-                       error_message=rr_trace.get("error"))
+        rr_trace = sub_trace.get("rerank", {})
+        await trace.record("rerank", rr_trace.get("status", "skipped"),
+                           duration_ms=rr_trace.get("duration_ms"),
+                           error_message=rr_trace.get("error"))
 
-    gs_trace = sub_trace.get("graph_search", {})
-    await trace.record("graph_search", gs_trace.get("status", "skipped"),
-                       duration_ms=gs_trace.get("duration_ms"),
-                       error_message=gs_trace.get("error"),
-                       metadata={"count": gs_trace.get("count", 0)})
+        gs_trace = sub_trace.get("graph_search", {})
+        await trace.record("graph_search", gs_trace.get("status", "skipped"),
+                           duration_ms=gs_trace.get("duration_ms"),
+                           error_message=gs_trace.get("error"),
+                           metadata={"count": gs_trace.get("count", 0)})
 
-    # 节点 8 rag_retrieval（总耗时）
-    if rag_status != "failed":
-        await trace.record("rag_retrieval", "success",
-                           duration_ms=rag_ms,
-                           metadata={"retrieved_count": len(retrieved_docs)})
+        # 节点 8 rag_retrieval（总耗时）
+        if rag_status != "failed":
+            await trace.record("rag_retrieval", "success",
+                               duration_ms=rag_ms,
+                               metadata={"retrieved_count": len(retrieved_docs)})
 
     # A1: RAG 召回为空时写入负缓存，TTL 内相同 query 直接返回降级响应，避免热点 miss 雪崩
     # 附件场景下 RAG 召回为空属正常（走附件 LLM 生成），不应写入负缓存
-    if not retrieved_docs and settings.CHAT_NEGATIVE_CACHE_ENABLED and fingerprint is not None and not attachment_ids:
+    if not retrieved_docs and settings.CHAT_NEGATIVE_CACHE_ENABLED and fingerprint is not None and not attachment_ids and not quoted_message_id:
         await _set_negative_cache(tenant_id, data.content, fingerprint, settings.CHAT_NEGATIVE_CACHE_TTL)
 
     # 构建引用来源（供 SSE 推送与助手消息保存）
@@ -1305,6 +1403,22 @@ async def send_message(
         # 限制返回给前端的来源数为 RAG_FINAL_TOP_K（默认 3）
         sources_for_client = sources[:settings.RAG_FINAL_TOP_K]
 
+        # 附件作为参考来源：当用户上传了附件或引用了含附件的对话时，
+        # 把附件加入 sources，让前端"参考来源"展示用户上传的附件
+        if attachment_meta:
+            for att in attachment_meta:
+                sources_for_client.append({
+                    "title": att.get("file_name", "用户上传附件"),
+                    "chunk_id": None,
+                    "content": f"(用户上传附件: {att.get('file_name', '')})",
+                    "chunk_index": -1,
+                    "relevance_score": 1.0,
+                    "start_line": None,
+                    "end_line": None,
+                    "source": "attachment",
+                    "file_type": att.get("file_type"),
+                })
+
         # ===== 链路追踪：节点 10 persist =====
         ps_start = time.time()
         persist_failed = False
@@ -1342,14 +1456,14 @@ async def send_message(
             persist_error = str(e)
 
         # 回写答案缓存（附件场景跳过：答案与附件强绑定，不可复用）
-        if settings.CHAT_ANSWER_CACHE_ENABLED and fingerprint is not None and full_response and not attachment_ids:
+        if settings.CHAT_ANSWER_CACHE_ENABLED and fingerprint is not None and full_response and not attachment_ids and not quoted_message_id:
             await _set_cached_answer(tenant_id, data.content, fingerprint, {
                 "answer": full_response,
                 "sources": sources_for_client,
             }, settings.CHAT_ANSWER_CACHE_TTL)
 
         # 语义缓存回写（A1：使用独立 session，避免使用已随端点返回关闭的注入 db）
-        if settings.CHAT_ANSWER_CACHE_ENABLED and settings.SEMANTIC_CACHE_ENABLED and fingerprint is not None and full_response and not attachment_ids:
+        if settings.CHAT_ANSWER_CACHE_ENABLED and settings.SEMANTIC_CACHE_ENABLED and fingerprint is not None and full_response and not attachment_ids and not quoted_message_id:
             # 若 send_message 阶段已计算 query_embedding 则复用，否则现在计算
             emb_to_store = query_embedding if query_embedding is not None else await embedding_manager.embed_query(data.content)
             try:

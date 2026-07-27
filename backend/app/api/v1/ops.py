@@ -9,7 +9,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
-from fastapi.responses import StreamingResponse, FileResponse
+from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, and_, text, Integer
 import httpx
@@ -18,10 +19,10 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import PermissionChecker
 from app.models.analytics import AuditLog
-from app.models.audit import AuditRule, AuditAlert, AuditReport
+from app.models.audit import AuditRule, AuditAlert, AuditReport, AuditRetentionHold
 from app.models.ops import DeployHistory, TestRun, OpsConfig, TestCase
 from app.models.user import User
-from app.schemas import ApiResponse
+from app.schemas import ApiResponse, to_utc_iso
 
 router = APIRouter()
 
@@ -83,32 +84,86 @@ async def _alertmanager_alerts() -> tuple[list, Optional[str]]:
 
 @router.get("/monitoring/overview", response_model=ApiResponse)
 async def monitoring_overview(
+    hours: int = Query(24, ge=1, le=720, description="TTFT P95 与缓存命中率的时间窗口（小时）"),
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
 ):
-    """关键指标概览：聚合 Prometheus 多个 PromQL 查询"""
+    """关键指标概览：聚合 Docker socket + PostgreSQL + Prometheus 多源数据"""
+    from app.core.logging import logger
     try:
-        # 服务健康：up 指标
-        up_result = await _prometheus_query("up")
-        services_up = sum(1 for r in up_result if r.get("value", [0, "0"])[1] == "1")
-        services_total = len(up_result)
+        # 服务健康：优先用 Docker socket 聚合容器健康状态（与下方服务实例列表统一数据源）
+        # total 统计所有容器（含异常状态 restarting/exited/unhealthy），up 仅统计 running 且 healthy 的
+        try:
+            from app.core.docker_client import list_containers
+            containers = await list_containers()
+            services_total = len(containers)
+            # health 可能是 dict（如 {'Status': 'healthy', 'FailingStreak': 0}）或 string
+            # running 且 (health=healthy 或 无 healthcheck) 都算 up
+            def _is_healthy(c: dict) -> bool:
+                if c.get("status") != "running":
+                    return False  # 非 running 状态（restarting/exited 等）不算 up
+                h = c.get("health")
+                if h is None:
+                    return True  # 无 healthcheck 字段，running 即视为 up
+                if isinstance(h, dict):
+                    status = h.get("Status") or h.get("status")
+                    return status in ("healthy", "none", "no-healthcheck", None)
+                if isinstance(h, str):
+                    return h in ("healthy", "none", "no-healthcheck", "")
+                return False
 
-        # TTFT P95（秒）→ 毫秒
-        ttft_result = await _prometheus_query(
-            'histogram_quantile(0.95, sum by (le) (rate(rag_ttft_seconds_bucket[5m])))'
-        )
-        ttft_p95_ms = 0
-        if ttft_result:
-            try:
-                ttft_p95_ms = float(ttft_result[0]["value"][1]) * 1000
-            except (KeyError, IndexError, ValueError):
-                pass
+            services_up = sum(1 for c in containers if _is_healthy(c))
+        except Exception as e:
+            logger.warning(f"[monitoring.overview] Docker socket 不可用，降级到 Prometheus up: {e}")
+            up_result = await _prometheus_query("up")
+            services_up = sum(1 for r in up_result if r.get("value", [0, "0"])[1] == "1")
+            services_total = len(up_result)
 
-        # 缓存命中率
-        hits_result = await _prometheus_query("sum(rate(chat_cache_hits_total[5m]))")
-        reqs_result = await _prometheus_query("sum(rate(chat_cache_requests_total[5m]))")
-        hits = float(hits_result[0]["value"][1]) if hits_result else 0
-        reqs = float(reqs_result[0]["value"][1]) if reqs_result else 0
-        cache_hit_rate = (hits / reqs) if reqs > 0 else 0.0
+        # TTFT P95：优先用 PostgreSQL chat_messages.ttft_ms 查询（可靠，不依赖活跃流量）
+        ttft_p95_ms = None
+        try:
+            ttft_row = (await db.execute(
+                text(f"""
+                    SELECT PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) AS p95
+                    FROM chat_messages
+                    WHERE ttft_ms > 0 AND created_at >= NOW() - INTERVAL '{hours} hours'
+                """)
+            )).first()
+            if ttft_row and ttft_row[0] is not None:
+                ttft_p95_ms = float(ttft_row[0])
+        except Exception as e:
+            logger.warning(f"[monitoring.overview] 查询 TTFT P95 失败，降级到 Prometheus: {e}")
+            ttft_result = await _prometheus_query(
+                'histogram_quantile(0.95, sum by (le) (rate(rag_ttft_seconds_bucket[5m])))'
+            )
+            if ttft_result:
+                try:
+                    ttft_p95_ms = float(ttft_result[0]["value"][1]) * 1000
+                except (KeyError, IndexError, ValueError):
+                    pass
+
+        # 缓存命中率：优先用 PostgreSQL chat_traces 表查询 cache 节点状态
+        cache_hit_rate = None
+        try:
+            cache_row = (await db.execute(
+                text(f"""
+                    SELECT
+                        COUNT(DISTINCT trace_id) FILTER (WHERE status = 'success') AS hits,
+                        COUNT(DISTINCT trace_id) AS total
+                    FROM chat_traces
+                    WHERE node_name IN ('cache_exact', 'cache_semantic')
+                      AND created_at >= NOW() - INTERVAL '{hours} hours'
+                """)
+            )).first()
+            if cache_row and cache_row[1] and cache_row[1] > 0:
+                cache_hit_rate = float(cache_row[0]) / float(cache_row[1])
+        except Exception as e:
+            logger.warning(f"[monitoring.overview] 查询缓存命中率失败，降级到 Prometheus: {e}")
+            hits_result = await _prometheus_query("sum(rate(chat_cache_hits_total[5m]))")
+            reqs_result = await _prometheus_query("sum(rate(chat_cache_requests_total[5m]))")
+            hits = float(hits_result[0]["value"][1]) if hits_result else 0
+            reqs = float(reqs_result[0]["value"][1]) if reqs_result else 0
+            cache_hit_rate = (hits / reqs) if reqs > 0 else None
 
         # Celery 队列积压
         celery_result = await _prometheus_query("sum(celery_queue_length)")
@@ -129,8 +184,8 @@ async def monitoring_overview(
 
         return ApiResponse(data={
             "services": {"up": services_up, "total": services_total},
-            "ttft_p95_ms": round(ttft_p95_ms, 2),
-            "cache_hit_rate": round(cache_hit_rate, 4),
+            "ttft_p95_ms": round(ttft_p95_ms, 2) if ttft_p95_ms is not None else None,
+            "cache_hit_rate": round(cache_hit_rate, 4) if cache_hit_rate is not None else None,
             "celery_backlog": celery_backlog,
             "db_connections": db_connections,
             "approval_pending": approval_pending,
@@ -399,16 +454,9 @@ async def diagnose_service(
     health_label = container_info.get("health_label", "")
     service = container_info.get("service", service_name)
 
-    system_prompt = (
-        "你是一位资深的 DevOps 工程师和系统排障专家。"
-        "请基于提供的服务容器日志，分析可能存在的问题，并给出处理建议。\n"
-        "输出请使用 Markdown 格式，包含以下章节：\n"
-        "## 问题摘要\n（简明扼要描述日志中暴露的核心问题，2-3 句话）\n\n"
-        "## 关键错误日志\n（引用 1-3 条最关键的错误/警告日志原文，用 ``` 包裹）\n\n"
-        "## 可能原因\n（分点列出可能的原因，每点 1 句话）\n\n"
-        "## 处理建议\n（分点列出可执行的处理步骤，按优先级排序）\n\n"
-        "## 预防措施\n（可选，1-2 条预防同类问题的建议）"
-    )
+    # system_prompt 走可配置模板（prompt_manager 未配置时回退到代码默认值）
+    from app.core.prompt_manager import prompt_manager as _pm
+    system_prompt = await _pm.render_prompt("container_diagnose", {"service_name": service_name})
     user_prompt = (
         f"服务名称: {service}\n"
         f"容器状态: {status_text}\n"
@@ -710,8 +758,8 @@ async def deploy_history(
             "triggered_by": str(d.triggered_by),
             "status": d.status,
             "log": d.log,
-            "started_at": d.started_at.isoformat() if d.started_at else None,
-            "finished_at": d.finished_at.isoformat() if d.finished_at else None,
+            "started_at": to_utc_iso(d.started_at),
+            "finished_at": to_utc_iso(d.finished_at),
         } for d in rows],
         "total": total,
         "page": page,
@@ -757,8 +805,8 @@ async def test_runs(
             "failed": r.failed,
             "skipped": r.skipped,
             "duration_ms": r.duration_ms,
-            "started_at": r.started_at.isoformat() if r.started_at else None,
-            "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+            "started_at": to_utc_iso(r.started_at),
+            "finished_at": to_utc_iso(r.finished_at),
         } for r in rows],
         "total": total,
         "page": page,
@@ -790,8 +838,8 @@ async def test_run_detail(
         "skipped": r.skipped,
         "duration_ms": r.duration_ms,
         "report": r.report_json,
-        "started_at": r.started_at.isoformat() if r.started_at else None,
-        "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+        "started_at": to_utc_iso(r.started_at),
+        "finished_at": to_utc_iso(r.finished_at),
     })
 
 
@@ -858,6 +906,16 @@ async def get_test_config(
     config.setdefault("scope", ["backend", "frontend"])
     config.setdefault("concurrency", 1)
     config.setdefault("timeout", 600)
+    # 读取 tests_schedule 配置（独立 category，避免与 tests 的 key-value 平铺冲突）
+    schedule_row = (
+        await db.execute(
+            select(OpsConfig).where(OpsConfig.category == "tests_schedule")
+        )
+    ).scalars().first()
+    if schedule_row and schedule_row.value:
+        config["schedule"] = schedule_row.value
+    else:
+        config["schedule"] = {"enabled": False, "cron": "0 2 * * *", "modules": [], "priorities": []}
     return ApiResponse(data=config)
 
 
@@ -869,6 +927,8 @@ async def update_test_config(
 ):
     """更新测试配置"""
     uid = uuid.UUID(current_user["user_id"])
+    # schedule 单独存储到 tests_schedule category（值为完整 dict，不平铺到 tests key-value）
+    schedule = payload.pop("schedule", None)
     for key, value in payload.items():
         existing = (
             await db.execute(
@@ -882,6 +942,17 @@ async def update_test_config(
             existing.updated_by = uid
         else:
             db.add(OpsConfig(category="tests", key=key, value=value, updated_by=uid))
+    if schedule is not None:
+        schedule_row = (
+            await db.execute(
+                select(OpsConfig).where(OpsConfig.category == "tests_schedule")
+            )
+        ).scalars().first()
+        if not schedule_row:
+            schedule_row = OpsConfig(category="tests_schedule", key="schedule", value={}, updated_by=uid)
+            db.add(schedule_row)
+        schedule_row.value = schedule
+        schedule_row.updated_by = uid
     await db.commit()
     return ApiResponse(message="测试配置已更新")
 
@@ -912,8 +983,8 @@ def _serialize_test_case(tc: TestCase) -> dict:
         "auto": tc.auto,
         "status": tc.status,
         "created_by": str(tc.created_by) if tc.created_by else None,
-        "created_at": tc.created_at.isoformat() if tc.created_at else None,
-        "updated_at": tc.updated_at.isoformat() if tc.updated_at else None,
+        "created_at": to_utc_iso(tc.created_at),
+        "updated_at": to_utc_iso(tc.updated_at),
     }
 
 
@@ -984,23 +1055,6 @@ async def list_test_cases(
     })
 
 
-@router.get("/test-cases/{case_id}", response_model=ApiResponse)
-async def get_test_case(
-    case_id: str,
-    current_user: dict = Depends(PermissionChecker(["ops:view"])),
-    db: AsyncSession = Depends(get_db),
-):
-    """测试用例详情"""
-    try:
-        cid = uuid.UUID(case_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="无效的 case_id")
-    tc = (await db.execute(select(TestCase).where(TestCase.id == cid))).scalar_one_or_none()
-    if not tc:
-        raise HTTPException(status_code=404, detail="测试用例不存在")
-    return ApiResponse(data=_serialize_test_case(tc))
-
-
 @router.post("/test-cases", response_model=ApiResponse)
 async def create_test_case(
     payload: dict,
@@ -1020,6 +1074,9 @@ async def create_test_case(
     priority = payload.get("priority", "P1")
     if priority not in _VALID_CASE_PRIORITY:
         raise HTTPException(status_code=400, detail=f"priority 必须为: {sorted(_VALID_CASE_PRIORITY)}")
+    status = payload.get("status", "active")
+    if status not in _VALID_CASE_STATUS:
+        raise HTTPException(status_code=400, detail=f"无效 status: {status}，可选 {sorted(_VALID_CASE_STATUS)}")
 
     # 检查 name+module 唯一
     existing = (
@@ -1040,7 +1097,7 @@ async def create_test_case(
         tags=payload.get("tags", []),
         script_path=payload.get("script_path"),
         auto=bool(payload.get("auto", False)),
-        status=payload.get("status", "active"),
+        status=status,
         created_by=uuid.UUID(current_user["user_id"]),
     )
     db.add(tc)
@@ -1167,7 +1224,7 @@ async def batch_delete_test_cases(
     return ApiResponse(data={"deleted": deleted}, message=f"已删除 {deleted} 条")
 
 
-@router.get("/test-cases/export", response_model=ApiResponse)
+@router.get("/test-cases/export")
 async def export_test_cases(
     type: Optional[str] = Query(None),
     module: Optional[str] = Query(None),
@@ -1236,8 +1293,25 @@ async def export_test_cases(
             headers={"Content-Disposition": "attachment; filename=test_cases.csv"},
         )
 
-    # JSON 导出（默认）
-    return ApiResponse(data={"items": items, "total": len(items), "exported_at": datetime.now(timezone.utc).isoformat()})
+    # JSON 导出（默认）：返回裸数组，便于前端直接消费与二次导入
+    return JSONResponse(content=items)
+
+
+@router.get("/test-cases/{case_id}", response_model=ApiResponse)
+async def get_test_case(
+    case_id: str,
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """测试用例详情"""
+    try:
+        cid = uuid.UUID(case_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的 case_id")
+    tc = (await db.execute(select(TestCase).where(TestCase.id == cid))).scalar_one_or_none()
+    if not tc:
+        raise HTTPException(status_code=404, detail="测试用例不存在")
+    return ApiResponse(data=_serialize_test_case(tc))
 
 
 @router.post("/test-cases/import", response_model=ApiResponse)
@@ -1281,6 +1355,10 @@ async def import_test_cases(
             if priority not in _VALID_CASE_PRIORITY:
                 errors.append(f"第 {idx+1} 条：priority '{priority}' 非法，跳过")
                 continue
+            status = c.get("status", "active")
+            if status not in _VALID_CASE_STATUS:
+                errors.append(f"第 {idx+1} 条：status '{status}' 非法，跳过")
+                continue
 
             existing = (
                 await db.execute(
@@ -1300,7 +1378,7 @@ async def import_test_cases(
                     existing.tags = c.get("tags", [])
                     existing.script_path = c.get("script_path")
                     existing.auto = bool(c.get("auto", False))
-                    existing.status = c.get("status", "active")
+                    existing.status = status
                     updated += 1
                 else:
                     skipped += 1
@@ -1317,7 +1395,7 @@ async def import_test_cases(
                     tags=c.get("tags", []),
                     script_path=c.get("script_path"),
                     auto=bool(c.get("auto", False)),
-                    status=c.get("status", "active"),
+                    status=status,
                     created_by=uid,
                 )
                 db.add(tc)
@@ -1513,6 +1591,155 @@ async def update_pipeline_config(
     return ApiResponse(message="流水线配置已更新")
 
 
+# ==================== 3.1.4.1 Prompt 模板配置接口 ====================
+
+
+class PromptPreviewRequest(BaseModel):
+    """Prompt 预览请求体"""
+    template: str
+    variables: dict = {}
+
+
+@router.get("/config/prompts", response_model=ApiResponse)
+async def list_prompt_templates(
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+):
+    """列出所有 prompt 模板（含当前值 + 默认值 + 变量定义）"""
+    from app.core.prompt_manager import PROMPT_DEFINITIONS, prompt_manager
+
+    items = []
+    for key, defn in PROMPT_DEFINITIONS.items():
+        current_template = await prompt_manager.get_prompt(key)
+        items.append({
+            "key": key,
+            "name": defn["name"],
+            "description": defn["description"],
+            "template": current_template,
+            "default_template": prompt_manager._get_default_template(key),
+            "required_vars": defn["required_vars"],
+            "optional_vars": defn["optional_vars"],
+        })
+    return ApiResponse(data={"items": items})
+
+
+@router.put("/config/prompts/{key}", response_model=ApiResponse)
+async def update_prompt_template(
+    key: str,
+    payload: dict,
+    current_user: dict = Depends(PermissionChecker(["ops:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """保存 prompt 模板（含语法 + 必需变量校验）"""
+    from app.core.prompt_manager import PROMPT_DEFINITIONS, prompt_manager
+
+    if key not in PROMPT_DEFINITIONS:
+        raise HTTPException(status_code=404, detail=f"未知 prompt: {key}")
+
+    template = (payload.get("template") or "").strip()
+    if not template:
+        raise HTTPException(status_code=400, detail="template 不能为空")
+
+    # 校验
+    result = prompt_manager.validate_template(key, template)
+    if not result["valid"]:
+        raise HTTPException(status_code=400, detail=result["error"])
+
+    # 保存到 ops_config
+    uid = uuid.UUID(current_user["user_id"])
+    existing = (
+        await db.execute(
+            select(OpsConfig).where(
+                and_(OpsConfig.category == "prompt", OpsConfig.key == key)
+            )
+        )
+    ).scalar_one_or_none()
+    if existing:
+        existing.value = {"template": template}
+        existing.updated_by = uid
+    else:
+        db.add(OpsConfig(category="prompt", key=key, value={"template": template}, updated_by=uid))
+    await db.commit()
+
+    # 清缓存立即生效
+    prompt_manager.reload()
+    return ApiResponse(message=f"prompt {key} 已保存并生效")
+
+
+@router.post("/config/prompts/{key}/reset", response_model=ApiResponse)
+async def reset_prompt_template(
+    key: str,
+    current_user: dict = Depends(PermissionChecker(["ops:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """重置 prompt 为默认模板"""
+    from app.core.prompt_manager import PROMPT_DEFINITIONS, prompt_manager
+
+    if key not in PROMPT_DEFINITIONS:
+        raise HTTPException(status_code=404, detail=f"未知 prompt: {key}")
+
+    # 删除 DB 记录（回退到代码默认值）
+    existing = (
+        await db.execute(
+            select(OpsConfig).where(
+                and_(OpsConfig.category == "prompt", OpsConfig.key == key)
+            )
+        )
+    ).scalar_one_or_none()
+    if existing:
+        await db.delete(existing)
+        await db.commit()
+
+    prompt_manager.reload()
+    default_tpl = prompt_manager._get_default_template(key)
+    return ApiResponse(data={"template": default_tpl}, message=f"prompt {key} 已重置为默认")
+
+
+@router.post("/config/prompts/{key}/preview", response_model=ApiResponse)
+async def preview_prompt_template(
+    key: str,
+    payload: PromptPreviewRequest,
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+):
+    """预览渲染 prompt（不保存）
+
+    复用 prompt_manager.render_prompt 的兜底逻辑：referenced 变量先兜底空串再覆盖用户值，
+    避免可选变量未传时 StrictUndefined 报错。
+    """
+    from app.core.prompt_manager import PROMPT_DEFINITIONS, prompt_manager
+
+    if key not in PROMPT_DEFINITIONS:
+        raise HTTPException(status_code=404, detail=f"未知 prompt: {key}")
+
+    template = payload.template
+    variables = payload.variables or {}
+
+    # 校验模板语法 + 必需变量引用
+    result = prompt_manager.validate_template(key, template)
+    if not result["valid"]:
+        raise HTTPException(status_code=400, detail=result["error"])
+
+    # 校验必需变量是否提供（与运行时 render_prompt 一致）
+    required = PROMPT_DEFINITIONS.get(key, {}).get("required_vars", [])
+    missing = [v for v in required if v not in variables]
+    if missing:
+        raise HTTPException(status_code=400, detail=f"缺失必需变量: {missing}")
+
+    # 复用 prompt_manager 的兜底逻辑：referenced 变量先兜底空串再覆盖用户值
+    from jinja2 import Environment, meta, StrictUndefined
+    env = Environment(autoescape=False, undefined=StrictUndefined, trim_blocks=True, lstrip_blocks=True)
+    try:
+        ast = env.parse(template)
+        referenced = meta.find_undeclared_variables(ast)
+        render_vars = {k: "" for k in referenced}
+        render_vars.update(variables)
+        tpl = env.from_string(template)
+        rendered = tpl.render(**render_vars)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"渲染失败: {e}")
+
+    return ApiResponse(data={"rendered": rendered})
+
+
 # ==================== 3.1.5 审计日志接口 ====================
 
 
@@ -1596,7 +1823,7 @@ async def audit_logs(
             "detail": log.detail,
             "ip_address": log.ip_address,
             "user_agent": log.user_agent,
-            "created_at": log.created_at.isoformat() if log.created_at else None,
+            "created_at": to_utc_iso(log.created_at),
         } for log in rows],
         "total": total,
         "page": page,
@@ -1628,7 +1855,7 @@ async def audit_log_detail(
         "detail": log.detail,
         "ip_address": log.ip_address,
         "user_agent": log.user_agent,
-        "created_at": log.created_at.isoformat() if log.created_at else None,
+        "created_at": to_utc_iso(log.created_at),
     })
 
 
@@ -1668,7 +1895,7 @@ async def audit_stats(
             "display_name": u.display_name if u else "(unknown)",
             "username": u.username if u else "",
             "count": r.cnt,
-            "last_op": r.last_op.isoformat() if r.last_op else None,
+            "last_op": to_utc_iso(r.last_op),
         })
 
     # 按操作类型统计
@@ -1704,7 +1931,7 @@ async def audit_stats(
         )
     ).all()
     by_day = [
-        {"day": r.day.isoformat() if r.day else "", "count": r.cnt}
+        {"day": to_utc_iso(r.day) or "", "count": r.cnt}
         for r in by_day_rows
     ]
 
@@ -1829,7 +2056,7 @@ async def audit_export(
             "detail": log.detail,
             "ip_address": log.ip_address,
             "user_agent": log.user_agent,
-            "created_at": log.created_at.isoformat() if log.created_at else None,
+            "created_at": to_utc_iso(log.created_at),
         } for log in rows]
         content = json.dumps(data, ensure_ascii=False, indent=2)
         return StreamingResponse(
@@ -1849,7 +2076,7 @@ async def audit_export(
         detail = log.detail or {}
         writer.writerow([
             str(log.id),
-            log.created_at.isoformat() if log.created_at else "",
+            to_utc_iso(log.created_at) or "",
             str(log.user_id) if log.user_id else "",
             log.action or "",
             log.resource_type or "",
@@ -1905,7 +2132,7 @@ async def audit_stream(
                         "duration_ms": (log.detail or {}).get("duration_ms"),
                         "path": (log.detail or {}).get("path"),
                         "method": (log.detail or {}).get("method"),
-                        "created_at": log.created_at.isoformat() if log.created_at else None,
+                        "created_at": to_utc_iso(log.created_at),
                     }
                     yield f"event: history\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
         except Exception as e:
@@ -2117,10 +2344,10 @@ def _rule_to_dict(r: AuditRule) -> dict:
         "rule_type": r.rule_type,
         "enabled": r.enabled,
         "config": r.config,
-        "last_triggered_at": r.last_triggered_at.isoformat() if r.last_triggered_at else None,
+        "last_triggered_at": to_utc_iso(r.last_triggered_at),
         "created_by": str(r.created_by) if r.created_by else None,
-        "created_at": r.created_at.isoformat() if r.created_at else None,
-        "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+        "created_at": to_utc_iso(r.created_at),
+        "updated_at": to_utc_iso(r.updated_at),
     }
 
 
@@ -2231,8 +2458,8 @@ def _alert_to_dict(a: AuditAlert) -> dict:
         "context": a.context,
         "status": a.status,
         "acknowledged_by": str(a.acknowledged_by) if a.acknowledged_by else None,
-        "acknowledged_at": a.acknowledged_at.isoformat() if a.acknowledged_at else None,
-        "created_at": a.created_at.isoformat() if a.created_at else None,
+        "acknowledged_at": to_utc_iso(a.acknowledged_at),
+        "created_at": to_utc_iso(a.created_at),
     }
 
 
@@ -2280,6 +2507,91 @@ async def replay_by_user(
     })
 
 
+@router.get("/audit/replay/recent", response_model=ApiResponse)
+async def replay_recent(
+    limit: int = Query(500, ge=1, le=5000),
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    current_user: dict = Depends(PermissionChecker(["audit:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """最近操作回放（不限 user_id，按时间倒序）
+
+    给前端"最近操作"快捷入口用，复用 _replay_item 序列化。
+    """
+    conditions = []
+    if start_time:
+        st = _parse_iso_datetime(start_time)
+        if st:
+            conditions.append(AuditLog.created_at >= st)
+    if end_time:
+        et = _parse_iso_datetime(end_time)
+        if et:
+            conditions.append(AuditLog.created_at <= et)
+
+    q = select(AuditLog).order_by(AuditLog.created_at.desc()).limit(limit)
+    if conditions:
+        q = q.where(and_(*conditions))
+
+    rows = (await db.execute(q)).scalars().all()
+
+    return ApiResponse(data={
+        "items": [_replay_item(log) for log in rows],
+        "total": len(rows),
+    })
+
+
+@router.get("/audit/replay/active-users", response_model=ApiResponse)
+async def replay_active_users(
+    limit: int = Query(50, ge=1, le=500),
+    current_user: dict = Depends(PermissionChecker(["audit:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """返回最近 30 天内有 audit_logs 的 distinct user_id 列表
+
+    LEFT JOIN users 表带出 display_name/username，给前端用户下拉用。
+    """
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    since = now_naive - timedelta(days=30)
+
+    rows = (
+        await db.execute(
+            select(
+                AuditLog.user_id,
+                func.max(AuditLog.created_at).label("last_op"),
+                func.count().label("op_count"),
+                User.display_name,
+                User.username,
+                User.email,
+            )
+            .outerjoin(User, User.id == AuditLog.user_id)
+            .where(
+                and_(
+                    AuditLog.user_id.isnot(None),
+                    AuditLog.created_at >= since,
+                )
+            )
+            .group_by(AuditLog.user_id, User.display_name, User.username, User.email)
+            .order_by(func.max(AuditLog.created_at).desc())
+            .limit(limit)
+        )
+    ).all()
+
+    items = [
+        {
+            "user_id": str(r.user_id),
+            "display_name": r.display_name,
+            "username": r.username,
+            "email": r.email,
+            "op_count": int(r.op_count),
+            "last_op": to_utc_iso(r.last_op),
+        }
+        for r in rows
+    ]
+
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
 @router.get("/audit/replay/sessions", response_model=ApiResponse)
 async def replay_sessions(
     start_time: Optional[str] = None,
@@ -2293,7 +2605,16 @@ async def replay_sessions(
 
     简化实现：按 IP + UA 分组，统计起止时间 + 操作数。
     真正的会话切分需要窗口函数，此处提供基础聚合。
+
+    默认时间范围：未传 start_time/end_time 时查询最近 30 天。
     """
+    # 默认时间范围：最近 30 天
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    if not start_time:
+        start_time = (now_naive - timedelta(days=30)).isoformat()
+    if not end_time:
+        end_time = now_naive.isoformat()
+
     conditions = [AuditLog.ip_address.isnot(None)]
     if start_time:
         st = _parse_iso_datetime(start_time)
@@ -2335,8 +2656,8 @@ async def replay_sessions(
             "user_agent": (r.user_agent or "")[:200],
             "op_count": int(r.op_count),
             "user_count": int(r.user_count),
-            "first_op": r.first_op.isoformat() if r.first_op else None,
-            "last_op": r.last_op.isoformat() if r.last_op else None,
+            "first_op": to_utc_iso(r.first_op),
+            "last_op": to_utc_iso(r.last_op),
         })
 
     return ApiResponse(data={
@@ -2410,7 +2731,7 @@ def _replay_item(log: AuditLog) -> dict:
     detail = log.detail or {}
     return {
         "id": str(log.id),
-        "created_at": log.created_at.isoformat() if log.created_at else None,
+        "created_at": to_utc_iso(log.created_at),
         "user_id": str(log.user_id) if log.user_id else None,
         "action": log.action,
         "resource_type": log.resource_type,
@@ -2422,6 +2743,9 @@ def _replay_item(log: AuditLog) -> dict:
         "status": detail.get("status"),
         "duration_ms": detail.get("duration_ms"),
         "query_params": detail.get("query_params"),
+        # Task 3.1: 返回 before/after diff 字段（PUT/PATCH 资源修改快照，可能为 null）
+        "before_value": log.before_value,
+        "after_value": log.after_value,
     }
 
 
@@ -2479,13 +2803,38 @@ async def get_audit_report(
     return ApiResponse(data=_report_to_dict(report))
 
 
+def _read_archive_sha256(file_path: str) -> Optional[str]:
+    """读取归档文件同名 .sha256 签名文件中的哈希值
+
+    .sha256 文件首行格式："sha256:<hex>  <filename>"，提取冒号后的哈希部分。
+    文件不存在或格式异常时返回 None。
+    """
+    if not file_path:
+        return None
+    sha_path = f"{file_path}.sha256"
+    if not os.path.exists(sha_path):
+        return None
+    try:
+        with open(sha_path, "r", encoding="utf-8") as f:
+            first_line = f.readline().strip()
+        # 格式："sha256:<hash>  <filename>" 或 "<hash>  <filename>"
+        if first_line.startswith("sha256:"):
+            return first_line.split("sha256:", 1)[1].split()[0].strip()
+        return first_line.split()[0].strip() or None
+    except Exception:
+        return None
+
+
 @router.get("/audit/reports/{report_id}/download")
 async def download_audit_report(
     report_id: str,
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """下载报表归档文件（文件不存在时从 summary 重建）"""
+    """下载报表归档文件（文件不存在时从 summary 重建）
+
+    若归档文件存在同名 .sha256 签名文件，响应头返回 X-Archive-Sha256 供客户端校验完整性。
+    """
     try:
         rid = uuid.UUID(report_id)
     except ValueError:
@@ -2499,10 +2848,15 @@ async def download_audit_report(
     # 文件存在：直接返回
     if report.file_path and os.path.exists(report.file_path):
         filename = os.path.basename(report.file_path)
+        headers = {}
+        sha = _read_archive_sha256(report.file_path)
+        if sha:
+            headers["X-Archive-Sha256"] = sha
         return FileResponse(
             report.file_path,
             media_type="application/json",
             filename=filename,
+            headers=headers,
         )
 
     # 文件不存在但有 summary：从 summary 重建文件
@@ -2512,10 +2866,10 @@ async def download_audit_report(
         content = json.dumps({
             "report_id": str(report.id),
             "period_type": report.period_type,
-            "period_start": report.period_start.isoformat() if report.period_start else None,
-            "period_end": report.period_end.isoformat() if report.period_end else None,
+            "period_start": to_utc_iso(report.period_start),
+            "period_end": to_utc_iso(report.period_end),
             "summary": report.summary,
-            "generated_at": report.generated_at.isoformat() if report.generated_at else None,
+            "generated_at": to_utc_iso(report.generated_at),
             "generated_by": str(report.generated_by) if report.generated_by else None,
         }, ensure_ascii=False, indent=2, default=str)
 
@@ -2531,13 +2885,331 @@ async def download_audit_report(
         report.file_path = temp_path
         await db.commit()
 
+        headers = {}
+        sha = _read_archive_sha256(temp_path)
+        if sha:
+            headers["X-Archive-Sha256"] = sha
         return FileResponse(
             temp_path,
             media_type="application/json",
             filename=filename,
+            headers=headers,
         )
 
     raise HTTPException(status_code=404, detail="报表文件不存在且无摘要数据可重建")
+
+
+def _report_period_label(period_type: str) -> str:
+    """周期类型 → 中文标签"""
+    return {
+        "daily": "日报",
+        "weekly": "周报",
+        "monthly": "月报",
+        "archive": "归档",
+    }.get(period_type, period_type or "报表")
+
+
+def _build_report_docx(report: AuditReport, generated_by_name: Optional[str] = None) -> bytes:
+    """生成 Word（.docx）合规报表，返回二进制内容
+
+    结构：标题 → 元信息表 → 摘要章节 → by_action → by_resource → top_users →
+          by_business_entity（可选）→ by_day → 页脚
+    """
+    from docx import Document
+    from docx.shared import Pt, Cm, RGBColor
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+
+    doc = Document()
+    summary = report.summary or {}
+
+    # 标题
+    title = doc.add_heading(f"审计合规{_report_period_label(report.period_type)}", level=0)
+    title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+
+    # 元信息表
+    meta = doc.add_table(rows=5, cols=2)
+    meta.style = "Light Grid Accent 1"
+    meta_rows = [
+        ("周期类型", _report_period_label(report.period_type)),
+        ("生成时间", report.generated_at.strftime("%Y-%m-%d %H:%M:%S") if report.generated_at else "-"),
+        ("起始时间", report.period_start.strftime("%Y-%m-%d %H:%M:%S") if report.period_start else "-"),
+        ("结束时间", report.period_end.strftime("%Y-%m-%d %H:%M:%S") if report.period_end else "-"),
+        ("生成人", generated_by_name or ("系统自动" if not report.generated_by else str(report.generated_by))),
+    ]
+    for i, (k, v) in enumerate(meta_rows):
+        meta.cell(i, 0).text = k
+        meta.cell(i, 1).text = str(v)
+
+    # 摘要章节
+    doc.add_heading("一、摘要", level=1)
+    p = doc.add_paragraph()
+    p.add_run(f"总操作数：{summary.get('total', 0)}\n")
+    p.add_run(f"失败操作数：{summary.get('failed', 0)}\n")
+    p.add_run(f"活跃用户数：{summary.get('active_users', 0)}\n")
+    p.add_run(f"异常告警数：{summary.get('anomaly_count', 0)}")
+
+    def _add_kv_table(title: str, items: list, headers: list, key_fields: list):
+        doc.add_heading(title, level=1)
+        if not items:
+            doc.add_paragraph("（无数据）")
+            return
+        t = doc.add_table(rows=len(items) + 1, cols=len(headers))
+        t.style = "Light Grid Accent 1"
+        for i, h in enumerate(headers):
+            t.cell(0, i).text = str(h)
+        for r_idx, item in enumerate(items, start=1):
+            for c_idx, f in enumerate(key_fields):
+                t.cell(r_idx, c_idx).text = str(item.get(f, ""))
+
+    # by_action
+    _add_kv_table(
+        "二、按操作类型分布（TOP10）",
+        summary.get("by_action", []),
+        ["操作类型", "次数"],
+        ["action", "count"],
+    )
+    # by_resource
+    _add_kv_table(
+        "三、按资源类型分布（TOP10）",
+        summary.get("by_resource", []),
+        ["资源类型", "次数"],
+        ["resource_type", "count"],
+    )
+    # top_users
+    _add_kv_table(
+        "四、TOP10 活跃用户",
+        summary.get("top_users", []),
+        ["用户 ID", "操作数", "失败数"],
+        ["user_id", "op_count", "failed_count"],
+    )
+    # by_business_entity（仅当存在时）
+    if summary.get("by_business_entity"):
+        _add_kv_table(
+            "五、业务实体维度（TOP10）",
+            summary.get("by_business_entity", []),
+            ["资源类型", "资源 ID", "操作次数"],
+            ["resource_type", "resource_id", "count"],
+        )
+    # by_day
+    _add_kv_table(
+        "六、按日分布",
+        summary.get("by_day", []),
+        ["日期", "操作数"],
+        ["day", "count"],
+    )
+
+    # 页脚
+    doc.add_paragraph()
+    footer = doc.add_paragraph()
+    footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run = footer.add_run(
+        f"本报告由 RAG 知识库系统自动生成 | 生成时间："
+        f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC"
+    )
+    run.font.size = Pt(9)
+    run.font.color.rgb = RGBColor(0x99, 0x99, 0x99)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def _build_report_pdf(report: AuditReport, generated_by_name: Optional[str] = None) -> bytes:
+    """生成 PDF 合规报表，返回二进制内容（reportlab platypus）"""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import cm
+    from reportlab.platypus import (
+        SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
+    )
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=1.5 * cm, bottomMargin=1.5 * cm)
+    styles = getSampleStyleSheet()
+    summary = report.summary or {}
+
+    story = []
+    title_style = ParagraphStyle(
+        "TitleCN", parent=styles["Title"], fontSize=20, leading=26, alignment=1
+    )
+    h1_style = ParagraphStyle(
+        "H1CN", parent=styles["Heading1"], fontSize=14, leading=18, spaceBefore=10, spaceAfter=6
+    )
+    body_style = ParagraphStyle(
+        "BodyCN", parent=styles["BodyText"], fontSize=10, leading=16
+    )
+    footer_style = ParagraphStyle(
+        "FooterCN", parent=styles["BodyText"], fontSize=9, leading=12,
+        textColor=colors.HexColor("#999999"), alignment=1,
+    )
+
+    # 标题
+    story.append(Paragraph(f"审计合规{_report_period_label(report.period_type)}", title_style))
+    story.append(Spacer(1, 12))
+
+    # 元信息表
+    meta_data = [
+        ["周期类型", _report_period_label(report.period_type)],
+        ["生成时间", report.generated_at.strftime("%Y-%m-%d %H:%M:%S") if report.generated_at else "-"],
+        ["起始时间", report.period_start.strftime("%Y-%m-%d %H:%M:%S") if report.period_start else "-"],
+        ["结束时间", report.period_end.strftime("%Y-%m-%d %H:%M:%S") if report.period_end else "-"],
+        ["生成人", generated_by_name or ("系统自动" if not report.generated_by else str(report.generated_by))],
+    ]
+    meta_table = Table(meta_data, colWidths=[3 * cm, 12 * cm])
+    meta_table.setStyle(TableStyle([
+        ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#f0f5ff")),
+        ("FONTSIZE", (0, 0), (-1, -1), 10),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+    ]))
+    story.append(meta_table)
+    story.append(Spacer(1, 16))
+
+    # 摘要章节
+    story.append(Paragraph("一、摘要", h1_style))
+    story.append(Paragraph(
+        f"总操作数：{summary.get('total', 0)}<br/>"
+        f"失败操作数：{summary.get('failed', 0)}<br/>"
+        f"活跃用户数：{summary.get('active_users', 0)}<br/>"
+        f"异常告警数：{summary.get('anomaly_count', 0)}",
+        body_style,
+    ))
+    story.append(Spacer(1, 8))
+
+    def _add_kv_section(title: str, items: list, headers: list, key_fields: list, colWidths=None):
+        story.append(Paragraph(title, h1_style))
+        if not items:
+            story.append(Paragraph("（无数据）", body_style))
+            story.append(Spacer(1, 6))
+            return
+        data = [headers]
+        for item in items:
+            data.append([str(item.get(f, "")) for f in key_fields])
+        t = Table(data, colWidths=colWidths, repeatRows=1)
+        t.setStyle(TableStyle([
+            ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f0f5ff")),
+            ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ]))
+        story.append(t)
+        story.append(Spacer(1, 8))
+
+    # by_action
+    _add_kv_section(
+        "二、按操作类型分布（TOP10）",
+        summary.get("by_action", []),
+        ["操作类型", "次数"],
+        ["action", "count"],
+        colWidths=[10 * cm, 5 * cm],
+    )
+    # by_resource
+    _add_kv_section(
+        "三、按资源类型分布（TOP10）",
+        summary.get("by_resource", []),
+        ["资源类型", "次数"],
+        ["resource_type", "count"],
+        colWidths=[10 * cm, 5 * cm],
+    )
+    # top_users
+    _add_kv_section(
+        "四、TOP10 活跃用户",
+        summary.get("top_users", []),
+        ["用户 ID", "操作数", "失败数"],
+        ["user_id", "op_count", "failed_count"],
+        colWidths=[8 * cm, 4 * cm, 3 * cm],
+    )
+    # by_business_entity
+    if summary.get("by_business_entity"):
+        _add_kv_section(
+            "五、业务实体维度（TOP10）",
+            summary.get("by_business_entity", []),
+            ["资源类型", "资源 ID", "操作次数"],
+            ["resource_type", "resource_id", "count"],
+            colWidths=[5 * cm, 6 * cm, 4 * cm],
+        )
+    # by_day
+    _add_kv_section(
+        "六、按日分布",
+        summary.get("by_day", []),
+        ["日期", "操作数"],
+        ["day", "count"],
+        colWidths=[10 * cm, 5 * cm],
+    )
+
+    # 页脚
+    story.append(Spacer(1, 16))
+    story.append(Paragraph(
+        f"本报告由 RAG 知识库系统自动生成 | 生成时间："
+        f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC",
+        footer_style,
+    ))
+
+    doc.build(story)
+    return buf.getvalue()
+
+
+@router.get("/audit/reports/{report_id}/export")
+async def export_audit_report(
+    report_id: str,
+    format: str = Query("word", regex="^(word|pdf)$"),
+    current_user: dict = Depends(PermissionChecker(["audit:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """导出合规报表为 Word（.docx）或 PDF 文件
+
+    复用现有 AuditReport 记录的 summary 字段。生成失败返回 500，不影响 JSON 下载。
+    """
+    try:
+        rid = uuid.UUID(report_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的 report_id")
+    report = (await db.execute(
+        select(AuditReport).where(AuditReport.id == rid)
+    )).scalar_one_or_none()
+    if not report:
+        raise HTTPException(status_code=404, detail="报表不存在")
+    if not report.summary:
+        raise HTTPException(status_code=400, detail="报表无摘要数据，无法导出")
+
+    # 解析生成人显示名
+    generated_by_name: Optional[str] = None
+    if report.generated_by:
+        u = (await db.execute(
+            select(User.display_name, User.username).where(User.id == report.generated_by)
+        )).first()
+        if u:
+            generated_by_name = u.display_name or u.username
+
+    # 文件名（不带扩展名）
+    period_tag = report.period_start.strftime("%Y%m%d") if report.period_start else str(report.id)
+    base_name = f"audit_report_{report.period_type}_{period_tag}"
+
+    import asyncio
+    try:
+        if format == "word":
+            content = await asyncio.to_thread(_build_report_docx, report, generated_by_name)
+            ext = "docx"
+            media = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        else:  # pdf
+            content = await asyncio.to_thread(_build_report_pdf, report, generated_by_name)
+            ext = "pdf"
+            media = "application/pdf"
+    except Exception as e:
+        from app.core.logging import logger
+        logger.exception(f"[audit] 导出报表失败 report_id={report_id} format={format}")
+        raise HTTPException(status_code=500, detail=f"导出失败: {e}")
+
+    filename = f"{base_name}.{ext}"
+    return StreamingResponse(
+        io.BytesIO(content),
+        media_type=media,
+        headers={
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
+    )
 
 
 @router.post("/audit/reports/generate", response_model=ApiResponse)
@@ -2605,10 +3277,10 @@ async def generate_audit_report(
                     json.dump({
                         "report_id": str(report.id),
                         "period_type": period_type,
-                        "period_start": period_start.isoformat(),
-                        "period_end": period_end.isoformat(),
+                        "period_start": to_utc_iso(period_start),
+                        "period_end": to_utc_iso(period_end),
                         "summary": summary,
-                        "generated_at": report.generated_at.isoformat() if report.generated_at else None,
+                        "generated_at": to_utc_iso(report.generated_at),
                         "generated_by": current_user["user_id"],
                     }, f, ensure_ascii=False, indent=2, default=str)
                 report.file_path = file_path
@@ -2781,10 +3453,10 @@ def _report_to_dict(r: AuditReport) -> dict:
     return {
         "id": str(r.id),
         "period_type": r.period_type,
-        "period_start": r.period_start.isoformat() if r.period_start else None,
-        "period_end": r.period_end.isoformat() if r.period_end else None,
+        "period_start": to_utc_iso(r.period_start),
+        "period_end": to_utc_iso(r.period_end),
         "summary": r.summary,
-        "generated_at": r.generated_at.isoformat() if r.generated_at else None,
+        "generated_at": to_utc_iso(r.generated_at),
         "generated_by": str(r.generated_by) if r.generated_by else None,
         "file_path": r.file_path,
     }
@@ -2814,6 +3486,7 @@ async def get_retention(
         "risk_score_weights": config.get(
             "risk_score_weights", {"failed": 2.0, "off_hours": 1.5, "delete": 1.0}
         ),
+        "permanent_resource_types": config.get("permanent_resource_types", []),
     })
 
 
@@ -2823,16 +3496,27 @@ async def update_retention(
     current_user: dict = Depends(PermissionChecker(["ops:config"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """更新保留策略配置"""
+    """更新保留策略配置
+
+    新增 permanent_resource_types（list[str]）：被列入的资源类型永久保留，不被清理任务归档删除。
+    """
     uid = uuid.UUID(current_user["user_id"])
     allowed_keys = {
         "retention_days", "realtime_push_enabled", "anomaly_check_enabled",
         "off_hours_start", "off_hours_end", "report_email_recipients",
-        "risk_score_weights",
+        "risk_score_weights", "permanent_resource_types",
     }
     for key, value in payload.items():
         if key not in allowed_keys:
             continue
+        # permanent_resource_types 必须为字符串列表
+        if key == "permanent_resource_types":
+            if not isinstance(value, list):
+                raise HTTPException(
+                    status_code=400,
+                    detail="permanent_resource_types 必须为字符串列表",
+                )
+            value = [str(v) for v in value]
         existing = (await db.execute(
             select(OpsConfig).where(
                 and_(OpsConfig.category == "audit", OpsConfig.key == key)
@@ -2873,6 +3557,210 @@ async def archive_now(
         from app.core.logging import logger
         logger.warning(f"归档任务派发失败: {e}")
         raise HTTPException(status_code=500, detail=f"归档任务派发失败: {e}")
+
+
+# ---------- 诉讼保留（Legal Hold） ----------
+
+
+def _hold_to_dict(h: AuditRetentionHold) -> dict:
+    return {
+        "id": str(h.id),
+        "user_id": str(h.user_id) if h.user_id else None,
+        "resource_type": h.resource_type,
+        "resource_id": str(h.resource_id) if h.resource_id else None,
+        "hold_type": h.hold_type,
+        "reason": h.reason,
+        "expires_at": to_utc_iso(h.expires_at),
+        "created_by": str(h.created_by) if h.created_by else None,
+        "created_at": to_utc_iso(h.created_at),
+    }
+
+
+@router.get("/audit/holds", response_model=ApiResponse)
+async def list_audit_holds(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    hold_type: Optional[str] = Query(None, description="按 hold_type 筛选：user|resource"),
+    user_id: Optional[str] = Query(None, description="按 user_id 筛选"),
+    resource_type: Optional[str] = Query(None, description="按 resource_type 筛选"),
+    current_user: dict = Depends(PermissionChecker(["audit:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """诉讼保留列表（支持 hold_type / user_id / resource_type 筛选 + 分页）"""
+    q = select(AuditRetentionHold)
+    count_q = select(func.count()).select_from(AuditRetentionHold)
+
+    if hold_type:
+        q = q.where(AuditRetentionHold.hold_type == hold_type)
+        count_q = count_q.where(AuditRetentionHold.hold_type == hold_type)
+    if user_id:
+        try:
+            uid_filter = uuid.UUID(user_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="无效的 user_id")
+        q = q.where(AuditRetentionHold.user_id == uid_filter)
+        count_q = count_q.where(AuditRetentionHold.user_id == uid_filter)
+    if resource_type:
+        q = q.where(AuditRetentionHold.resource_type == resource_type)
+        count_q = count_q.where(AuditRetentionHold.resource_type == resource_type)
+
+    total = (await db.execute(count_q)).scalar() or 0
+    rows = (
+        await db.execute(
+            q.order_by(AuditRetentionHold.created_at.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).scalars().all()
+
+    return ApiResponse(data={
+        "items": [_hold_to_dict(h) for h in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    })
+
+
+@router.post("/audit/holds", response_model=ApiResponse)
+async def create_audit_hold(
+    payload: dict,
+    current_user: dict = Depends(PermissionChecker(["ops:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """创建诉讼保留标记
+
+    body 字段：
+    - hold_type: user | resource（必填）
+    - user_id: hold_type=user 时必填
+    - resource_type + resource_id: hold_type=resource 时必填
+    - reason: 保留原因（可选）
+    - expires_at: ISO 8601 过期时间（可选，null 表示永久）
+    """
+    hold_type = payload.get("hold_type")
+    if hold_type not in ("user", "resource"):
+        raise HTTPException(status_code=400, detail="hold_type 必须为 user 或 resource")
+
+    user_id_val = None
+    resource_type_val = None
+    resource_id_val = None
+
+    if hold_type == "user":
+        uid_str = payload.get("user_id")
+        if not uid_str:
+            raise HTTPException(status_code=400, detail="hold_type=user 时 user_id 必填")
+        try:
+            user_id_val = uuid.UUID(uid_str)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="无效的 user_id")
+    else:  # resource
+        resource_type_val = payload.get("resource_type")
+        rid_str = payload.get("resource_id")
+        if not resource_type_val or not rid_str:
+            raise HTTPException(
+                status_code=400,
+                detail="hold_type=resource 时 resource_type 和 resource_id 必填",
+            )
+        try:
+            resource_id_val = uuid.UUID(rid_str)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="无效的 resource_id")
+
+    reason = payload.get("reason")
+    expires_at = None
+    expires_at_str = payload.get("expires_at")
+    if expires_at_str:
+        expires_at = _parse_iso_datetime(expires_at_str)
+        if not expires_at:
+            raise HTTPException(status_code=400, detail="无效的 expires_at（需 ISO 8601）")
+
+    hold = AuditRetentionHold(
+        user_id=user_id_val,
+        resource_type=resource_type_val,
+        resource_id=resource_id_val,
+        hold_type=hold_type,
+        reason=reason,
+        expires_at=expires_at,
+        created_by=uuid.UUID(current_user["user_id"]),
+    )
+    db.add(hold)
+    await db.commit()
+    await db.refresh(hold)
+    return ApiResponse(data=_hold_to_dict(hold), message="诉讼保留已创建")
+
+
+@router.delete("/audit/holds/{hold_id}", response_model=ApiResponse)
+async def delete_audit_hold(
+    hold_id: str,
+    current_user: dict = Depends(PermissionChecker(["ops:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除（解除）诉讼保留标记"""
+    try:
+        hid = uuid.UUID(hold_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的 hold_id")
+    hold = (await db.execute(
+        select(AuditRetentionHold).where(AuditRetentionHold.id == hid)
+    )).scalar_one_or_none()
+    if not hold:
+        raise HTTPException(status_code=404, detail="诉讼保留不存在")
+    await db.delete(hold)
+    await db.commit()
+    return ApiResponse(message="诉讼保留已解除")
+
+
+@router.get("/audit/holds/active-check", response_model=ApiResponse)
+async def check_active_hold(
+    user_id: Optional[str] = Query(None, description="查询该用户是否被 hold"),
+    resource_type: Optional[str] = Query(None, description="资源类型（与 resource_id 一起使用）"),
+    resource_id: Optional[str] = Query(None, description="资源 ID（与 resource_type 一起使用）"),
+    current_user: dict = Depends(PermissionChecker(["audit:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """查询指定 user 或 (resource_type, resource_id) 是否处于活跃 hold 状态
+
+    仅返回未过期的 hold（expires_at 为 null 或 > 当前时间）。
+    """
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    conditions = [
+        or_(
+            AuditRetentionHold.expires_at.is_(None),
+            AuditRetentionHold.expires_at > now_naive,
+        ),
+    ]
+    has_filter = False
+
+    if user_id:
+        try:
+            uid_filter = uuid.UUID(user_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="无效的 user_id")
+        conditions.append(AuditRetentionHold.user_id == uid_filter)
+        has_filter = True
+
+    if resource_type and resource_id:
+        try:
+            rid_filter = uuid.UUID(resource_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="无效的 resource_id")
+        conditions.append(AuditRetentionHold.resource_type == resource_type)
+        conditions.append(AuditRetentionHold.resource_id == rid_filter)
+        has_filter = True
+
+    if not has_filter:
+        raise HTTPException(
+            status_code=400,
+            detail="需提供 user_id 或 (resource_type + resource_id) 查询参数",
+        )
+
+    rows = (await db.execute(
+        select(AuditRetentionHold).where(and_(*conditions))
+    )).scalars().all()
+
+    return ApiResponse(data={
+        "held": len(rows) > 0,
+        "holds": [_hold_to_dict(h) for h in rows],
+    })
 
 
 # ==================== 3.1.6 对话链路追踪接口 ====================
@@ -3005,7 +3893,7 @@ async def list_chat_traces(
             "skipped_count": status_summary.get("skipped", 0),
             "success_count": status_summary.get("success", 0),
             "total_duration_ms": total_duration,
-            "first_created_at": first_created.isoformat() if first_created else None,
+            "first_created_at": to_utc_iso(first_created),
             "status_summary": status_summary,
         })
 
@@ -3058,7 +3946,7 @@ async def get_chat_trace(
                 "duration_ms": n.duration_ms,
                 "error_message": n.error_message,
                 "node_metadata": n.node_metadata,
-                "created_at": n.created_at.isoformat() if n.created_at else None,
+                "created_at": to_utc_iso(n.created_at),
             }
             for n in nodes
         ],
@@ -3158,17 +4046,9 @@ async def diagnose_trace_node(
         for n in downstream_nodes
     ]) or "  无"
 
-    system_prompt = (
-        "你是一位资深的 RAG 系统排障专家。"
-        "请基于提供的对话链路追踪节点信息，分析该节点失败的可能原因，并给出处理建议。\n"
-        "输出请使用 Markdown 格式，包含以下章节：\n"
-        "## 节点信息\n（节点名称、状态、耗时等）\n\n"
-        "## 错误详情\n（引用错误信息原文）\n\n"
-        "## 可能原因\n（分点列出可能的原因，每点 1 句话）\n\n"
-        "## 处理建议\n（分点列出可执行的处理步骤，按优先级排序）\n\n"
-        "## 上下游影响\n（分析上下游节点的状态，判断故障范围）\n\n"
-        "## 预防措施\n（1-2 条预防同类问题的建议）"
-    )
+    # system_prompt 走可配置模板（prompt_manager 未配置时回退到代码默认值）
+    from app.core.prompt_manager import prompt_manager as _pm
+    system_prompt = await _pm.render_prompt("trace_diagnose", {"node_name": node_name})
     user_prompt = (
         f"## 目标节点\n"
         f"节点名称: {node_name}（{node_label}）\n"

@@ -50,6 +50,7 @@ celery_app.conf.update(
         "audit.report_monthly": {"queue": "analytics"},
         "ops.deploy": {"queue": "analytics"},
         "ops.run_tests": {"queue": "analytics"},
+        "ops.run_scheduled_tests": {"queue": "analytics"},
     },
     # celery-beat 定时任务（Asia/Shanghai 时区）
     beat_schedule={
@@ -88,6 +89,11 @@ celery_app.conf.update(
         "audit-report-monthly": {
             "task": "audit.report_monthly",
             "schedule": crontab(hour=8, minute=0, day_of_month=1),  # 每月 1 日 08:00
+        },
+        "tests-nightly-regression": {
+            "task": "ops.run_scheduled_tests",
+            "schedule": crontab(hour=2, minute=0),
+            "options": {"queue": "analytics"},
         },
     },
 )

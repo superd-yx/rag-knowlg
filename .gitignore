@@ -28,6 +28,9 @@ build/
 .venv/
 venv/
 env/
+.coverage
+htmlcov/
+.pytest_cache/
 
 # Node.js
 node_modules/

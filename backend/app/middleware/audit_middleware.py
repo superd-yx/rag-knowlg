@@ -11,14 +11,23 @@
 - DB 写入成功后追加 Redis pubsub 发布到 ops:audit:events 通道
 - 前端 SSE 端点订阅该通道，实现 live tail 实时日志流
 - 发布失败仅 debug 日志，不影响审计主流程
+
+扩展说明（制造业合规增强 - Task 2）：
+- PUT/PATCH 请求在 call_next 前异步预读旧资源快照（before_value）
+- call_next 后从响应 body 解析新状态（after_value），重新包装响应以让 body 可被后续读取
+- 异常或读取失败时 before_value/after_value 置 null，不阻塞响应
+- 仅对 knowledge/items/{uuid} 等支持 diff 的资源路径预读快照
 """
 import json
 import time
 import uuid
 from datetime import datetime, timezone
+from typing import Optional, Tuple
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import Response as StarletteResponse
 from jose import jwt
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -44,6 +53,22 @@ class AuditMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request: Request, call_next):
         start_time = time.time()
+
+        # Task 2.1: PUT/PATCH 预读旧资源快照（before_value）
+        # 仅对支持 diff 的资源路径读取，失败置 None 不阻塞请求
+        before_snapshot = None
+        is_diff_method = request.method in ("PUT", "PATCH")
+        if (
+            settings.AUDIT_LOG_ENABLED
+            and self._should_audit(request)
+            and is_diff_method
+        ):
+            try:
+                before_snapshot = await self._read_before_snapshot(request)
+            except Exception as e:
+                logger.warning(f"读取 before_snapshot 失败: {e}")
+                before_snapshot = None
+
         response = await call_next(request)
         duration = (time.time() - start_time) * 1000
 
@@ -57,7 +82,17 @@ class AuditMiddleware(BaseHTTPMiddleware):
         # 2. DB 审计日志（仅对需审计的请求）
         if settings.AUDIT_LOG_ENABLED and self._should_audit(request):
             try:
-                await self._write_audit_log(request, response, duration)
+                # Task 2.2: 仅对 before_snapshot 存在的 2xx PUT/PATCH 响应读取 body 解析 after_value
+                after_value = None
+                if (
+                    before_snapshot is not None
+                    and 200 <= response.status_code < 300
+                ):
+                    response, after_value = await self._extract_after_value(response)
+
+                await self._write_audit_log(
+                    request, response, duration, before_snapshot, after_value
+                )
             except Exception as e:
                 logger.warning(f"审计日志写入 DB 失败: {e}")
 
@@ -73,8 +108,19 @@ class AuditMiddleware(BaseHTTPMiddleware):
                 return False
         return True
 
-    async def _write_audit_log(self, request: Request, response, duration: float):
-        """异步写 DB（失败不阻塞响应）+ Redis pubsub 实时推送"""
+    async def _write_audit_log(
+        self,
+        request: Request,
+        response,
+        duration: float,
+        before_value: Optional[dict] = None,
+        after_value: Optional[dict] = None,
+    ):
+        """异步写 DB（失败不阻塞响应）+ Redis pubsub 实时推送
+
+        Task 2: before_value/after_value 记录 PUT/PATCH 资源修改前/后快照，
+        POST 创建资源时均为 None，GET 不审计。
+        """
         # 从 JWT 提取 user_id/tenant_id
         user_id, tenant_id = self._extract_user(request)
         # 解析 resource_type/resource_id 从 path
@@ -96,6 +142,8 @@ class AuditMiddleware(BaseHTTPMiddleware):
                     "duration_ms": round(duration, 2),
                     "query_params": dict(request.query_params),
                 },
+                before_value=before_value,
+                after_value=after_value,
                 ip_address=request.client.host if request.client else None,
                 user_agent=request.headers.get("user-agent", ""),
             )
@@ -189,3 +237,113 @@ class AuditMiddleware(BaseHTTPMiddleware):
         if "/reject" in path:
             return "approve"
         return {"POST": "create", "PUT": "update", "DELETE": "delete", "PATCH": "update"}.get(method, "other")
+
+    # ==================== Task 2: diff 快照辅助方法 ====================
+
+    def _parse_diff_resource(self, path: str) -> Tuple[Optional[str], Optional[uuid.UUID]]:
+        """解析需要 diff 的资源类型和 ID
+
+        仅返回支持 before/after 快照的资源：
+        - /api/v1/knowledge/items/{uuid} → ("knowledge_item", UUID)
+        - /api/v1/admin/users/{uuid}     → ("admin_user", UUID)
+        其他路径返回 (None, None)
+        """
+        parts = path.strip("/").split("/")
+        if len(parts) < 5 or parts[0] != "api" or parts[1] != "v1":
+            return (None, None)
+        if parts[2] == "knowledge" and parts[3] == "items":
+            try:
+                return ("knowledge_item", uuid.UUID(parts[4]))
+            except ValueError:
+                return (None, None)
+        if parts[2] == "admin" and parts[3] == "users":
+            try:
+                return ("admin_user", uuid.UUID(parts[4]))
+            except ValueError:
+                return (None, None)
+        return (None, None)
+
+    async def _read_before_snapshot(self, request: Request) -> Optional[dict]:
+        """Task 2.1: 读取旧资源快照（仅对支持的资源类型）
+
+        使用独立 session 查询，不影响主请求事务。
+        资源不存在或路径不匹配时返回 None。
+        """
+        resource_kind, resource_id = self._parse_diff_resource(request.url.path)
+        if resource_kind is None or resource_id is None:
+            return None
+
+        async with async_session_factory() as db:
+            if resource_kind == "knowledge_item":
+                from app.models.knowledge import KnowledgeItem
+                result = await db.execute(
+                    select(KnowledgeItem).where(KnowledgeItem.id == resource_id)
+                )
+                item = result.scalar_one_or_none()
+                if item is None:
+                    return None
+                return {
+                    "title": item.title,
+                    "content": item.content,
+                    "content_type": item.content_type,
+                    "tags": list(item.tags) if item.tags else [],
+                    "classification": item.classification,
+                    "status": item.status,
+                    "version": item.version,
+                }
+            if resource_kind == "admin_user":
+                from app.models.user import User
+                result = await db.execute(
+                    select(User).where(User.id == resource_id)
+                )
+                user = result.scalar_one_or_none()
+                if user is None:
+                    return None
+                return {
+                    "username": user.username,
+                    "email": user.email,
+                    "role": user.role,
+                    "status": user.status,
+                    "display_name": user.display_name,
+                }
+        return None
+
+    async def _extract_after_value(self, response) -> Tuple:
+        """Task 2.2: 读取响应 body 流并解析 after_value，重新包装响应以让 body 可被后续读取
+
+        StreamingResponse 的 body_iterator 只能消费一次，读取后需重新包装为
+        普通 Response（缓存 body 字节），参考 Starlette 中间件 body 缓存模式。
+
+        返回 (new_response, after_value)
+        - after_value 为响应 body JSON 的 data 字段（若存在），否则为整个 body 解析结果
+        - body 非 JSON 或解析失败时 after_value = None
+        """
+        # 消费 body_iterator 收集完整 body
+        chunks = []
+        async for chunk in response.body_iterator:
+            if isinstance(chunk, str):
+                chunks.append(chunk.encode("utf-8"))
+            else:
+                chunks.append(chunk)
+        body = b"".join(chunks)
+
+        # 重新包装响应（保留状态码与头部，body 以缓存字节形式提供）
+        new_response = StarletteResponse(
+            content=body,
+            status_code=response.status_code,
+            headers=dict(response.headers),
+            media_type=response.media_type,
+        )
+
+        # 解析 after_value
+        after_value = None
+        try:
+            data = json.loads(body)
+            if isinstance(data, dict) and "data" in data:
+                after_value = data["data"] if isinstance(data["data"], dict) else data
+            else:
+                after_value = data
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+            after_value = None
+
+        return new_response, after_value

@@ -20,14 +20,14 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, func, and_, delete, text, Integer
+from sqlalchemy import select, func, and_, delete, text, Integer, exists, or_
 
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
 from app.core.logging import logger
 from app.core.config import settings
 from app.models.analytics import AuditLog
-from app.models.audit import AuditRule, AuditAlert, AuditReport
+from app.models.audit import AuditRule, AuditAlert, AuditReport, AuditRetentionHold
 # 导入 User 模型以注册 users 表元数据（AuditAlert.acknowledged_by / AuditReport.generated_by 外键依赖）
 from app.models.user import User  # noqa: F401
 from app.models.ops import OpsConfig
@@ -397,103 +397,213 @@ async def _notify_and_publish(alert: AuditAlert, alert_data: dict):
 # ==================== 保留策略清理 ====================
 
 
-@celery_app.task(name="audit.retention_cleanup")
-def retention_cleanup_task():
-    """每日 03:30：按 ops_config.audit.retention_days 清理过期审计日志
+def _parse_iso_datetime_sync(s: str):
+    """解析 ISO 8601 时间字符串为 naive datetime（UTC）"""
+    try:
+        s_clean = s.replace("Z", "+00:00") if s.endswith("Z") else s
+        dt = datetime.fromisoformat(s_clean)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except Exception:
+        return None
 
-    - 超过保留期的 audit_logs 记录归档到 JSON 文件
-    - 归档文件路径记录到 audit_reports 表（period_type='archive'）
-    - 归档后从 audit_logs 表删除
+
+def _compute_file_sha256(file_path: str) -> str:
+    """计算文件 SHA-256 哈希（hex）"""
+    import hashlib
+    sha256 = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            sha256.update(chunk)
+    return sha256.hexdigest()
+
+
+def _write_sha256_sidecar(archive_file_path: str):
+    """生成 {archive_file}.sha256 签名清单文件
+
+    内容格式："sha256:{hash}  {filename}\\n"
+    """
+    hash_hex = _compute_file_sha256(archive_file_path)
+    filename = os.path.basename(archive_file_path)
+    sha_path = f"{archive_file_path}.sha256"
+    with open(sha_path, "w", encoding="utf-8") as f:
+        f.write(f"sha256:{hash_hex}  {filename}\n")
+
+
+def _run_retention_cleanup(db, before_date_override=None):
+    """保留策略清理核心逻辑（操作传入的同步 session，便于测试直接调用）
+
+    跳过逻辑：
+    1. AuditRetentionHold 中 hold_type=user 且 user_id 匹配的活跃 hold
+    2. AuditRetentionHold 中 hold_type=resource 且 (resource_type, resource_id) 匹配的活跃 hold
+    3. resource_type IN ops_config.audit.permanent_resource_types 的记录
+
+    归档完成后生成 {archive_file}.sha256 签名清单。
+    WORM 模式下（AUDIT_ARCHIVE_WORM_ENABLED=true）若归档文件已存在则跳过写入。
     """
     logger.info("[audit.retention_cleanup] 开始保留策略清理")
     started_at = time.time()
 
-    with sync_session_scope() as db:
-        retention_days = _get_audit_config_value(db, "retention_days", 90)
-        if not retention_days or retention_days <= 0:
-            logger.info(f"[audit.retention_cleanup] 保留天数无效 ({retention_days})，跳过")
-            return
+    retention_days = _get_audit_config_value(db, "retention_days", 90)
+    if not retention_days or retention_days <= 0:
+        logger.info(f"[audit.retention_cleanup] 保留天数无效 ({retention_days})，跳过")
+        return
 
-        now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    if before_date_override:
+        cutoff = _parse_iso_datetime_sync(before_date_override)
+        if not cutoff:
+            logger.warning(
+                f"[audit.retention_cleanup] 无效的 before_date_override: {before_date_override}，使用默认 cutoff"
+            )
+            cutoff = now_naive - timedelta(days=retention_days)
+    else:
         cutoff = now_naive - timedelta(days=retention_days)
 
-        # 查询过期日志（分批处理，每批 5000 条）
-        batch_size = 5000
-        total_archived = 0
-        archive_file_path = None
+    # 读取永久保留资源类型
+    permanent_types = _get_audit_config_value(db, "permanent_resource_types", []) or []
 
-        while True:
-            rows = db.execute(
-                select(AuditLog).where(AuditLog.created_at < cutoff).limit(batch_size)
-            ).scalars().all()
+    # 构建 hold 跳过子查询（仅活跃 hold：expires_at 为 null 或 > now）
+    user_hold_exists = exists().where(and_(
+        AuditRetentionHold.hold_type == "user",
+        AuditRetentionHold.user_id == AuditLog.user_id,
+        or_(
+            AuditRetentionHold.expires_at.is_(None),
+            AuditRetentionHold.expires_at > now_naive,
+        ),
+    ))
+    resource_hold_exists = exists().where(and_(
+        AuditRetentionHold.hold_type == "resource",
+        AuditRetentionHold.resource_type == AuditLog.resource_type,
+        AuditRetentionHold.resource_id == AuditLog.resource_id,
+        or_(
+            AuditRetentionHold.expires_at.is_(None),
+            AuditRetentionHold.expires_at > now_naive,
+        ),
+    ))
 
-            if not rows:
-                break
+    # 查询过期日志（分批处理，每批 5000 条）
+    batch_size = 5000
+    total_archived = 0
+    archive_file_path = None
+    worm_skipped = False
 
-            # 归档到文件
-            if archive_file_path is None:
-                os.makedirs(settings.AUDIT_REPORT_OUTPUT_DIR, exist_ok=True)
-                archive_file_path = os.path.join(
-                    settings.AUDIT_REPORT_OUTPUT_DIR,
-                    f"archive_{now_naive.strftime('%Y%m%d_%H%M%S')}.json",
-                )
-                # 写入文件头
-                with open(archive_file_path, "w", encoding="utf-8") as f:
-                    f.write('[\n')
+    while True:
+        query = select(AuditLog).where(AuditLog.created_at < cutoff)
+        # 跳过被 hold 的记录
+        query = query.where(~user_hold_exists).where(~resource_hold_exists)
+        # 跳过永久保留资源类型（NULL resource_type 不在列表中，正常归档）
+        if permanent_types:
+            query = query.where(or_(
+                AuditLog.resource_type.is_(None),
+                AuditLog.resource_type.notin_(permanent_types),
+            ))
+        rows = db.execute(query.limit(batch_size)).scalars().all()
 
-            # 追加写入（注意 JSON 数组逗号分隔）
-            with open(archive_file_path, "a", encoding="utf-8") as f:
-                for log in rows:
-                    if total_archived > 0:
-                        f.write(',\n')
-                    f.write(json.dumps({
-                        "id": str(log.id),
-                        "user_id": str(log.user_id) if log.user_id else None,
-                        "tenant_id": str(log.tenant_id) if log.tenant_id else None,
-                        "action": log.action,
-                        "resource_type": log.resource_type,
-                        "resource_id": str(log.resource_id) if log.resource_id else None,
-                        "detail": log.detail,
-                        "ip_address": log.ip_address,
-                        "user_agent": log.user_agent,
-                        "created_at": log.created_at.isoformat() if log.created_at else None,
-                    }, ensure_ascii=False, default=str))
+        if not rows:
+            break
 
-            # 删除已归档记录
-            ids_to_delete = [r.id for r in rows]
-            db.execute(delete(AuditLog).where(AuditLog.id.in_(ids_to_delete)))
-            db.commit()
-            total_archived += len(rows)
-
-            if len(rows) < batch_size:
-                break
-
-        # 关闭 JSON 数组
-        if archive_file_path:
-            with open(archive_file_path, "a", encoding="utf-8") as f:
-                f.write('\n]\n')
-
-            # 写 audit_reports 元数据
-            period_end = cutoff
-            period_start = datetime(2020, 1, 1)  # 占位起始时间
-            report = AuditReport(
-                period_type="archive",
-                period_start=period_start,
-                period_end=period_end,
-                summary={
-                    "archived_count": total_archived,
-                    "retention_days": retention_days,
-                    "cutoff_date": cutoff.isoformat(),
-                },
-                file_path=archive_file_path,
+        # 归档到文件
+        if archive_file_path is None:
+            os.makedirs(settings.AUDIT_REPORT_OUTPUT_DIR, exist_ok=True)
+            archive_file_path = os.path.join(
+                settings.AUDIT_REPORT_OUTPUT_DIR,
+                f"archive_{now_naive.strftime('%Y%m%d_%H%M%S')}.json",
             )
-            db.add(report)
-            db.commit()
+            # WORM 模式：文件已存在则跳过写入
+            if settings.AUDIT_ARCHIVE_WORM_ENABLED and os.path.exists(archive_file_path):
+                logger.warning(
+                    f"[audit.retention_cleanup] WORM 模式启用，归档文件已存在，跳过写入: {archive_file_path}"
+                )
+                worm_skipped = True
+                break
+            # 写入文件头
+            with open(archive_file_path, "w", encoding="utf-8") as f:
+                f.write('[\n')
+
+        # 追加写入（注意 JSON 数组逗号分隔）
+        with open(archive_file_path, "a", encoding="utf-8") as f:
+            for log in rows:
+                if total_archived > 0:
+                    f.write(',\n')
+                f.write(json.dumps({
+                    "id": str(log.id),
+                    "user_id": str(log.user_id) if log.user_id else None,
+                    "tenant_id": str(log.tenant_id) if log.tenant_id else None,
+                    "action": log.action,
+                    "resource_type": log.resource_type,
+                    "resource_id": str(log.resource_id) if log.resource_id else None,
+                    "detail": log.detail,
+                    "ip_address": log.ip_address,
+                    "user_agent": log.user_agent,
+                    "created_at": log.created_at.isoformat() if log.created_at else None,
+                }, ensure_ascii=False, default=str))
+
+        # 删除已归档记录
+        ids_to_delete = [r.id for r in rows]
+        db.execute(delete(AuditLog).where(AuditLog.id.in_(ids_to_delete)))
+        db.commit()
+        total_archived += len(rows)
+
+        if len(rows) < batch_size:
+            break
+
+    # WORM 跳过：不写文件、不删除记录
+    if worm_skipped:
+        logger.warning("[audit.retention_cleanup] WORM 模式跳过归档，未删除任何记录")
+        return
+
+    # 关闭 JSON 数组
+    if archive_file_path:
+        with open(archive_file_path, "a", encoding="utf-8") as f:
+            f.write('\n]\n')
+
+        # 生成 SHA-256 签名清单文件
+        try:
+            _write_sha256_sidecar(archive_file_path)
+        except Exception as e:
+            logger.warning(f"[audit.retention_cleanup] 生成 SHA-256 签名失败: {e}")
+
+        # 写 audit_reports 元数据
+        period_end = cutoff
+        period_start = datetime(2020, 1, 1)  # 占位起始时间
+        report = AuditReport(
+            period_type="archive",
+            period_start=period_start,
+            period_end=period_end,
+            summary={
+                "archived_count": total_archived,
+                "retention_days": retention_days,
+                "cutoff_date": cutoff.isoformat(),
+            },
+            file_path=archive_file_path,
+        )
+        db.add(report)
+        db.commit()
 
     logger.info(
         f"[audit.retention_cleanup] 清理完成 archived={total_archived} "
         f"retention_days={retention_days} elapsed={time.time() - started_at:.2f}s"
     )
+
+
+@celery_app.task(name="audit.retention_cleanup")
+def retention_cleanup_task(before_date_override=None):
+    """每日 03:30：按 ops_config.audit.retention_days 清理过期审计日志
+
+    - 超过保留期的 audit_logs 记录归档到 JSON 文件
+    - 归档文件路径记录到 audit_reports 表（period_type='archive'）
+    - 归档后从 audit_logs 表删除
+    - 跳过被诉讼保留（AuditRetentionHold）标记的记录
+    - 跳过 permanent_resource_types 中配置的资源类型
+    - 归档文件生成 .sha256 签名清单
+    - WORM 模式下禁止覆盖已存在文件
+
+    可通过 before_date_override（ISO 8601）覆盖默认 cutoff，供立即归档 API 调用。
+    """
+    with sync_session_scope() as db:
+        _run_retention_cleanup(db, before_date_override=before_date_override)
 
 
 # ==================== 合规报表生成 ====================
@@ -638,6 +748,28 @@ def _build_report_summary(db, period_start, period_end) -> dict:
     ).all()
     by_resource = [{"resource_type": r.resource_type, "count": int(r.cnt)} for r in resource_rows]
 
+    # 按业务实体（resource_type + resource_id）聚合 TOP10
+    entity_rows = db.execute(
+        select(
+            AuditLog.resource_type,
+            AuditLog.resource_id,
+            func.count().label("cnt"),
+        ).where(
+            and_(
+                AuditLog.created_at >= period_start,
+                AuditLog.created_at < period_end,
+                AuditLog.resource_type.isnot(None),
+                AuditLog.resource_id.isnot(None),
+            )
+        ).group_by(AuditLog.resource_type, AuditLog.resource_id)
+         .order_by(func.count().desc())
+         .limit(10)
+    ).all()
+    by_business_entity = [
+        {"resource_type": r.resource_type, "resource_id": str(r.resource_id), "count": int(r.cnt)}
+        for r in entity_rows
+    ]
+
     # TOP 10 活跃用户
     # failed_cnt 用 CASE WHEN 统计（PostgreSQL 不支持 CAST(boolean AS INTEGER)）
     from sqlalchemy import case
@@ -670,16 +802,20 @@ def _build_report_summary(db, period_start, period_end) -> dict:
         )
     ).scalar() or 0
 
-    # 按日分布
-    day_rows = db.execute(
-        select(
-            func.date_trunc("day", AuditLog.created_at).label("day"),
-            func.count().label("cnt"),
-        ).where(
-            and_(AuditLog.created_at >= period_start, AuditLog.created_at < period_end)
-        ).group_by("day").order_by("day")
-    ).all()
-    by_day = [{"day": r.day.isoformat() if r.day else "", "count": int(r.cnt)} for r in day_rows]
+    # 按日分布（date_trunc 仅 PostgreSQL 支持，SQLite 等环境降级为空列表）
+    by_day = []
+    try:
+        day_rows = db.execute(
+            select(
+                func.date_trunc("day", AuditLog.created_at).label("day"),
+                func.count().label("cnt"),
+            ).where(
+                and_(AuditLog.created_at >= period_start, AuditLog.created_at < period_end)
+            ).group_by("day").order_by("day")
+        ).all()
+        by_day = [{"day": r.day.isoformat() if r.day else "", "count": int(r.cnt)} for r in day_rows]
+    except Exception:
+        pass
 
     return {
         "total": int(total),
@@ -688,6 +824,7 @@ def _build_report_summary(db, period_start, period_end) -> dict:
         "anomaly_count": int(anomaly_count),
         "by_action": by_action,
         "by_resource": by_resource,
+        "by_business_entity": by_business_entity,
         "top_users": top_users,
         "by_day": by_day,
     }

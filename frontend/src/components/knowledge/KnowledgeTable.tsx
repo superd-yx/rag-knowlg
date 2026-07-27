@@ -67,7 +67,7 @@ export default function KnowledgeTable({
     { title: '操作', key: 'actions', width: 200,
       render: (_: any, record: KnowledgeItem) => (
         <Space>
-          <Button type="text" size="small" icon={<DownloadOutlined />} aria-label="下载" title="下载" onClick={() => onDownload(record)} />
+          <Button type="text" size="small" icon={<DownloadOutlined />} aria-label="下载" title={record.file_type ? '下载' : '无原文件可下载'} disabled={!record.file_type} onClick={() => onDownload(record)} />
           <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => onEdit(record)} />
           <Button type="text" size="small" icon={<HistoryOutlined />} aria-label="版本历史" onClick={() => onViewVersions(record)} />
           <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => onDelete(record.id)} aria-label="删除" />

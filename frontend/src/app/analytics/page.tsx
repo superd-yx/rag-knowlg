@@ -10,6 +10,7 @@ import { Line, Column, Pie } from '@ant-design/charts';
 import { analyticsApi, chatApi, opsApi } from '@/services/api';
 import { AnalyticsOverview, HotQuestion } from '@/types';
 import dayjs, { Dayjs } from 'dayjs';
+import { fmtTime, nowBeijing } from '@/lib/time';
 
 const { RangePicker } = DatePicker;
 
@@ -84,7 +85,7 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
   const statusDistribution = (knowledgeData?.status_distribution || []).map((s: any) => ({ name: s.status || '未知', value: s.count }));
   const dailyNew = knowledgeData?.daily_new || [];
   // 修复：仅当 dailyNew 最后一条为今日时取其 count，否则今日新增为 0（避免误读昨日数据为今日）
-  const todayStr = dayjs().format('YYYY-MM-DD');
+  const todayStr = nowBeijing().format('YYYY-MM-DD');
   const todayNew = dailyNew.length > 0 && dailyNew[dailyNew.length - 1]?.date === todayStr
     ? dailyNew[dailyNew.length - 1]?.count || 0
     : 0;
@@ -561,7 +562,7 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> =
 
   // API 调用趋势数据：timestamp 格式化为短时间字符串
   const apiTrendData = (systemMetrics?.api_call_trend || []).map((p) => ({
-    time: dayjs(p.timestamp).format('MM-DD HH:mm'),
+    time: fmtTime(p.timestamp, 'MM-DD HH:mm'),
     count: Number(p.count.toFixed(2)),
   }));
 

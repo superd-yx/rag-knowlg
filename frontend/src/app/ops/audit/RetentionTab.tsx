@@ -1,10 +1,12 @@
 'use client';
 import React, { useEffect, useState, useCallback } from 'react';
 import {
-  Card, Row, Col, Radio, InputNumber, Switch, TimePicker, Button, Table, DatePicker, Tag, message,
+  Card, Row, Col, Radio, InputNumber, Switch, TimePicker, Button, Table, DatePicker, Tag, Select, message,
+  Modal, Input, Form,
 } from 'antd';
-import { SaveOutlined, ReloadOutlined, InboxOutlined, DownloadOutlined } from '@ant-design/icons';
+import { SaveOutlined, ReloadOutlined, InboxOutlined, DownloadOutlined, PlusOutlined, DeleteOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
+import { fmtTime, fmtDate } from '@/lib/time';
 import { opsApi } from '@/services/api';
 
 const RETENTION_PRESETS = [
@@ -21,6 +23,7 @@ export default function RetentionTab() {
     off_hours_start: '22:00',
     off_hours_end: '06:00',
     risk_score_weights: { failed: 2.0, off_hours: 1.5, delete: 1.0 },
+    permanent_resource_types: [],
   });
   const [customDays, setCustomDays] = useState<number | null>(90);
   const [loading, setLoading] = useState(false);
@@ -29,6 +32,31 @@ export default function RetentionTab() {
   const [archiving, setArchiving] = useState(false);
   const [archives, setArchives] = useState<any[]>([]);
   const [archivesLoading, setArchivesLoading] = useState(false);
+
+  // 诉讼保留（Legal Hold）状态
+  const [holds, setHolds] = useState<any[]>([]);
+  const [holdsLoading, setHoldsLoading] = useState(false);
+  const [holdFilter, setHoldFilter] = useState<{
+    hold_type: 'user' | 'resource' | undefined;
+    target: string; // user_id 或 resource_type
+  }>({ hold_type: undefined, target: '' });
+  const [holdModalOpen, setHoldModalOpen] = useState(false);
+  const [holdSaving, setHoldSaving] = useState(false);
+  const [holdForm, setHoldForm] = useState<{
+    hold_type: 'user' | 'resource';
+    user_id: string;
+    resource_type: string;
+    resource_id: string;
+    reason: string;
+    expires_at: dayjs.Dayjs | null;
+  }>({
+    hold_type: 'user',
+    user_id: '',
+    resource_type: '',
+    resource_id: '',
+    reason: '',
+    expires_at: null,
+  });
 
   const fetchConfig = useCallback(async () => {
     setLoading(true);
@@ -41,6 +69,7 @@ export default function RetentionTab() {
         off_hours_start: data.off_hours_start ?? '22:00',
         off_hours_end: data.off_hours_end ?? '06:00',
         risk_score_weights: data.risk_score_weights || { failed: 2.0, off_hours: 1.5, delete: 1.0 },
+        permanent_resource_types: data.permanent_resource_types || [],
       };
       setConfig(merged);
       setCustomDays(merged.retention_days);
@@ -63,9 +92,33 @@ export default function RetentionTab() {
     }
   }, []);
 
+  const fetchHolds = useCallback(async () => {
+    setHoldsLoading(true);
+    try {
+      const params: any = { page: 1, page_size: 50 };
+      if (holdFilter.hold_type) {
+        params.hold_type = holdFilter.hold_type;
+        if (holdFilter.target) {
+          if (holdFilter.hold_type === 'user') {
+            params.user_id = holdFilter.target;
+          } else {
+            params.resource_type = holdFilter.target;
+          }
+        }
+      }
+      const res = await opsApi.getAuditHolds(params);
+      setHolds(res.data.data.items || []);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '加载诉讼保留列表失败');
+    } finally {
+      setHoldsLoading(false);
+    }
+  }, [holdFilter]);
+
   useEffect(() => {
     fetchConfig();
     fetchArchives();
+    fetchHolds();
   }, []);
 
   const onSave = async () => {
@@ -118,6 +171,62 @@ export default function RetentionTab() {
       window.URL.revokeObjectURL(url);
     } catch (err: any) {
       message.error(err.response?.data?.detail || '下载失败');
+    }
+  };
+
+  const onCreateHold = async () => {
+    if (holdForm.hold_type === 'user') {
+      if (!holdForm.user_id.trim()) {
+        message.warning('请输入 user_id');
+        return;
+      }
+    } else {
+      if (!holdForm.resource_type.trim() || !holdForm.resource_id.trim()) {
+        message.warning('请输入 resource_type 和 resource_id');
+        return;
+      }
+    }
+    setHoldSaving(true);
+    try {
+      const payload: any = { hold_type: holdForm.hold_type };
+      if (holdForm.hold_type === 'user') {
+        payload.user_id = holdForm.user_id.trim();
+      } else {
+        payload.resource_type = holdForm.resource_type.trim();
+        payload.resource_id = holdForm.resource_id.trim();
+      }
+      if (holdForm.reason.trim()) {
+        payload.reason = holdForm.reason.trim();
+      }
+      if (holdForm.expires_at) {
+        payload.expires_at = holdForm.expires_at.toISOString();
+      }
+      await opsApi.createAuditHold(payload);
+      message.success('诉讼保留已创建');
+      setHoldModalOpen(false);
+      setHoldForm({
+        hold_type: 'user',
+        user_id: '',
+        resource_type: '',
+        resource_id: '',
+        reason: '',
+        expires_at: null,
+      });
+      fetchHolds();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '创建诉讼保留失败');
+    } finally {
+      setHoldSaving(false);
+    }
+  };
+
+  const onDeleteHold = async (id: string) => {
+    try {
+      await opsApi.deleteAuditHold(id);
+      message.success('诉讼保留已解除');
+      fetchHolds();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '解除诉讼保留失败');
     }
   };
 
@@ -220,6 +329,21 @@ export default function RetentionTab() {
               </Row>
             </div>
 
+            <div style={{ marginBottom: 16 }}>
+              <label>永久保留资源类型：</label>
+              <Select
+                mode="tags"
+                value={config.permanent_resource_types || []}
+                onChange={(v) => setConfig({ ...config, permanent_resource_types: v })}
+                placeholder="输入资源类型如 drawing、recipe"
+                style={{ marginLeft: 8, width: 'calc(100% - 140px)' }}
+                tokenSeparators={[',', ' ', '\n']}
+              />
+              <div style={{ marginLeft: 8, marginTop: 4, color: '#999', fontSize: 12 }}>
+                被列入的资源类型（如图纸/配方）所有审计日志永不归档删除，满足 GMP/IATF 16949 长期保留要求。
+              </div>
+            </div>
+
             <Button type="primary" icon={<SaveOutlined />} loading={saving} onClick={onSave}>
               保存配置
             </Button>
@@ -257,6 +381,179 @@ export default function RetentionTab() {
       </Row>
 
       <Card
+        title="诉讼保留（Legal Hold）"
+        size="small"
+        style={{ marginBottom: 16 }}
+        extra={
+          <Button
+            type="primary"
+            size="small"
+            icon={<PlusOutlined />}
+            onClick={() => setHoldModalOpen(true)}
+          >
+            新建 Hold
+          </Button>
+        }
+      >
+        <div style={{ marginBottom: 12, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+          <span>类型：</span>
+          <Select
+            size="small"
+            allowClear
+            placeholder="全部"
+            value={holdFilter.hold_type}
+            onChange={(v) => setHoldFilter({ ...holdFilter, hold_type: v })}
+            style={{ width: 120 }}
+            options={[
+              { label: '用户级 (user)', value: 'user' },
+              { label: '资源级 (resource)', value: 'resource' },
+            ]}
+          />
+          <span>筛选值：</span>
+          <Input
+            size="small"
+            allowClear
+            placeholder={holdFilter.hold_type === 'resource' ? 'resource_type' : 'user_id (UUID)'}
+            value={holdFilter.target}
+            onChange={(e) => setHoldFilter({ ...holdFilter, target: e.target.value })}
+            style={{ width: 280 }}
+          />
+          <Button size="small" icon={<ReloadOutlined />} onClick={fetchHolds} loading={holdsLoading}>
+            查询
+          </Button>
+        </div>
+        <Table
+          size="small"
+          rowKey="id"
+          dataSource={holds}
+          loading={holdsLoading}
+          pagination={{ pageSize: 10, size: 'small' }}
+          columns={[
+            {
+              title: '类型',
+              dataIndex: 'hold_type',
+              key: 'hold_type',
+              width: 110,
+              render: (v: string) => (
+                <Tag color={v === 'user' ? 'blue' : 'purple'}>
+                  {v === 'user' ? '用户级' : '资源级'}
+                </Tag>
+              ),
+            },
+            {
+              title: '目标',
+              key: 'target',
+              render: (_, r) => (
+                <span style={{ fontSize: 12 }}>
+                  {r.hold_type === 'user' ? (
+                    <>user: {r.user_id || '-'}</>
+                  ) : (
+                    <>{r.resource_type || '-'}/{r.resource_id || '-'}</>
+                  )}
+                </span>
+              ),
+            },
+            { title: '原因', dataIndex: 'reason', key: 'reason', ellipsis: true, render: (v: string) => v || '-' },
+            {
+              title: '过期时间',
+              dataIndex: 'expires_at',
+              key: 'expires_at',
+              width: 160,
+              render: (v: string) => v ? fmtTime(v, 'YYYY-MM-DD HH:mm') : '永久',
+            },
+            {
+              title: '创建时间',
+              dataIndex: 'created_at',
+              key: 'created_at',
+              width: 160,
+              render: (v: string) => v ? fmtTime(v, 'YYYY-MM-DD HH:mm') : '-',
+            },
+            {
+              title: '操作',
+              key: 'action',
+              width: 100,
+              render: (_, r) => (
+                <Button
+                  size="small"
+                  danger
+                  icon={<DeleteOutlined />}
+                  onClick={() => onDeleteHold(r.id)}
+                >
+                  解除
+                </Button>
+              ),
+            },
+          ]}
+        />
+      </Card>
+
+      <Modal
+        title="新建诉讼保留（Legal Hold）"
+        open={holdModalOpen}
+        onOk={onCreateHold}
+        confirmLoading={holdSaving}
+        onCancel={() => setHoldModalOpen(false)}
+        okText="创建"
+        cancelText="取消"
+        destroyOnClose
+      >
+        <Form layout="vertical" style={{ marginTop: 16 }}>
+          <Form.Item label="Hold 类型" required>
+            <Radio.Group
+              value={holdForm.hold_type}
+              onChange={(e) => setHoldForm({ ...holdForm, hold_type: e.target.value })}
+            >
+              <Radio.Button value="user">用户级 (user)</Radio.Button>
+              <Radio.Button value="resource">资源级 (resource)</Radio.Button>
+            </Radio.Group>
+          </Form.Item>
+          {holdForm.hold_type === 'user' ? (
+            <Form.Item label="user_id (UUID)" required>
+              <Input
+                value={holdForm.user_id}
+                onChange={(e) => setHoldForm({ ...holdForm, user_id: e.target.value })}
+                placeholder="如 550e8400-e29b-41d4-a716-446655440000"
+              />
+            </Form.Item>
+          ) : (
+            <>
+              <Form.Item label="resource_type" required>
+                <Input
+                  value={holdForm.resource_type}
+                  onChange={(e) => setHoldForm({ ...holdForm, resource_type: e.target.value })}
+                  placeholder="如 knowledge_item"
+                />
+              </Form.Item>
+              <Form.Item label="resource_id (UUID)" required>
+                <Input
+                  value={holdForm.resource_id}
+                  onChange={(e) => setHoldForm({ ...holdForm, resource_id: e.target.value })}
+                  placeholder="如 550e8400-e29b-41d4-a716-446655440000"
+                />
+              </Form.Item>
+            </>
+          )}
+          <Form.Item label="保留原因">
+            <Input.TextArea
+              rows={3}
+              value={holdForm.reason}
+              onChange={(e) => setHoldForm({ ...holdForm, reason: e.target.value })}
+              placeholder="如 涉及质量事故调查，需保留相关审计日志"
+            />
+          </Form.Item>
+          <Form.Item label="过期时间（留空表示永久）">
+            <DatePicker
+              showTime
+              value={holdForm.expires_at}
+              onChange={(v) => setHoldForm({ ...holdForm, expires_at: v })}
+              style={{ width: '100%' }}
+              placeholder="选择过期时间"
+            />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Card
         title="归档文件列表"
         size="small"
         extra={<Button icon={<ReloadOutlined />} onClick={fetchArchives} loading={archivesLoading} size="small">刷新</Button>}
@@ -273,14 +570,14 @@ export default function RetentionTab() {
               dataIndex: 'generated_at',
               key: 'generated_at',
               width: 180,
-              render: (v: string) => v ? dayjs(v).format('YYYY-MM-DD HH:mm') : '-',
+              render: (v: string) => v ? fmtTime(v, 'YYYY-MM-DD HH:mm') : '-',
             },
             {
               title: '起止时间',
               key: 'period',
               render: (_, r) => (
                 <span style={{ fontSize: 12 }}>
-                  {r.period_start ? dayjs(r.period_start).format('YYYY-MM-DD') : '-'} ~ {r.period_end ? dayjs(r.period_end).format('YYYY-MM-DD') : '-'}
+                  {r.period_start ? fmtDate(r.period_start) : '-'} ~ {r.period_end ? fmtDate(r.period_end) : '-'}
                 </span>
               ),
             },

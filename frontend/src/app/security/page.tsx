@@ -4,6 +4,7 @@ import { Card, Button, Tag, Descriptions, Table, Modal, message } from 'antd';
 import { KeyOutlined, SafetyCertificateOutlined, LockOutlined } from '@ant-design/icons';
 import { useAuthStore } from '@/stores';
 import { authApi } from '@/services/api';
+import { nowBeijing } from '@/lib/time';
 
 /**
  * 安全设置页（Task 19.6）
@@ -30,7 +31,7 @@ export default function SecurityPage() {
 
   // 占位会话列表
   const sessions = [
-    { key: '1', device: '当前浏览器', ip: '127.0.0.1', lastActive: new Date().toLocaleString('zh-CN'), current: true },
+    { key: '1', device: '当前浏览器', ip: '127.0.0.1', lastActive: nowBeijing().format('YYYY-MM-DD HH:mm:ss'), current: true },
   ];
 
   return (

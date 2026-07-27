@@ -87,3 +87,34 @@ class AuditReport(Base):
         Uuid, ForeignKey("users.id"), nullable=True
     )  # null 表示自动生成
     file_path: Mapped[str] = mapped_column(String(500), nullable=True)
+
+
+class AuditRetentionHold(Base):
+    """诉讼保留（Legal Hold）标记
+
+    对特定 user_id 或 (resource_type, resource_id) 打 hold 标记后，
+    保留策略清理任务将跳过相关审计日志的归档删除，满足诉讼/审计合规诉求。
+
+    hold_type:
+    - user: 按 user_id 匹配，跳过该用户的所有 audit_logs
+    - resource: 按 (resource_type, resource_id) 匹配，跳过该资源的所有 audit_logs
+
+    expires_at 为 null 表示永久 hold（直至手动解除）。
+    """
+    __tablename__ = "audit_retention_holds"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), nullable=True
+    )
+    resource_type: Mapped[str] = mapped_column(String(50), nullable=True)
+    resource_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=True)
+    hold_type: Mapped[str] = mapped_column(String(20), nullable=False)  # user|resource
+    reason: Mapped[str] = mapped_column(String(500), nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=True
+    )  # null 表示永久
+    created_by: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

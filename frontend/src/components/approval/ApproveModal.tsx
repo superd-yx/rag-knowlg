@@ -10,6 +10,7 @@ import dynamic from 'next/dynamic';
 const FilePreview = dynamic(() => import('@/components/knowledge/FilePreview'), { ssr: false, loading: () => <Spin size="small" /> });
 import UserSelect from '@/components/common/UserSelect';
 import { approvalApi } from '@/services/api';
+import { fmtTime } from '@/lib/time';
 
 const { Text, Paragraph } = Typography;
 
@@ -386,7 +387,7 @@ export default function ApproveModal({
                   </div>
                 )}
                 <div style={{ color: '#999', fontSize: 11, marginTop: 4 }}>
-                  {new Date(r.created_at).toLocaleString('zh-CN')}
+                  {fmtTime(r.created_at)}
                 </div>
               </div>
             ),

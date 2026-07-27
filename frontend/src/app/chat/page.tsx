@@ -1,7 +1,7 @@
 'use client';
 import React, { useState, useEffect, useRef } from 'react';
 import { Input, Button, Card, message, Space, Tag, Typography, Upload } from 'antd';
-import { SendOutlined, FireOutlined, PaperClipOutlined, CloseOutlined, FileTextOutlined, PictureOutlined } from '@ant-design/icons';
+import { SendOutlined, FireOutlined, PaperClipOutlined, CloseOutlined, FileTextOutlined, PictureOutlined, MessageOutlined } from '@ant-design/icons';
 import { chatApi, analyticsApi } from '@/services/api';
 import { ChatSession, ChatMessage, HotQuestion } from '@/types';
 import { useChatStore } from '@/stores';
@@ -23,6 +23,8 @@ export default function ChatPage() {
   // 附件：已上传到服务端，存元信息 {id, name, type}
   const [attachments, setAttachments] = useState<Array<{id: string; name: string; type: string}>>([]);
   const [uploadingAttachment, setUploadingAttachment] = useState(false);
+  // 引用历史对话继续提问：被引用消息对象；发送后清空
+  const [quotedMessage, setQuotedMessage] = useState<ChatMessage | null>(null);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
   const [activeSource, setActiveSource] = useState<SourceItem | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -80,12 +82,14 @@ export default function ChatPage() {
     // 重置到热门问题界面
     setActiveSession(null);
     setMessages([]);
+    setQuotedMessage(null);  // 新建对话清空引用
   };
 
   const handleSelectSession = (sessionId: string) => {
     // B2: 切换会话时中断正在进行的旧流，避免 stale 写入
     abortRef.current?.abort();
     setActiveSession(sessionId);
+    setQuotedMessage(null);  // 切换会话清空引用，避免跨会话引用
     loadMessages(sessionId);
   };
 
@@ -115,6 +119,7 @@ export default function ChatPage() {
         abortRef.current?.abort();
         setMessages([]);
         setActiveSession(null);
+        setQuotedMessage(null);  // 删除当前会话清空引用
       }
       message.success('删除成功');
     } catch (err) {
@@ -129,14 +134,15 @@ export default function ChatPage() {
       message.error(`文件大小不能超过 10MB，当前文件 ${(file.size / 1024 / 1024).toFixed(1)}MB`);
       return false;
     }
-    // 需要有活跃会话才能上传附件
-    if (!activeSessionId) {
-      message.error('请先选择或创建一个会话');
-      return false;
+    // 无活跃会话则先自动创建（与 handleSend / handleHotQuestion 路径对齐）
+    let sessionId = activeSessionId;
+    if (!sessionId) {
+      sessionId = await createSessionAndGetId();
+      if (!sessionId) return false;
     }
     setUploadingAttachment(true);
     try {
-      const resp = await chatApi.uploadAttachment(activeSessionId, file);
+      const resp = await chatApi.uploadAttachment(sessionId, file);
       const data = resp.data.data;
       setAttachments((prev) => [...prev, { id: data.attachment_id, name: data.file_name, type: data.file_type }]);
       message.success(`附件 ${data.file_name} 上传成功`);
@@ -156,9 +162,12 @@ export default function ChatPage() {
     // 附件已上传到服务端，发送 attachment_ids 让后端读取解析文本
     const attachmentIds = attachments.map(a => a.id);
     const attachmentNames = attachments.map(a => a.name);
+    // 引用历史对话：发送 quoted_message_id 让后端注入被引用消息内容+附件
+    const quotedMessageId = quotedMessage?.id || null;
 
     addMessage({ id: 'temp-user-' + Date.now(), session_id: sessionId, role: 'user', content: text + (attachmentNames.length > 0 ? `\n\n📎 附件: ${attachmentNames.join(', ')}` : ''), sources: [], intent: '', tokens_used: 0, created_at: new Date().toISOString(), attachments: attachments.map(a => ({ attachment_id: a.id, file_name: a.name, file_type: a.type })) });
     setAttachments([]);
+    setQuotedMessage(null);
     setLoading(true);
 
     // B2: AbortController — 切换/删除会话时中断旧流
@@ -189,7 +198,7 @@ export default function ChatPage() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ content: text, attachment_ids: attachmentIds }),
+        body: JSON.stringify({ content: text, attachment_ids: attachmentIds, quoted_message_id: quotedMessageId }),
         signal: controller.signal,
       });
 
@@ -345,6 +354,11 @@ export default function ChatPage() {
     setSourceDrawerOpen(true);
   };
 
+  // 引用对话：再次点击同一条消息则取消引用
+  const handleQuote = (msg: ChatMessage) => {
+    setQuotedMessage((prev) => (prev?.id === msg.id ? null : msg));
+  };
+
   const handleFeedback = async (messageId: string, isHelpful: boolean, comment?: string) => {
     try {
       await chatApi.submitFeedback({ message_id: messageId, is_helpful: isHelpful, comment });
@@ -435,8 +449,25 @@ export default function ChatPage() {
               loading={loading}
               onFeedback={handleFeedback}
               onSourceClick={handleSourceClick}
+              onQuote={handleQuote}
+              quotedMessageId={quotedMessage?.id}
               messagesEndRef={messagesEndRef}
             />
+            {/* 引用对话条：显示当前引用的历史消息，可点击 X 取消 */}
+            {quotedMessage && (
+              <div style={{ padding: '6px 16px', borderBottom: '1px solid #f0f0f0', display: 'flex', alignItems: 'center', gap: 8, background: '#fafafa' }}>
+                <MessageOutlined style={{ color: '#999', flexShrink: 0 }} />
+                <div style={{ flex: 1, overflow: 'hidden' }}>
+                  <div style={{ fontSize: 11, color: '#999' }}>
+                    引用{quotedMessage.role === 'user' ? '用户' : '助手'}消息{quotedMessage.attachments && quotedMessage.attachments.length > 0 ? `（含附件：${quotedMessage.attachments.map(a => a.file_name).join('、')}）` : ''}
+                  </div>
+                  <div style={{ fontSize: 13, color: '#333', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {quotedMessage.content.split('\n\n📎 附件:')[0].slice(0, 100)}
+                  </div>
+                </div>
+                <Button type="text" size="small" icon={<CloseOutlined />} onClick={() => setQuotedMessage(null)} aria-label="取消引用" />
+              </div>
+            )}
             {/* 附件预览 */}
             {attachments.length > 0 && (
               <div style={{ padding: '4px 16px', display: 'flex', gap: 8, flexWrap: 'wrap' }}>

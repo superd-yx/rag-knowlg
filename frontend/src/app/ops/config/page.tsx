@@ -2,6 +2,7 @@
 import React, { useEffect, useState } from 'react';
 import { Card, Tabs, Form, Input, InputNumber, Button, message, Row, Col } from 'antd';
 import { opsApi } from '@/services/api';
+import PromptConfigForm from './PromptConfigForm';
 
 export default function ConfigPage() {
   return (
@@ -11,6 +12,7 @@ export default function ConfigPage() {
           { key: 'monitoring', label: '监控配置', children: <MonitoringConfigForm /> },
           { key: 'pipeline', label: '流水线配置', children: <PipelineConfigForm /> },
           { key: 'tests', label: '测试配置', children: <TestConfigForm /> },
+          { key: 'prompts', label: 'Prompt 模板', children: <PromptConfigForm /> },
         ]}
       />
     </Card>

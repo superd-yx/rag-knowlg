@@ -137,7 +137,12 @@ export default function KnowledgePage() {
     }
     try {
       const res = await knowledgeApi.uploadDocument(selectedBase, file, uploadClassification);
-      message.success(`上传成功，切片数: ${res.data.data.chunk_count}`);
+      const data = res.data?.data || {};
+      if (data.is_overwrite) {
+        message.success(`已覆盖同名文件并创建新版本 v${data.new_version}，正在异步解析`);
+      } else {
+        message.success('文档已上传，正在异步解析');
+      }
       // 埋点：上传文档
       try {
         analyticsApi.trackEvent({ event_type: 'knowledge_upload', event_data: { base_id: selectedBase } });
@@ -190,7 +195,10 @@ export default function KnowledgePage() {
         return;
       }
       if (!response.ok) {
-        message.error(`下载失败 (HTTP ${response.status})`);
+        const errData = await response.json().catch(() => ({}));
+        const detail = errData.detail;
+        const errMsg = typeof detail === 'string' ? detail : (detail?.message || `下载失败 (HTTP ${response.status})`);
+        message.error(errMsg);
         return;
       }
       const blob = await response.blob();

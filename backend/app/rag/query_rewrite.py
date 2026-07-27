@@ -134,7 +134,7 @@ class QueryRewriter:
     async def _call_llm(self, query: str, history: List[dict]) -> str:
         """调用 Qwen2.5-1.5B 改写查询"""
         import httpx
-        prompt = self._build_rewrite_prompt(query, history)
+        prompt = await self._build_rewrite_prompt(query, history)
         base_url = settings.LLM_BASE_URL or "http://localhost:11434/v1"
         api_key = settings.LLM_API_KEY or "ollama"
         model = settings.LLM_MODEL or "qwen2.5:1.5b-instruct-q4_K_M"
@@ -165,7 +165,7 @@ class QueryRewriter:
             content = content.split("\n")[0].strip()
         return content
 
-    def _build_rewrite_prompt(self, query: str, history: List[dict]) -> str:
+    async def _build_rewrite_prompt(self, query: str, history: List[dict]) -> str:
         """构造改写 prompt"""
         history_text = ""
         # 取最近 3 轮（6 条消息）
@@ -178,12 +178,11 @@ class QueryRewriter:
             elif role == "assistant":
                 history_text += f"Assistant: {content}\n"
 
-        return f"""对话历史：
-{history_text}
-
-最新问题：{query}
-
-改写后的完整查询："""
+        from app.core.prompt_manager import prompt_manager
+        return await prompt_manager.render_prompt("query_rewrite", {
+            "query": query,
+            "history_text": history_text,
+        })
 
     def _cache_key(self, query: str, history: List[dict]) -> str:
         """构造 Redis 缓存 key（含 history hash + query）"""

@@ -1,10 +1,12 @@
 'use client';
 import React, { useEffect, useState, useCallback } from 'react';
 import {
-  Card, Row, Col, Table, Button, Switch, Select, DatePicker, Modal, Tag, Descriptions, message,
+  Card, Row, Col, Table, Button, Switch, Select, DatePicker, Modal, Tag, Descriptions,
+  Dropdown, message,
 } from 'antd';
-import { PlusOutlined, ReloadOutlined, DownloadOutlined, EyeOutlined } from '@ant-design/icons';
+import { PlusOutlined, ReloadOutlined, DownloadOutlined, EyeOutlined, DownOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
+import { fmtTime } from '@/lib/time';
 import { opsApi } from '@/services/api';
 
 const PERIOD_OPTIONS = [
@@ -116,6 +118,29 @@ export default function ReportsTab() {
     }
   };
 
+  const onExport = async (id: string, format: 'word' | 'pdf') => {
+    try {
+      const res = await opsApi.exportAuditReport(id, format);
+      const blob = new Blob([res.data], { type: 'application/octet-stream' });
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `audit_report_${id}.${format === 'word' ? 'docx' : 'pdf'}`;
+      a.click();
+      window.URL.revokeObjectURL(url);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '导出失败');
+    }
+  };
+
+  const onExportMenuClick = (id: string, key: string) => {
+    if (key === 'json') {
+      onDownload(id);
+    } else if (key === 'word' || key === 'pdf') {
+      onExport(id, key);
+    }
+  };
+
   const onShowDetail = async (id: string) => {
     try {
       const res = await opsApi.getAuditReport(id);
@@ -201,6 +226,23 @@ export default function ReportsTab() {
             </Row>
           </Card>
 
+          <Card title="日报模板预览" size="small" style={{ marginBottom: 16 }}>
+            <p style={{ color: '#999', fontSize: 12, marginTop: 0 }}>
+              生成 Word / PDF 报表时将按以下结构输出（数据来源于报表 summary 字段）：
+            </p>
+            <Descriptions size="small" column={1} bordered>
+              <Descriptions.Item label="标题">审计合规{`{周期类型}`}报告（如：审计合规日报）</Descriptions.Item>
+              <Descriptions.Item label="元信息">周期类型 / 生成时间 / 起止时间 / 生成人</Descriptions.Item>
+              <Descriptions.Item label="一、摘要">总操作数 / 失败数 / 活跃用户数 / 异常告警数</Descriptions.Item>
+              <Descriptions.Item label="二、按操作类型分布">by_action TOP10（操作类型 + 次数）</Descriptions.Item>
+              <Descriptions.Item label="三、按资源类型分布">by_resource TOP10（资源类型 + 次数）</Descriptions.Item>
+              <Descriptions.Item label="四、TOP10 活跃用户">top_users（用户 ID + 操作数 + 失败数）</Descriptions.Item>
+              <Descriptions.Item label="五、业务实体维度">by_business_entity TOP10（仅当存在时输出）</Descriptions.Item>
+              <Descriptions.Item label="六、按日分布">by_day（日期 + 操作数）</Descriptions.Item>
+              <Descriptions.Item label="页脚">本报告由 RAG 知识库系统自动生成 | 生成时间：UTC</Descriptions.Item>
+            </Descriptions>
+          </Card>
+
           <Card
             title="报表历史"
             size="small"
@@ -233,20 +275,34 @@ export default function ReportsTab() {
                   key: 'period',
                   render: (_, r) => (
                     <span style={{ fontSize: 12 }}>
-                      {r.period_start ? dayjs(r.period_start).format('YYYY-MM-DD HH:mm') : '-'} ~ {r.period_end ? dayjs(r.period_end).format('YYYY-MM-DD HH:mm') : '-'}
+                      {r.period_start ? fmtTime(r.period_start, 'YYYY-MM-DD HH:mm') : '-'} ~ {r.period_end ? fmtTime(r.period_end, 'YYYY-MM-DD HH:mm') : '-'}
                     </span>
                   ),
                 },
-                { title: '生成时间', dataIndex: 'generated_at', key: 'generated_at', width: 160, render: (v: string) => v ? dayjs(v).format('YYYY-MM-DD HH:mm') : '-' },
+                { title: '生成时间', dataIndex: 'generated_at', key: 'generated_at', width: 160, render: (v: string) => v ? fmtTime(v, 'YYYY-MM-DD HH:mm') : '-' },
                 { title: '生成人', dataIndex: 'generated_by', key: 'generated_by', width: 110, render: (v: string) => v ? v.slice(0, 8) : '系统' },
                 {
                   title: '操作',
                   key: 'action',
-                  width: 160,
+                  width: 200,
                   render: (_, r) => (
                     <div>
                       <Button size="small" icon={<EyeOutlined />} onClick={() => onShowDetail(r.id)} style={{ marginRight: 4 }}>查看</Button>
-                      <Button size="small" icon={<DownloadOutlined />} onClick={() => onDownload(r.id)} />
+                      <Dropdown.Button
+                        size="small"
+                        icon={<DownOutlined />}
+                        onClick={() => onDownload(r.id)}
+                        menu={{
+                          items: [
+                            { key: 'json', label: 'JSON' },
+                            { key: 'word', label: 'Word' },
+                            { key: 'pdf', label: 'PDF' },
+                          ],
+                          onClick: ({ key }) => onExportMenuClick(r.id, key),
+                        }}
+                      >
+                        <DownloadOutlined /> JSON
+                      </Dropdown.Button>
                     </div>
                   ),
                 },
@@ -303,6 +359,24 @@ export default function ReportsTab() {
             <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 4, overflow: 'auto', maxHeight: 400 }}>
               {JSON.stringify(currentReport.summary, null, 2)}
             </pre>
+            {currentReport.summary?.by_business_entity &&
+              currentReport.summary.by_business_entity.length > 0 && (
+                <div style={{ marginTop: 16 }}>
+                  <strong>业务实体维度（TOP10）：</strong>
+                  <Table
+                    size="small"
+                    rowKey={(record: any, idx?: number) => `${record.resource_type}-${record.resource_id}-${idx ?? 0}`}
+                    dataSource={currentReport.summary.by_business_entity}
+                    pagination={false}
+                    style={{ marginTop: 8 }}
+                    columns={[
+                      { title: '资源类型', dataIndex: 'resource_type', key: 'resource_type' },
+                      { title: '资源 ID', dataIndex: 'resource_id', key: 'resource_id' },
+                      { title: '操作次数', dataIndex: 'count', key: 'count', width: 100 },
+                    ]}
+                  />
+                </div>
+              )}
           </div>
         )}
       </Modal>

@@ -1,13 +1,16 @@
 'use client';
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, memo } from 'react';
 import {
   Card, Row, Col, Tabs, Table, Button, Select, DatePicker, Timeline, Tag, Drawer, Empty, message,
+  Descriptions, Typography,
 } from 'antd';
-import { ReloadOutlined, SearchOutlined } from '@ant-design/icons';
+import { ReloadOutlined, SearchOutlined, ClockCircleOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
-import { opsApi, adminApi } from '@/services/api';
+import { fmtTime } from '@/lib/time';
+import { opsApi } from '@/services/api';
 
 const { RangePicker } = DatePicker;
+const { Text, Paragraph } = Typography;
 
 const statusColor = (status?: number) => {
   if (!status) return 'default';
@@ -27,7 +30,80 @@ interface ReplayItem {
   status?: number;
   duration_ms?: number;
   detail?: any;
+  before_value?: any;
+  after_value?: any;
 }
+
+// Task 3.2: before/after JSON diff 高亮组件（逐 key 比较）
+// + (新增, 绿色) / - (删除, 红色删除线) / * (修改, 橙色) / 未变化(灰色)
+const DiffView = memo(function DiffView({ before, after }: { before?: any; after?: any }) {
+  if (!before && !after) {
+    return <Empty description="无 diff 数据（POST 创建或 GET 查询不记录 diff）" image={Empty.PRESENTED_IMAGE_SIMPLE} />;
+  }
+
+  const toObj = (v: any): Record<string, any> => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) return v as Record<string, any>;
+    return {};
+  };
+  const beforeObj = toObj(before);
+  const afterObj = toObj(after);
+  const allKeys = Array.from(new Set([...Object.keys(beforeObj), ...Object.keys(afterObj)]));
+
+  if (allKeys.length === 0) {
+    return (
+      <Paragraph type="secondary" style={{ fontSize: 12 }}>
+        before: {JSON.stringify(before)} | after: {JSON.stringify(after)}
+      </Paragraph>
+    );
+  }
+
+  return (
+    <div style={{ background: '#fafafa', padding: 12, borderRadius: 4, fontFamily: 'monospace' }}>
+      {allKeys.map((key) => {
+        const inBefore = key in beforeObj;
+        const inAfter = key in afterObj;
+        const bVal = JSON.stringify(beforeObj[key]);
+        const aVal = JSON.stringify(afterObj[key]);
+
+        if (inBefore && !inAfter) {
+          return (
+            <div key={key} style={{ fontSize: 12, lineHeight: '20px' }}>
+              <span style={{ color: '#f5222d', fontWeight: 'bold' }}>- </span>
+              <span style={{ color: '#999' }}>{key}: </span>
+              <span style={{ color: '#f5222d', textDecoration: 'line-through' }}>{bVal}</span>
+            </div>
+          );
+        }
+        if (!inBefore && inAfter) {
+          return (
+            <div key={key} style={{ fontSize: 12, lineHeight: '20px' }}>
+              <span style={{ color: '#52c41a', fontWeight: 'bold' }}>+ </span>
+              <span style={{ color: '#999' }}>{key}: </span>
+              <span style={{ color: '#52c41a' }}>{aVal}</span>
+            </div>
+          );
+        }
+        if (bVal !== aVal) {
+          return (
+            <div key={key} style={{ fontSize: 12, lineHeight: '20px' }}>
+              <span style={{ color: '#faad14', fontWeight: 'bold' }}>* </span>
+              <span style={{ color: '#999' }}>{key}: </span>
+              <span style={{ color: '#f5222d', textDecoration: 'line-through' }}>{bVal}</span>
+              <span style={{ margin: '0 4px', color: '#999' }}>→</span>
+              <span style={{ color: '#52c41a' }}>{aVal}</span>
+            </div>
+          );
+        }
+        return (
+          <div key={key} style={{ fontSize: 12, lineHeight: '20px', color: '#bbb' }}>
+            <span>  </span>
+            <span>{key}: {bVal}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+});
 
 export default function ReplayTab() {
   const [mode, setMode] = useState<'user' | 'session'>('user');
@@ -46,7 +122,7 @@ export default function ReplayTab() {
 
   const fetchUsers = useCallback(async () => {
     try {
-      const res = await adminApi.getSimpleUsers({ limit: 500 });
+      const res = await opsApi.getReplayActiveUsers({ limit: 200 });
       setUsers(res.data.data.items || []);
     } catch {
       // 静默
@@ -56,11 +132,12 @@ export default function ReplayTab() {
   const fetchSessions = useCallback(async () => {
     setSessionsLoading(true);
     try {
-      const params: any = {};
-      if (timeRange) {
-        params.start_time = timeRange[0].toISOString();
-        params.end_time = timeRange[1].toISOString();
-      }
+      // 默认时间范围：最近 30 天
+      const range = timeRange || [dayjs().subtract(30, 'day'), dayjs()] as [dayjs.Dayjs, dayjs.Dayjs];
+      const params: any = {
+        start_time: range[0].toISOString(),
+        end_time: range[1].toISOString(),
+      };
       const res = await opsApi.getReplaySessions(params);
       setSessions(res.data.data.items || []);
     } catch (err: any) {
@@ -76,8 +153,13 @@ export default function ReplayTab() {
 
   useEffect(() => {
     if (mode === 'session') {
+      // 进入会话 Tab 时，默认填充最近 30 天时间范围
+      if (!timeRange) {
+        setTimeRange([dayjs().subtract(30, 'day'), dayjs()]);
+      }
       fetchSessions();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
 
   const onQueryByUser = async () => {
@@ -101,16 +183,34 @@ export default function ReplayTab() {
     }
   };
 
+  const onQueryRecent = async () => {
+    setLoading(true);
+    setSelectedSession(null);
+    try {
+      const params: any = { limit: 500 };
+      if (timeRange) {
+        params.start_time = timeRange[0].toISOString();
+        params.end_time = timeRange[1].toISOString();
+      }
+      const res = await opsApi.getReplayRecent(params);
+      setReplayItems(res.data.data.items || []);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '加载最近操作失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const onQueryBySession = async (session: any) => {
     setSelectedSession(session);
     setLoading(true);
     try {
       const params: any = {
-        ip: session.ip,
+        ip: session.ip_address,
         user_agent: session.user_agent,
       };
-      if (session.start_time) params.start_time = session.start_time;
-      if (session.end_time) params.end_time = session.end_time;
+      if (session.first_op) params.start_time = session.first_op;
+      if (session.last_op) params.end_time = session.last_op;
       const res = await opsApi.getReplayByIpUa(params);
       setReplayItems(res.data.data.items || []);
     } catch (err: any) {
@@ -129,7 +229,7 @@ export default function ReplayTab() {
   const pathChartData = replayItems
     .filter((i) => i.path)
     .map((i, idx) => ({
-      time: dayjs(i.created_at).format('HH:mm:ss'),
+      time: fmtTime(i.created_at, 'HH:mm:ss'),
       path: i.path,
       index: idx,
       method: i.method || '',
@@ -153,10 +253,13 @@ export default function ReplayTab() {
                       <div style={{ marginBottom: 8 }}>
                         <Select
                           showSearch
-                          placeholder="选择用户"
+                          placeholder="选择用户（最近 30 天有操作）"
                           style={{ width: '100%' }}
                           optionFilterProp="label"
-                          options={users.map((u) => ({ label: u.display_name || u.username, value: u.id }))}
+                          options={users.map((u) => ({
+                            label: `${u.display_name || u.username || u.user_id?.slice(0, 8)}（${u.op_count || 0} 次）`,
+                            value: u.user_id,
+                          }))}
                           onChange={(v) => setSelectedUserId(v)}
                           value={selectedUserId}
                           allowClear
@@ -170,8 +273,11 @@ export default function ReplayTab() {
                           onChange={(v) => setTimeRange(v as any)}
                         />
                       </div>
-                      <Button type="primary" icon={<SearchOutlined />} onClick={onQueryByUser} loading={loading} block>
+                      <Button type="primary" icon={<SearchOutlined />} onClick={onQueryByUser} loading={loading} block style={{ marginBottom: 8 }}>
                         查询回放
+                      </Button>
+                      <Button icon={<ClockCircleOutlined />} onClick={onQueryRecent} loading={loading} block>
+                        最近操作（500 条）
                       </Button>
                     </div>
                   ),
@@ -194,20 +300,21 @@ export default function ReplayTab() {
                       </Button>
                       <Table
                         size="small"
-                        rowKey={(r) => `${r.ip}_${r.user_agent}`.slice(0, 64)}
+                        rowKey={(r) => `${r.ip_address}_${r.user_agent}`.slice(0, 64)}
                         dataSource={sessions}
                         loading={sessionsLoading}
                         pagination={{ pageSize: 10, size: 'small' }}
                         onRow={(r) => ({ onClick: () => onQueryBySession(r), style: { cursor: 'pointer' } })}
                         columns={[
-                          { title: 'IP', dataIndex: 'ip', key: 'ip', width: 110 },
-                          { title: '操作数', dataIndex: 'count', key: 'count', width: 60 },
+                          { title: 'IP', dataIndex: 'ip_address', key: 'ip_address', width: 110 },
+                          { title: '操作数', dataIndex: 'op_count', key: 'op_count', width: 60 },
+                          { title: '用户数', dataIndex: 'user_count', key: 'user_count', width: 60 },
                           {
                             title: '起止时间',
                             key: 'time',
                             render: (_, r) => (
                               <span style={{ fontSize: 11 }}>
-                                {r.start_time ? dayjs(r.start_time).format('MM-DD HH:mm') : '-'} ~ {r.end_time ? dayjs(r.end_time).format('HH:mm') : '-'}
+                                {r.first_op ? fmtTime(r.first_op, 'MM-DD HH:mm') : '-'} ~ {r.last_op ? fmtTime(r.last_op, 'HH:mm') : '-'}
                               </span>
                             ),
                           },
@@ -220,7 +327,7 @@ export default function ReplayTab() {
             />
             {selectedSession && mode === 'session' && (
               <div style={{ marginTop: 8, padding: 8, background: '#f5f5f5', fontSize: 12 }}>
-                当前会话：{selectedSession.ip}（{selectedSession.count || 0} 操作）
+                当前会话：{selectedSession.ip_address}（{selectedSession.op_count || 0} 操作，{selectedSession.user_count || 0} 用户）
                 <br />UA：{selectedSession.user_agent?.slice(0, 60) || '-'}
               </div>
             )}
@@ -259,7 +366,7 @@ export default function ReplayTab() {
                           onClick={() => showDetail(item)}
                         >
                           <span style={{ color: '#999', marginRight: 8 }}>
-                            {dayjs(item.created_at).format('YYYY-MM-DD HH:mm:ss')}
+                            {fmtTime(item.created_at)}
                           </span>
                           <Tag style={{ marginRight: 4 }}>{item.action}</Tag>
                           {item.resource_type && <Tag color="blue">{item.resource_type}</Tag>}
@@ -285,22 +392,47 @@ export default function ReplayTab() {
         title="操作详情"
         open={detailOpen}
         onClose={() => setDetailOpen(false)}
-        width={560}
+        width={640}
       >
         {currentDetail && (
           <div>
-            <p><strong>时间：</strong>{currentDetail.created_at}</p>
-            <p><strong>操作：</strong><Tag>{currentDetail.action}</Tag></p>
-            <p><strong>资源类型：</strong>{currentDetail.resource_type || '-'}</p>
-            <p><strong>资源 ID：</strong>{currentDetail.resource_id || '-'}</p>
-            <p><strong>方法：</strong>{currentDetail.method || '-'}</p>
-            <p><strong>路径：</strong>{currentDetail.path || '-'}</p>
-            <p><strong>状态：</strong><Tag color={statusColor(currentDetail.status)}>{currentDetail.status || '-'}</Tag></p>
-            <p><strong>耗时：</strong>{currentDetail.duration_ms ?? '-'} ms</p>
-            <p><strong>详情（JSON）：</strong></p>
-            <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 4, overflow: 'auto', maxHeight: 400 }}>
-              {JSON.stringify(currentDetail.detail, null, 2)}
-            </pre>
+            <Descriptions column={1} size="small" bordered>
+              <Descriptions.Item label="时间">{currentDetail.created_at}</Descriptions.Item>
+              <Descriptions.Item label="操作"><Tag>{currentDetail.action}</Tag></Descriptions.Item>
+              <Descriptions.Item label="资源类型">{currentDetail.resource_type || '-'}</Descriptions.Item>
+              <Descriptions.Item label="资源 ID">{currentDetail.resource_id || '-'}</Descriptions.Item>
+              <Descriptions.Item label="方法">{currentDetail.method || '-'}</Descriptions.Item>
+              <Descriptions.Item label="路径">{currentDetail.path || '-'}</Descriptions.Item>
+              <Descriptions.Item label="状态"><Tag color={statusColor(currentDetail.status)}>{currentDetail.status || '-'}</Tag></Descriptions.Item>
+              <Descriptions.Item label="耗时">{currentDetail.duration_ms ?? '-'} ms</Descriptions.Item>
+            </Descriptions>
+
+            {/* Task 3.2: before/after diff 展示 */}
+            <div style={{ marginTop: 16 }}>
+              <p><strong>字段 diff（before → after）：</strong></p>
+              <DiffView before={currentDetail.before_value} after={currentDetail.after_value} />
+            </div>
+
+            <div style={{ marginTop: 16 }}>
+              <p><strong>before_value（JSON）：</strong></p>
+              <Text copyable code style={{ display: 'block', wordBreak: 'break-all', whiteSpace: 'pre-wrap', background: '#fff1f0', padding: 8, borderRadius: 4, maxHeight: 200, overflow: 'auto' }}>
+                {currentDetail.before_value ? JSON.stringify(currentDetail.before_value, null, 2) : 'null'}
+              </Text>
+            </div>
+
+            <div style={{ marginTop: 16 }}>
+              <p><strong>after_value（JSON）：</strong></p>
+              <Text copyable code style={{ display: 'block', wordBreak: 'break-all', whiteSpace: 'pre-wrap', background: '#f6ffed', padding: 8, borderRadius: 4, maxHeight: 200, overflow: 'auto' }}>
+                {currentDetail.after_value ? JSON.stringify(currentDetail.after_value, null, 2) : 'null'}
+              </Text>
+            </div>
+
+            <div style={{ marginTop: 16 }}>
+              <p><strong>详情（JSON）：</strong></p>
+              <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 4, overflow: 'auto', maxHeight: 400 }}>
+                {JSON.stringify(currentDetail.detail, null, 2)}
+              </pre>
+            </div>
           </div>
         )}
       </Drawer>

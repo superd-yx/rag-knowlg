@@ -182,7 +182,7 @@ class IntentClassifier:
     async def _call_llm(self, query: str, history: List[dict]) -> tuple:
         """调用 Qwen2.5-1.5B 分类，返回 (intent, confidence)"""
         import httpx
-        prompt = self._build_classify_prompt(query, history)
+        prompt = await self._build_classify_prompt(query, history)
         base_url = settings.LLM_BASE_URL or "http://localhost:11434/v1"
         api_key = settings.LLM_API_KEY or "ollama"
         model = settings.LLM_MODEL or "qwen2.5:1.5b-instruct-q4_K_M"
@@ -222,7 +222,7 @@ class IntentClassifier:
         # 也不能把闲聊误判为知识问答（走 RAG 返回不相关文档片段，体验差）
         return INTENT_CHITCHAT, 0.6
 
-    def _build_classify_prompt(self, query: str, history: List[dict]) -> str:
+    async def _build_classify_prompt(self, query: str, history: List[dict]) -> str:
         """构造分类 prompt
 
         优化要点：明确 chitchat 边界，避免闲聊话题被误判为 knowledge_qa。
@@ -235,42 +235,11 @@ class IntentClassifier:
                 role = msg.get("role", "")
                 content = (msg.get("content") or "")[:100]
                 history_text += f"{role}: {content}\n"
-        return f"""你是企业知识库助手的意图分类器。请将用户查询分类为以下意图之一，仅输出标签：
-
-- knowledge_qa: 知识问答（询问制造业专业知识，如设备维护、工艺流程、操作规程、故障诊断、安全生产等）
-- chitchat: 闲聊（与企业知识库无关的所有话题）
-- data_query: 数据查询（统计、数量、排名、列表展示等）
-- calculation: 计算推理（数学计算、公式求值、百分比等）
-- other: 其他
-
-chitchat 判定原则（重要）：
-只要用户询问的不是制造业专业知识，都归为 chitchat。包括但不限于：
-- 问候/感谢/告别（你好、谢谢、再见）
-- 天气/时间/日期（今天天气、几点了、今天星期几）
-- 娱乐/生活（讲笑话、讲故事、猜谜语、你吃饭了吗）
-- 情感/个人（你喜欢什么、你有女朋友吗、你累不累）
-- 新闻/体育/政治/明星/股市/电影/音乐等外部话题
-- 文学创作（写诗、写小说、写作文）
-- 关于助手自身的问题（你是谁、你能做什么）
-
-示例：
-- "数控机床维护规程" → knowledge_qa
-- "主轴轴承温度标准" → knowledge_qa
-- "今天天气如何" → chitchat
-- "讲个笑话" → chitchat
-- "NBA总决赛谁赢了" → chitchat
-- "今天股市怎么样" → chitchat
-- "帮我写一首诗" → chitchat
-- "推荐一部电影" → chitchat
-- "统计设备故障次数" → data_query
-- "计算 25*4" → calculation
-
-对话历史：
-{history_text}
-
-用户查询：{query}
-
-意图标签："""
+        from app.core.prompt_manager import prompt_manager
+        return await prompt_manager.render_prompt("intent_classify", {
+            "query": query,
+            "history_text": history_text,
+        })
 
     def _cache_key(self, query: str) -> str:
         """构造 Redis 缓存 key"""

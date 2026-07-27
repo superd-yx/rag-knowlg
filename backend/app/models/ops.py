@@ -43,14 +43,18 @@ class DeployHistory(Base):
 
 
 class TestRun(Base):
-    """测试运行记录"""
+    """测试运行记录
+
+    status 取值：pending|running|success|failed|skipped
+    - skipped：test_cases 模式下无可执行脚本（所有用例 auto=false 或 script_path 为空）
+    """
 
     __tablename__ = "ops_test_runs"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     scope: Mapped[str] = mapped_column(String(20), nullable=False)  # backend|frontend|all|test_cases
     triggered_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
-    status: Mapped[str] = mapped_column(String(20), default="pending")  # pending|running|success|failed
+    status: Mapped[str] = mapped_column(String(20), default="pending")  # pending|running|success|failed|skipped
     total: Mapped[int] = mapped_column(Integer, default=0)
     passed: Mapped[int] = mapped_column(Integer, default=0)
     failed: Mapped[int] = mapped_column(Integer, default=0)

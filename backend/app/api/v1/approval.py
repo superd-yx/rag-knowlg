@@ -16,7 +16,7 @@ from app.core.logging import logger
 from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalRecord, ApprovalAssignee
 from app.models.knowledge import KnowledgeItem, KnowledgeBase, QAPair
 from app.models.user import User
-from app.schemas import ApprovalRequestResponse, ApprovalActionRequest, ApiResponse
+from app.schemas import ApprovalRequestResponse, ApprovalActionRequest, ApiResponse, to_utc_iso
 
 router = APIRouter()
 
@@ -266,8 +266,8 @@ async def list_pending_approvals(
             "current_assignee_id": str(req.current_assignee_id) if req.current_assignee_id else None,
             "current_assignee_name": row.current_assignee_name or row.current_assignee_username,
             "current_assignee_employee_no": row.current_assignee_employee_no,
-            "created_at": req.created_at.isoformat() if req.created_at else None,
-            "updated_at": req.updated_at.isoformat() if req.updated_at else None,
+            "created_at": to_utc_iso(req.created_at),
+            "updated_at": to_utc_iso(req.updated_at),
         })
 
     return ApiResponse(data={
@@ -369,8 +369,8 @@ async def list_approval_history(
             "current_assignee_id": str(req.current_assignee_id) if req.current_assignee_id else None,
             "current_assignee_name": row.current_assignee_name or row.current_assignee_username,
             "current_assignee_employee_no": row.current_assignee_employee_no,
-            "created_at": req.created_at.isoformat() if req.created_at else None,
-            "updated_at": req.updated_at.isoformat() if req.updated_at else None,
+            "created_at": to_utc_iso(req.created_at),
+            "updated_at": to_utc_iso(req.updated_at),
         })
 
     return ApiResponse(data={
@@ -421,7 +421,7 @@ async def list_request_qa_pairs(
                 "quality_score": qa.quality_score,
                 "status": qa.status,
                 "ask_count": qa.ask_count,
-                "created_at": qa.created_at.isoformat() if qa.created_at else None,
+                "created_at": to_utc_iso(qa.created_at),
             }
             for qa in qa_pairs
         ],
@@ -480,8 +480,8 @@ async def get_request_knowledge_item(
         "version": item.version,
         "status": item.status,
         "tags": item.tags or [],
-        "created_at": item.created_at.isoformat() if item.created_at else None,
-        "updated_at": item.updated_at.isoformat() if item.updated_at else None,
+        "created_at": to_utc_iso(item.created_at),
+        "updated_at": to_utc_iso(item.updated_at),
     })
 
 
@@ -898,7 +898,7 @@ async def list_approval_records(
             "delegate_to_name": delegate_to_name,
             "delegate_to_employee_no": row.delegate_to_employee_no,
             "delegate_reason": record.delegate_reason,
-            "created_at": record.created_at.isoformat() if record.created_at else None,
+            "created_at": to_utc_iso(record.created_at),
         })
 
     return ApiResponse(data={"items": items, "total": len(items)})

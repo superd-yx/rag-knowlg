@@ -34,7 +34,7 @@
         "defaults": {
           "unit": "percentunit",
           "min": 0,
-          "max": 1,
+          "max": 1.5,
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -46,7 +46,7 @@
         }
       },
       "targets": [
-        { "expr": "redis_memory_used_bytes / clamp_min(redis_memory_max_bytes, 1)", "legendFormat": "mem%" }
+        { "expr": "redis_memory_used_bytes / redis_memory_max_bytes", "legendFormat": "mem%" }
       ]
     },
     {

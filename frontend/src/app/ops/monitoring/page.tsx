@@ -1,7 +1,7 @@
 'use client';
 import React, { useEffect, useState } from 'react';
 import { Card, Row, Col, Table, Tag, Tabs, Statistic, Button, message, Empty, Space, Tooltip, InputNumber } from 'antd';
-import { ReloadOutlined, WarningOutlined, CheckCircleOutlined, CloseCircleOutlined, DownloadOutlined, RobotOutlined } from '@ant-design/icons';
+import { ReloadOutlined, WarningOutlined, CheckCircleOutlined, CloseCircleOutlined, DownloadOutlined, RobotOutlined, InfoCircleOutlined } from '@ant-design/icons';
 import { opsApi, API_BASE, authApi } from '@/services/api';
 import ServiceDiagnoseModal from '@/components/ops/ServiceDiagnoseModal';
 
@@ -59,6 +59,16 @@ export default function MonitoringPage() {
   const [diagnoseInfo, setDiagnoseInfo] = useState<any>(null);
 
   const [activeDashboard, setActiveDashboard] = useState('api-overview');
+
+  /** 指标标题 + 说明 Tooltip 图标（与数据看板风格一致） */
+  const StatisticTitle: React.FC<{ title: string; tip: string }> = ({ title, tip }) => (
+    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      {title}
+      <Tooltip title={tip}>
+        <InfoCircleOutlined style={{ color: '#999', fontSize: 12 }} />
+      </Tooltip>
+    </div>
+  );
 
   const fetchData = async () => {
     setLoading(true);
@@ -191,7 +201,7 @@ export default function MonitoringPage() {
         <Col span={4}>
           <Card>
             <Statistic
-              title="服务健康"
+              title={<StatisticTitle title="服务健康" tip="Docker 容器健康状态聚合。up = status=running 且 health=healthy 的容器数；total = 所有容器数（含异常状态）。数据源：Docker socket" />}
               value={overview ? `${overview.services?.up || 0} / ${overview.services?.total || 0}` : '--'}
               prefix={overview?.services?.up === overview?.services?.total ? <CheckCircleOutlined style={{ color: '#52c41a' }} /> : <CloseCircleOutlined style={{ color: '#ff4d4f' }} />}
             />
@@ -200,36 +210,40 @@ export default function MonitoringPage() {
         <Col span={4}>
           <Card>
             <Statistic
-              title="活跃告警"
+              title={<StatisticTitle title="活跃告警" tip={`Alertmanager 中当前活跃告警总数。颜色：红色=critical>0，橙色=仅 warning。critical 数量：${overview?.critical_alerts ?? 0}`} />}
               value={overview?.active_alerts ?? 0}
               valueStyle={{ color: overview?.critical_alerts > 0 ? '#ff4d4f' : '#faad14' }}
               prefix={<WarningOutlined />}
             />
-            <small style={{ color: '#888' }}>critical: {overview?.critical_alerts ?? 0}</small>
-          </Card>
-        </Col>
-        <Col span={4}>
-          <Card>
-            <Statistic title="TTFT P95" value={overview?.ttft_p95_ms ?? 0} suffix="ms" precision={2} />
           </Card>
         </Col>
         <Col span={4}>
           <Card>
             <Statistic
-              title="缓存命中率"
-              value={overview ? (overview.cache_hit_rate * 100).toFixed(2) : '0'}
-              suffix="%"
+              title={<StatisticTitle title="TTFT P95" tip="Time To First Token 第 95 百分位（毫秒）。计算：PERCENTILE_CONT(0.95) OVER chat_messages.ttft_ms，最近 24h，过滤 ttft_ms>0。数据源：PostgreSQL" />}
+              value={overview?.ttft_p95_ms == null ? '暂无数据' : overview.ttft_p95_ms}
+              suffix={overview?.ttft_p95_ms == null ? '' : 'ms'}
+              precision={2}
             />
           </Card>
         </Col>
         <Col span={4}>
           <Card>
-            <Statistic title="Celery 积压" value={overview?.celery_backlog ?? 0} />
+            <Statistic
+              title={<StatisticTitle title="缓存命中率" tip="对话缓存命中率。计算：chat_traces 表中 cache_exact/cache_semantic 节点 status=success 的 trace 数 / 总 trace 数，最近 24h。数据源：PostgreSQL" />}
+              value={overview?.cache_hit_rate == null ? '暂无数据' : (overview.cache_hit_rate * 100).toFixed(2)}
+              suffix={overview?.cache_hit_rate == null ? '' : '%'}
+            />
           </Card>
         </Col>
         <Col span={4}>
           <Card>
-            <Statistic title="DB 连接数" value={overview?.db_connections ?? 0} />
+            <Statistic title={<StatisticTitle title="Celery 积压" tip="Celery 任务队列中待处理任务数。数据源：Prometheus celery_queue_length 指标" />} value={overview?.celery_backlog ?? 0} />
+          </Card>
+        </Col>
+        <Col span={4}>
+          <Card>
+            <Statistic title={<StatisticTitle title="DB 连接数" tip="PostgreSQL 当前活跃连接数。数据源：Prometheus db_active_connections 指标" />} value={overview?.db_connections ?? 0} />
           </Card>
         </Col>
       </Row>

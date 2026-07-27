@@ -190,6 +190,9 @@ class Settings(BaseSettings):
     AUDIT_REALTIME_PUSH_ENABLED: bool = True       # 是否启用 Redis pubsub 实时推送
     AUDIT_ANOMALY_CHECK_INTERVAL_SEC: int = 300    # 异常检测轮询间隔（秒，默认 5 分钟）
     AUDIT_REPORT_OUTPUT_DIR: str = "/tmp/audit-reports"  # 报表归档目录
+    # 制造业合规增强：WORM（只追加）归档存储，开启后禁止覆盖已存在的归档文件
+    # 满足等保 2.0 三级防篡改存储要求
+    AUDIT_ARCHIVE_WORM_ENABLED: bool = False
 
     class Config:
         env_file = ".env"

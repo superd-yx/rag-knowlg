@@ -1,7 +1,7 @@
 'use client';
 import React, { useState } from 'react';
 import { Button, Space, Tag, Typography, Spin, message, Modal, Input } from 'antd';
-import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined, PaperClipOutlined, CloudUploadOutlined } from '@ant-design/icons';
+import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined, PaperClipOutlined, CloudUploadOutlined, MessageOutlined } from '@ant-design/icons';
 import { ChatMessage } from '@/types';
 import ReactMarkdown from 'react-markdown';
 import PromoteModal, { PromoteAttachmentMeta } from './PromoteModal';
@@ -13,6 +13,8 @@ export interface MessageListProps {
   loading: boolean;
   onFeedback: (messageId: string, isHelpful: boolean, comment?: string) => void;
   onSourceClick: (source: any) => void;
+  onQuote: (message: ChatMessage) => void;
+  quotedMessageId?: string | null;
   messagesEndRef: React.RefObject<HTMLDivElement>;
 }
 
@@ -28,7 +30,7 @@ export interface MessageListProps {
  * - 点踩按钮改为弹出 Modal（含 TextArea）让用户填写反馈意见，意见随 is_helpful=false 一起提交
  * - 点赞按钮维持原行为（直接调用 onFeedback）
  */
-export default function MessageList({ messages, loading, onFeedback, onSourceClick, messagesEndRef }: MessageListProps) {
+export default function MessageList({ messages, loading, onFeedback, onSourceClick, onQuote, quotedMessageId, messagesEndRef }: MessageListProps) {
   // 点踩反馈 Modal 状态
   const [dislikeModalOpen, setDislikeModalOpen] = useState(false);
   const [dislikeMessageId, setDislikeMessageId] = useState<string | null>(null);
@@ -168,6 +170,15 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                   aria-label="复制"
                   onClick={() => handleCopy(msg.content)}
                 />
+                <Button
+                  type={quotedMessageId === msg.id ? 'primary' : 'text'}
+                  size="small"
+                  icon={<MessageOutlined />}
+                  aria-label="引用此对话"
+                  onClick={() => onQuote(msg)}
+                >
+                  {quotedMessageId === msg.id ? '已引用' : '引用'}
+                </Button>
                 {(() => {
                   // 仅当上一条 user 消息含附件时显示"上传到知识库"按钮
                   if (msg.role !== 'assistant' || idx <= 0) return null;
@@ -192,6 +203,19 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                   );
                 })()}
               </Space>
+            )}
+            {msg.role === 'user' && (
+              <div style={{ marginTop: 4, display: 'flex', justifyContent: 'flex-end' }}>
+                <Button
+                  type={quotedMessageId === msg.id ? 'primary' : 'text'}
+                  size="small"
+                  icon={<MessageOutlined />}
+                  aria-label="引用此对话"
+                  onClick={() => onQuote(msg)}
+                >
+                  {quotedMessageId === msg.id ? '已引用' : '引用'}
+                </Button>
+              </div>
             )}
           </div>
         </div>

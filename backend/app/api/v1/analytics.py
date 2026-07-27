@@ -15,7 +15,7 @@ from app.models.approval import ApprovalRequest, ApprovalWorkflow
 from app.models.chat import ChatSession, ChatMessage, ChatFeedback
 from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk
 from app.models.user import User
-from app.schemas import ApiResponse
+from app.schemas import ApiResponse, to_utc_iso
 from app.metrics import approval_pending_count
 
 router = APIRouter()
@@ -252,8 +252,8 @@ async def get_overview(
         "chat": {
             "total_sessions": session_count,
             "today_messages": range_messages,  # 模块 B：实际为时间范围内消息数，保留字段名兼容前端
-            "range_start": since.isoformat() if since else None,
-            "range_end": until.isoformat() if until else None,
+            "range_start": to_utc_iso(since),
+            "range_end": to_utc_iso(until),
         },
         "users": {
             "total_users": user_count,
@@ -498,9 +498,11 @@ async def get_user_analytics(
     total_users = (await db.execute(
         _tenant_or_empty(select(func.count()).select_from(User), User.tenant_id, current_user)
     )).scalar()
+    # 活跃用户：时间范围内产生过消息的去重 user_id 数（与 workers/analytics_task.py 保持一致）
+    # 注意：之前错误地统计了 distinct session_id（会话数），导致 active_users 可能 > total_users
     active_query = (
-        select(func.count(func.distinct(ChatMessage.session_id)))
-        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        select(func.count(func.distinct(ChatSession.user_id)))
+        .join(ChatMessage, ChatMessage.session_id == ChatSession.id)
         .where(ChatMessage.created_at >= since)
     )
     if until is not None:
@@ -697,15 +699,15 @@ async def get_missed_questions(
             question_stats[question] = {
                 "question": question,
                 "count": 0,
-                "last_seen_at": created_at.isoformat() if created_at else None,
+                "last_seen_at": to_utc_iso(created_at),
                 "latest_answer": content,
             }
         question_stats[question]["count"] += 1
         # 更新最近一次出现时间（missed 已按 created_at desc 排序，首次遇到即最新）
         if created_at:
             existing = question_stats[question].get("last_seen_at")
-            if existing is None or created_at.isoformat() > existing:
-                question_stats[question]["last_seen_at"] = created_at.isoformat()
+            if existing is None or to_utc_iso(created_at) > existing:
+                question_stats[question]["last_seen_at"] = to_utc_iso(created_at)
 
     # 按出现次数倒序取 TOP N
     items = sorted(question_stats.values(), key=lambda x: x["count"], reverse=True)[:limit]
@@ -789,7 +791,7 @@ async def get_ttft_top(
             "latency_ms": int(latency_ms) if latency_ms is not None else 0,
             "rag_ms": int(rag_ms) if rag_ms is not None else 0,
             "session_id": str(session_id),
-            "created_at": created_at.isoformat() if created_at else None,
+            "created_at": to_utc_iso(created_at),
         })
     return ApiResponse(data={"items": items, "total": len(items)})
 
@@ -865,7 +867,7 @@ async def get_negative_feedback(
             "question": question or "(未找到问题)",
             "answer": row.answer,
             "user_name": user_name,
-            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "created_at": to_utc_iso(row.created_at),
         })
 
     return ApiResponse(data={"items": items, "total": len(items)})
@@ -966,7 +968,7 @@ async def query_events(
             "event_type": e.event_type,
             "user_id": str(e.user_id) if e.user_id else None,
             "event_data": e.event_data,
-            "created_at": e.created_at.isoformat() if e.created_at else None,
+            "created_at": to_utc_iso(e.created_at),
         } for e in events],
         "total": total,
         "page": page,
