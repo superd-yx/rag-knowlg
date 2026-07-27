@@ -1,0 +1,5 @@
+# 强制 shell 脚本和环境文件使用 LF 行尾，避免 Windows CRLF 导致 Linux 容器执行失败
+*.sh text eol=lf
+*.env text eol=lf
+entrypoint.sh text eol=lf
+alertmanager-entrypoint.sh text eol=lf

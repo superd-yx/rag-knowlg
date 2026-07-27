@@ -95,7 +95,8 @@ async def monitoring_overview(
         # total 统计所有容器（含异常状态 restarting/exited/unhealthy），up 仅统计 running 且 healthy 的
         try:
             from app.core.docker_client import list_containers
-            containers = await list_containers()
+            # include_all=True: 与服务实例列表口径一致，包含 exited/dead/restarting 容器
+            containers = await list_containers(include_all=True)
             services_total = len(containers)
             # health 可能是 dict（如 {'Status': 'healthy', 'FailingStreak': 0}）或 string
             # running 且 (health=healthy 或 无 healthcheck) 都算 up
@@ -2909,6 +2910,23 @@ def _report_period_label(period_type: str) -> str:
     }.get(period_type, period_type or "报表")
 
 
+# 北京时区（UTC+8），用于报表时间显示
+BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+def _to_beijing_str(dt, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+    """将 UTC datetime 转换为北京时间字符串
+
+    数据库 datetime 列存 UTC 但无时区信息（naive），这里显式补 UTC 时区标记后转北京。
+    已带时区的 datetime 保留原时区转换。
+    """
+    if dt is None:
+        return "-"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(BEIJING_TZ).strftime(fmt)
+
+
 def _build_report_docx(report: AuditReport, generated_by_name: Optional[str] = None) -> bytes:
     """生成 Word（.docx）合规报表，返回二进制内容
 
@@ -2931,9 +2949,9 @@ def _build_report_docx(report: AuditReport, generated_by_name: Optional[str] = N
     meta.style = "Light Grid Accent 1"
     meta_rows = [
         ("周期类型", _report_period_label(report.period_type)),
-        ("生成时间", report.generated_at.strftime("%Y-%m-%d %H:%M:%S") if report.generated_at else "-"),
-        ("起始时间", report.period_start.strftime("%Y-%m-%d %H:%M:%S") if report.period_start else "-"),
-        ("结束时间", report.period_end.strftime("%Y-%m-%d %H:%M:%S") if report.period_end else "-"),
+        ("生成时间", _to_beijing_str(report.generated_at)),
+        ("起始时间", _to_beijing_str(report.period_start)),
+        ("结束时间", _to_beijing_str(report.period_end)),
         ("生成人", generated_by_name or ("系统自动" if not report.generated_by else str(report.generated_by))),
     ]
     for i, (k, v) in enumerate(meta_rows):
@@ -3004,7 +3022,7 @@ def _build_report_docx(report: AuditReport, generated_by_name: Optional[str] = N
     footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
     run = footer.add_run(
         f"本报告由 RAG 知识库系统自动生成 | 生成时间："
-        f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC"
+        f"{_to_beijing_str(datetime.now(timezone.utc))} (北京时间)"
     )
     run.font.size = Pt(9)
     run.font.color.rgb = RGBColor(0x99, 0x99, 0x99)
@@ -3023,6 +3041,27 @@ def _build_report_pdf(report: AuditReport, generated_by_name: Optional[str] = No
     from reportlab.platypus import (
         SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
     )
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from app.core.logging import logger
+
+    # 注册中文字体（WenQuanYi Zen Hei，Debian fonts-wqy-zenhei 包，TrueType 格式）
+    # reportlab 不支持 NotoCJK 的 PostScript 轮廓 (.ttc CFF)，必须用 TrueType 字体
+    # 默认 Helvetica 不含 CJK 字形，中文会显示为黑块/缺字
+    CJK_FONT_PATHS = [
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
+    ]
+    CJK_FONT_NAME = "Helvetica"  # 降级默认值
+    for font_path in CJK_FONT_PATHS:
+        try:
+            pdfmetrics.registerFont(TTFont("WQYZenHei", font_path))
+            CJK_FONT_NAME = "WQYZenHei"
+            break
+        except Exception as e:
+            logger.warning(f"[report] 注册中文字体失败 ({font_path}): {e}")
+    if CJK_FONT_NAME == "Helvetica":
+        logger.warning("[report] 所有中文字体注册失败，PDF 中文将显示为黑块")
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, topMargin=1.5 * cm, bottomMargin=1.5 * cm)
@@ -3031,16 +3070,20 @@ def _build_report_pdf(report: AuditReport, generated_by_name: Optional[str] = No
 
     story = []
     title_style = ParagraphStyle(
-        "TitleCN", parent=styles["Title"], fontSize=20, leading=26, alignment=1
+        "TitleCN", parent=styles["Title"], fontName=CJK_FONT_NAME,
+        fontSize=20, leading=26, alignment=1,
     )
     h1_style = ParagraphStyle(
-        "H1CN", parent=styles["Heading1"], fontSize=14, leading=18, spaceBefore=10, spaceAfter=6
+        "H1CN", parent=styles["Heading1"], fontName=CJK_FONT_NAME,
+        fontSize=14, leading=18, spaceBefore=10, spaceAfter=6,
     )
     body_style = ParagraphStyle(
-        "BodyCN", parent=styles["BodyText"], fontSize=10, leading=16
+        "BodyCN", parent=styles["BodyText"], fontName=CJK_FONT_NAME,
+        fontSize=10, leading=16,
     )
     footer_style = ParagraphStyle(
-        "FooterCN", parent=styles["BodyText"], fontSize=9, leading=12,
+        "FooterCN", parent=styles["BodyText"], fontName=CJK_FONT_NAME,
+        fontSize=9, leading=12,
         textColor=colors.HexColor("#999999"), alignment=1,
     )
 
@@ -3051,15 +3094,16 @@ def _build_report_pdf(report: AuditReport, generated_by_name: Optional[str] = No
     # 元信息表
     meta_data = [
         ["周期类型", _report_period_label(report.period_type)],
-        ["生成时间", report.generated_at.strftime("%Y-%m-%d %H:%M:%S") if report.generated_at else "-"],
-        ["起始时间", report.period_start.strftime("%Y-%m-%d %H:%M:%S") if report.period_start else "-"],
-        ["结束时间", report.period_end.strftime("%Y-%m-%d %H:%M:%S") if report.period_end else "-"],
+        ["生成时间", _to_beijing_str(report.generated_at)],
+        ["起始时间", _to_beijing_str(report.period_start)],
+        ["结束时间", _to_beijing_str(report.period_end)],
         ["生成人", generated_by_name or ("系统自动" if not report.generated_by else str(report.generated_by))],
     ]
     meta_table = Table(meta_data, colWidths=[3 * cm, 12 * cm])
     meta_table.setStyle(TableStyle([
         ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
         ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#f0f5ff")),
+        ("FONTNAME", (0, 0), (-1, -1), CJK_FONT_NAME),
         ("FONTSIZE", (0, 0), (-1, -1), 10),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
     ]))
@@ -3090,6 +3134,7 @@ def _build_report_pdf(report: AuditReport, generated_by_name: Optional[str] = No
         t.setStyle(TableStyle([
             ("GRID", (0, 0), (-1, -1), 0.5, colors.grey),
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#f0f5ff")),
+            ("FONTNAME", (0, 0), (-1, -1), CJK_FONT_NAME),
             ("FONTSIZE", (0, 0), (-1, -1), 9),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ]))
@@ -3142,7 +3187,7 @@ def _build_report_pdf(report: AuditReport, generated_by_name: Optional[str] = No
     story.append(Spacer(1, 16))
     story.append(Paragraph(
         f"本报告由 RAG 知识库系统自动生成 | 生成时间："
-        f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC",
+        f"{_to_beijing_str(datetime.now(timezone.utc))} (北京时间)",
         footer_style,
     ))
 

@@ -350,9 +350,9 @@ export default function ReportsTab() {
           <div>
             <Descriptions size="small" column={2} bordered>
               <Descriptions.Item label="周期类型">{currentReport.period_type}</Descriptions.Item>
-              <Descriptions.Item label="生成时间">{currentReport.generated_at}</Descriptions.Item>
+              <Descriptions.Item label="生成时间">{fmtTime(currentReport.generated_at)}</Descriptions.Item>
               <Descriptions.Item label="起止时间" span={2}>
-                {currentReport.period_start} ~ {currentReport.period_end}
+                {fmtTime(currentReport.period_start)} ~ {fmtTime(currentReport.period_end)}
               </Descriptions.Item>
             </Descriptions>
             <p style={{ marginTop: 16 }}><strong>摘要（JSON）：</strong></p>

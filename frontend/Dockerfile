@@ -3,9 +3,10 @@ FROM node:20-alpine AS base
 FROM base AS deps
 WORKDIR /app
 COPY package.json ./
-# 不使用 package-lock.json: Windows 生成的 lockfile 缺少 Linux swc 二进制
-# npm install 会在容器内生成 Linux 兼容的依赖树
-RUN npm install --no-audit --no-fund
+# 方案 B：在 Linux 容器内动态生成兼容的 lockfile，再 npm ci 保证版本锁定
+# 不使用仓库中的 package-lock.json：Windows 生成的 lockfile 缺少 Linux swc 二进制
+RUN npm install --package-lock-only --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 
 FROM base AS builder
 WORKDIR /app

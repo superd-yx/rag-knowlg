@@ -7,10 +7,12 @@ RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors
     || sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list 2>/dev/null \
     || true
 
-# 安装系统依赖（curl 用于 healthcheck，build-essential 用于编译 Python 扩展）
+# 安装系统依赖（curl 用于 healthcheck，build-essential 用于编译 Python 扩展，
+# fonts-wqy-zenhei 提供 TrueType 中文字体（reportlab 不支持 NotoCJK 的 PostScript 轮廓））
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     curl \
+    fonts-wqy-zenhei \
     && rm -rf /var/lib/apt/lists/*
 
 # pip 全局使用清华镜像 (对大文件如 torch 更稳定) + 重试配置

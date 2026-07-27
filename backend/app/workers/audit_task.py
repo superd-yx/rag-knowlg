@@ -632,26 +632,35 @@ def _generate_period_report(period_type: str):
     logger.info(f"[audit.report] 开始生成 {period_type} 报表")
     started_at = time.time()
 
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    # 按北京自然日切分窗口（Celery beat 时区为 Asia/Shanghai，08:00 触发）
+    # 北京 00:00 = UTC 16:00（前一日），转 UTC naive 存库保持与历史数据一致
+    BEIJING_TZ = timezone(timedelta(hours=8))
+    now_beijing = datetime.now(BEIJING_TZ)
+    # 今日北京 00:00（即报表 end 边界）
+    today_zero_beijing = now_beijing.replace(hour=0, minute=0, second=0, microsecond=0)
 
     if period_type == "daily":
-        period_end = now_naive.replace(hour=0, minute=0, second=0, microsecond=0)
-        period_start = period_end - timedelta(days=1)
+        # 昨日北京自然日 00:00 ~ 24:00
+        period_end_beijing = today_zero_beijing
+        period_start_beijing = period_end_beijing - timedelta(days=1)
     elif period_type == "weekly":
-        period_end = now_naive.replace(hour=0, minute=0, second=0, microsecond=0)
-        period_start = period_end - timedelta(days=7)
+        # 过去 7 天北京自然日 00:00 ~ 今日 00:00
+        period_end_beijing = today_zero_beijing
+        period_start_beijing = period_end_beijing - timedelta(days=7)
     elif period_type == "monthly":
-        period_end = now_naive.replace(hour=0, minute=0, second=0, microsecond=0)
-        # 上月 1 日
-        if now_naive.month == 1:
-            period_start = now_naive.replace(year=now_naive.year - 1, month=12, day=1,
-                                             hour=0, minute=0, second=0, microsecond=0)
+        # 上月 1 日 ~ 本月 1 日（北京自然月）
+        period_end_beijing = today_zero_beijing.replace(day=1)
+        if period_end_beijing.month == 1:
+            period_start_beijing = period_end_beijing.replace(year=period_end_beijing.year - 1, month=12)
         else:
-            period_start = now_naive.replace(month=now_naive.month - 1, day=1,
-                                              hour=0, minute=0, second=0, microsecond=0)
+            period_start_beijing = period_end_beijing.replace(month=period_end_beijing.month - 1)
     else:
         logger.error(f"[audit.report] 未知 period_type: {period_type}")
         return
+
+    # 转为 naive UTC 存库（保持与历史数据一致）
+    period_end = period_end_beijing.astimezone(timezone.utc).replace(tzinfo=None)
+    period_start = period_start_beijing.astimezone(timezone.utc).replace(tzinfo=None)
 
     with sync_session_scope() as db:
         summary = _build_report_summary(db, period_start, period_end)
@@ -673,14 +682,16 @@ def _generate_period_report(period_type: str):
             settings.AUDIT_REPORT_OUTPUT_DIR,
             f"report_{period_type}_{period_start.strftime('%Y%m%d')}.json",
         )
+        # 归档 JSON 时间字段统一带 +00:00 后缀（与 API 响应一致）
+        from app.schemas import to_utc_iso
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump({
                 "report_id": str(report.id),
                 "period_type": period_type,
-                "period_start": period_start.isoformat(),
-                "period_end": period_end.isoformat(),
+                "period_start": to_utc_iso(period_start),
+                "period_end": to_utc_iso(period_end),
                 "summary": summary,
-                "generated_at": report.generated_at.isoformat() if report.generated_at else None,
+                "generated_at": to_utc_iso(report.generated_at),
             }, f, ensure_ascii=False, indent=2, default=str)
 
         report.file_path = file_path
