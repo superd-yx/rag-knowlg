@@ -101,7 +101,12 @@ class HotQuestion(Base):
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
     role_scope: Mapped[list] = mapped_column(JSON, default=list)  # empty list = all roles
     status: Mapped[str] = mapped_column(String(20), default="active")
+    # 热门问题策略支持：manual（管理员手编）/ auto（统计自动生成）
+    # is_auto=True 的记录由 Celery 任务 refresh_hot_questions 写入，按 ask_count 排序展示
+    is_auto: Mapped[bool] = mapped_column(default=False)  # False=手动维护, True=自动统计生成
+    ask_count: Mapped[int] = mapped_column(Integer, default=0)  # 自动统计的近 7 天提问频次
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
 class ChatTrace(Base):

@@ -249,6 +249,11 @@ export const adminApi = {
   listAuditLogs: (params?: any) => api.get('/admin/audit-logs', { params }),
   getSimpleUsers: (params?: { keyword?: string; role?: string; limit?: number }) =>
     api.get('/admin/users/simple', { params }),
+  // ========== 对话配置：热门问题 ==========
+  getHotQuestionsConfig: () => api.get('/admin/chat-config/hot-questions'),
+  updateHotQuestionsConfig: (data: { strategy?: 'manual' | 'auto'; manual_questions?: Array<{ question: string; category?: string; role_scope?: string[] }> }) =>
+    api.put('/admin/chat-config/hot-questions', data),
+  refreshAutoHotQuestions: () => api.post('/admin/chat-config/hot-questions/refresh'),
 };
 
 // ========== 运维管控（Ops Console）==========

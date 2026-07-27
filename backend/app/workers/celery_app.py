@@ -16,6 +16,7 @@ celery_app = Celery(
         "app.workers.analytics_task",
         "app.workers.ops_task",
         "app.workers.audit_task",
+        "app.workers.hot_questions_task",
     ],
 )
 
@@ -51,6 +52,8 @@ celery_app.conf.update(
         "ops.deploy": {"queue": "analytics"},
         "ops.run_tests": {"queue": "analytics"},
         "ops.run_scheduled_tests": {"queue": "analytics"},
+        # 热门问题自动排名
+        "refresh_hot_questions": {"queue": "analytics"},
     },
     # celery-beat 定时任务（Asia/Shanghai 时区）
     beat_schedule={
@@ -93,6 +96,12 @@ celery_app.conf.update(
         "tests-nightly-regression": {
             "task": "ops.run_scheduled_tests",
             "schedule": crontab(hour=2, minute=0),
+            "options": {"queue": "analytics"},
+        },
+        # === 热门问题自动排名（每小时整点刷新） ===
+        "refresh-hot-questions": {
+            "task": "refresh_hot_questions",
+            "schedule": crontab(minute=0),  # 每小时整点
             "options": {"queue": "analytics"},
         },
     },

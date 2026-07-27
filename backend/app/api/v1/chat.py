@@ -1739,31 +1739,29 @@ async def get_hot_questions(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取热门问题（按角色权限过滤）"""
-    # 先从数据库查询
-    result = await db.execute(
-        select(HotQuestion)
-        .where(HotQuestion.status == "active")
-        .order_by(HotQuestion.sort_order)
-        .limit(6)
-    )
-    questions = result.scalars().all()
+    """获取热门问题（按角色权限过滤 + Redis 缓存 + 策略分流）
 
-    # 按角色过滤
+    策略：
+    - manual（默认）：管理员手动维护的 6 条
+    - auto：基于近 7 天 chat_messages 统计 Top 6（由 Celery 任务定期刷新）
+
+    缓存：Redis key=chat:hot_questions:{tenant_id}，TTL=600s
+    失效：管理员修改配置 / Celery 任务刷新后主动 DEL
+    """
+    from app.services.hot_questions import load_hot_questions
+
+    # super_admin 走全局视角（tenant_id=None）
+    tenant_id = None
+    if current_user.get("role") != "super_admin":
+        tid = current_user.get("tenant_id")
+        if tid:
+            tenant_id = uuid.UUID(tid)
+
     user_role = current_user.get("role", "viewer")
-    filtered = []
-    for q in questions:
-        # role_scope 为空列表表示所有角色可见
-        if not q.role_scope or user_role in q.role_scope:
-            filtered.append({
-                "id": str(q.id),
-                "question": q.question,
-                "category": q.category,
-                "sort_order": q.sort_order,
-            })
+    items = await load_hot_questions(db, tenant_id, user_role)
 
-    # 若数据库无数据，返回默认制造业热门问题
-    if not filtered:
+    # 缓存或 DB 都无数据时，返回硬编码默认 6 条（与历史行为保持一致）
+    if not items:
         defaults = [
             "CNC数控机床日常维护要点有哪些？",
             "SMT贴片机常见故障如何排查？",
@@ -1772,9 +1770,9 @@ async def get_hot_questions(
             "制造业安全生产规范有哪些要求？",
             "如何提高生产线效率？",
         ]
-        filtered = [
+        items = [
             {"id": f"default-{i}", "question": q, "category": "制造业通用", "sort_order": i}
             for i, q in enumerate(defaults)
         ]
 
-    return ApiResponse(data={"items": filtered[:6]})
+    return ApiResponse(data={"items": items[:6]})

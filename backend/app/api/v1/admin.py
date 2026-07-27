@@ -2,6 +2,7 @@
 管理 API：用户管理、系统设置、审计日志
 """
 import uuid
+from datetime import datetime
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -301,3 +302,122 @@ async def update_tenant(
         "id": str(tenant.id),
         "semantic_cache_threshold": tenant.semantic_cache_threshold,
     })
+
+
+# ==================== 对话配置：热门问题 ====================
+
+def _resolve_tenant_id(current_user: dict) -> Optional[uuid.UUID]:
+    """super_admin 走全局视角（None）；其他用户取 tenant_id"""
+    if current_user.get("role") == "super_admin":
+        return None
+    tid = current_user.get("tenant_id")
+    return uuid.UUID(tid) if tid else None
+
+
+@router.get("/chat-config/hot-questions", response_model=ApiResponse)
+async def get_hot_questions_config(
+    current_user: dict = Depends(PermissionChecker(["system:config"])),  # S-3: 管理接口强制授权
+    db: AsyncSession = Depends(get_db),
+):
+    """获取热门问题配置
+
+    返回：
+    - strategy: 当前策略 (manual / auto)
+    - manual: 手动配置列表（最多 6 条，DB 无数据时返回硬编码默认）
+    - auto: 自动统计列表（按 ask_count 降序，可能为空）
+    - default_strategy: 默认策略
+    """
+    from app.services.hot_questions import list_admin_config
+    tenant_id = _resolve_tenant_id(current_user)
+    data = await list_admin_config(db, tenant_id)
+    return ApiResponse(data=data)
+
+
+@router.put("/chat-config/hot-questions", response_model=ApiResponse)
+async def update_hot_questions_config(
+    data: dict,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),  # S-3: 管理接口强制授权
+    db: AsyncSession = Depends(get_db),
+):
+    """更新热门问题配置
+
+    请求体：
+    {
+        "strategy": "manual" | "auto",       # 可选，切换策略
+        "manual_questions": [                # 可选，手动配置模式下的问题列表（覆盖）
+            {"question": "...", "category": "...", "role_scope": []},
+            ...
+        ]
+    }
+
+    行为：
+    - 仅传 strategy：切换策略，不动 manual 数据
+    - 仅传 manual_questions：覆盖手动配置（必须 strategy=manual 才会展示）
+    - 同时传：先覆盖 manual，再切换策略
+    - 任意写操作都会清空 Redis 结果缓存，下次请求重新加载
+    """
+    from app.services.hot_questions import set_strategy, replace_manual_config, invalidate_cache
+
+    tenant_id = _resolve_tenant_id(current_user)
+    strategy = data.get("strategy")
+    manual_questions = data.get("manual_questions")
+
+    if strategy is None and manual_questions is None:
+        raise HTTPException(status_code=400, detail="至少需要传入 strategy 或 manual_questions")
+
+    # 1. 校验 strategy
+    if strategy is not None and strategy not in ("manual", "auto"):
+        raise HTTPException(status_code=400, detail="strategy 取值必须为 manual 或 auto")
+
+    # 2. 覆盖 manual 配置（先写后切换策略，保证切换后立即生效）
+    new_manual = None
+    if manual_questions is not None:
+        if not isinstance(manual_questions, list):
+            raise HTTPException(status_code=400, detail="manual_questions 必须为数组")
+        if len(manual_questions) > 6:
+            raise HTTPException(status_code=400, detail="manual_questions 最多 6 条")
+        try:
+            new_manual = await replace_manual_config(
+                db, tenant_id, manual_questions,
+                updated_by=uuid.UUID(current_user["user_id"]),
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+
+    # 3. 切换策略
+    if strategy is not None:
+        await set_strategy(tenant_id, strategy)
+
+    # 4. 兜底清空缓存（replace_manual_config / set_strategy 内部已清过，这里幂等）
+    await invalidate_cache(tenant_id)
+
+    return ApiResponse(
+        message="热门问题配置更新成功",
+        data={
+            "strategy": strategy,
+            "manual": new_manual,
+            "updated_at": to_utc_iso(datetime.now()),
+        },
+    )
+
+
+@router.post("/chat-config/hot-questions/refresh", response_model=ApiResponse)
+async def refresh_auto_hot_questions(
+    current_user: dict = Depends(PermissionChecker(["system:config"])),  # S-3: 管理接口强制授权
+    db: AsyncSession = Depends(get_db),
+):
+    """手动触发自动排名刷新（异步执行，立即返回 task_id）
+
+    场景：管理员从 manual 切到 auto 后，希望立即看到统计结果，无需等待 Celery beat 整点触发
+    """
+    from app.services.hot_questions import trigger_auto_refresh, set_strategy
+    tenant_id = _resolve_tenant_id(current_user)
+
+    # 切换到 auto 策略（管理员手动触发意味着希望走自动排名）
+    await set_strategy(tenant_id, "auto")
+
+    task_id = await trigger_auto_refresh(tenant_id)
+    return ApiResponse(
+        message="自动排名刷新任务已提交" if task_id else "刷新任务提交失败（请检查 Celery worker）",
+        data={"task_id": task_id, "tenant_id": str(tenant_id) if tenant_id else None},
+    )
