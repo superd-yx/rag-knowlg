@@ -5,6 +5,7 @@
 延迟加载（首次 rerank 时加载，避免启动慢）。
 加载或推理失败时降级为关键词匹配（_simple_score_fallback）。
 """
+import asyncio
 from typing import List, Dict, Any
 from app.core.logging import logger
 
@@ -29,7 +30,10 @@ class Reranker:
             from sentence_transformers import CrossEncoder
 
             logger.info(f"加载 Reranker 模型: {self.MODEL_NAME} (device={self.DEVICE})")
-            self._model = CrossEncoder(self.MODEL_NAME, device=self.DEVICE)
+            # 模型加载是同步阻塞操作，放到线程池避免阻塞事件循环
+            self._model = await asyncio.to_thread(
+                CrossEncoder, self.MODEL_NAME, device=self.DEVICE
+            )
             logger.info("Reranker 模型加载成功")
         except Exception as e:
             logger.warning(f"Reranker 模型加载失败: {e}，降级为关键词匹配")
@@ -55,7 +59,8 @@ class Reranker:
         if self._model is not None:
             try:
                 pairs = [(query, doc.get("content", "")) for doc in documents]
-                scores = self._model.predict(pairs)
+                # 同步推理放到线程池，避免阻塞 asyncio 事件循环
+                scores = await asyncio.to_thread(self._model.predict, pairs)
                 scored: List[Dict[str, Any]] = []
                 for doc, score in zip(documents, scores):
                     doc_copy = dict(doc)

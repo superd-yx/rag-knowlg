@@ -24,6 +24,7 @@ class MilvusClientManager:
     def __init__(self):
         self._connected = False
         self._collection = None
+        self._loaded = False  # 标记 collection 是否已 load 到内存
         self._connect()
 
     def _connect(self):
@@ -99,7 +100,10 @@ class MilvusClientManager:
         if collection is None:
             return []
         try:
-            collection.load()
+            # 仅首次搜索时 load，避免重复加载卡住
+            if not self._loaded:
+                collection.load()
+                self._loaded = True
             results = collection.search(
                 data=[query_vector],
                 anns_field="embedding",

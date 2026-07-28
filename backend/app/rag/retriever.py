@@ -160,12 +160,24 @@ class HybridRetriever:
 
         results: List[Dict[str, Any]] = []
         if tasks:
-            gathered = await asyncio.gather(*tasks, return_exceptions=True)
-            for r in gathered:
-                if isinstance(r, list):
-                    results.extend(r)
-                elif isinstance(r, Exception):
-                    logger.warning(f"检索子任务失败: {r}")
+            # 为检索子任务添加 15 秒超时，避免单个检索器卡住导致整个请求挂起
+            try:
+                gathered = await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True),
+                    timeout=15.0,
+                )
+                for r in gathered:
+                    if isinstance(r, list):
+                        results.extend(r)
+                    elif isinstance(r, Exception):
+                        logger.warning(f"检索子任务失败: {r}")
+            except asyncio.TimeoutError:
+                logger.warning("检索子任务超时（15s），降级返回部分结果")
+                # 收集已完成的子任务 trace（gather 被 cancel 但 trace 可能已写入）
+                for key in ("vector_search", "keyword_search", "graph_search"):
+                    ts = self.last_trace.get(key, {})
+                    if ts.get("status") == "failed":
+                        logger.warning(f"  {key}: {ts.get('error', 'unknown')}")
 
         if not results:
             return []
@@ -232,7 +244,14 @@ class HybridRetriever:
             if not any(query_embedding):
                 return []
             from app.rag.milvus_client import milvus_client
-            return milvus_client.search(query_embedding, top_k=top_k)
+            # 同步网络 I/O 放到线程池 + 10s 超时保护，避免 Milvus load 卡住
+            return await asyncio.wait_for(
+                asyncio.to_thread(milvus_client.search, query_embedding, top_k=top_k),
+                timeout=10.0,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("向量检索超时（10s），Milvus 可能不可用，降级跳过")
+            return []
         except Exception as e:
             logger.warning(f"向量检索失败: {e}")
             return []
@@ -241,7 +260,14 @@ class HybridRetriever:
         """关键词检索"""
         try:
             from app.rag.es_client import es_client
-            return es_client.search(query, top_k=top_k)
+            # 同步网络 I/O 放到线程池 + 10s 超时保护
+            return await asyncio.wait_for(
+                asyncio.to_thread(es_client.search, query, top_k=top_k),
+                timeout=10.0,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("关键词检索超时（10s），ES 可能不可用，降级跳过")
+            return []
         except Exception as e:
             logger.warning(f"关键词检索失败: {e}")
             return []
