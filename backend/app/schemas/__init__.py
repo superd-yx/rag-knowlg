@@ -278,6 +278,10 @@ class ChatMessageRequest(BaseModel):
     attachments: List[str] = []
     # 引用历史消息继续提问：被引用消息的内容+附件作为额外上下文段送入 LLM
     quoted_message_id: Optional[str] = None
+    # 新增：前端 UI 技能选择器传入（优先于 /skill_name 文本解析）
+    skill_id: Optional[str] = None
+    # 新增：用户通过 # 引用的知识条目 ID 列表
+    knowledge_item_ids: List[str] = []
 
 
 class ChatMessageResponse(UTCSchema):
@@ -371,3 +375,134 @@ class ApiResponse(BaseModel):
     success: bool = True
     message: str = "ok"
     data: Any = None
+
+
+# ========== 技能市场 ==========
+class SkillTemplateCreate(BaseModel):
+    name: str = Field(..., max_length=100, description="模板唯一标识名（英文）")
+    display_name: str = Field(..., max_length=200)
+    description: Optional[str] = None
+    icon: str = Field(default="ToolOutlined", max_length=50)
+    category: str = Field(default="other", max_length=50)
+    parameter_schema: dict = Field(default_factory=dict)
+    prompt_template: str
+    kb_binding_strategy: str = Field(default="optional", max_length=20)
+    enable_rag: bool = True
+    enable_attachment: bool = True
+    llm_config: dict = Field(default_factory=dict)
+    output_format: str = Field(default="markdown", max_length=20)
+
+
+class SkillTemplateResponse(UTCSchema):
+    id: UUID
+    name: str
+    display_name: str
+    description: Optional[str]
+    icon: str
+    category: str
+    parameter_schema: dict
+    prompt_template: str
+    kb_binding_strategy: str
+    enable_rag: bool
+    enable_attachment: bool
+    llm_config: dict
+    output_format: str
+    is_system: bool
+    author_id: Optional[UUID]
+    tenant_id: Optional[UUID]
+    version: str
+    status: str
+    usage_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class SkillCreate(BaseModel):
+    """创建自定义技能"""
+    skill_name: str = Field(..., max_length=100, description="调用名，用于 /skill_name 命令")
+    display_name: str = Field(..., max_length=200)
+    description: Optional[str] = None
+    icon: str = Field(default="ToolOutlined", max_length=50)
+    category: str = Field(default="other", max_length=50)
+    prompt_template: str
+    parameter_schema: dict = Field(default_factory=dict)
+    kb_ids: List[str] = Field(default_factory=list)
+    enable_rag: bool = True
+    enable_attachment: bool = True
+    llm_config: dict = Field(default_factory=dict)
+    output_format: str = Field(default="markdown", max_length=20)
+    visibility: str = Field(default="private", max_length=20)
+
+
+class SkillFromTemplateCreate(BaseModel):
+    """从模板创建技能"""
+    skill_name: str = Field(..., max_length=100, description="调用名，用于 /skill_name 命令")
+    kb_ids: List[str] = Field(default_factory=list, description="绑定的知识库 ID 列表")
+    prompt_template: Optional[str] = None  # 可选覆盖模板 prompt
+    llm_config: Optional[dict] = None  # 可选覆盖 LLM 配置
+    visibility: str = Field(default="private", max_length=20)
+
+
+class SkillUpdate(BaseModel):
+    display_name: Optional[str] = Field(default=None, max_length=200)
+    description: Optional[str] = None
+    icon: Optional[str] = Field(default=None, max_length=50)
+    prompt_template: Optional[str] = None
+    parameter_schema: Optional[dict] = None
+    kb_ids: Optional[List[str]] = None
+    enable_rag: Optional[bool] = None
+    enable_attachment: Optional[bool] = None
+    llm_config: Optional[dict] = None
+    output_format: Optional[str] = Field(default=None, max_length=20)
+    visibility: Optional[str] = Field(default=None, max_length=20)
+    status: Optional[str] = Field(default=None, max_length=20)
+
+
+class SkillResponse(UTCSchema):
+    id: UUID
+    skill_name: str
+    display_name: str
+    description: Optional[str]
+    icon: str
+    category: str
+    template_id: Optional[UUID]
+    prompt_template: str
+    parameter_schema: dict
+    kb_ids: list
+    enable_rag: bool
+    enable_attachment: bool
+    llm_config: dict
+    output_format: str
+    owner_id: UUID
+    tenant_id: Optional[UUID]
+    visibility: str
+    version: str
+    status: str
+    usage_count: int
+    rating_avg: float
+    rating_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class SkillExecuteRequest(BaseModel):
+    """直接执行技能（非对话路径）"""
+    input_text: str
+    input_params: dict = Field(default_factory=dict)
+
+
+class SkillExecutionResponse(UTCSchema):
+    id: UUID
+    skill_id: UUID
+    user_id: UUID
+    session_id: Optional[UUID]
+    message_id: Optional[UUID]
+    input_text: Optional[str]
+    input_params: dict
+    rendered_prompt: Optional[str]
+    output_text: Optional[str]
+    status: str
+    duration_ms: Optional[int]
+    error_message: Optional[str]
+    llm_tokens_used: int
+    created_at: datetime

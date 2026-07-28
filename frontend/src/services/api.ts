@@ -120,6 +120,21 @@ export const knowledgeApi = {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
   },
+  // B7: 批量上传（单次最多 50 个文件，前端自动分批）
+  uploadDocumentsBatch: (
+    kbId: string,
+    files: File[],
+    options?: { classification?: string; autoApprove?: boolean }
+  ) => {
+    const formData = new FormData();
+    files.forEach((f) => formData.append('files', f));
+    if (options?.classification) formData.append('classification', options.classification);
+    formData.append('auto_approve', String(options?.autoApprove ?? false));
+    return api.post(`/knowledge/bases/${kbId}/upload-batch`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000, // 批量上传允许 2 分钟
+    });
+  },
   listItems: (params?: any) => api.get('/knowledge/items', { params }),
   createItem: (data: any) => api.post('/knowledge/items', data),
   getItem: (id: string) => api.get(`/knowledge/items/${id}`),
@@ -394,6 +409,38 @@ export const opsApi = {
   getChatTraceNodes: (traceId: string) => api.get(`/ops/traces/${traceId}/nodes`),
   diagnoseTraceNodeStreamUrl: (traceId: string, nodeName: string) =>
     `${API_BASE}/api/v1/ops/traces/${traceId}/nodes/${encodeURIComponent(nodeName)}/diagnose`,
+};
+
+// ========== 技能市场 ==========
+export const skillApi = {
+  // 分类
+  listCategories: () => api.get('/skill/categories'),
+  // 模板
+  listTemplates: (params?: { category?: string }) => api.get('/skill/templates', { params }),
+  getTemplate: (id: string) => api.get(`/skill/templates/${id}`),
+  createTemplate: (data: any) => api.post('/skill/templates', data),
+  updateTemplate: (id: string, data: any) => api.put(`/skill/templates/${id}`, data),
+  deleteTemplate: (id: string) => api.delete(`/skill/templates/${id}`),
+  // 技能
+  listMarketSkills: (params?: { category?: string; keyword?: string }) =>
+    api.get('/skill/market', { params }),
+  listMySkills: () => api.get('/skill/my'),
+  getSkill: (id: string) => api.get(`/skill/${id}`),
+  createSkill: (data: any) => api.post('/skill', data),
+  createSkillFromTemplate: (templateId: string, data: any) =>
+    api.post(`/skill/from-template/${templateId}`, data),
+  updateSkill: (id: string, data: any) => api.put(`/skill/${id}`, data),
+  deleteSkill: (id: string) => api.delete(`/skill/${id}`),
+  publishSkill: (id: string) => api.post(`/skill/${id}/publish`),
+  unpublishSkill: (id: string) => api.post(`/skill/${id}/unpublish`),
+  // 执行
+  executeSkill: (id: string, data: { input_text: string; input_params?: Record<string, any> }) =>
+    api.post(`/skill/${id}/execute`, data),
+  // 执行历史
+  listMyExecutions: (params?: { limit?: number; offset?: number }) =>
+    api.get('/skill/executions', { params }),
+  listSkillExecutions: (skillId: string, params?: { limit?: number }) =>
+    api.get(`/skill/${skillId}/executions`, { params }),
 };
 
 export default api;

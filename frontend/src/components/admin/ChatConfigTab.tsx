@@ -353,7 +353,7 @@ export default function ChatConfigTab() {
         </Card>
       )}
       {config.strategy === 'auto' && config.manual.length > 0 && (
-        <Card size="small" style={{ marginTop: 16 }} title={<Text type="secondary">手动配置数据预览（当前未启用）</Text>}>
+        <Card size="small" style={{ marginTop: 16 }} title={<Text type="secondary">手动配置数据预览</Text>}>
           <Table
             columns={[
               { title: '序号', key: 'idx', width: 60, render: (_: any, __: any, idx: number) => idx + 1 },

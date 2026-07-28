@@ -1,7 +1,7 @@
 'use client';
 import React, { useState, useEffect, useMemo } from 'react';
-import { Card, Table, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer } from 'antd';
-import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined, SettingOutlined } from '@ant-design/icons';
+import { Card, Table, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer, Switch, Progress, Alert } from 'antd';
+import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined, SettingOutlined, FolderOpenOutlined, InboxOutlined } from '@ant-design/icons';
 import { knowledgeApi, analyticsApi, API_BASE } from '@/services/api';
 import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff, CLASSIFICATION_LABELS } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
@@ -36,6 +36,14 @@ export default function KnowledgePage() {
   const [uploadClassification, setUploadClassification] = useState<string>('internal');
   const [kbManageOpen, setKbManageOpen] = useState(false);
   const [managingKb, setManagingKb] = useState<KnowledgeBase | null>(null);
+  // B7: 批量上传
+  const [batchUploadModalOpen, setBatchUploadModalOpen] = useState(false);
+  const [batchUploadBase, setBatchUploadBase] = useState<string | null>(null);
+  const [batchUploadClassification, setBatchUploadClassification] = useState<string>('internal');
+  const [batchUploadAutoApprove, setBatchUploadAutoApprove] = useState(false);
+  const [batchUploading, setBatchUploading] = useState(false);
+  const [batchUploadFileList, setBatchUploadFileList] = useState<File[]>([]);
+  const [batchUploadProgress, setBatchUploadProgress] = useState<{ done: number; total: number; success: number; failed: number; errors: string[] }>({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
 
   useEffect(() => {
     loadBases();
@@ -153,6 +161,78 @@ export default function KnowledgePage() {
     } catch (err: any) {
       message.error(err.response?.data?.detail || '上传失败');
     }
+  };
+
+  // B7: 批量上传处理——前端自动按 50 个/批分片，串行调用 upload-batch 接口
+  const handleBatchUpload = async () => {
+    if (!batchUploadBase) {
+      message.warning('请先选择目标知识库');
+      return;
+    }
+    if (batchUploadFileList.length === 0) {
+      message.warning('请先选择文件');
+      return;
+    }
+    setBatchUploading(true);
+    const BATCH_SIZE = 50; // 后端限制单次最多 50 个文件
+    const total = batchUploadFileList.length;
+    const batches: File[][] = [];
+    for (let i = 0; i < total; i += BATCH_SIZE) {
+      batches.push(batchUploadFileList.slice(i, i + BATCH_SIZE));
+    }
+    let success = 0;
+    let failed = 0;
+    const errors: string[] = [];
+    for (let i = 0; i < batches.length; i++) {
+      const batch = batches[i];
+      try {
+        const res = await knowledgeApi.uploadDocumentsBatch(batchUploadBase, batch, {
+          classification: batchUploadClassification,
+          autoApprove: batchUploadAutoApprove,
+        });
+        const data = res.data?.data || {};
+        success += data.success_count || batch.length;
+        if (data.failed_count) {
+          failed += data.failed_count;
+        }
+        if (data.errors && Array.isArray(data.errors)) {
+          errors.push(...data.errors);
+        }
+      } catch (err: any) {
+        failed += batch.length;
+        errors.push(`第 ${i + 1} 批上传失败: ${err.response?.data?.detail || err.message}`);
+      }
+      setBatchUploadProgress({ done: i + 1, total: batches.length, success, failed, errors });
+    }
+    setBatchUploading(false);
+    if (failed === 0) {
+      message.success(`批量上传完成：${success} 个文件已提交，正在异步解析`);
+    } else if (success === 0) {
+      message.error(`批量上传失败：${failed} 个文件上传失败`);
+    } else {
+      message.warning(`批量上传部分成功：成功 ${success} 个，失败 ${failed} 个`);
+    }
+    // 刷新列表
+    loadBases();
+    loadItems(batchUploadBase);
+    if (failed === 0) {
+      setBatchUploadModalOpen(false);
+      setBatchUploadFileList([]);
+      setBatchUploadProgress({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
+    }
+  };
+
+  const openBatchUploadModal = () => {
+    // 自动选中当前筛选的知识库
+    setBatchUploadBase(selectedBase);
+    setBatchUploadFileList([]);
+    setBatchUploadProgress({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
+    // 自动取该 KB 的 default_classification 作为默认密级
+    if (selectedBase) {
+      const kb = bases.find((b) => b.id === selectedBase);
+      setBatchUploadClassification(kb?.default_classification || 'internal');
+    }
+    setBatchUploadModalOpen(true);
   };
 
   const handleDeleteItem = async (id: string) => {
@@ -319,6 +399,7 @@ export default function KnowledgePage() {
             onBaseChange={(val) => { setSelectedBase(val); loadItems(val); }}
             onSearchChange={setSearchKeyword}
             onUploadClick={() => setUploadModalOpen(true)}
+            onBatchUploadClick={openBatchUploadModal}
             onEdit={handleEdit}
             onViewVersions={handleViewVersions}
             onDelete={handleDeleteItem}
@@ -459,6 +540,96 @@ export default function KnowledgePage() {
             <p>点击或拖拽文件到此区域上传</p>
             <p style={{ color: '#999' }}>支持 PDF, Word, Excel, TXT, 图片等格式</p>
           </Upload.Dragger>
+        </Form>
+      </Modal>
+
+      {/* B7: 批量上传 Modal */}
+      <Modal
+        title="批量上传文档"
+        open={batchUploadModalOpen}
+        onCancel={() => { if (!batchUploading) setBatchUploadModalOpen(false); }}
+        footer={
+          <Space>
+            <Button onClick={() => setBatchUploadModalOpen(false)} disabled={batchUploading}>取消</Button>
+            <Button type="primary" onClick={handleBatchUpload} loading={batchUploading} disabled={batchUploadFileList.length === 0}>
+              开始上传 ({batchUploadFileList.length} 个文件)
+            </Button>
+          </Space>
+        }
+        width={640}
+        styles={{ body: { overscrollBehavior: 'contain' } }}
+      >
+        <Form layout="vertical">
+          <Form.Item label="目标知识库" required>
+            <Select
+              placeholder="选择知识库"
+              style={{ width: '100%' }}
+              value={batchUploadBase ?? undefined}
+              onChange={(val) => {
+                setBatchUploadBase(val);
+                const kb = bases.find((b) => b.id === val);
+                setBatchUploadClassification(kb?.default_classification || 'internal');
+              }}
+              options={bases.map((b) => ({ label: b.name, value: b.id }))}
+            />
+          </Form.Item>
+          <Form.Item label="密级" required tooltip="机密/绝密文档需走访问审批或 stricter 审批流程">
+            <Select
+              value={batchUploadClassification}
+              onChange={setBatchUploadClassification}
+              options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))}
+            />
+          </Form.Item>
+          <Form.Item label="跳过自动审批" tooltip="勾选后不自动创建审批工单，后续可在审批工作台统一提交">
+            <Switch checked={batchUploadAutoApprove} onChange={setBatchUploadAutoApprove} />
+          </Form.Item>
+          <Form.Item label="选择文件" required>
+            <Upload.Dragger
+              accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls"
+              multiple
+              beforeUpload={(file) => {
+                setBatchUploadFileList((prev) => [...prev, file]);
+                return false;
+              }}
+              onRemove={(file) => {
+                setBatchUploadFileList((prev) => prev.filter((f) => f.name !== file.name || f.size !== file.size));
+              }}
+              fileList={batchUploadFileList.map((f, i) => ({ uid: String(i), name: f.name, size: f.size }))}
+            >
+              <p><InboxOutlined style={{ fontSize: 48, color: '#1677ff' }} /></p>
+              <p>点击或拖拽文件到此区域（支持多选）</p>
+              <p style={{ color: '#999', fontSize: 12 }}>
+                支持 TXT/CSV/JSON/MD/PDF/DOCX/DOC/XLSX/XLS，单文件最大 10MB
+              </p>
+              <p style={{ color: '#999', fontSize: 12 }}>
+                单次最多 50 个文件/批，超过将自动分批上传
+              </p>
+            </Upload.Dragger>
+          </Form.Item>
+          {batchUploadProgress.total > 0 && (
+            <Alert
+              type={batchUploadProgress.failed > 0 ? (batchUploadProgress.success > 0 ? 'warning' : 'error') : 'success'}
+              showIcon
+              message={
+                <Space direction="vertical" style={{ width: '100%' }}>
+                  <span>
+                    进度：{batchUploadProgress.done}/{batchUploadProgress.total} 批，
+                    成功 {batchUploadProgress.success} 个，失败 {batchUploadProgress.failed} 个
+                  </span>
+                  <Progress
+                    percent={Math.round((batchUploadProgress.done / batchUploadProgress.total) * 100)}
+                    status={batchUploadProgress.failed > 0 ? 'exception' : 'active'}
+                    size="small"
+                  />
+                  {batchUploadProgress.errors.length > 0 && (
+                    <ul style={{ margin: 0, paddingLeft: 20, fontSize: 12, color: '#999' }}>
+                      {batchUploadProgress.errors.slice(-5).map((e, i) => (<li key={i}>{e}</li>))}
+                    </ul>
+                  )}
+                </Space>
+              }
+            />
+          )}
         </Form>
       </Modal>
 

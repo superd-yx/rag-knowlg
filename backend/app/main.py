@@ -102,7 +102,11 @@ app.add_middleware(
     RateLimitMiddleware,
     rate=settings.RATE_LIMIT_GLOBAL,
     per_seconds=60,
-    path_limits={"/api/v1/auth/login": (settings.RATE_LIMIT_LOGIN, 60)},
+    path_limits={
+        "/api/v1/auth/login": (settings.RATE_LIMIT_LOGIN, 60),
+        # B6: 批量上传接口走独立限流桶（通配符匹配任意 kb_id）
+        "/api/v1/knowledge/bases/*/upload-batch": (settings.RATE_LIMIT_BATCH_UPLOAD, 60),
+    },
 )
 
 # Prometheus 指标暴露
@@ -127,6 +131,7 @@ from app.api.v1.approval import router as approval_router
 from app.api.v1.analytics import router as analytics_router
 from app.api.v1.admin import router as admin_router
 from app.api.v1.ops import router as ops_router
+from app.api.v1.skill import router as skill_router
 
 app.include_router(auth_router, prefix="/api/v1/auth", tags=["认证"])
 app.include_router(knowledge_router, prefix="/api/v1/knowledge", tags=["知识库"])
@@ -135,3 +140,4 @@ app.include_router(approval_router, prefix="/api/v1/approval", tags=["审批"])
 app.include_router(analytics_router, prefix="/api/v1/analytics", tags=["数据分析"])
 app.include_router(admin_router, prefix="/api/v1/admin", tags=["管理"])
 app.include_router(ops_router, prefix="/api/v1/ops", tags=["运维管控"])
+app.include_router(skill_router, prefix="/api/v1/skill", tags=["技能市场"])

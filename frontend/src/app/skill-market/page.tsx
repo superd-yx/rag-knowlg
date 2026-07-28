@@ -1,0 +1,1075 @@
+'use client';
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message,
+  Tabs, Tooltip, Statistic, Row, Col, Empty, Spin,
+  Switch, Collapse, Typography, Divider, Alert,
+} from 'antd';
+import {
+  PlusOutlined, SearchOutlined, DeleteOutlined, EditOutlined,
+  ThunderboltOutlined, ShopOutlined, UserOutlined, AppstoreOutlined,
+  HistoryOutlined, PlayCircleOutlined, StarOutlined,
+  ExclamationCircleOutlined, CheckCircleOutlined, StopOutlined,
+  FileTextOutlined, BarChartOutlined, ExperimentOutlined,
+  TranslationOutlined, ToolOutlined, RocketOutlined,
+} from '@ant-design/icons';
+import { skillApi, knowledgeApi } from '@/services/api';
+import {
+  SkillTemplate, Skill, SkillExecution, SkillCategory,
+  SKILL_CATEGORY_LABELS, SKILL_CATEGORY_COLORS,
+  SKILL_VISIBILITY_LABELS, SKILL_STATUS_LABELS,
+} from '@/types';
+import dayjs from 'dayjs';
+
+const { TextArea } = Input;
+const { Text, Paragraph, Title } = Typography;
+
+// 后端图标字符串 → antd 组件
+const ICON_MAP: Record<string, React.ReactNode> = {
+  ToolOutlined: <ToolOutlined />,
+  FileTextOutlined: <FileTextOutlined />,
+  SearchOutlined: <SearchOutlined />,
+  BarChartOutlined: <BarChartOutlined />,
+  ExperimentOutlined: <ExperimentOutlined />,
+  TranslationOutlined: <TranslationOutlined />,
+};
+
+function getIcon(name: string): React.ReactNode {
+  return ICON_MAP[name] || <ToolOutlined />;
+}
+
+// KB 绑定策略映射
+const KB_STRATEGY_LABELS: Record<string, string> = {
+  optional: '可选',
+  required: '必选',
+  disabled: '禁用',
+};
+
+export default function SkillMarketPage() {
+  const [activeTab, setActiveTab] = useState('market');
+  // 数据
+  const [marketSkills, setMarketSkills] = useState<Skill[]>([]);
+  const [mySkills, setMySkills] = useState<Skill[]>([]);
+  const [templates, setTemplates] = useState<SkillTemplate[]>([]);
+  const [executions, setExecutions] = useState<SkillExecution[]>([]);
+  const [categories, setCategories] = useState<SkillCategory[]>([]);
+  const [knowledgeBases, setKnowledgeBases] = useState<Array<{ id: string; name: string }>>([]);
+  // 加载状态
+  const [marketLoading, setMarketLoading] = useState(false);
+  const [myLoading, setMyLoading] = useState(false);
+  const [templateLoading, setTemplateLoading] = useState(false);
+  const [execLoading, setExecLoading] = useState(false);
+  // 首次加载：所有数据并行加载完成前显示全屏 Spin，避免渲染空壳闪烁
+  const [initialLoading, setInitialLoading] = useState(true);
+  // 筛选
+  const [marketCategory, setMarketCategory] = useState<string | undefined>();
+  const [marketKeyword, setMarketKeyword] = useState('');
+  const [templateCategory, setTemplateCategory] = useState<string | undefined>();
+  // 弹窗
+  const [createSkillModalOpen, setCreateSkillModalOpen] = useState(false);
+  const [createFromTemplateOpen, setCreateFromTemplateOpen] = useState(false);
+  const [editSkillModalOpen, setEditSkillModalOpen] = useState(false);
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [executeModalOpen, setExecuteModalOpen] = useState(false);
+  const [editingSkill, setEditingSkill] = useState<Skill | null>(null);
+  const [editingTemplate, setEditingTemplate] = useState<SkillTemplate | null>(null);
+  const [selectedSkillForExec, setSelectedSkillForExec] = useState<Skill | null>(null);
+  const [selectedTemplate, setSelectedTemplate] = useState<SkillTemplate | null>(null);
+  // 表单
+  const [skillForm] = Form.useForm();
+  const [templateForm] = Form.useForm();
+  const [execForm] = Form.useForm();
+  const [executing, setExecuting] = useState(false);
+  const [execResult, setExecResult] = useState<string | null>(null);
+
+  useEffect(() => {
+    // 首次加载：并行请求所有数据，全部完成后关闭全屏加载动画
+    Promise.allSettled([
+      loadCategories(),
+      loadKnowledgeBases(),
+      loadMarketSkills(),
+      loadMySkills(),
+      loadTemplates(),
+      loadExecutions(),
+    ]).finally(() => setInitialLoading(false));
+  }, []);
+
+  const loadCategories = async () => {
+    try {
+      const res = await skillApi.listCategories();
+      setCategories(res.data || []);
+    } catch {}
+  };
+
+  const loadKnowledgeBases = async () => {
+    try {
+      const res = await knowledgeApi.listBases();
+      setKnowledgeBases((res.data.data.items || []).map((kb: any) => ({ id: kb.id, name: kb.name })));
+    } catch {}
+  };
+
+  const loadMarketSkills = async () => {
+    setMarketLoading(true);
+    try {
+      const res = await skillApi.listMarketSkills({
+        category: marketCategory,
+        keyword: marketKeyword || undefined,
+      });
+      setMarketSkills(res.data || []);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '加载市场技能失败');
+    } finally {
+      setMarketLoading(false);
+    }
+  };
+
+  const loadMySkills = async () => {
+    setMyLoading(true);
+    try {
+      const res = await skillApi.listMySkills();
+      setMySkills(res.data || []);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '加载我的技能失败');
+    } finally {
+      setMyLoading(false);
+    }
+  };
+
+  const loadTemplates = async () => {
+    setTemplateLoading(true);
+    try {
+      const res = await skillApi.listTemplates({ category: templateCategory });
+      setTemplates(res.data || []);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '加载模板失败');
+    } finally {
+      setTemplateLoading(false);
+    }
+  };
+
+  const loadExecutions = async () => {
+    setExecLoading(true);
+    try {
+      const res = await skillApi.listMyExecutions({ limit: 100, offset: 0 });
+      setExecutions(res.data || []);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '加载执行历史失败');
+    } finally {
+      setExecLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadMarketSkills();
+  }, [marketCategory, marketKeyword]);
+
+  useEffect(() => {
+    loadTemplates();
+  }, [templateCategory]);
+
+  // ====== 创建/编辑技能 ======
+  const handleOpenCreateSkill = () => {
+    skillForm.resetFields();
+    skillForm.setFieldsValue({
+      category: 'other',
+      enable_rag: true,
+      enable_attachment: true,
+      visibility: 'private',
+      output_format: 'markdown',
+      kb_ids: [],
+      parameter_schema: {},
+      llm_config: {},
+      prompt_template: '你是企业知识库助手，请根据以下输入完成任务：\n\n用户输入：{{ input }}\n\n{{ rag_context }}\n\n请按需求输出结果：',
+    });
+    setEditingSkill(null);
+    setCreateSkillModalOpen(true);
+  };
+
+  const handleOpenEditSkill = (skill: Skill) => {
+    setEditingSkill(skill);
+    skillForm.setFieldsValue({
+      skill_name: skill.skill_name,
+      display_name: skill.display_name,
+      description: skill.description,
+      category: skill.category,
+      icon: skill.icon,
+      prompt_template: skill.prompt_template,
+      kb_ids: skill.kb_ids,
+      enable_rag: skill.enable_rag,
+      enable_attachment: skill.enable_attachment,
+      visibility: skill.visibility,
+      output_format: skill.output_format,
+    });
+    setEditSkillModalOpen(true);
+  };
+
+  const handleSaveSkill = async (isEdit: boolean) => {
+    try {
+      const values = await skillForm.validateFields();
+      if (isEdit && editingSkill) {
+        await skillApi.updateSkill(editingSkill.id, values);
+        message.success('技能更新成功');
+        setEditSkillModalOpen(false);
+      } else {
+        await skillApi.createSkill(values);
+        message.success('技能创建成功');
+        setCreateSkillModalOpen(false);
+      }
+      loadMySkills();
+      loadMarketSkills();
+    } catch (err: any) {
+      if (err.response?.data?.detail) {
+        message.error(err.response.data.detail);
+      }
+    }
+  };
+
+  const handleDeleteSkill = (skill: Skill) => {
+    Modal.confirm({
+      title: '确认删除',
+      icon: <ExclamationCircleOutlined />,
+      content: `确定要删除技能 "/${skill.skill_name}" 吗？此操作不可恢复。`,
+      okText: '确认删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await skillApi.deleteSkill(skill.id);
+          message.success('删除成功');
+          loadMySkills();
+          loadMarketSkills();
+        } catch (err: any) {
+          message.error(err.response?.data?.detail || '删除失败');
+        }
+      },
+    });
+  };
+
+  const handlePublishSkill = async (skill: Skill) => {
+    try {
+      await skillApi.publishSkill(skill.id);
+      message.success('技能已发布到市场');
+      loadMySkills();
+      loadMarketSkills();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '发布失败');
+    }
+  };
+
+  const handleUnpublishSkill = async (skill: Skill) => {
+    try {
+      await skillApi.unpublishSkill(skill.id);
+      message.success('技能已下架');
+      loadMySkills();
+      loadMarketSkills();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '下架失败');
+    }
+  };
+
+  // ====== 从模板创建 ======
+  const handleOpenCreateFromTemplate = (template: SkillTemplate) => {
+    setSelectedTemplate(template);
+    skillForm.setFieldsValue({
+      skill_name: template.name,
+      kb_ids: [],
+      visibility: 'private',
+      prompt_template: template.prompt_template,
+    });
+    setCreateFromTemplateOpen(true);
+  };
+
+  const handleCreateFromTemplate = async () => {
+    if (!selectedTemplate) return;
+    try {
+      const values = await skillForm.validateFields();
+      await skillApi.createSkillFromTemplate(selectedTemplate.id, {
+        skill_name: values.skill_name,
+        kb_ids: values.kb_ids || [],
+        prompt_template: values.prompt_template,
+        visibility: values.visibility,
+      });
+      message.success('从模板创建技能成功');
+      setCreateFromTemplateOpen(false);
+      loadMySkills();
+      setActiveTab('my');
+    } catch (err: any) {
+      if (err.response?.data?.detail) {
+        message.error(err.response.data.detail);
+      }
+    }
+  };
+
+  // ====== 模板管理 ======
+  const handleOpenCreateTemplate = () => {
+    templateForm.resetFields();
+    templateForm.setFieldsValue({
+      category: 'other',
+      icon: 'ToolOutlined',
+      kb_binding_strategy: 'optional',
+      enable_rag: true,
+      enable_attachment: true,
+      output_format: 'markdown',
+      parameter_schema: '{}',
+      llm_config: '{}',
+      prompt_template: '你是企业知识库助手，请根据以下输入完成任务：\n\n用户输入：{{ input }}\n\n{{ rag_context }}\n\n请按需求输出结果：',
+    });
+    setEditingTemplate(null);
+    setTemplateModalOpen(true);
+  };
+
+  const handleOpenEditTemplate = (template: SkillTemplate) => {
+    setEditingTemplate(template);
+    templateForm.setFieldsValue({
+      ...template,
+      parameter_schema: JSON.stringify(template.parameter_schema || {}, null, 2),
+      llm_config: JSON.stringify(template.llm_config || {}, null, 2),
+    });
+    setTemplateModalOpen(true);
+  };
+
+  const handleSaveTemplate = async () => {
+    try {
+      const values = await templateForm.validateFields();
+      // 解析 JSON 字段（TextArea 输入为字符串，后端需要 dict）
+      const payload = { ...values };
+      if (typeof payload.parameter_schema === 'string') {
+        try { payload.parameter_schema = payload.parameter_schema.trim() ? JSON.parse(payload.parameter_schema) : {}; }
+        catch { message.error('parameter_schema 不是合法 JSON'); return; }
+      }
+      if (typeof payload.llm_config === 'string') {
+        try { payload.llm_config = payload.llm_config.trim() ? JSON.parse(payload.llm_config) : {}; }
+        catch { message.error('llm_config 不是合法 JSON'); return; }
+      }
+      if (editingTemplate) {
+        await skillApi.updateTemplate(editingTemplate.id, payload);
+        message.success('模板更新成功');
+      } else {
+        await skillApi.createTemplate(payload);
+        message.success('模板创建成功');
+      }
+      setTemplateModalOpen(false);
+      loadTemplates();
+    } catch (err: any) {
+      if (err.response?.data?.detail) {
+        message.error(err.response.data.detail);
+      }
+    }
+  };
+
+  const handleDeleteTemplate = (template: SkillTemplate) => {
+    if (template.is_system) {
+      message.warning('系统模板不可删除');
+      return;
+    }
+    Modal.confirm({
+      title: '确认删除',
+      icon: <ExclamationCircleOutlined />,
+      content: `确定要删除模板"${template.display_name}"吗？`,
+      okText: '确认删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await skillApi.deleteTemplate(template.id);
+          message.success('删除成功');
+          loadTemplates();
+        } catch (err: any) {
+          message.error(err.response?.data?.detail || '删除失败');
+        }
+      },
+    });
+  };
+
+  // ====== 执行技能 ======
+  const handleOpenExecute = (skill: Skill) => {
+    setSelectedSkillForExec(skill);
+    execForm.resetFields();
+    setExecResult(null);
+    setExecuteModalOpen(true);
+  };
+
+  const handleExecuteSkill = async () => {
+    if (!selectedSkillForExec) return;
+    try {
+      const values = await execForm.validateFields();
+      setExecuting(true);
+      setExecResult(null);
+      const res = await skillApi.executeSkill(selectedSkillForExec.id, {
+        input_text: values.input_text,
+        input_params: {},
+      });
+      setExecResult(res.data?.data?.output_text || res.data?.message || '执行完成');
+      message.success('技能执行完成');
+      loadExecutions();
+    } catch (err: any) {
+      setExecResult(`执行失败：${err.response?.data?.detail || err.message}`);
+      message.error(err.response?.data?.detail || '执行失败');
+    } finally {
+      setExecuting(false);
+    }
+  };
+
+  // ====== 渲染辅助 ======
+  const renderSkillCard = (skill: Skill, actions: React.ReactNode[]) => (
+    <Card
+      key={skill.id}
+      size="small"
+      hoverable
+      style={{ height: '100%' }}
+      styles={{ body: { padding: 20, display: 'flex', flexDirection: 'column', height: '100%' } }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8 }}>
+        <Space>
+          {getIcon(skill.icon)}
+          <Text strong style={{ fontSize: 15 }}>{skill.display_name}</Text>
+        </Space>
+        <Tag color={SKILL_CATEGORY_COLORS[skill.category] || 'default'}>
+          {SKILL_CATEGORY_LABELS[skill.category] || skill.category}
+        </Tag>
+      </div>
+      <div style={{ marginBottom: 8 }}>
+        <Text code style={{ fontSize: 12 }}>/{skill.skill_name}</Text>
+        <Tag color={skill.status === 'published' ? 'green' : 'default'} style={{ marginLeft: 8 }}>
+          {SKILL_STATUS_LABELS[skill.status] || skill.status}
+        </Tag>
+        <Tag>{SKILL_VISIBILITY_LABELS[skill.visibility] || skill.visibility}</Tag>
+      </div>
+      <Paragraph type="secondary" ellipsis={{ rows: 2 }} style={{ fontSize: 12, flex: 1, marginBottom: 8 }}>
+        {skill.description || '暂无描述'}
+      </Paragraph>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, fontSize: 12, color: '#999' }}>
+        <Space size="small">
+          <Tooltip title="使用次数">
+            <span><RocketOutlined /> {skill.usage_count}</span>
+          </Tooltip>
+          <Tooltip title="评分">
+            <span><StarOutlined /> {skill.rating_avg.toFixed(1)} ({skill.rating_count})</span>
+          </Tooltip>
+        </Space>
+        <Text type="secondary" style={{ fontSize: 11 }}>
+          {dayjs(skill.updated_at).format('YYYY-MM-DD')}
+        </Text>
+      </div>
+      <Space size="middle" wrap>
+        {actions}
+      </Space>
+    </Card>
+  );
+
+  const renderTemplateCard = (template: SkillTemplate) => (
+    <Card
+      key={template.id}
+      size="small"
+      hoverable
+      style={{ height: '100%' }}
+      styles={{ body: { padding: 20, display: 'flex', flexDirection: 'column', height: '100%' } }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8 }}>
+        <Space>
+          {getIcon(template.icon)}
+          <Text strong style={{ fontSize: 15 }}>{template.display_name}</Text>
+        </Space>
+        <Space size="small">
+          {template.is_system && <Tag color="gold">系统</Tag>}
+          <Tag color={SKILL_CATEGORY_COLORS[template.category] || 'default'}>
+            {SKILL_CATEGORY_LABELS[template.category] || template.category}
+          </Tag>
+        </Space>
+      </div>
+      <Paragraph type="secondary" ellipsis={{ rows: 2 }} style={{ fontSize: 12, flex: 1, marginBottom: 8 }}>
+        {template.description || '暂无描述'}
+      </Paragraph>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, fontSize: 12, color: '#999' }}>
+        <Space size="small">
+          <Tooltip title="使用次数">
+            <span><RocketOutlined /> {template.usage_count}</span>
+          </Tooltip>
+          <Tag style={{ fontSize: 11 }}>v{template.version}</Tag>
+        </Space>
+        <Text type="secondary" style={{ fontSize: 11 }}>
+          KB: {KB_STRATEGY_LABELS[template.kb_binding_strategy] || template.kb_binding_strategy}
+        </Text>
+      </div>
+      <Space size="middle" wrap>
+        <Button
+          type="primary"
+          size="small"
+          icon={<PlusOutlined />}
+          onClick={() => handleOpenCreateFromTemplate(template)}
+        >
+          从模板创建
+        </Button>
+        {!template.is_system && (
+          <>
+            <Button size="small" icon={<EditOutlined />} onClick={() => handleOpenEditTemplate(template)}>编辑</Button>
+            <Button size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteTemplate(template)} />
+          </>
+        )}
+      </Space>
+    </Card>
+  );
+
+  // ====== 表格列定义 ======
+  const executionColumns = [
+    {
+      title: '时间',
+      dataIndex: 'created_at',
+      key: 'created_at',
+      width: 160,
+      render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm:ss'),
+    },
+    {
+      title: '技能 ID',
+      dataIndex: 'skill_id',
+      key: 'skill_id',
+      width: 120,
+      render: (v: string) => <Text code style={{ fontSize: 11 }}>{v.slice(0, 8)}</Text>,
+    },
+    {
+      title: '输入',
+      dataIndex: 'input_text',
+      key: 'input_text',
+      ellipsis: true,
+      render: (v: string) => v ? <Text style={{ fontSize: 12 }}>{v.slice(0, 80)}{v.length > 80 ? '...' : ''}</Text> : '-',
+    },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      key: 'status',
+      width: 100,
+      render: (v: string) => {
+        const map: Record<string, { color: string; icon: React.ReactNode }> = {
+          success: { color: 'green', icon: <CheckCircleOutlined /> },
+          failed: { color: 'red', icon: <StopOutlined /> },
+          running: { color: 'blue', icon: <ThunderboltOutlined /> },
+        };
+        const m = map[v] || { color: 'default', icon: null };
+        return <Tag color={m.color} style={{ fontSize: 12 }}>{m.icon} {v}</Tag>;
+      },
+    },
+    {
+      title: '耗时',
+      dataIndex: 'duration_ms',
+      key: 'duration_ms',
+      width: 100,
+      render: (v: number) => v ? `${v}ms` : '-',
+    },
+    {
+      title: 'Tokens',
+      dataIndex: 'llm_tokens_used',
+      key: 'llm_tokens_used',
+      width: 90,
+      render: (v: number) => v || 0,
+    },
+    {
+      title: '操作',
+      key: 'action',
+      width: 100,
+      render: (_: any, record: SkillExecution) => (
+        <Button
+          size="small"
+          type="link"
+          onClick={() => {
+            Modal.info({
+              title: '执行详情',
+              width: 720,
+              content: (
+                <div>
+                  <Paragraph><Text strong>输入：</Text>{record.input_text || '-'}</Paragraph>
+                  <Paragraph><Text strong>状态：</Text>{record.status}</Paragraph>
+                  {record.error_message && <Paragraph type="danger"><Text strong>错误：</Text>{record.error_message}</Paragraph>}
+                  {record.output_text && (
+                    <>
+                      <Text strong>输出：</Text>
+                      <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 4, maxHeight: 400, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                        {record.output_text}
+                      </pre>
+                    </>
+                  )}
+                </div>
+              ),
+            });
+          }}
+        >
+          查看
+        </Button>
+      ),
+    },
+  ];
+
+  // ====== 统计 ======
+  const stats = useMemo(() => ({
+    marketCount: marketSkills.length,
+    myCount: mySkills.length,
+    templateCount: templates.length,
+    execCount: executions.length,
+    successCount: executions.filter(e => e.status === 'success').length,
+  }), [marketSkills, mySkills, templates, executions]);
+
+  // 首次加载：全屏 Spin 过渡，避免渲染空壳页面造成闪烁
+  if (initialLoading) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', height: '60vh', gap: 16 }}>
+        <Spin size="large" />
+        <Text type="secondary">加载技能市场…</Text>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <div style={{ marginBottom: 16 }}>
+        <Title level={4} style={{ marginBottom: 4 }}>
+          <AppstoreOutlined /> 技能市场
+        </Title>
+        <Text type="secondary">
+          在智能对话中输入 <Text code>/技能名 任务内容</Text> 即可调用技能。可从模板快速创建，或自定义专属技能。
+        </Text>
+      </div>
+
+      <Row gutter={16} style={{ marginBottom: 16 }}>
+        <Col span={4}>
+          <Card size="small"><Statistic title="市场技能" value={stats.marketCount} prefix={<ShopOutlined />} /></Card>
+        </Col>
+        <Col span={4}>
+          <Card size="small"><Statistic title="我的技能" value={stats.myCount} prefix={<UserOutlined />} /></Card>
+        </Col>
+        <Col span={4}>
+          <Card size="small"><Statistic title="技能模板" value={stats.templateCount} prefix={<AppstoreOutlined />} /></Card>
+        </Col>
+        <Col span={4}>
+          <Card size="small"><Statistic title="执行总数" value={stats.execCount} prefix={<HistoryOutlined />} /></Card>
+        </Col>
+        <Col span={4}>
+          <Card size="small"><Statistic title="成功执行" value={stats.successCount} prefix={<CheckCircleOutlined />} valueStyle={{ color: '#52c41a' }} /></Card>
+        </Col>
+        <Col span={4}>
+          <Card size="small"><Statistic title="成功率" value={stats.execCount ? ((stats.successCount / stats.execCount) * 100).toFixed(1) : '0.0'} suffix="%" /></Card>
+        </Col>
+      </Row>
+
+      <Tabs
+        activeKey={activeTab}
+        onChange={setActiveTab}
+        items={[
+          {
+            key: 'market',
+            label: <span><ShopOutlined /> 技能市场</span>,
+            children: (
+              <div>
+                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Space>
+                    <Select
+                      allowClear
+                      placeholder="分类筛选"
+                      style={{ width: 160 }}
+                      value={marketCategory}
+                      onChange={setMarketCategory}
+                      options={categories.map(c => ({ value: c.value, label: c.label }))}
+                    />
+                    <Input
+                      allowClear
+                      placeholder="搜索技能名/描述"
+                      style={{ width: 240 }}
+                      prefix={<SearchOutlined />}
+                      value={marketKeyword}
+                      onChange={(e) => setMarketKeyword(e.target.value)}
+                    />
+                  </Space>
+                </div>
+                <Spin spinning={marketLoading}>
+                  {marketSkills.length === 0 && !marketLoading ? (
+                    <Empty description="暂无市场技能" />
+                  ) : (
+                    <Row gutter={[24, 24]}>
+                      {marketSkills.map(skill => renderSkillCard(skill, [
+                        <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(skill)}>执行</Button>,
+                      ]))}
+                    </Row>
+                  )}
+                </Spin>
+              </div>
+            ),
+          },
+          {
+            key: 'my',
+            label: <span><UserOutlined /> 我的技能</span>,
+            children: (
+              <div>
+                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between' }}>
+                  <Text type="secondary">管理你创建的技能，可发布到市场或私有使用</Text>
+                  <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenCreateSkill}>创建技能</Button>
+                </div>
+                <Spin spinning={myLoading}>
+                  {mySkills.length === 0 && !myLoading ? (
+                    <Empty description="还没有技能，点击右上角创建" />
+                  ) : (
+                    <Row gutter={[24, 24]}>
+                      {mySkills.map(skill => renderSkillCard(skill, [
+                        <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(skill)}>执行</Button>,
+                        <Button key="edit" size="small" icon={<EditOutlined />} onClick={() => handleOpenEditSkill(skill)}>编辑</Button>,
+                        skill.status === 'published'
+                          ? <Button key="unpub" size="small" icon={<StopOutlined />} onClick={() => handleUnpublishSkill(skill)}>下架</Button>
+                          : <Button key="pub" size="small" icon={<RocketOutlined />} onClick={() => handlePublishSkill(skill)}>发布</Button>,
+                        <Button key="del" size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteSkill(skill)} />,
+                      ]))}
+                    </Row>
+                  )}
+                </Spin>
+              </div>
+            ),
+          },
+          {
+            key: 'templates',
+            label: <span><AppstoreOutlined /> 技能模板</span>,
+            children: (
+              <div>
+                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between' }}>
+                  <Space>
+                    <Select
+                      allowClear
+                      placeholder="分类筛选"
+                      style={{ width: 160 }}
+                      value={templateCategory}
+                      onChange={setTemplateCategory}
+                      options={categories.map(c => ({ value: c.value, label: c.label }))}
+                    />
+                  </Space>
+                  <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenCreateTemplate}>创建模板</Button>
+                </div>
+                <Spin spinning={templateLoading}>
+                  {templates.length === 0 && !templateLoading ? (
+                    <Empty description="暂无模板" />
+                  ) : (
+                    <Row gutter={[24, 24]}>
+                      {templates.map(t => renderTemplateCard(t))}
+                    </Row>
+                  )}
+                </Spin>
+              </div>
+            ),
+          },
+          {
+            key: 'history',
+            label: <span><HistoryOutlined /> 执行历史</span>,
+            children: (
+              <div>
+                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between' }}>
+                  <Text type="secondary">最近 100 条技能执行记录</Text>
+                  <Button onClick={loadExecutions}>刷新</Button>
+                </div>
+                <Table
+                  columns={executionColumns}
+                  dataSource={executions}
+                  rowKey="id"
+                  loading={execLoading}
+                  size="small"
+                  pagination={{ pageSize: 20, showSizeChanger: false }}
+                />
+              </div>
+            ),
+          },
+        ]}
+      />
+
+      {/* 创建/编辑技能 Modal */}
+      <Modal
+        title={editingSkill ? '编辑技能' : '创建技能'}
+        open={createSkillModalOpen || editSkillModalOpen}
+        onCancel={() => { setCreateSkillModalOpen(false); setEditSkillModalOpen(false); }}
+        onOk={() => handleSaveSkill(!!editingSkill)}
+        width={720}
+        destroyOnClose
+      >
+        <Form form={skillForm} layout="vertical">
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item
+                name="skill_name"
+                label="技能调用名"
+                rules={[
+                  { required: true, message: '请输入调用名' },
+                  { pattern: /^[a-zA-Z\u4e00-\u9fa5][a-zA-Z0-9\u4e00-\u9fa5_]{0,49}$/, message: '中英文字母开头，仅含中英文/数字/下划线，1-50字符' },
+                ]}
+                tooltip="对话中使用 /技能调用名 调用，如 /doc_summary"
+              >
+                <Input placeholder="如：doc_summary" disabled={!!editingSkill} />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="display_name" label="显示名称" rules={[{ required: true, message: '请输入显示名称' }]}>
+                <Input placeholder="如：文档摘要" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="description" label="描述">
+            <TextArea rows={2} placeholder="技能功能描述" />
+          </Form.Item>
+          <Row gutter={16}>
+            <Col span={8}>
+              <Form.Item name="category" label="分类" rules={[{ required: true }]}>
+                <Select options={categories.map(c => ({ value: c.value, label: c.label }))} />
+              </Form.Item>
+            </Col>
+            <Col span={8}>
+              <Form.Item name="visibility" label="可见性" rules={[{ required: true }]}>
+                <Select options={[
+                  { value: 'private', label: '私有（仅自己）' },
+                  { value: 'shared', label: '共享（同租户）' },
+                  { value: 'marketplace', label: '市场（全平台）' },
+                ]} />
+              </Form.Item>
+            </Col>
+            <Col span={8}>
+              <Form.Item name="output_format" label="输出格式">
+                <Select options={[
+                  { value: 'markdown', label: 'Markdown' },
+                  { value: 'text', label: '纯文本' },
+                  { value: 'json', label: 'JSON' },
+                ]} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="kb_ids" label="绑定知识库" tooltip="技能执行时会从绑定的知识库检索相关内容作为上下文">
+            <Select
+              mode="multiple"
+              placeholder="选择知识库（可选）"
+              options={knowledgeBases.map(kb => ({ value: kb.id, label: kb.name }))}
+              optionFilterProp="label"
+            />
+          </Form.Item>
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item name="enable_rag" label="启用 RAG 检索" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="enable_attachment" label="支持附件" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item
+            name="prompt_template"
+            label="Prompt 模板"
+            rules={[{ required: true, message: '请输入 Prompt 模板' }]}
+            tooltip="Jinja2 模板，可用变量：input（用户输入）、rag_context（RAG 检索结果）"
+          >
+            <TextArea rows={6} placeholder="可用变量：{{ input }} {{ rag_context }}" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* 从模板创建技能 Modal */}
+      <Modal
+        title={`从模板创建：${selectedTemplate?.display_name || ''}`}
+        open={createFromTemplateOpen}
+        onCancel={() => setCreateFromTemplateOpen(false)}
+        onOk={handleCreateFromTemplate}
+        width={640}
+        destroyOnClose
+      >
+        {selectedTemplate && (
+          <>
+            <Alert
+              type="info"
+              showIcon
+              message={selectedTemplate.description || '该模板可快速生成一个技能实例'}
+              style={{ marginBottom: 16 }}
+            />
+            <Form form={skillForm} layout="vertical">
+              <Form.Item
+                name="skill_name"
+                label="技能调用名"
+                rules={[
+                  { required: true, message: '请输入调用名' },
+                  { pattern: /^[a-zA-Z\u4e00-\u9fa5][a-zA-Z0-9\u4e00-\u9fa5_]{0,49}$/, message: '中英文字母开头，仅含中英文/数字/下划线' },
+                ]}
+                tooltip="对话中使用 /技能调用名 调用"
+              >
+                <Input placeholder="如：doc_summary" />
+              </Form.Item>
+              <Form.Item name="kb_ids" label="绑定知识库" tooltip={selectedTemplate.kb_binding_strategy === 'required' ? '该模板必选知识库' : '可选'}>
+                <Select
+                  mode="multiple"
+                  placeholder={selectedTemplate.kb_binding_strategy === 'required' ? '必选至少一个知识库' : '选择知识库（可选）'}
+                  options={knowledgeBases.map(kb => ({ value: kb.id, label: kb.name }))}
+                  optionFilterProp="label"
+                />
+              </Form.Item>
+              <Form.Item name="visibility" label="可见性" rules={[{ required: true }]}>
+                <Select options={[
+                  { value: 'private', label: '私有（仅自己）' },
+                  { value: 'shared', label: '共享（同租户）' },
+                  { value: 'marketplace', label: '市场（全平台）' },
+                ]} />
+              </Form.Item>
+              <Form.Item
+                name="prompt_template"
+                label="Prompt 模板（可覆盖模板默认值）"
+                tooltip="默认使用模板 prompt，可按需修改"
+              >
+                <TextArea rows={6} />
+              </Form.Item>
+            </Form>
+          </>
+        )}
+      </Modal>
+
+      {/* 模板创建/编辑 Modal */}
+      <Modal
+        title={editingTemplate ? '编辑模板' : '创建模板'}
+        open={templateModalOpen}
+        onCancel={() => setTemplateModalOpen(false)}
+        onOk={handleSaveTemplate}
+        width={720}
+        destroyOnClose
+      >
+        <Form form={templateForm} layout="vertical">
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item
+                name="name"
+                label="模板标识名"
+                rules={[
+                  { required: true, message: '请输入标识名' },
+                  { pattern: /^[a-zA-Z][a-zA-Z0-9_]{0,99}$/, message: '英文字母开头，仅含英文/数字/下划线' },
+                ]}
+                tooltip="模板唯一英文标识"
+              >
+                <Input placeholder="如：doc_summary" disabled={!!editingTemplate} />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="display_name" label="显示名称" rules={[{ required: true, message: '请输入显示名称' }]}>
+                <Input placeholder="如：文档摘要" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="description" label="描述">
+            <TextArea rows={2} />
+          </Form.Item>
+          <Row gutter={16}>
+            <Col span={8}>
+              <Form.Item name="category" label="分类" rules={[{ required: true }]}>
+                <Select options={categories.map(c => ({ value: c.value, label: c.label }))} />
+              </Form.Item>
+            </Col>
+            <Col span={8}>
+              <Form.Item name="icon" label="图标">
+                <Select options={Object.keys(ICON_MAP).map(k => ({ value: k, label: k }))} />
+              </Form.Item>
+            </Col>
+            <Col span={8}>
+              <Form.Item name="kb_binding_strategy" label="KB 绑定策略">
+                <Select options={[
+                  { value: 'optional', label: '可选' },
+                  { value: 'required', label: '必选' },
+                  { value: 'disabled', label: '禁用' },
+                ]} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Row gutter={16}>
+            <Col span={8}>
+              <Form.Item name="enable_rag" label="启用 RAG" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+            </Col>
+            <Col span={8}>
+              <Form.Item name="enable_attachment" label="支持附件" valuePropName="checked">
+                <Switch />
+              </Form.Item>
+            </Col>
+            <Col span={8}>
+              <Form.Item name="output_format" label="输出格式">
+                <Select options={[
+                  { value: 'markdown', label: 'Markdown' },
+                  { value: 'text', label: '纯文本' },
+                  { value: 'json', label: 'JSON' },
+                ]} />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item
+            name="prompt_template"
+            label="Prompt 模板"
+            rules={[{ required: true, message: '请输入 Prompt 模板' }]}
+            tooltip="Jinja2 模板，可用变量：{{ input }}、{{ rag_context }}"
+          >
+            <TextArea rows={6} />
+          </Form.Item>
+          <Collapse
+            size="small"
+            items={[{
+              key: 'adv',
+              label: '高级配置（parameter_schema / llm_config）',
+              children: (
+                <>
+                  <Form.Item name="parameter_schema" label="参数 Schema (JSON)">
+                    <TextArea rows={3} placeholder='{}' />
+                  </Form.Item>
+                  <Form.Item name="llm_config" label="LLM 配置 (JSON)">
+                    <TextArea rows={3} placeholder='{}' />
+                  </Form.Item>
+                </>
+              ),
+            }]}
+          />
+        </Form>
+      </Modal>
+
+      {/* 执行技能 Modal */}
+      <Modal
+        title={`执行技能：${selectedSkillForExec?.display_name || ''}`}
+        open={executeModalOpen}
+        onCancel={() => setExecuteModalOpen(false)}
+        footer={null}
+        width={720}
+        destroyOnClose
+      >
+        {selectedSkillForExec && (
+          <div>
+            <Alert
+              type="info"
+              showIcon
+              message={
+                <span>
+                  在智能对话中输入 <Text code>/{selectedSkillForExec.skill_name} 任务内容</Text> 也可触发该技能
+                </span>
+              }
+              style={{ marginBottom: 16 }}
+            />
+            <Form form={execForm} layout="vertical">
+              <Form.Item
+                name="input_text"
+                label="输入内容"
+                rules={[{ required: true, message: '请输入内容' }]}
+              >
+                <TextArea rows={4} placeholder="输入技能需要的文本内容" />
+              </Form.Item>
+              <Button
+                type="primary"
+                icon={<PlayCircleOutlined />}
+                onClick={handleExecuteSkill}
+                loading={executing}
+              >
+                执行
+              </Button>
+            </Form>
+            {execResult && (
+              <div style={{ marginTop: 16 }}>
+                <Divider orientation="left"><Text strong>执行结果</Text></Divider>
+                <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 4, maxHeight: 400, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap' }}>
+                  {execResult}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
+      </Modal>
+    </div>
+  );
+}

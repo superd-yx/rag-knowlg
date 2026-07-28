@@ -6,7 +6,7 @@ import json
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
 from app.core.logging import logger
-from app.models.knowledge import KnowledgeItem, DocumentChunk, QAPair
+from app.models.knowledge import KnowledgeItem, KnowledgeBase, DocumentChunk, QAPair
 from app.rag.embedding import embedding_manager
 from app.rag.milvus_client import (
     milvus_client, upsert_chunks_to_milvus, COLLECTION_NAME as MILVUS_COLLECTION,
@@ -33,7 +33,7 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None):
     logger.info(f"开始向量化: {knowledge_id}, 指定切片数: {len(chunk_ids) if chunk_ids else 0}")
     item_id = _to_uuid(knowledge_id)
     try:
-        # 1. 拉取切片 + KnowledgeItem（取 kb_id 用于 ES 索引）
+        # 1. 拉取切片 + KnowledgeItem + KnowledgeBase（A3: 取 classification/tenant_id 用于权限过滤）
         with sync_session_scope() as db:
             item = db.get(KnowledgeItem, item_id)
             if item is None:
@@ -50,6 +50,10 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None):
             chunks = query.order_by(DocumentChunk.chunk_index.asc()).all()
 
             kb_id = item.kb_id
+            # A3: 取 classification（来自 KnowledgeItem）和 tenant_id（来自 KnowledgeBase）
+            classification = item.classification or "internal"
+            kb = db.get(KnowledgeBase, kb_id)
+            tenant_id = str(kb.tenant_id) if kb and kb.tenant_id else ""
             chunk_payload = [(c.id, c.content) for c in chunks]
 
         if not chunk_payload:
@@ -70,20 +74,27 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None):
         delete_chunks_from_milvus(chunk_id_strs)
         # ES 用 chunk_id 作 _id，index 是 upsert 天然幂等，无需先删除
 
-        # 4. 写入 Milvus
+        # 4. 写入 Milvus（A3: 含 classification/tenant_id 元数据用于权限过滤）
         milvus_rows = [
-            {"chunk_id": str(chunk_payload[i][0]), "embedding": embeddings[i]}
+            {
+                "chunk_id": str(chunk_payload[i][0]),
+                "embedding": embeddings[i],
+                "classification": classification,
+                "tenant_id": tenant_id,
+            }
             for i in range(len(chunk_payload))
         ]
         milvus_n = upsert_chunks_to_milvus(milvus_rows)
 
-        # 5. 写入 ES
+        # 5. 写入 ES（A3: 含 classification/tenant_id 元数据）
         es_rows = [
             {
                 "chunk_id": str(chunk_payload[i][0]),
                 "content": chunk_payload[i][1],
                 "item_id": str(item_id),
                 "knowledge_base_id": str(kb_id),
+                "classification": classification,
+                "tenant_id": tenant_id,
             }
             for i in range(len(chunk_payload))
         ]
@@ -174,6 +185,58 @@ def rebuild_index_task(kb_id: str = None):
         return {"status": "error", "error": str(e)}
 
 
+@celery_app.task(name="rebuild_all_embeddings")
+def rebuild_all_embeddings_task(kb_id: str = None):
+    """A6: 全量重向量任务——为所有已索引文档重新写入 embedding（含 classification/tenant_id 元数据）
+
+    与 rebuild_index_task 的区别：
+    - rebuild_index_task：drop + 重建 Milvus/ES 索引，仅对 status='parsed' 的文档重新向量化
+    - rebuild_all_embeddings_task：不 drop 索引（A1 已自动检测重建），对 status in ('indexed','approved','parsed')
+      的全部文档重新向量化，确保旧数据补写 classification/tenant_id 元数据
+
+    用于 A1 Milvus schema 重建后，补写全量向量数据。
+    """
+    logger.info(f"A6: 开始全量重向量: kb_id={kb_id or 'ALL'}")
+    try:
+        with sync_session_scope() as db:
+            # 查询所有已索引/已审批/已解析的文档（这些都有向量数据需要补写元数据）
+            query = db.query(KnowledgeItem).filter(
+                KnowledgeItem.status.in_(["indexed", "approved", "parsed"])
+            )
+            if kb_id:
+                try:
+                    query = query.filter(KnowledgeItem.kb_id == _to_uuid(kb_id))
+                except Exception:
+                    pass
+            items = query.all()
+            item_ids = [str(i.id) for i in items]
+
+        triggered = 0
+        failed = 0
+        for item_id in item_ids:
+            try:
+                embed_chunks_task.delay(item_id)
+                triggered += 1
+            except Exception as e:
+                logger.warning(f"A6: 触发重向量失败: {item_id}, {e}")
+                failed += 1
+
+        logger.info(
+            f"A6: 全量重向量任务已提交: 触发 {triggered}/{len(item_ids)} 个文档"
+            f"（失败 {failed}），预计 30-60 分钟完成（BGE-M3 CPU 推理）"
+        )
+        return {
+            "status": "success",
+            "kb_id": kb_id,
+            "triggered": triggered,
+            "failed": failed,
+            "total": len(item_ids),
+        }
+    except Exception as e:
+        logger.error(f"A6: 全量重向量失败: kb_id={kb_id}, 错误: {e}")
+        return {"status": "error", "error": str(e)}
+
+
 def _mark_item_failed(item_id: uuid.UUID):
     """异常时将 KnowledgeItem.status 置为 failed（独立 session）"""
     try:
@@ -205,6 +268,10 @@ def embed_qa_pairs_task(knowledge_id: str, qa_ids: list = None):
             if item is None:
                 raise ValueError(f"KnowledgeItem 不存在: {knowledge_id}")
             kb_id = item.kb_id
+            # A3: 取 classification/tenant_id 用于权限过滤
+            classification = item.classification or "internal"
+            kb = db.get(KnowledgeBase, kb_id)
+            tenant_id = str(kb.tenant_id) if kb and kb.tenant_id else ""
 
             # 拉取待向量化的 QA 对
             q = db.query(QAPair).filter(QAPair.knowledge_id == item_id)
@@ -276,20 +343,27 @@ def embed_qa_pairs_task(knowledge_id: str, qa_ids: list = None):
 
         embeddings = asyncio.run(_embed())
 
-        # 4. 写入 Milvus
+        # 4. 写入 Milvus（A3: 含 classification/tenant_id 元数据）
         milvus_rows = [
-            {"chunk_id": chunk_payload[i][0], "embedding": embeddings[i]}
+            {
+                "chunk_id": chunk_payload[i][0],
+                "embedding": embeddings[i],
+                "classification": classification,
+                "tenant_id": tenant_id,
+            }
             for i in range(len(chunk_payload))
         ]
         milvus_n = upsert_chunks_to_milvus(milvus_rows)
 
-        # 5. 写入 ES
+        # 5. 写入 ES（A3: 含 classification/tenant_id 元数据）
         es_rows = [
             {
                 "chunk_id": chunk_payload[i][0],
                 "content": chunk_payload[i][1],
                 "item_id": str(item_id),
                 "knowledge_base_id": str(kb_id),
+                "classification": classification,
+                "tenant_id": tenant_id,
             }
             for i in range(len(chunk_payload))
         ]

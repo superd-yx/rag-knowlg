@@ -2,21 +2,23 @@
 对话 API 接口
 """
 import asyncio
+import re
 import uuid
 import json
 import time
 import hashlib
 import os
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select, func, or_
 from app.core.config import settings
-from app.core.database import get_db
+from app.core.database import get_db, async_session_factory
 from app.core.security import get_current_user, get_redis
 from app.models.chat import ChatSession, ChatMessage, ChatFeedback, HotQuestion, ChatAttachment
 from app.models.knowledge import QueryCache
+from app.models.skill import Skill
 from app.schemas import (
     ChatSessionCreate, ChatMessageRequest, ChatSessionResponse,
     ChatMessageResponse, ChatFeedbackCreate, ChatSessionUpdate, ApiResponse
@@ -25,12 +27,16 @@ from app.core.logging import logger
 from app.rag.retriever import HybridRetriever
 from app.rag.generator import generator
 from app.rag.embedding import embedding_manager
+from app.rag.skill_engine import skill_engine
 from app.metrics import (
     rag_ttft_seconds, chat_cache_hits_total, chat_messages_total,
     chat_cache_requests_total,
 )
 
 router = APIRouter()
+
+# 技能命令正则：/skill_name input_text
+_SKILL_COMMAND_PATTERN = re.compile(r'^/(\S+)\s*(.*)$', re.DOTALL)
 
 
 # ==================== 对话链路追踪 ====================
@@ -163,18 +169,22 @@ async def _knowledge_fingerprint(db: AsyncSession, tenant_id: Optional[uuid.UUID
     return fp
 
 
-def _cache_key(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str) -> str:
-    """构造 Redis 缓存 key: chat:answer:{tenant_id}:{sha256(query+fingerprint)}"""
+def _cache_key(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, permission_key: str = "") -> str:
+    """构造 Redis 缓存 key: chat:answer:{tenant_id}:{sha256(query+fingerprint+permission_key)}
+
+    A5: permission_key 加入权限维度，避免不同权限用户命中同一缓存导致越权。
+    super_admin/admin 权限范围相同，permission_key 一致，仍可共享缓存。
+    """
     tid = str(tenant_id) if tenant_id else "global"
-    digest = hashlib.sha256(f"{query}|{fingerprint}".encode("utf-8")).hexdigest()[:32]
+    digest = hashlib.sha256(f"{query}|{fingerprint}|{permission_key}".encode("utf-8")).hexdigest()[:32]
     return f"chat:answer:{tid}:{digest}"
 
 
-async def _get_cached_answer(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str) -> Optional[dict]:
+async def _get_cached_answer(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, permission_key: str = "") -> Optional[dict]:
     """从 Redis 读取缓存的答案；未命中返回 None"""
     try:
         redis = await get_redis()
-        key = _cache_key(tenant_id, query, fingerprint)
+        key = _cache_key(tenant_id, query, fingerprint, permission_key)
         raw = await redis.get(key)
         if raw:
             import json as _json
@@ -184,46 +194,118 @@ async def _get_cached_answer(tenant_id: Optional[uuid.UUID], query: str, fingerp
     return None
 
 
-async def _set_cached_answer(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, data: dict, ttl: int) -> None:
+async def _set_cached_answer(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, data: dict, ttl: int, permission_key: str = "") -> None:
     """写入答案缓存到 Redis"""
     try:
         redis = await get_redis()
-        key = _cache_key(tenant_id, query, fingerprint)
+        key = _cache_key(tenant_id, query, fingerprint, permission_key)
         import json as _json
         await redis.set(key, _json.dumps(data, ensure_ascii=False), ex=ttl)
     except Exception as e:
         logger.warning(f"写入答案缓存失败: {e}")
 
 
-def _negative_cache_key(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str) -> str:
-    """A1: 构造负缓存 key: chat:neg:{tenant_id}:{sha256(query+fingerprint)}
+def _negative_cache_key(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, permission_key: str = "") -> str:
+    """A1: 构造负缓存 key: chat:neg:{tenant_id}:{sha256(query+fingerprint+permission_key)}
 
     与精确缓存 key 区分（chat:answer:* vs chat:neg:*），避免命名空间冲突。
+    A5: permission_key 加入权限维度——某用户因无权限被过滤不应影响有权限用户的负缓存判断。
     """
     tid = str(tenant_id) if tenant_id else "global"
-    digest = hashlib.sha256(f"{query}|{fingerprint}".encode("utf-8")).hexdigest()[:32]
+    digest = hashlib.sha256(f"{query}|{fingerprint}|{permission_key}".encode("utf-8")).hexdigest()[:32]
     return f"chat:neg:{tid}:{digest}"
 
 
-async def _get_negative_cache(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str) -> bool:
+async def _get_negative_cache(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, permission_key: str = "") -> bool:
     """A1: 查询负缓存标记。命中返回 True（表示近期该 query 已被标记为 miss），未命中返回 False"""
     try:
         redis = await get_redis()
-        key = _negative_cache_key(tenant_id, query, fingerprint)
+        key = _negative_cache_key(tenant_id, query, fingerprint, permission_key)
         return bool(await redis.exists(key))
     except Exception as e:
         logger.warning(f"读取负缓存失败: {e}")
         return False
 
 
-async def _set_negative_cache(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, ttl: int) -> None:
+async def _set_negative_cache(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, ttl: int, permission_key: str = "") -> None:
     """A1: 写入负缓存标记。RAG 召回为空或 LLM 异常时调用，TTL 内相同 query 直接返回降级响应"""
     try:
         redis = await get_redis()
-        key = _negative_cache_key(tenant_id, query, fingerprint)
+        key = _negative_cache_key(tenant_id, query, fingerprint, permission_key)
         await redis.set(key, "1", ex=ttl)
     except Exception as e:
         logger.warning(f"写入负缓存失败: {e}")
+
+
+def _build_permission_key(user_context: Optional[Dict[str, Any]]) -> str:
+    """A5: 根据用户权限上下文构造权限指纹
+
+    - super_admin/admin：返回 "role:admin"（同类角色共享缓存）
+    - 普通用户：返回 "role:user|kb:{sorted_kb_ids_hash}"（KB 成员资格相同的用户共享缓存）
+    - user_context 为 None（如 chitchat 路径）：返回空串（不影响原逻辑）
+    """
+    if not user_context:
+        return ""
+    role = user_context.get("role", "user")
+    if role in ("super_admin", "admin"):
+        return "role:admin"
+    kb_memberships = user_context.get("kb_memberships")
+    if isinstance(kb_memberships, set):
+        # 排序后取 hash 前 8 位，避免 key 过长
+        sorted_kbs = "|".join(sorted(kb_memberships))
+        kb_hash = hashlib.sha256(sorted_kbs.encode("utf-8")).hexdigest()[:8]
+        return f"role:user|kb:{kb_hash}"
+    return "role:user|kb:none"
+
+
+async def _build_user_context(db: AsyncSession, current_user: dict, tenant_id: Optional[uuid.UUID]) -> Dict[str, Any]:
+    """A5: 构造 RAG 检索权限上下文
+
+    返回 {user_id, tenant_id, role, kb_memberships}：
+    - super_admin：kb_memberships 为 "*"（通配符，Retriever 跳过过滤）
+    - 普通用户：查询其所有 KB 成员资格，返回 kb_id 字符串集合
+    用 Redis 缓存（5 分钟 TTL），KB 成员变更时由 knowledge API 主动失效。
+    """
+    user_id = current_user.get("user_id")
+    role = current_user.get("role", "user")
+
+    # super_admin 无过滤
+    if role == "super_admin":
+        return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": "*"}
+
+    # 普通用户：先查 Redis 缓存
+    cache_key = f"user:kb_memberships:{user_id}"
+    try:
+        redis = await get_redis()
+        cached = await redis.get(cache_key)
+        if cached:
+            import json as _json
+            return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": set(_json.loads(cached))}
+    except Exception as e:
+        logger.warning(f"读取用户 KB 成员资格缓存失败: {e}")
+
+    # 查 DB
+    try:
+        from app.models.knowledge import KnowledgeBaseMember
+        result = await db.execute(
+            select(KnowledgeBaseMember.kb_id).where(
+                KnowledgeBaseMember.user_id == uuid.UUID(user_id)
+            )
+        )
+        kb_ids = {str(row[0]) for row in result.all()}
+    except Exception as e:
+        logger.warning(f"查询用户 KB 成员资格失败: {e}")
+        kb_ids = set()
+
+    # 写回 Redis 缓存
+    try:
+        redis = await get_redis()
+        import json as _json
+        await redis.set(cache_key, _json.dumps(list(kb_ids)), ex=300)
+    except Exception as e:
+        logger.warning(f"写入用户 KB 成员资格缓存失败: {e}")
+
+    return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": kb_ids}
 
 
 async def _get_tenant_cache_threshold(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> float:
@@ -646,6 +728,233 @@ async def upload_chat_attachment(
     })
 
 
+# ==================== 技能命令处理 ====================
+
+def _try_parse_skill_command(query: str):
+    """检测 /skill_name input 格式，返回 (skill_name, input_text) 或 None"""
+    match = _SKILL_COMMAND_PATTERN.match(query.strip())
+    if match:
+        return match.group(1), match.group(2).strip()
+    return None
+
+
+async def _find_skill_by_name(db: AsyncSession, skill_name: str, current_user: dict) -> Optional[Skill]:
+    """按 skill_name 查询技能（同租户 + 权限校验）
+
+    可见性规则：
+    - super_admin: 查全局
+    - 普通 user: 查同租户，且 visibility IN (private[owner], shared, marketplace)
+    """
+    user_id = uuid.UUID(current_user["user_id"])
+    tenant_id = current_user.get("tenant_id")
+    role = current_user.get("role")
+
+    query = select(Skill).where(
+        Skill.skill_name == skill_name,
+        Skill.status == "published",
+    )
+    if role not in ("super_admin", "admin"):
+        if tenant_id is not None:
+            query = query.where(Skill.tenant_id == tenant_id)
+        else:
+            query = query.where(Skill.tenant_id.is_(None))
+        # 仅可见：自己的 private + 他人 shared/marketplace
+        query = query.where(
+            or_(
+                Skill.owner_id == user_id,
+                Skill.visibility.in_(["shared", "marketplace"]),
+            )
+        )
+
+    result = await db.execute(query)
+    return result.scalar_one_or_none()
+
+
+def _skill_visible_to_user(skill: Skill, current_user: dict) -> bool:
+    """检查技能对当前用户是否可见（与 _find_skill_by_name 的过滤规则一致）
+
+    规则：
+    - super_admin / admin：全局可见（仅要求 status=published）
+    - 其他用户：同租户 + (owner 或 visibility in shared/marketplace)
+    """
+    if skill.status != "published":
+        return False
+    role = current_user.get("role")
+    if role in ("super_admin", "admin"):
+        return True
+    user_id = uuid.UUID(current_user["user_id"])
+    tenant_id = current_user.get("tenant_id")
+    # 租户匹配（None 与 None 也算匹配，兼容无租户场景）
+    if skill.tenant_id is not None:
+        if tenant_id is None or str(skill.tenant_id) != str(tenant_id):
+            return False
+    else:
+        if tenant_id is not None:
+            return False
+    # owner 或 shared/marketplace
+    if skill.owner_id == user_id:
+        return True
+    if skill.visibility in ("shared", "marketplace"):
+        return True
+    return False
+
+
+async def _knowledge_item_visible_to_user(item, current_user: dict, db: AsyncSession) -> bool:
+    """检查知识条目对当前用户是否可见（初版仅做租户隔离）
+
+    通过 JOIN KnowledgeBase 校验 tenant_id：
+    - super_admin：全局可见
+    - 其他用户：仅可见本租户条目
+
+    注：KB 成员资格 / 密级校验由 RAG 检索器内部的 permission_filtered_count 兜底，
+    此处前置过滤仅防止跨租户越权引用。
+    """
+    if current_user.get("role") == "super_admin":
+        return True
+    from app.models.knowledge import KnowledgeBase
+    user_tenant = current_user.get("tenant_id")
+    if user_tenant is None:
+        # 无租户用户：仅可见无租户 KB 下的条目
+        result = await db.execute(
+            select(KnowledgeBase.tenant_id).where(KnowledgeBase.id == item.kb_id)
+        )
+        row = result.first()
+        return row is not None and row[0] is None
+    result = await db.execute(
+        select(KnowledgeBase.tenant_id).where(
+            KnowledgeBase.id == item.kb_id,
+            KnowledgeBase.tenant_id == uuid.UUID(user_tenant),
+        )
+    )
+    return result.first() is not None
+
+
+async def _execute_skill_stream(
+    skill: Skill,
+    skill_input: str,
+    session_id: uuid.UUID,
+    session: ChatSession,
+    current_user: dict,
+    trace: "_TraceCollector",
+    user_msg: ChatMessage,
+    attachment_texts: Optional[List[str]] = None,
+    knowledge_texts: Optional[List[str]] = None,
+):
+    """执行技能并返回 StreamingResponse 生成器
+
+    流程：
+    1. 标记 trace 节点（intent/cache/rag 跳过，llm_generate 执行）
+    2. 调用 skill_engine.execute_stream() 流式生成（携带附件/知识条目上下文）
+    3. 持久化 assistant 消息（独立 session）
+    4. 返回 SSE 事件流
+    """
+    # 构造 user_context（供 skill_engine RAG 检索用）
+    user_context = {
+        "user_id": current_user["user_id"],
+        "tenant_id": current_user.get("tenant_id"),
+        "role": current_user.get("role"),
+        "kb_memberships": {},  # 技能执行简化处理，不查 KB 成员资格
+    }
+
+    # 标记跳过的节点
+    await trace.record("intent_recognition", "skipped", metadata={"reason": "skill_command", "skill_name": skill.skill_name})
+    await trace.record("cache_exact", "skipped", metadata={"reason": "skill_command"})
+    await trace.record("cache_semantic", "skipped", metadata={"reason": "skill_command"})
+    await trace.record("query_rewrite", "skipped", metadata={"reason": "skill_command"})
+    if not skill.enable_rag:
+        await trace.record("embedding", "skipped", metadata={"reason": "skill_no_rag"})
+        await trace.record("vector_search", "skipped", metadata={"reason": "skill_no_rag"})
+        await trace.record("keyword_search", "skipped", metadata={"reason": "skill_no_rag"})
+        await trace.record("graph_search", "skipped", metadata={"reason": "skill_no_rag"})
+        await trace.record("rerank", "skipped", metadata={"reason": "skill_no_rag"})
+        await trace.record("rag_retrieval", "skipped", metadata={"reason": "skill_no_rag"})
+
+    async def _stream():
+        # 推送 thinking 事件
+        yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': 'skill', 'skill_name': skill.skill_name, 'skill_display_name': skill.display_name})}\n\n"
+
+        # 推送检索阶段提示（若启用 RAG）
+        if skill.enable_rag:
+            yield f"event: retrieving\ndata: {json.dumps({'status': 'retrieving', 'skill_name': skill.skill_name})}\n\n"
+
+        # LLM 流式生成
+        llm_start = time.time()
+        full_response = ""
+        first_token_time = None
+        try:
+            async for chunk in skill_engine.execute_stream(
+                skill=skill,
+                input_text=skill_input,
+                input_params={},
+                user_context=user_context,
+                session_id=session_id,
+                message_id=None,  # assistant 消息尚未创建，后续回填
+                attachment_texts=attachment_texts,
+                knowledge_texts=knowledge_texts,
+            ):
+                if first_token_time is None:
+                    first_token_time = time.time()
+                    ttft = int((first_token_time - llm_start) * 1000)
+                    rag_ttft_seconds.labels(tenant_id=str(session.tenant_id) if session.tenant_id else "global").observe(ttft / 1000)
+                full_response += chunk
+                yield f"event: token\ndata: {json.dumps({'content': chunk, 'index': 0})}\n\n"
+
+            # 记录 LLM 节点
+            await trace.record("llm_generate", "success",
+                               duration_ms=int((time.time() - llm_start) * 1000),
+                               metadata={"skill_name": skill.skill_name,
+                                         "ttft_ms": int((first_token_time - llm_start) * 1000) if first_token_time else 0,
+                                         "tokens_used": len(full_response)})
+
+            # 标记 RAG 节点（若启用）
+            if skill.enable_rag:
+                await trace.record("rag_retrieval", "success",
+                                   metadata={"reason": "skill_rag", "skill_name": skill.skill_name})
+
+        except Exception as e:
+            logger.warning(f"技能 LLM 流式生成异常: {skill.skill_name}, error: {e}")
+            if not full_response:
+                full_response = f"技能执行失败: {e}"
+                yield f"event: token\ndata: {json.dumps({'content': full_response, 'index': 0})}\n\n"
+            await trace.record("llm_generate", "failed",
+                               duration_ms=int((time.time() - llm_start) * 1000),
+                               error_message=str(e),
+                               metadata={"skill_name": skill.skill_name})
+
+        # ===== 持久化 assistant 消息 =====
+        ps_start = time.time()
+        try:
+            async with async_session_factory() as save_session:
+                assistant_msg = ChatMessage(
+                    session_id=session_id,
+                    role="assistant",
+                    content=full_response,
+                    sources=[],
+                    intent="skill",
+                    tokens_used=len(full_response),
+                )
+                save_session.add(assistant_msg)
+                sess_result = await save_session.execute(select(ChatSession).where(ChatSession.id == session_id))
+                sess_obj = sess_result.scalar_one_or_none()
+                if sess_obj:
+                    sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                await save_session.commit()
+            await trace.record("persist", "success",
+                               duration_ms=int((time.time() - ps_start) * 1000),
+                               metadata={"message_id": str(assistant_msg.id), "skill_name": skill.skill_name})
+            await trace.flush(message_id=assistant_msg.id)
+        except Exception as e:
+            await trace.record("persist", "failed",
+                               duration_ms=int((time.time() - ps_start) * 1000) if 'ps_start' in locals() else 0,
+                               error_message=str(e))
+            await trace.flush()
+
+        chat_messages_total.labels(tenant_id=str(session.tenant_id) if session.tenant_id else "global", role="assistant").inc()
+        yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': 'skill', 'skill_name': skill.skill_name})}\n\n"
+
+    return StreamingResponse(_stream(), media_type="text/event-stream")
+
+
 # ==================== 消息发送 ====================
 
 @router.post("/sessions/{session_id}/messages")
@@ -701,6 +1010,141 @@ async def send_message(
     # 意图识别和 RAG 检索使用原始 data.content（不含附件文本，避免污染）
     # 附件文本作为独立上下文段送入 generator（与 RAG 参考文档分开）
     query = data.content  # 意图识别 / RAG 检索 / LLM 用户问题段均使用原始问题
+
+    # ===== 技能调用检测（双路径）=====
+    # 路径 A：UI 选择器传入 skill_id（优先）；路径 B：回退到 /skill_name 文本解析
+    skill_to_execute: Optional[Skill] = None
+    skill_input_text: str = query  # 默认整个 content 作为技能输入
+    skill_not_found_name: Optional[str] = None  # 文本命令未命中时记录技能名
+
+    if data.skill_id:
+        try:
+            skill_uuid = uuid.UUID(data.skill_id)
+            skill_candidate = await db.get(Skill, skill_uuid)
+            if skill_candidate and _skill_visible_to_user(skill_candidate, current_user):
+                skill_to_execute = skill_candidate
+                logger.info(f"UI 技能选择器命中: skill_id={skill_candidate.id}, name={skill_candidate.skill_name}")
+        except (ValueError, Exception) as e:
+            logger.warning(f"skill_id 解析失败: {data.skill_id}, error: {e}")
+
+    if not skill_to_execute:
+        skill_command = _try_parse_skill_command(query)
+        if skill_command:
+            skill_name, skill_input = skill_command
+            trace.user_query = data.content
+            trace.intent = "skill"
+            skill_to_execute = await _find_skill_by_name(db, skill_name, current_user)
+            if skill_to_execute:
+                skill_input_text = skill_input
+                logger.info(f"技能命令命中: /{skill_name}, skill_id={skill_to_execute.id}, input={skill_input[:50]}")
+            else:
+                skill_not_found_name = skill_name
+
+    if skill_to_execute:
+        trace.user_query = data.content
+        trace.intent = "skill"
+        # 收集附件文本（技能路径下附件作为上下文段送入 skill_engine）
+        attachment_texts_for_skill: List[str] = []
+        attachment_meta: list = []
+        if data.attachment_ids:
+            att_result = await db.execute(
+                select(ChatAttachment).where(
+                    ChatAttachment.id.in_([uuid.UUID(aid) for aid in data.attachment_ids]),
+                    ChatAttachment.session_id == session_id,
+                )
+            )
+            atts = att_result.scalars().all()
+            for att in atts:
+                att.message_id = user_msg.id
+                attachment_texts_for_skill.append(att.parsed_text)
+                attachment_meta.append({
+                    "attachment_id": str(att.id),
+                    "file_name": att.file_name,
+                    "file_type": att.file_type,
+                })
+            await db.flush()
+        # 回填 user_msg 的附件元信息（供前端展示）
+        if attachment_meta:
+            user_msg.attachments = attachment_meta
+
+        # 收集知识条目文本（# 引用的条目）
+        knowledge_texts_for_skill: List[str] = []
+        if data.knowledge_item_ids:
+            from app.models.knowledge import KnowledgeItem
+            try:
+                ki_result = await db.execute(
+                    select(KnowledgeItem).where(
+                        KnowledgeItem.id.in_([uuid.UUID(kid) for kid in data.knowledge_item_ids]),
+                    )
+                )
+                items = ki_result.scalars().all()
+                for item in items:
+                    if await _knowledge_item_visible_to_user(item, current_user, db):
+                        knowledge_texts_for_skill.append(item.content or '')
+            except (ValueError, Exception) as e:
+                logger.warning(f"knowledge_item_ids 解析失败: {e}")
+
+        return await _execute_skill_stream(
+            skill=skill_to_execute,
+            skill_input=skill_input_text,
+            session_id=session_id,
+            session=session,
+            current_user=current_user,
+            trace=trace,
+            user_msg=user_msg,
+            attachment_texts=attachment_texts_for_skill,
+            knowledge_texts=knowledge_texts_for_skill,
+        )
+
+    # 文本命令未命中技能：返回友好提示（不进入 RAG 流程）
+    if skill_not_found_name is not None:
+        skill_name = skill_not_found_name
+        trace.intent = "skill_not_found"
+        async def _skill_not_found_stream():
+            yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': 'skill_not_found'})}\n\n"
+            not_found_msg = (
+                f"未找到技能「/{skill_name}」。请检查技能名称是否正确，"
+                f"或前往技能市场查看可用技能。输入 / 可触发技能快捷选择。"
+            )
+            yield f"event: token\ndata: {json.dumps({'content': not_found_msg, 'index': 0})}\n\n"
+            # 持久化
+            try:
+                async with async_session_factory() as save_session:
+                    assistant_msg = ChatMessage(
+                        session_id=session_id, role="assistant",
+                        content=not_found_msg, sources=[], intent="skill_not_found",
+                        tokens_used=len(not_found_msg),
+                    )
+                    save_session.add(assistant_msg)
+                    sess_result = await save_session.execute(select(ChatSession).where(ChatSession.id == session_id))
+                    sess_obj = sess_result.scalar_one_or_none()
+                    if sess_obj:
+                        sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                    await save_session.commit()
+                await trace.record("persist", "success",
+                                   metadata={"message_id": str(assistant_msg.id), "reason": "skill_not_found"})
+                await trace.flush(message_id=assistant_msg.id)
+            except Exception as e:
+                await trace.record("persist", "failed", error_message=str(e))
+                await trace.flush()
+            yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': 'skill_not_found', 'skill_name': skill_name})}\n\n"
+
+        # 标记跳过的节点
+        await trace.record("intent_recognition", "skipped", metadata={"reason": "skill_not_found"})
+        await trace.record("cache_exact", "skipped", metadata={"reason": "skill_not_found"})
+        await trace.record("cache_semantic", "skipped", metadata={"reason": "skill_not_found"})
+        await trace.record("query_rewrite", "skipped", metadata={"reason": "skill_not_found"})
+        await trace.record("embedding", "skipped", metadata={"reason": "skill_not_found"})
+        await trace.record("vector_search", "skipped", metadata={"reason": "skill_not_found"})
+        await trace.record("keyword_search", "skipped", metadata={"reason": "skill_not_found"})
+        await trace.record("graph_search", "skipped", metadata={"reason": "skill_not_found"})
+        await trace.record("rerank", "skipped", metadata={"reason": "skill_not_found"})
+        await trace.record("rag_retrieval", "skipped", metadata={"reason": "skill_not_found"})
+        await trace.record("llm_generate", "skipped", metadata={"reason": "skill_not_found"})
+
+        return StreamingResponse(_skill_not_found_stream(), media_type="text/event-stream")
+
+    # 未命中技能命令，继续原有附件处理 + 意图识别流程
     attachment_texts: List[str] = []
     attachment_meta: list = []  # [{attachment_id, file_name, file_type}]
     attachment_ids = data.attachment_ids or []
@@ -728,6 +1172,23 @@ async def send_message(
     elif legacy_attachments:
         # 兼容旧前端：直接使用纯文本作为附件上下文
         attachment_texts = legacy_attachments
+
+    # 用户通过 # 引用的知识条目：无技能路径下作为附加上下文段送入 LLM（与附件同等处理）
+    if data.knowledge_item_ids:
+        from app.models.knowledge import KnowledgeItem
+        try:
+            ki_result = await db.execute(
+                select(KnowledgeItem).where(
+                    KnowledgeItem.id.in_([uuid.UUID(kid) for kid in data.knowledge_item_ids]),
+                )
+            )
+            ki_items = ki_result.scalars().all()
+            for item in ki_items:
+                if await _knowledge_item_visible_to_user(item, current_user, db):
+                    # 标注来源，便于 LLM 区分
+                    attachment_texts.append(f"[知识条目：{item.title}]\n{item.content or ''}")
+        except (ValueError, Exception) as e:
+            logger.warning(f"knowledge_item_ids 解析失败（无技能路径）: {e}")
 
     # 引用历史消息继续提问：把被引用消息关联的附件解析文本作为上下文段送入 LLM
     quoted_message_id = data.quoted_message_id
@@ -893,17 +1354,22 @@ async def send_message(
             # ===== 链路追踪：节点 13 persist =====
             try:
                 ps_start = time.time()
-                assistant_msg = ChatMessage(
-                    session_id=session_id,
-                    role="assistant",
-                    content=full_response,
-                    sources=[],
-                    intent=intent_label,
-                    tokens_used=len(full_response),
-                )
-                db.add(assistant_msg)
-                session.message_count = (session.message_count or 0) + 1
-                await db.flush()
+                from app.core.database import async_session_factory
+                async with async_session_factory() as save_session:
+                    assistant_msg = ChatMessage(
+                        session_id=session_id,
+                        role="assistant",
+                        content=full_response,
+                        sources=[],
+                        intent=intent_label,
+                        tokens_used=len(full_response),
+                    )
+                    save_session.add(assistant_msg)
+                    sess_result = await save_session.execute(select(ChatSession).where(ChatSession.id == session_id))
+                    sess_obj = sess_result.scalar_one_or_none()
+                    if sess_obj:
+                        sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                    await save_session.commit()
                 await trace.record("persist", "success",
                                    duration_ms=int((time.time() - ps_start) * 1000),
                                    metadata={"message_id": str(assistant_msg.id)})
@@ -924,9 +1390,15 @@ async def send_message(
     cached = None
     query_embedding = None
     tenant_label = str(tenant_id) if tenant_id else "global"
+    # A5: 提前构建用户权限上下文，用于缓存键隔离 + RAG 检索过滤
+    user_context = await _build_user_context(db, current_user, tenant_id)
+    permission_key = _build_permission_key(user_context)
     # 附件查询不走缓存：答案与附件内容强绑定，相同 query 配不同附件应产生不同答案
     if settings.CHAT_ANSWER_CACHE_ENABLED and not attachment_ids and not quoted_message_id:
         fingerprint = await _knowledge_fingerprint(db, tenant_id)
+        # A5: 将 permission_key 追加到 fingerprint，使精确缓存与语义缓存同时按权限隔离
+        # super_admin/admin 权限指纹相同可共享；普通用户按 KB 成员资格分组隔离
+        fingerprint = f"{fingerprint}|{permission_key}"
         # ===== 链路追踪：节点 2 cache_exact =====
         ce_start = time.time()
         cached = await _get_cached_answer(tenant_id, data.content, fingerprint)
@@ -1054,7 +1526,7 @@ async def send_message(
                     sess_obj = sess_result.scalar_one_or_none()
                     if sess_obj:
                         sess_obj.message_count = (sess_obj.message_count or 0) + 1
-                await save_session.commit()
+                    await save_session.commit()
                 await trace.record("persist", "success",
                                    duration_ms=int((time.time() - ps_start) * 1000),
                                    metadata={"cache_hit": True, "tokens_used": len(cached_answer)})
@@ -1120,7 +1592,7 @@ async def send_message(
                     sess_obj = sess_result.scalar_one_or_none()
                     if sess_obj:
                         sess_obj.message_count = (sess_obj.message_count or 0) + 1
-                await save_session.commit()
+                    await save_session.commit()
                 await trace.record("persist", "success",
                                    duration_ms=int((time.time() - ps_start) * 1000),
                                    metadata={"negative_cache_hit": True})
@@ -1215,6 +1687,7 @@ async def send_message(
     # 用户主动上传附件意图明确，应只用附件作为参考来源，避免知识库内容污染附件回答
     rag_start = time.time()
     retriever_inst = HybridRetriever()
+    # A5: user_context 已在缓存阶段提前构建，此处直接复用
     if attachment_texts:
         # 附件场景：跳过 RAG 检索，只用附件作为参考来源
         retrieved_docs = []
@@ -1230,7 +1703,7 @@ async def send_message(
                            metadata={"reason": "attachment_scenario", "retrieved_count": 0})
     else:
         try:
-            retrieved_docs = await retriever_inst.retrieve(search_query, top_k=10, query_embedding=query_embedding)
+            retrieved_docs = await retriever_inst.retrieve(search_query, top_k=10, query_embedding=query_embedding, user_context=user_context)
             rag_status = "success" if retrieved_docs else "success"  # 召回为空不算失败
         except Exception as e:
             logger.warning(f"RAG 检索失败: {e}")
@@ -1288,7 +1761,14 @@ async def send_message(
 
     # A1: RAG 召回为空时写入负缓存，TTL 内相同 query 直接返回降级响应，避免热点 miss 雪崩
     # 附件场景下 RAG 召回为空属正常（走附件 LLM 生成），不应写入负缓存
-    if not retrieved_docs and settings.CHAT_NEGATIVE_CACHE_ENABLED and fingerprint is not None and not attachment_ids and not quoted_message_id:
+    # A5: 若召回结果全部因权限被过滤，不写负缓存——换一个有权限的用户应能正常命中
+    permission_filtered_total = getattr(retriever_inst, "permission_filtered_count", 0)
+    if (not retrieved_docs
+        and settings.CHAT_NEGATIVE_CACHE_ENABLED
+        and fingerprint is not None
+        and not attachment_ids
+        and not quoted_message_id
+        and permission_filtered_total == 0):
         await _set_negative_cache(tenant_id, data.content, fingerprint, settings.CHAT_NEGATIVE_CACHE_TTL)
 
     # 构建引用来源（供 SSE 推送与助手消息保存）
@@ -1323,34 +1803,53 @@ async def send_message(
 
         # ===== 兜底 1：RAG 检索为空时，直接返回统一兜底话术，不让 LLM 基于空 context 幻觉 =====
         # 例外：若用户上传了附件，仍走 LLM 生成（基于附件内容回答）
+        # A5: 若结果全部因密级权限被过滤，返回"无权限访问"专用兜底话术（区别于"无内容"）
         if not sources and not attachment_texts:
             llm_start = time.time()
-            # 统一兜底话术（与 chitchat 链路一致）
-            full_response = (
-                "您好！我无法回答您的问题。我可以提供制造业相关的知识问答、"
-                "设备维护规程查询和工艺流程咨询等服务。\n\n"
-                "请问您有什么关于制造业的知识库相关问题吗？"
-            )
+            permission_filtered = getattr(retriever_inst, "permission_filtered_count", 0)
+            if permission_filtered > 0:
+                # A5: 无权限兜底话术——召回内容存在但用户无权访问
+                full_response = (
+                    "抱歉，您的问题在知识库中匹配到了相关内容，"
+                    "但这些内容涉及机密/绝密文档，您当前没有访问权限。\n\n"
+                    "如需访问，请联系知识库管理员申请相应权限，"
+                    "或通过审批工作台提交文档访问申请。"
+                )
+                fallback_reason = "permission_denied_fallback"
+            else:
+                # 统一兜底话术（与 chitchat 链路一致）
+                full_response = (
+                    "您好！我无法回答您的问题。我可以提供制造业相关的知识问答、"
+                    "设备维护规程查询和工艺流程咨询等服务。\n\n"
+                    "请问您有什么关于制造业的知识库相关问题吗？"
+                )
+                fallback_reason = "empty_sources_fallback"
             yield f"event: token\ndata: {json.dumps({'content': full_response, 'index': 0})}\n\n"
             ttft_ms = int((time.time() - llm_start) * 1000)
             await trace.record("llm_generate", "skipped",
                                duration_ms=ttft_ms,
-                               metadata={"reason": "empty_sources_fallback",
+                               metadata={"reason": fallback_reason,
+                                         "permission_filtered": permission_filtered,
                                          "ttft_ms": ttft_ms, "tokens_used": len(full_response)})
             # 持久化
             ps_start = time.time()
             try:
-                assistant_msg = ChatMessage(
-                    session_id=session_id,
-                    role="assistant",
-                    content=full_response,
-                    sources=[],
-                    intent=intent_label,
-                    tokens_used=len(full_response),
-                )
-                db.add(assistant_msg)
-                session.message_count = (session.message_count or 0) + 1
-                await db.flush()
+                from app.core.database import async_session_factory
+                async with async_session_factory() as save_session:
+                    assistant_msg = ChatMessage(
+                        session_id=session_id,
+                        role="assistant",
+                        content=full_response,
+                        sources=[],
+                        intent=intent_label,
+                        tokens_used=len(full_response),
+                    )
+                    save_session.add(assistant_msg)
+                    sess_result = await save_session.execute(select(ChatSession).where(ChatSession.id == session_id))
+                    sess_obj = sess_result.scalar_one_or_none()
+                    if sess_obj:
+                        sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                    await save_session.commit()
                 await trace.record("persist", "success",
                                    duration_ms=int((time.time() - ps_start) * 1000),
                                    metadata={"message_id": str(assistant_msg.id)})
@@ -1393,12 +1892,27 @@ async def send_message(
         ttft_ms = int((first_token_time - start_time) * 1000) if first_token_time else latency_ms
         llm_duration = int((time.time() - llm_start) * 1000)
 
+        # C4: 链路追踪增强诊断字段——记录 prompt 长度、chunk 截断情况
+        # 便于排查"chunk 召回但 LLM 未利用"问题
+        context_chunks_used = min(len(sources), settings.RAG_FINAL_TOP_K)
+        context_chars_total = sum(
+            len(d.get('content', '')[:settings.RAG_CONTEXT_CHAR_LIMIT])
+            for d in sources[:settings.RAG_FINAL_TOP_K]
+        )
+        context_truncated = any(
+            len(d.get('content', '')) > settings.RAG_CONTEXT_CHAR_LIMIT
+            for d in sources[:settings.RAG_FINAL_TOP_K]
+        )
         await trace.record("llm_generate",
                            "failed" if llm_failed else "success",
                            duration_ms=llm_duration,
                            error_message=llm_error,
                            metadata={"tokens_used": len(full_response),
-                                     "ttft_ms": ttft_ms, "latency_ms": latency_ms})
+                                     "ttft_ms": ttft_ms, "latency_ms": latency_ms,
+                                     "context_chunks_used": context_chunks_used,
+                                     "context_chars_total": context_chars_total,
+                                     "context_truncated": context_truncated,
+                                     "context_char_limit": settings.RAG_CONTEXT_CHAR_LIMIT})
 
         # 限制返回给前端的来源数为 RAG_FINAL_TOP_K（默认 3）
         sources_for_client = sources[:settings.RAG_FINAL_TOP_K]

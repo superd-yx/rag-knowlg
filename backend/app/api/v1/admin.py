@@ -421,3 +421,32 @@ async def refresh_auto_hot_questions(
         message="自动排名刷新任务已提交" if task_id else "刷新任务提交失败（请检查 Celery worker）",
         data={"task_id": task_id, "tenant_id": str(tenant_id) if tenant_id else None},
     )
+
+
+# ==================== 索引重建（A6） ====================
+
+@router.post("/rebuild-embeddings", response_model=ApiResponse)
+async def rebuild_embeddings(
+    kb_id: Optional[str] = Query(None, description="指定知识库 ID；为空时全量重建"),
+    current_user: dict = Depends(PermissionChecker(["system:config"])),  # S-3: 仅管理员可触发
+):
+    """A6: 触发全量重向量任务
+
+    场景：Milvus schema 重建后（A1），需重新写入所有已索引文档的向量数据（含 classification/tenant_id 元数据）。
+    异步执行，立即返回任务信息。预计 30-60 分钟完成（BGE-M3 CPU 推理）。
+
+    权限：仅 super_admin / admin 可触发。
+    """
+    from app.workers.embedding_task import rebuild_all_embeddings_task
+    try:
+        result = rebuild_all_embeddings_task.delay(kb_id)
+        return ApiResponse(
+            message="全量重向量任务已提交",
+            data={
+                "task_id": result.id,
+                "kb_id": kb_id,
+                "note": "任务异步执行，预计 30-60 分钟完成。可通过 /ops/trace 查看进度。",
+            },
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"任务提交失败: {e}")

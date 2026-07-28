@@ -47,12 +47,14 @@ class ESClientManager:
             logger.warning(f"Elasticsearch 连接失败: {e}，关键词检索将降级")
 
     def ensure_index(self):
-        """幂等创建 knowledge_chunks index（已存在则跳过）"""
+        """幂等创建 knowledge_chunks index（已存在则增量补字段）"""
         if self._client is None:
             return
         try:
             if self._client.indices.exists(index=INDEX_NAME):
                 logger.info(f"ES index 已存在: {INDEX_NAME}")
+                # A2: 已存在的 index 增量添加 classification/tenant_id 字段（幂等）
+                self._ensure_mapping_fields()
                 return
 
             mappings = {
@@ -65,6 +67,9 @@ class ESClientManager:
                     },
                     "item_id": {"type": "keyword"},
                     "knowledge_base_id": {"type": "keyword"},
+                    # A2: 密级权限过滤字段
+                    "classification": {"type": "keyword"},
+                    "tenant_id": {"type": "keyword"},
                 }
             }
             try:
@@ -79,6 +84,8 @@ class ESClientManager:
                         "content": {"type": "text", "analyzer": "standard"},
                         "item_id": {"type": "keyword"},
                         "knowledge_base_id": {"type": "keyword"},
+                        "classification": {"type": "keyword"},
+                        "tenant_id": {"type": "keyword"},
                     }
                 }
                 self._client.indices.create(index=INDEX_NAME, mappings=mappings_fallback)
@@ -86,20 +93,62 @@ class ESClientManager:
         except Exception as e:
             logger.warning(f"ES index 创建失败: {e}")
 
+    def _ensure_mapping_fields(self):
+        """A2: 对已存在的 index 增量添加 classification/tenant_id 字段（幂等）"""
+        if self._client is None:
+            return
+        try:
+            new_fields = {
+                "properties": {
+                    "classification": {"type": "keyword"},
+                    "tenant_id": {"type": "keyword"},
+                }
+            }
+            self._client.indices.put_mapping(index=INDEX_NAME, body=new_fields)
+            logger.info(f"ES index {INDEX_NAME} 增量字段已添加: classification, tenant_id")
+        except Exception as e:
+            # 字段已存在时 ES 会报错，忽略即可
+            logger.debug(f"ES 增量字段添加跳过（可能已存在）: {e}")
+
     def get_client(self):
         """获取 ES 客户端句柄"""
         return self._client
 
     def search(
-        self, query: str, top_k: int = 10
+        self, query: str, top_k: int = 10, filters: Optional[Dict] = None
     ) -> List[Dict[str, Any]]:
-        """关键词检索（match on content），返回 [{chunk_id, content, score, ...}]"""
+        """关键词检索（match on content），返回 [{chunk_id, content, score, ...}]
+
+        A2: 支持 filters 参数进行密级权限过滤。
+        filters 格式：{"classification": ["public", "internal"], "tenant_id": "xxx"}
+        转换为 ES bool.must 的 term/terms 过滤。
+        """
         if self._client is None:
             return []
         try:
+            # A2: 构建带过滤条件的查询
+            must_clause = [{"match": {"content": query}}]
+            filter_clauses: List[Dict[str, Any]] = []
+            if filters:
+                if "classification" in filters:
+                    classification = filters["classification"]
+                    if isinstance(classification, list):
+                        filter_clauses.append({"terms": {"classification": classification}})
+                    else:
+                        filter_clauses.append({"term": {"classification": classification}})
+                if "tenant_id" in filters and filters["tenant_id"] is not None:
+                    filter_clauses.append({"term": {"tenant_id": str(filters["tenant_id"])}})
+
+            es_query = {
+                "bool": {
+                    "must": must_clause,
+                    **({"filter": filter_clauses} if filter_clauses else {}),
+                }
+            }
+
             resp = self._client.search(
                 index=INDEX_NAME,
-                query={"match": {"content": query}},
+                query=es_query,
                 size=top_k,
             )
             hits: List[Dict[str, Any]] = []
@@ -111,6 +160,8 @@ class ESClientManager:
                     "score": float(hit.get("_score", 0.0)),
                     "item_id": source.get("item_id"),
                     "knowledge_base_id": source.get("knowledge_base_id"),
+                    "classification": source.get("classification"),
+                    "tenant_id": source.get("tenant_id"),
                     "source": "keyword",
                 })
             return hits
@@ -126,7 +177,8 @@ es_client = ESClientManager()
 def index_chunks_to_es(chunks: List[Dict]) -> int:
     """批量索引 chunks 到 ES
 
-    chunks: [{chunk_id, content, item_id, knowledge_base_id}]
+    chunks: [{chunk_id, content, item_id, knowledge_base_id, classification?, tenant_id?}]
+    A2: classification/tenant_id 可选，存在时写入 ES 用于密级权限过滤。
     返回索引数量
     """
     if not chunks:
@@ -140,15 +192,21 @@ def index_chunks_to_es(chunks: List[Dict]) -> int:
         actions = []
         for c in chunks:
             chunk_id = str(c["chunk_id"])
+            source = {
+                "chunk_id": chunk_id,
+                "content": c.get("content", ""),
+                "item_id": str(c.get("item_id", "")),
+                "knowledge_base_id": str(c.get("knowledge_base_id", "")),
+            }
+            # A2: 写入密级权限过滤元数据（存在时才写，向后兼容旧数据）
+            if "classification" in c and c["classification"]:
+                source["classification"] = c["classification"]
+            if "tenant_id" in c and c["tenant_id"] is not None:
+                source["tenant_id"] = str(c["tenant_id"])
             actions.append({
                 "_index": INDEX_NAME,
                 "_id": chunk_id,
-                "_source": {
-                    "chunk_id": chunk_id,
-                    "content": c.get("content", ""),
-                    "item_id": str(c.get("item_id", "")),
-                    "knowledge_base_id": str(c.get("knowledge_base_id", "")),
-                },
+                "_source": source,
             })
         success, _ = bulk(es_client.get_client(), actions)
         logger.info(f"ES 索引 {success} 条文档")

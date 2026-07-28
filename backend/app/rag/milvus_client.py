@@ -45,7 +45,12 @@ class MilvusClientManager:
             logger.warning(f"Milvus 连接失败: {e}，向量检索将降级")
 
     def ensure_collection(self):
-        """幂等创建 document_chunks collection（已存在则跳过）"""
+        """幂等创建 document_chunks collection
+
+        A1: 新增 classification + tenant_id 字段用于密级权限过滤。
+        检测旧 schema（3 字段：id/chunk_id/embedding）时自动 drop + 重建，
+        重建后需调用 rebuild_all_embeddings_task 重新写入向量数据。
+        """
         if not self._connected:
             return
         try:
@@ -55,15 +60,35 @@ class MilvusClientManager:
 
             if utility.has_collection(COLLECTION_NAME):
                 self._collection = Collection(COLLECTION_NAME)
-                logger.info(f"Milvus collection 已存在: {COLLECTION_NAME}")
-                return
+                # A1: 检测旧 schema（无 classification 字段）→ drop + 重建
+                try:
+                    existing_fields = {f.name for f in self._collection.schema.fields}
+                    if "classification" not in existing_fields:
+                        logger.warning(
+                            f"检测到旧 schema（缺 classification 字段），"
+                            f"drop collection {COLLECTION_NAME} 并重建（需后续全量重向量）"
+                        )
+                        utility.drop_collection(COLLECTION_NAME)
+                        self._collection = None
+                        self._loaded = False
+                        # 继续执行下方的创建逻辑
+                    else:
+                        logger.info(f"Milvus collection 已存在: {COLLECTION_NAME} (含权限字段)")
+                        return
+                except Exception as e_check:
+                    logger.warning(f"检测 collection schema 失败，按现有逻辑继续: {e_check}")
+                    return
 
+            # A1: 新 schema 含 classification + tenant_id 字段
             fields = [
                 FieldSchema(name="id", dtype=DataType.INT64, is_primary=True, auto_id=True),
                 FieldSchema(name="chunk_id", dtype=DataType.VARCHAR, max_length=64),
                 FieldSchema(name="embedding", dtype=DataType.FLOAT_VECTOR, dim=EMBEDDING_DIM),
+                # A1: 密级权限过滤字段
+                FieldSchema(name="classification", dtype=DataType.VARCHAR, max_length=20),
+                FieldSchema(name="tenant_id", dtype=DataType.VARCHAR, max_length=64),
             ]
-            schema = CollectionSchema(fields, description="文档切片向量索引")
+            schema = CollectionSchema(fields, description="文档切片向量索引（含密级权限字段）")
             self._collection = Collection(COLLECTION_NAME, schema)
 
             # IVF_FLAT 索引，L2 距离
@@ -75,7 +100,7 @@ class MilvusClientManager:
                     "params": {"nlist": 128},
                 },
             )
-            logger.info(f"Milvus collection 创建成功: {COLLECTION_NAME}")
+            logger.info(f"Milvus collection 创建成功: {COLLECTION_NAME} (含 classification/tenant_id)")
         except Exception as e:
             logger.warning(f"Milvus collection 创建失败: {e}")
             self._collection = None
@@ -93,9 +118,17 @@ class MilvusClientManager:
         return self._collection
 
     def search(
-        self, query_vector: List[float], top_k: int = 10
+        self, query_vector: List[float], top_k: int = 10,
+        filter_expr: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """向量近邻检索，返回 [{chunk_id, score, source}]"""
+        """向量近邻检索，返回 [{chunk_id, score, source, classification?, tenant_id?}]
+
+        A1: 支持 filter_expr 参数进行密级权限过滤。
+        filter_expr 是 Milvus 布尔表达式，如：
+          'classification in ["public", "internal"]'
+          'tenant_id == "xxx"'
+          'classification in ["public", "internal"] and tenant_id == "xxx"'
+        """
         collection = self.get_collection()
         if collection is None:
             return []
@@ -104,23 +137,33 @@ class MilvusClientManager:
             if not self._loaded:
                 collection.load()
                 self._loaded = True
-            results = collection.search(
-                data=[query_vector],
-                anns_field="embedding",
-                param={"metric_type": "L2", "params": {"nprobe": 16}},
-                limit=top_k,
-                output_fields=["chunk_id"],
-            )
+            search_kwargs = {
+                "data": [query_vector],
+                "anns_field": "embedding",
+                "param": {"metric_type": "L2", "params": {"nprobe": 16}},
+                "limit": top_k,
+                "output_fields": ["chunk_id", "classification", "tenant_id"],
+            }
+            # A1: 传入过滤表达式
+            if filter_expr:
+                search_kwargs["expr"] = filter_expr
+            results = collection.search(**search_kwargs)
             hits: List[Dict[str, Any]] = []
             for hit in results[0]:
                 chunk_id = None
+                classification = None
+                tenant_id = None
                 try:
                     chunk_id = hit.entity.get("chunk_id")
+                    classification = hit.entity.get("classification")
+                    tenant_id = hit.entity.get("tenant_id")
                 except Exception:
-                    chunk_id = None
+                    pass
                 hits.append({
                     "chunk_id": chunk_id,
                     "score": float(hit.score),
+                    "classification": classification,
+                    "tenant_id": tenant_id,
                     "source": "vector",
                 })
             return hits
@@ -136,7 +179,9 @@ milvus_client = MilvusClientManager()
 def upsert_chunks_to_milvus(chunks: List[Dict]) -> int:
     """批量写入 chunks 到 Milvus
 
-    chunks: [{chunk_id: str, embedding: List[float]}]
+    A1: chunks 现含 classification/tenant_id 元数据字段，写入 collection 用于权限过滤。
+    chunks: [{chunk_id: str, embedding: List[float], classification: str, tenant_id: str}]
+    向后兼容：classification/tenant_id 缺失时用默认值。
     返回写入数量
     """
     if not chunks:
@@ -147,7 +192,13 @@ def upsert_chunks_to_milvus(chunks: List[Dict]) -> int:
         return 0
     try:
         rows = [
-            {"chunk_id": str(c["chunk_id"]), "embedding": c["embedding"]}
+            {
+                "chunk_id": str(c["chunk_id"]),
+                "embedding": c["embedding"],
+                # A1: 写入权限过滤元数据，缺失时用默认值（向后兼容）
+                "classification": c.get("classification", "internal"),
+                "tenant_id": c.get("tenant_id", ""),
+            }
             for c in chunks
         ]
         collection.insert(rows)

@@ -29,17 +29,31 @@ class EmbeddingManager:
                 logger.warning(f"嵌入模型加载失败: {e}，将使用模拟模式")
                 self._model = None
 
-    async def embed_texts(self, texts: List[str]) -> List[List[float]]:
-        """批量文本向量化"""
+    async def embed_texts(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
+        """批量文本向量化
+
+        B5: 显式分批处理，避免大文档（100+ chunk）一次性传入 model.encode 导致 OOM。
+        batch_size=32 在 BGE-M3 CPU 模式下内存占用约 500MB，兼顾吞吐与稳定性。
+        """
         # 懒加载：API 进程未在启动时预热也能在首次调用时加载模型
         if self._model is None:
             await self.load_model()
         if self._model:
-            # 同步推理放到线程池，避免阻塞 asyncio 事件循环
-            embeddings = await asyncio.to_thread(
-                self._model.encode, texts, normalize_embeddings=True
-            )
-            return embeddings.tolist()
+            if len(texts) <= batch_size:
+                # 小批量直接编码，减少分批开销
+                embeddings = await asyncio.to_thread(
+                    self._model.encode, texts, normalize_embeddings=True
+                )
+                return embeddings.tolist()
+            # B5: 大批量分批处理，每批独立 to_thread 调用释放 GIL 窗口
+            all_embeddings: List[List[float]] = []
+            for i in range(0, len(texts), batch_size):
+                batch = texts[i:i + batch_size]
+                embeddings = await asyncio.to_thread(
+                    self._model.encode, batch, normalize_embeddings=True
+                )
+                all_embeddings.extend(embeddings.tolist())
+            return all_embeddings
         else:
             # 模拟模式：返回零向量
             return [[0.0] * 1024 for _ in texts]

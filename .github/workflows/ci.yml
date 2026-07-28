@@ -140,7 +140,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build Docker images
-        run: docker compose build backend celery-worker frontend
+        run: docker compose build backend celery-worker-document celery-worker-embedding celery-worker-analytics frontend
 
   deploy:
     needs: [backend-test, frontend-test, build]
@@ -164,7 +164,7 @@ jobs:
         if: ${{ secrets.DOCKER_REGISTRY != '' }}
         run: |
           TAG=${GITHUB_SHA::7}
-          for svc in backend celery-worker frontend nginx; do
+          for svc in backend celery-worker-document celery-worker-embedding celery-worker-analytics frontend nginx; do
             docker tag rag-knowlg-${svc}:latest ${{ secrets.DOCKER_REGISTRY }}/rag-knowlg-${svc}:${TAG}
             docker push ${{ secrets.DOCKER_REGISTRY }}/rag-knowlg-${svc}:${TAG}
           done

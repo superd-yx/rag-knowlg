@@ -202,7 +202,7 @@ class ResponseGenerator:
                 label = f"[参考文档 {i+1} (相关度: {pct}%)]"
             else:
                 label = f"[参考文档 {i+1}]"
-            context_text += f"\n{label}: {doc.get('content', '')[:300]}\n"
+            context_text += f"\n{label}: {doc.get('content', '')[:settings.RAG_CONTEXT_CHAR_LIMIT]}\n"
 
         # 附件上下文段：独立于 RAG 参考文档，每个附件截断到 8000 字符
         # 附件优先级高于 RAG 文档（用户主动上传，意图更明确）
@@ -234,11 +234,13 @@ class ResponseGenerator:
             history_section = ""
 
         # 附件场景下强调基于附件回答；有历史对话时强调回答新问题、禁止复述历史答案
+        # 针对 Qwen2.5-1.5B 小模型优化：精简指令 + 强化"必须基于 context 回答"
+        # 避免小模型过度执行"如果没有请说明"导致回答"未找到"
         has_attachments = bool(attachments)
-        instruction_parts = ["请基于以上资料回答用户的【新问题】"]
+        instruction_parts = ["请严格基于以上参考文档回答用户问题"]
         if has_attachments:
             instruction_parts.append("优先从【用户上传附件】中提取与问题相关的内容作答")
-        instruction_parts.append("如果资料中没有相关信息，请如实说明")
+        instruction_parts.append("参考文档中包含相关信息时必须引用，不得回答未找到")
         instruction_parts.append("回答中请标注引用来源")
         if has_history:
             instruction_parts.append("【重要】用户现在提出了新问题，请针对新问题作答，不要复述历史对话中的答案")

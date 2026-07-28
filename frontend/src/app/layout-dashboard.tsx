@@ -5,6 +5,7 @@ import {
   MessageOutlined, BookOutlined, AuditOutlined, DashboardOutlined,
   UserOutlined, SettingOutlined, LogoutOutlined, MenuFoldOutlined, MenuUnfoldOutlined,
   KeyOutlined, UploadOutlined, SafetyCertificateOutlined, ControlOutlined,
+  AppstoreOutlined,
 } from '@ant-design/icons';
 import { useRouter, usePathname } from 'next/navigation';
 import { useAuthStore } from '@/stores';
@@ -16,6 +17,7 @@ const { Text } = Typography;
 const menuItems = [
   { key: '/chat', icon: <MessageOutlined />, label: '智能对话' },
   { key: '/knowledge', icon: <BookOutlined />, label: '知识管理' },
+  { key: '/skill-market', icon: <AppstoreOutlined />, label: '技能市场' },
   { key: '/approval', icon: <AuditOutlined />, label: '审批工作台' },
   { key: '/analytics', icon: <DashboardOutlined />, label: '数据看板' },
   { key: '/admin', icon: <SettingOutlined />, label: '系统管理' },

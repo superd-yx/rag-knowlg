@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     # 速率限制 (每分钟每 IP 请求数)
     RATE_LIMIT_GLOBAL: int = 100
     RATE_LIMIT_LOGIN: int = 10
+    RATE_LIMIT_BATCH_UPLOAD: int = 10  # B6: 批量上传接口限流（单请求含50文件，1000文档仅需20请求）
 
     # 数据库
     DATABASE_URL: str = "postgresql+asyncpg://rag_user:rag_password@localhost:5432/rag_knowlg"
@@ -110,6 +111,7 @@ class Settings(BaseSettings):
     RAG_RETRIEVAL_TOP_K: int = 10         # 各路检索召回数（融合前）
     RAG_RERANK_TOP_K: int = 5             # Reranker 重排后保留数
     RAG_FINAL_TOP_K: int = 3              # 最终返回给前端的来源数
+    RAG_CONTEXT_CHAR_LIMIT: int = 2000    # 送入 LLM prompt 的每条 chunk 最大字符数（chunk 实际 800 字符，原 300 截断过激进）
     RAG_ENABLE_RERANKER: bool = True      # 是否启用 BGE-Reranker
     RAG_MIN_RELEVANCE_SCORE: float = 0.65  # 最低相关度阈值，低于此值的检索结果过滤掉（避免 LLM 基于低相关度 context 幻觉；0.65 确保闲聊问题被过滤走兜底）
     RAG_QA_BOOST: float = 1.3  # QA chunk 在 RRF 融合中的 boost 系数（1.0=关闭，QA 切片因精度更高获得加权）

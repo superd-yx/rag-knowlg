@@ -1,7 +1,7 @@
 'use client';
 import React from 'react';
 import { Card, Table, Button, Input, Select, Tag, Space } from 'antd';
-import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined } from '@ant-design/icons';
+import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined, FolderOpenOutlined } from '@ant-design/icons';
 import { KnowledgeBase, KnowledgeItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
 
 export interface KnowledgeTableProps {
@@ -13,6 +13,7 @@ export interface KnowledgeTableProps {
   onBaseChange: (val: string | null) => void;
   onSearchChange: (val: string) => void;
   onUploadClick: () => void;
+  onBatchUploadClick: () => void;
   onEdit: (record: KnowledgeItem) => void;
   onViewVersions: (record: KnowledgeItem) => void;
   onDelete: (id: string) => void;
@@ -32,6 +33,7 @@ export default function KnowledgeTable({
   onBaseChange,
   onSearchChange,
   onUploadClick,
+  onBatchUploadClick,
   onEdit,
   onViewVersions,
   onDelete,
@@ -96,6 +98,9 @@ export default function KnowledgeTable({
         />
         <Button type="primary" icon={<UploadOutlined />} onClick={onUploadClick}>
           上传文档
+        </Button>
+        <Button icon={<FolderOpenOutlined />} onClick={onBatchUploadClick}>
+          批量上传
         </Button>
       </Space>
       <Table columns={columns} dataSource={items} rowKey="id" loading={loading}

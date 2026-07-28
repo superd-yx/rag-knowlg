@@ -4,7 +4,6 @@ import { Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message, T
 import { PlusOutlined, DeleteOutlined } from '@ant-design/icons';
 import { adminApi } from '@/services/api';
 import { User } from '@/types';
-import ChatConfigTab from '@/components/admin/ChatConfigTab';
 
 // B6: 角色/权限中文映射（与后端 PERMISSION_LABELS / ROLE_LABELS 一致）
 const ROLE_LABELS: Record<string, string> = {
@@ -143,9 +142,6 @@ export default function AdminPage() {
           <Card>
             <Table columns={roleColumns} dataSource={roles} rowKey="role" pagination={false} />
           </Card>
-        </Tabs.TabPane>
-        <Tabs.TabPane tab="对话配置" key="chat-config">
-          <ChatConfigTab />
         </Tabs.TabPane>
       </Tabs>
 

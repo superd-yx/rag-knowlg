@@ -10,7 +10,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Header
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, update
 from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.security import get_current_user, verify_file_access_token
@@ -852,6 +852,17 @@ async def diff_item_versions(
 
 # ==================== 文档上传 ====================
 
+def _build_upload_path(kb_id: uuid.UUID, item_id: uuid.UUID, ext: str) -> str:
+    """构造分片上传路径：data/uploads/{kb_id}/{yyyymm}/{item_id}.{ext}
+
+    分片目的：避免单层目录 1000+ 文件导致 dirent 查找变慢。
+    """
+    yyyymm = datetime.utcnow().strftime("%Y%m")
+    upload_dir = f"data/uploads/{kb_id}/{yyyymm}"
+    os.makedirs(upload_dir, exist_ok=True)
+    return f"{upload_dir}/{item_id}.{ext}"
+
+
 @router.post("/bases/{kb_id}/upload", response_model=ApiResponse)
 async def upload_document(
     kb_id: uuid.UUID,
@@ -905,8 +916,8 @@ async def upload_document(
     )
     existing_item = existing_result.scalar_one_or_none()
 
-    upload_dir = "data/uploads"
-    os.makedirs(upload_dir, exist_ok=True)
+    # B3: 上传目录分片 data/uploads/{kb_id}/{yyyymm}/，避免单层平铺大目录
+    # _build_upload_path 内部处理 os.makedirs
 
     if existing_item:
         # 同名覆盖：先把当前内容存为历史版本快照
@@ -922,7 +933,7 @@ async def upload_document(
         db.add(old_version)
 
         # 覆盖文件落盘（沿用原 item_id 保持路径稳定）
-        file_path = f"{upload_dir}/{existing_item.id}.{ext}"
+        file_path = _build_upload_path(kb_id, existing_item.id, ext)
         async with aiofiles.open(file_path, "wb") as f:
             await f.write(content_bytes)
 
@@ -997,7 +1008,7 @@ async def upload_document(
 
     # 无同名条目：创建新条目
     item_id = uuid.uuid4()
-    file_path = f"{upload_dir}/{item_id}.{ext}"
+    file_path = _build_upload_path(kb_id, item_id, ext)
     async with aiofiles.open(file_path, "wb") as f:
         await f.write(content_bytes)
 
@@ -1041,7 +1052,12 @@ async def upload_document(
         )
         db.add(approval_req)
 
-    kb.doc_count = (kb.doc_count or 0) + 1
+    # B2: 原子 UPDATE 避免 lost update（并发上传丢更新）
+    await db.execute(
+        update(KnowledgeBase)
+        .where(KnowledgeBase.id == kb_id)
+        .values(doc_count=func.coalesce(KnowledgeBase.doc_count, 0) + 1)
+    )
     await db.flush()
 
     # 触发 Celery 异步任务链：parse_document_task -> (任务内部触发) embed_chunks_task
@@ -1054,6 +1070,219 @@ async def upload_document(
             "knowledge_item_id": str(item.id),
             "task_id": task.id,
             "status": "pending",
+        }
+    )
+
+
+@router.post("/bases/{kb_id}/upload-batch", response_model=ApiResponse)
+async def upload_documents_batch(
+    kb_id: uuid.UUID,
+    files: List[UploadFile] = File(...),
+    classification: Optional[str] = Form(None, description="密级 public/internal/confidential/secret；为空时取 KB.default_classification"),
+    auto_approve: bool = Form(False, description="批量上传跳过自动建审批，用户可后续统一提交审批"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """批量上传文档到知识库（B1：优化 1000 文档场景）
+
+    - 单请求最多 50 个文件，避免单请求过大
+    - 单事务批量 INSERT KnowledgeItem，减少 DB 往返
+    - 批量触发 parse_document_task.delay()
+    - auto_approve=True 时跳过自动建 ApprovalRequest（默认跳过，减少 INSERT 开销）
+    """
+    from app.core.config import settings
+
+    # 限制单次最多 50 个文件
+    if len(files) > 50:
+        raise HTTPException(status_code=400, detail="单次批量上传最多 50 个文件")
+    if not files:
+        raise HTTPException(status_code=400, detail="未提供文件")
+
+    # 验证知识库存在
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识库不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # KB 权限校验
+    member = await _check_kb_member(db, kb_id, current_user)
+    if member is None:
+        raise HTTPException(status_code=403, detail="您不是该知识库的成员，无法上传文档")
+    if member.role not in ("kb_admin", "kb_editor"):
+        raise HTTPException(status_code=403, detail="需要知识库编辑者或管理员权限才能上传文档")
+
+    # 归一化 classification
+    _classification = classification or kb.default_classification or "internal"
+    if _classification not in ("public", "internal", "confidential", "secret"):
+        raise HTTPException(status_code=400, detail="无效的密级取值")
+
+    # 批量预查 ApprovalWorkflow（auto_approve=False 时才需要）
+    workflow = None
+    if not auto_approve:
+        wf_result = await db.execute(select(ApprovalWorkflow).limit(1))
+        workflow = wf_result.scalar_one_or_none()
+
+    # 批量预查同名条目（按 title 列表 IN 查询）
+    filenames = [f.filename for f in files if f.filename]
+    existing_items_map = {}
+    if filenames:
+        existing_result = await db.execute(
+            select(KnowledgeItem).where(
+                KnowledgeItem.kb_id == kb_id,
+                KnowledgeItem.title.in_(filenames),
+            )
+        )
+        for it in existing_result.scalars():
+            existing_items_map[it.title] = it
+
+    results = []
+    new_items_count = 0
+    _security_flag = _classification in ("confidential", "secret")
+
+    for file in files:
+        # 校验扩展名
+        ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
+        if ext not in settings.ALLOWED_EXTENSIONS:
+            results.append({
+                "filename": file.filename,
+                "status": "error",
+                "error": f"不支持的文件类型: {ext}",
+            })
+            continue
+
+        # 读取文件 + 大小校验
+        try:
+            content_bytes = await file.read()
+        except Exception as e:
+            results.append({
+                "filename": file.filename,
+                "status": "error",
+                "error": f"读取文件失败: {e}",
+            })
+            continue
+        if len(content_bytes) > settings.MAX_UPLOAD_SIZE:
+            results.append({
+                "filename": file.filename,
+                "status": "error",
+                "error": "文件大小超过限制(50MB)",
+            })
+            continue
+
+        existing_item = existing_items_map.get(file.filename)
+
+        if existing_item:
+            # 同名覆盖：存历史版本快照
+            old_version = KnowledgeVersion(
+                item_id=existing_item.id,
+                version=existing_item.version,
+                title=existing_item.title,
+                content=existing_item.content,
+                tags=list(existing_item.tags) if existing_item.tags else [],
+                changed_by=uuid.UUID(current_user["user_id"]),
+                change_reason=f"批量上传覆盖（v{existing_item.version} -> v{existing_item.version + 1}）",
+            )
+            db.add(old_version)
+
+            file_path = _build_upload_path(kb_id, existing_item.id, ext)
+            async with aiofiles.open(file_path, "wb") as f:
+                await f.write(content_bytes)
+
+            existing_item.content = None
+            existing_item.file_type = ext
+            existing_item.file_path = file_path
+            existing_item.file_size = len(content_bytes)
+            existing_item.version += 1
+            existing_item.status = "pending"
+            existing_item.classification = _classification
+            existing_item.updated_by = uuid.UUID(current_user["user_id"])
+            existing_item.updated_at = datetime.utcnow()
+
+            item_id = existing_item.id
+            results.append({
+                "filename": file.filename,
+                "knowledge_item_id": str(item_id),
+                "status": "pending",
+                "is_overwrite": True,
+                "new_version": existing_item.version,
+            })
+        else:
+            # 新建条目
+            item_id = uuid.uuid4()
+            file_path = _build_upload_path(kb_id, item_id, ext)
+            async with aiofiles.open(file_path, "wb") as f:
+                await f.write(content_bytes)
+
+            _filename_no_ext = os.path.splitext(file.filename)[0] if file.filename else file.filename
+            item = KnowledgeItem(
+                id=item_id,
+                kb_id=kb_id,
+                title=_filename_no_ext,
+                content=None,
+                content_type="document",
+                file_type=ext,
+                file_path=file_path,
+                file_size=len(content_bytes),
+                classification=_classification,
+                created_by=uuid.UUID(current_user["user_id"]),
+                status="pending",
+            )
+            db.add(item)
+            new_items_count += 1
+
+            # 自动建审批请求（仅 auto_approve=False 时）
+            if not auto_approve and workflow:
+                _auto_check = {"passed": True, "issues": []}
+                if _security_flag:
+                    _auto_check["requires_security_review"] = True
+                    _auto_check["classification"] = _classification
+                db.add(ApprovalRequest(
+                    workflow_id=workflow.id,
+                    knowledge_id=item.id,
+                    submitter_id=uuid.UUID(current_user["user_id"]),
+                    status="pending",
+                    current_step=1,
+                    request_type="knowledge_item",
+                    auto_check_result=_auto_check,
+                ))
+
+            results.append({
+                "filename": file.filename,
+                "knowledge_item_id": str(item_id),
+                "status": "pending",
+            })
+
+        # 批量触发 Celery 任务
+        try:
+            from app.workers.document_parser import parse_document_task
+            task = parse_document_task.delay(str(item_id), file_path, ext)
+            # 回填最后一个 result 的 task_id
+            results[-1]["task_id"] = task.id
+        except Exception as e:
+            results[-1]["task_id"] = None
+            results[-1]["task_error"] = str(e)
+
+    # B2: 原子 UPDATE doc_count（仅新增条目数）
+    if new_items_count > 0:
+        await db.execute(
+            update(KnowledgeBase)
+            .where(KnowledgeBase.id == kb_id)
+            .values(doc_count=func.coalesce(KnowledgeBase.doc_count, 0) + new_items_count)
+        )
+
+    await db.commit()
+
+    success_count = sum(1 for r in results if r.get("status") == "pending")
+    error_count = len(results) - success_count
+
+    return ApiResponse(
+        message=f"批量上传完成：{success_count} 个成功，{error_count} 个失败",
+        data={
+            "items": results,
+            "total": len(results),
+            "success_count": success_count,
+            "error_count": error_count,
+            "new_items_count": new_items_count,
         }
     )
 
@@ -1577,10 +1806,26 @@ async def search_knowledge(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """知识搜索（关键词）"""
-    query = select(KnowledgeItem).where(
-        KnowledgeItem.title.ilike(f"%{keyword}%") | KnowledgeItem.content.ilike(f"%{keyword}%")
-    ).join(
+    """知识搜索（关键词 / ID）
+
+    支持按标题、内容模糊匹配，也支持直接输入条目 ID（UUID）精确查找。
+    返回结果附带 kb_name 字段，供前端展示所属知识库名称。
+    """
+    # 构建搜索条件：title/content 模糊匹配 + ID 精确匹配（仅当 keyword 为 UUID 格式时）
+    conditions = [
+        KnowledgeItem.title.ilike(f"%{keyword}%"),
+        KnowledgeItem.content.ilike(f"%{keyword}%"),
+    ]
+    try:
+        keyword_uuid = uuid.UUID(keyword.strip())
+        conditions.append(KnowledgeItem.id == keyword_uuid)
+    except ValueError:
+        pass  # 非 UUID 格式，跳过 ID 精确匹配
+
+    query = select(
+        KnowledgeItem,
+        KnowledgeBase.name.label("kb_name"),
+    ).where(or_(*conditions)).join(
         KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
     )
     if kb_id:
@@ -1594,11 +1839,19 @@ async def search_knowledge(
         query = query.where(False)
 
     total = (await db.execute(select(func.count()).select_from(query.subquery()))).scalar()
-    result = await db.execute(query.offset((page - 1) * page_size).limit(page_size))
-    items = result.scalars().all()
+    result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(KnowledgeItem.updated_at.desc()))
+    rows = result.all()
+
+    items = []
+    for row in rows:
+        item = row[0]
+        kb_name = row.kb_name
+        item_dict = KnowledgeItemResponse.model_validate(item).model_dump(mode="json")
+        item_dict["kb_name"] = kb_name
+        items.append(item_dict)
 
     return ApiResponse(data={
-        "items": [KnowledgeItemResponse.model_validate(i).model_dump(mode="json") for i in items],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -1912,7 +2165,7 @@ async def parse_document_content(content_bytes: bytes, ext: str, filename: str) 
                 for row in sheet.iter_rows(values_only=True):
                     texts.append(" | ".join([str(c) if c is not None else "" for c in row]))
             return "\n".join(texts)
-        elif ext in ("txt", "csv"):
+        elif ext in ("txt", "csv", "json", "md"):
             return content_bytes.decode("utf-8", errors="ignore")
         else:
             return f"[二进制文件: {filename}]"

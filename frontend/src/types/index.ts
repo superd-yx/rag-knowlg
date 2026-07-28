@@ -288,3 +288,109 @@ export interface ChatTraceSummary {
   user_query?: string;
   intent?: string;
 }
+
+// ========== 技能市场 ==========
+export interface SkillTemplate {
+  id: string;
+  name: string;
+  display_name: string;
+  description?: string;
+  icon: string;
+  category: string;
+  parameter_schema: Record<string, any>;
+  prompt_template: string;
+  kb_binding_strategy: 'optional' | 'required' | 'disabled';
+  enable_rag: boolean;
+  enable_attachment: boolean;
+  llm_config: Record<string, any>;
+  output_format: string;
+  is_system: boolean;
+  author_id?: string;
+  tenant_id?: string;
+  version: string;
+  status: string;
+  usage_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Skill {
+  id: string;
+  skill_name: string;
+  display_name: string;
+  description?: string;
+  icon: string;
+  category: string;
+  template_id?: string;
+  prompt_template: string;
+  parameter_schema: Record<string, any>;
+  kb_ids: string[];
+  enable_rag: boolean;
+  enable_attachment: boolean;
+  llm_config: Record<string, any>;
+  output_format: string;
+  owner_id: string;
+  tenant_id?: string;
+  visibility: 'private' | 'shared' | 'marketplace';
+  version: string;
+  status: 'draft' | 'published' | 'archived';
+  usage_count: number;
+  rating_avg: number;
+  rating_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SkillExecution {
+  id: string;
+  skill_id: string;
+  user_id: string;
+  session_id?: string;
+  message_id?: string;
+  input_text?: string;
+  input_params: Record<string, any>;
+  rendered_prompt?: string;
+  output_text?: string;
+  status: 'running' | 'success' | 'failed';
+  duration_ms?: number;
+  error_message?: string;
+  llm_tokens_used: number;
+  created_at: string;
+}
+
+export interface SkillCategory {
+  value: string;
+  label: string;
+  icon: string;
+}
+
+// 技能分类标签与颜色映射
+export const SKILL_CATEGORY_LABELS: Record<string, string> = {
+  document_processing: '文档处理',
+  knowledge_qa: '知识问答',
+  data_analysis: '数据分析',
+  workflow_guide: '流程引导',
+  translation: '翻译',
+  other: '其他',
+};
+
+export const SKILL_CATEGORY_COLORS: Record<string, string> = {
+  document_processing: 'blue',
+  knowledge_qa: 'green',
+  data_analysis: 'orange',
+  workflow_guide: 'purple',
+  translation: 'cyan',
+  other: 'default',
+};
+
+export const SKILL_VISIBILITY_LABELS: Record<string, string> = {
+  private: '私有',
+  shared: '共享',
+  marketplace: '市场',
+};
+
+export const SKILL_STATUS_LABELS: Record<string, string> = {
+  draft: '草稿',
+  published: '已发布',
+  archived: '已归档',
+};

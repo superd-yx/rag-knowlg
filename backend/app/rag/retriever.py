@@ -4,11 +4,12 @@
 设计要点（Phase A 优化）：
 1. 并行检索：asyncio.gather 并行执行向量+关键词检索，节省 ~200ms
 2. Reranker 接入：RRF 融合后调用 BGE-Reranker Cross-Encoder 重排
-3. 分数归一化：min-max 归一化到 [0,1]，写入 relevance_score 字段
+3. 分数归一化：Reranker 分支用 sigmoid（绝对相关度），RRF 降级分支用 min-max（相对归一化）
 4. 文档位置行数：基于 chunk_index 估算 start_line/end_line
 5. 链路追踪：last_trace 记录 embedding/vector_search/keyword_search/rerank 4 子步骤耗时与状态
 """
 import asyncio
+import math
 import time
 from typing import List, Dict, Any, Optional
 
@@ -40,6 +41,75 @@ class HybridRetriever:
             "graph_search": {"status": "skipped", "duration_ms": None, "error": None, "count": 0},
             "rerank": {"status": "skipped", "duration_ms": None, "error": None},
         }
+        # A5: 记录权限过滤掉的 chunk 数（chat.py 用于区分"无内容"vs"无权限"兜底话术）
+        self.permission_filtered_count = 0
+
+    # ==================== A4: 密级权限过滤辅助方法 ====================
+
+    def _build_milvus_filter(self, user_context: Optional[Dict[str, Any]]) -> Optional[str]:
+        """构造 Milvus filter_expr：super_admin 无过滤，普通 user 按 tenant_id 过滤
+
+        源头过滤策略：仅按 tenant_id 隔离租户（cross-tenant 不可见）。
+        confidential/secret 的 KB 成员资格检查在 _post_filter_by_permission 中完成
+       （因 Milvus 无 kb_id 字段，无法在源头按 KB 成员过滤）。
+        """
+        if not user_context:
+            return None
+        role = user_context.get("role")
+        if role in ("super_admin", "admin"):
+            return None
+        tenant_id = user_context.get("tenant_id")
+        if not tenant_id:
+            # 无租户的普通用户不返回任何向量结果（安全默认）
+            return 'tenant_id == "__none__"'
+        return f'tenant_id == "{tenant_id}"'
+
+    def _build_es_filter(self, user_context: Optional[Dict[str, Any]]) -> Optional[Dict]:
+        """构造 ES filters：super_admin 无过滤，普通 user 按 tenant_id 过滤"""
+        if not user_context:
+            return None
+        role = user_context.get("role")
+        if role in ("super_admin", "admin"):
+            return None
+        tenant_id = user_context.get("tenant_id")
+        if not tenant_id:
+            return {"tenant_id": "__none__"}
+        return {"tenant_id": tenant_id}
+
+    def _post_filter_by_permission(
+        self, results: List[Dict[str, Any]], user_context: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """enrichment 后按 KB 成员资格过滤 confidential/secret 结果
+
+        权限规则（与 knowledge.py _check_document_access_permission 对齐）：
+        - public/internal：同租户可见（源头已过滤 tenant_id，此处直接放行）
+        - confidential/secret：仅当用户是该 KB 成员时可见
+        - super_admin/admin：全部可见（源头未过滤，此处也放行）
+        """
+        role = user_context.get("role")
+        if role in ("super_admin", "admin"):
+            return results
+
+        kb_memberships: Dict[str, str] = user_context.get("kb_memberships") or {}
+        filtered: List[Dict[str, Any]] = []
+        for r in results:
+            classification = r.get("classification") or "internal"
+            if classification in ("public", "internal"):
+                filtered.append(r)
+                continue
+            # confidential/secret：检查 KB 成员资格
+            kb_id = r.get("knowledge_base_id") or r.get("kb_id")
+            if kb_id and str(kb_id) in kb_memberships:
+                filtered.append(r)
+            # else: 无权限，丢弃（不报错，静默过滤）
+        filtered_count = len(results) - len(filtered)
+        if filtered_count > 0:
+            self.permission_filtered_count = filtered_count
+            logger.info(
+                f"A4 权限过滤：{filtered_count} 条 confidential/secret 结果"
+                f"因用户无 KB 成员资格被丢弃"
+            )
+        return filtered
 
     async def retrieve(
         self,
@@ -48,6 +118,7 @@ class HybridRetriever:
         use_vector: bool = True,
         use_keyword: bool = True,
         query_embedding: Optional[List[float]] = None,
+        user_context: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
         """
         混合检索流程：
@@ -56,8 +127,16 @@ class HybridRetriever:
         3. Reranker 重排（若启用）
         4. 分数归一化
         5. 补齐文档位置行数
+
+        A4: user_context 含 user_id/tenant_id/role/kb_memberships，用于密级权限过滤。
+        - super_admin：无过滤
+        - 普通 user：源头按 tenant_id 过滤，enrichment 后按 KB 成员资格过滤 confidential/secret
         """
         self._reset_trace()
+
+        # A4: 构造权限过滤条件
+        milvus_filter_expr = self._build_milvus_filter(user_context)
+        es_filters = self._build_es_filter(user_context)
 
         # ===== 子步骤 1: embedding（仅在需要向量检索且无传入 embedding 时测量）=====
         emb_start = time.time()
@@ -92,7 +171,7 @@ class HybridRetriever:
         async def _vector_with_trace():
             vs_start = time.time()
             try:
-                result = await self.vector_search(query, settings.RAG_RETRIEVAL_TOP_K, local_embedding)
+                result = await self.vector_search(query, settings.RAG_RETRIEVAL_TOP_K, local_embedding, filter_expr=milvus_filter_expr)
                 self.last_trace["vector_search"] = {
                     "status": "success",
                     "duration_ms": int((time.time() - vs_start) * 1000),
@@ -112,7 +191,7 @@ class HybridRetriever:
         async def _keyword_with_trace():
             ks_start = time.time()
             try:
-                result = await self.keyword_search(query, settings.RAG_RETRIEVAL_TOP_K)
+                result = await self.keyword_search(query, settings.RAG_RETRIEVAL_TOP_K, filters=es_filters)
                 self.last_trace["keyword_search"] = {
                     "status": "success",
                     "duration_ms": int((time.time() - ks_start) * 1000),
@@ -185,6 +264,10 @@ class HybridRetriever:
         # 向量检索结果无 content，统一回查 PostgreSQL 补充 content
         results = await self._enrich_content(results)
 
+        # A4: enrichment 后按 KB 成员资格过滤 confidential/secret（源头已按 tenant_id 过滤）
+        if user_context:
+            results = self._post_filter_by_permission(results, user_context)
+
         # RRF 融合排序
         merged = self._rrf_fusion(results)
 
@@ -228,9 +311,14 @@ class HybridRetriever:
 
         return merged[:settings.RAG_RERANK_TOP_K]
 
-    async def vector_search(self, query: str, top_k: int = 10, query_embedding: Optional[List[float]] = None) -> List[Dict[str, Any]]:
+    async def vector_search(
+        self, query: str, top_k: int = 10,
+        query_embedding: Optional[List[float]] = None,
+        filter_expr: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """向量检索：返回 chunk_id + score（无 content，由 retrieve 统一回查 DB）
 
+        A4: 支持 filter_expr 参数进行密级权限过滤（传入 Milvus expr）。
         注：embedding 已由 retrieve() 上层测量，本方法不再重复测量。
         """
         try:
@@ -246,7 +334,7 @@ class HybridRetriever:
             from app.rag.milvus_client import milvus_client
             # 同步网络 I/O 放到线程池 + 10s 超时保护，避免 Milvus load 卡住
             return await asyncio.wait_for(
-                asyncio.to_thread(milvus_client.search, query_embedding, top_k=top_k),
+                asyncio.to_thread(milvus_client.search, query_embedding, top_k=top_k, filter_expr=filter_expr),
                 timeout=10.0,
             )
         except asyncio.TimeoutError:
@@ -256,13 +344,19 @@ class HybridRetriever:
             logger.warning(f"向量检索失败: {e}")
             return []
 
-    async def keyword_search(self, query: str, top_k: int = 10) -> List[Dict[str, Any]]:
-        """关键词检索"""
+    async def keyword_search(
+        self, query: str, top_k: int = 10,
+        filters: Optional[Dict] = None,
+    ) -> List[Dict[str, Any]]:
+        """关键词检索
+
+        A4: 支持 filters 参数进行密级权限过滤（传入 ES bool.filter）。
+        """
         try:
             from app.rag.es_client import es_client
             # 同步网络 I/O 放到线程池 + 10s 超时保护
             return await asyncio.wait_for(
-                asyncio.to_thread(es_client.search, query, top_k=top_k),
+                asyncio.to_thread(es_client.search, query, top_k=top_k, filters=filters),
                 timeout=10.0,
             )
         except asyncio.TimeoutError:
@@ -368,6 +462,9 @@ class HybridRetriever:
                                 "chunk_index": chunk.chunk_index,
                                 "token_count": chunk.token_count,
                                 "chunk_meta": chunk.chunk_meta,
+                                # A4: 补充密级权限过滤所需字段
+                                "classification": item.classification,
+                                "knowledge_base_id": str(item.kb_id),
                             }
                     for r in results:
                         if r.get("source") == "graph":
@@ -385,6 +482,11 @@ class HybridRetriever:
                                 r["token_count"] = info.get("token_count")
                             if r.get("chunk_meta") is None:
                                 r["chunk_meta"] = info.get("chunk_meta")
+                            # A4: 补充密级权限过滤字段（若搜索后端未返回则从 DB 补齐）
+                            if not r.get("classification"):
+                                r["classification"] = info.get("classification")
+                            if not r.get("knowledge_base_id"):
+                                r["knowledge_base_id"] = info.get("knowledge_base_id")
 
             # 2. 回查 knowledge_id（图谱检索），取每个知识项的第一个 chunk
             if knowledge_ids_missing:
@@ -415,6 +517,9 @@ class HybridRetriever:
                                     "token_count": chunk.token_count,
                                     "chunk_meta": chunk.chunk_meta,
                                     "chunk_id": str(chunk.id),
+                                    # A4: 补充密级权限过滤字段
+                                    "classification": item.classification,
+                                    "knowledge_base_id": str(item.kb_id),
                                 }
                     for r in results:
                         if r.get("source") != "graph":
@@ -434,6 +539,11 @@ class HybridRetriever:
                                 r["chunk_meta"] = info.get("chunk_meta")
                             # 更新 chunk_id 为真实 DocumentChunk.id（便于后续引用追溯）
                             r["chunk_id"] = info["chunk_id"]
+                            # A4: 补充密级权限过滤字段
+                            if not r.get("classification"):
+                                r["classification"] = info.get("classification")
+                            if not r.get("knowledge_base_id"):
+                                r["knowledge_base_id"] = info.get("knowledge_base_id")
                             r["id"] = info["chunk_id"]
         except Exception as e:
             logger.warning(f"回查 content/title 失败: {e}")
@@ -476,17 +586,26 @@ class HybridRetriever:
     def _normalize_scores(self, results: List[Dict]) -> List[Dict]:
         """分数归一化到 [0, 1]，写入 relevance_score 字段
 
-        优先使用 rerank_score（Cross-Encoder 输出），其次使用 rrf_score。
-        保留原 score 字段不动。
+        归一化策略（C2 优化）：
+        - Reranker 分支：sigmoid 归一化（绝对相关度）
+          rerank_score 是 Cross-Encoder logits，用 sigmoid 映射到 [0,1]，
+          避免min-max 最低分恒为 0 被 0.65 阈值误杀
+        - RRF 降级分支：min-max 归一化（相对归一化）
+          RRF 分数本身已是相对排名分，min-max 适用
+
+        保留原 score/rerank_score/rrf_score 字段不动。
         """
         if not results:
             return results
 
         # 选择归一化源字段
         scores = []
+        has_rerank = False
         for r in results:
             s = r.get("rerank_score")
-            if s is None:
+            if s is not None:
+                has_rerank = True
+            else:
                 s = r.get("rrf_score")
             if s is None:
                 s = r.get("score", 0.0)
@@ -498,16 +617,27 @@ class HybridRetriever:
         if not scores:
             return results
 
-        min_s = min(scores)
-        max_s = max(scores)
-        range_s = max_s - min_s
+        if has_rerank:
+            # Reranker 分支：sigmoid 归一化（绝对相关度）
+            # rerank_score 是 Cross-Encoder logits，sigmoid 映射为绝对相关度概率
+            for r, s in zip(results, scores):
+                try:
+                    normalized = 1.0 / (1.0 + math.exp(-float(s)))
+                except (OverflowError, ValueError):
+                    normalized = 0.0
+                r["relevance_score"] = round(normalized, 4)
+        else:
+            # RRF 降级分支：min-max 归一化（相对归一化）
+            min_s = min(scores)
+            max_s = max(scores)
+            range_s = max_s - min_s
 
-        for r, s in zip(results, scores):
-            if range_s > 0:
-                normalized = (s - min_s) / range_s
-            else:
-                normalized = 1.0 if s > 0 else 0.0
-            r["relevance_score"] = round(normalized, 4)
+            for r, s in zip(results, scores):
+                if range_s > 0:
+                    normalized = (s - min_s) / range_s
+                else:
+                    normalized = 1.0 if s > 0 else 0.0
+                r["relevance_score"] = round(normalized, 4)
 
         return results
 

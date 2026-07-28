@@ -1,0 +1,527 @@
+"""
+技能市场 API 接口
+
+功能：
+- 技能模板 CRUD（admin 管理系统模板 + 自定义模板）
+- 技能实例 CRUD（用户创建/编辑/删除/发布）
+- 技能执行（直接 API 调用 + 对话内 /skill_name 命令由 chat.py 处理）
+- 执行历史查询
+"""
+import re
+import uuid
+from typing import Optional, List
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, func, or_, and_
+from app.core.database import get_db
+from app.core.security import get_current_user, PermissionChecker
+from app.models.skill import SkillTemplate, Skill, SkillExecution
+from app.schemas import (
+    SkillTemplateCreate, SkillTemplateResponse,
+    SkillCreate, SkillFromTemplateCreate, SkillUpdate, SkillResponse,
+    SkillExecuteRequest, SkillExecutionResponse,
+    ApiResponse,
+)
+from app.core.logging import logger
+
+router = APIRouter()
+
+# skill_name 命名规则：中英文 + 数字 + 下划线，1-50 字符，不能以数字开头
+_SKILL_NAME_PATTERN = re.compile(r'^[a-zA-Z\u4e00-\u9fa5][a-zA-Z0-9\u4e00-\u9fa5_]{0,49}$')
+
+# 技能分类映射
+SKILL_CATEGORIES = [
+    {"value": "document_processing", "label": "文档处理", "icon": "FileTextOutlined"},
+    {"value": "knowledge_qa", "label": "知识问答", "icon": "SearchOutlined"},
+    {"value": "data_analysis", "label": "数据分析", "icon": "BarChartOutlined"},
+    {"value": "workflow_guide", "label": "流程引导", "icon": "ExperimentOutlined"},
+    {"value": "translation", "label": "翻译", "icon": "TranslationOutlined"},
+    {"value": "other", "label": "其他", "icon": "ToolOutlined"},
+]
+
+
+def _validate_skill_name(skill_name: str):
+    """校验 skill_name 命名规则"""
+    if not _SKILL_NAME_PATTERN.match(skill_name):
+        raise HTTPException(
+            status_code=422,
+            detail="技能名称需以中英文字母开头，仅含中英文/数字/下划线，1-50 字符",
+        )
+
+
+def _get_tenant_filter(tenant_id: Optional[uuid.UUID]):
+    """构造租户过滤条件：super_admin (tenant_id=None) 查全局，普通租户查自己 + 系统模板(tenant_id IS NULL)"""
+    if tenant_id is None:
+        return None
+    return or_(Skill.tenant_id == tenant_id, Skill.tenant_id.is_(None))
+
+
+def _get_template_tenant_filter(tenant_id: Optional[uuid.UUID]):
+    """模板租户过滤：系统模板(tenant_id IS NULL) + 同租户自定义模板"""
+    if tenant_id is None:
+        return None
+    return or_(SkillTemplate.tenant_id == tenant_id, SkillTemplate.tenant_id.is_(None))
+
+
+# ==================== 技能模板 ====================
+
+@router.get("/templates", response_model=List[SkillTemplateResponse])
+async def list_templates(
+    category: Optional[str] = Query(None, description="分类筛选"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取技能模板列表（系统模板 + 同租户自定义模板）"""
+    query = select(SkillTemplate).where(SkillTemplate.status == "published")
+    tenant_id = current_user.get("tenant_id")
+    tenant_filter = _get_template_tenant_filter(tenant_id)
+    if tenant_filter is not None:
+        query = query.where(tenant_filter)
+    if category:
+        query = query.where(SkillTemplate.category == category)
+    query = query.order_by(SkillTemplate.is_system.desc(), SkillTemplate.created_at.asc())
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.get("/templates/{template_id}", response_model=SkillTemplateResponse)
+async def get_template(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取模板详情"""
+    template = await db.get(SkillTemplate, template_id)
+    if not template or template.status != "published":
+        raise HTTPException(status_code=404, detail="模板不存在")
+    # 租户隔离检查
+    tenant_id = current_user.get("tenant_id")
+    if template.tenant_id is not None and template.tenant_id != tenant_id and tenant_id is not None:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    return template
+
+
+@router.post("/templates", response_model=SkillTemplateResponse)
+async def create_template(
+    data: SkillTemplateCreate,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """创建自定义模板（仅 admin）"""
+    # 检查 name 唯一性
+    existing = await db.execute(select(SkillTemplate).where(SkillTemplate.name == data.name))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"模板 name '{data.name}' 已存在")
+
+    template = SkillTemplate(
+        name=data.name,
+        display_name=data.display_name,
+        description=data.description,
+        icon=data.icon,
+        category=data.category,
+        parameter_schema=data.parameter_schema,
+        prompt_template=data.prompt_template,
+        kb_binding_strategy=data.kb_binding_strategy,
+        enable_rag=data.enable_rag,
+        enable_attachment=data.enable_attachment,
+        llm_config=data.llm_config,
+        output_format=data.output_format,
+        is_system=False,
+        author_id=uuid.UUID(current_user["user_id"]),
+        tenant_id=current_user.get("tenant_id"),
+    )
+    db.add(template)
+    await db.commit()
+    await db.refresh(template)
+    return template
+
+
+@router.put("/templates/{template_id}", response_model=SkillTemplateResponse)
+async def update_template(
+    template_id: uuid.UUID,
+    data: SkillTemplateCreate,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新自定义模板（系统模板不可编辑）"""
+    template = await db.get(SkillTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    if template.is_system:
+        raise HTTPException(status_code=403, detail="系统模板不可编辑")
+
+    template.display_name = data.display_name
+    template.description = data.description
+    template.icon = data.icon
+    template.category = data.category
+    template.parameter_schema = data.parameter_schema
+    template.prompt_template = data.prompt_template
+    template.kb_binding_strategy = data.kb_binding_strategy
+    template.enable_rag = data.enable_rag
+    template.enable_attachment = data.enable_attachment
+    template.llm_config = data.llm_config
+    template.output_format = data.output_format
+    await db.commit()
+    await db.refresh(template)
+    return template
+
+
+@router.delete("/templates/{template_id}", response_model=ApiResponse)
+async def delete_template(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除自定义模板（系统模板不可删）"""
+    template = await db.get(SkillTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    if template.is_system:
+        raise HTTPException(status_code=403, detail="系统模板不可删除")
+    await db.delete(template)
+    await db.commit()
+    return ApiResponse(message="模板已删除")
+
+
+# ==================== 技能实例 ====================
+
+@router.get("/market", response_model=List[SkillResponse])
+async def list_market_skills(
+    category: Optional[str] = Query(None, description="分类筛选"),
+    keyword: Optional[str] = Query(None, description="搜索关键词"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """技能市场列表（visibility=marketplace + 同租户）"""
+    query = select(Skill).where(
+        Skill.visibility == "marketplace",
+        Skill.status == "published",
+    )
+    tenant_id = current_user.get("tenant_id")
+    tenant_filter = _get_tenant_filter(tenant_id)
+    if tenant_filter is not None:
+        query = query.where(tenant_filter)
+    if category:
+        query = query.where(Skill.category == category)
+    if keyword:
+        query = query.where(
+            or_(Skill.display_name.ilike(f"%{keyword}%"), Skill.description.ilike(f"%{keyword}%"))
+        )
+    query = query.order_by(Skill.usage_count.desc(), Skill.rating_avg.desc())
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.get("/my", response_model=List[SkillResponse])
+async def list_my_skills(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """我的技能列表"""
+    query = select(Skill).where(Skill.owner_id == uuid.UUID(current_user["user_id"]))
+    query = query.order_by(Skill.created_at.desc())
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.get("/{skill_id}", response_model=SkillResponse)
+async def get_skill(
+    skill_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取技能详情（owner 或 marketplace 可见）"""
+    skill = await db.get(Skill, skill_id)
+    if not skill or skill.status not in ("published", "draft"):
+        raise HTTPException(status_code=404, detail="技能不存在")
+    # 权限：owner 或 marketplace/shared 可见
+    user_id = uuid.UUID(current_user["user_id"])
+    role = current_user.get("role")
+    if skill.owner_id != user_id and role not in ("super_admin", "admin"):
+        if skill.visibility not in ("marketplace", "shared"):
+            raise HTTPException(status_code=404, detail="技能不存在")
+        # 租户隔离
+        tenant_id = current_user.get("tenant_id")
+        if skill.tenant_id is not None and skill.tenant_id != tenant_id:
+            raise HTTPException(status_code=404, detail="技能不存在")
+    return skill
+
+
+@router.post("", response_model=SkillResponse)
+async def create_skill(
+    data: SkillCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """创建自定义技能"""
+    _validate_skill_name(data.skill_name)
+
+    # 检查 skill_name 同租户唯一性
+    tenant_id = current_user.get("tenant_id")
+    existing_q = select(Skill).where(Skill.skill_name == data.skill_name)
+    if tenant_id is not None:
+        existing_q = existing_q.where(Skill.tenant_id == tenant_id)
+    else:
+        existing_q = existing_q.where(Skill.tenant_id.is_(None))
+    existing = await db.execute(existing_q)
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"技能名 '/{data.skill_name}' 已存在")
+
+    skill = Skill(
+        skill_name=data.skill_name,
+        display_name=data.display_name,
+        description=data.description,
+        icon=data.icon,
+        category=data.category,
+        prompt_template=data.prompt_template,
+        parameter_schema=data.parameter_schema,
+        kb_ids=data.kb_ids,
+        enable_rag=data.enable_rag,
+        enable_attachment=data.enable_attachment,
+        llm_config=data.llm_config,
+        output_format=data.output_format,
+        owner_id=uuid.UUID(current_user["user_id"]),
+        tenant_id=tenant_id,
+        visibility=data.visibility,
+    )
+    db.add(skill)
+    await db.commit()
+    await db.refresh(skill)
+    return skill
+
+
+@router.post("/from-template/{template_id}", response_model=SkillResponse)
+async def create_skill_from_template(
+    template_id: uuid.UUID,
+    data: SkillFromTemplateCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """从模板创建技能"""
+    _validate_skill_name(data.skill_name)
+
+    template = await db.get(SkillTemplate, template_id)
+    if not template or template.status != "published":
+        raise HTTPException(status_code=404, detail="模板不存在")
+    # 租户隔离检查
+    tenant_id = current_user.get("tenant_id")
+    if template.tenant_id is not None and template.tenant_id != tenant_id and tenant_id is not None:
+        raise HTTPException(status_code=404, detail="模板不存在")
+
+    # KB 绑定策略校验
+    if template.kb_binding_strategy == "required" and not data.kb_ids:
+        raise HTTPException(status_code=422, detail="该模板要求绑定至少一个知识库")
+
+    # 检查 skill_name 同租户唯一性
+    existing_q = select(Skill).where(Skill.skill_name == data.skill_name)
+    if tenant_id is not None:
+        existing_q = existing_q.where(Skill.tenant_id == tenant_id)
+    else:
+        existing_q = existing_q.where(Skill.tenant_id.is_(None))
+    existing = await db.execute(existing_q)
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"技能名 '/{data.skill_name}' 已存在")
+
+    skill = Skill(
+        skill_name=data.skill_name,
+        display_name=template.display_name,
+        description=template.description,
+        icon=template.icon,
+        category=template.category,
+        template_id=template.id,
+        prompt_template=data.prompt_template or template.prompt_template,
+        parameter_schema=template.parameter_schema,
+        kb_ids=data.kb_ids,
+        enable_rag=template.enable_rag,
+        enable_attachment=template.enable_attachment,
+        llm_config=data.llm_config or template.llm_config,
+        output_format=template.output_format,
+        owner_id=uuid.UUID(current_user["user_id"]),
+        tenant_id=tenant_id,
+        visibility=data.visibility,
+    )
+    db.add(skill)
+
+    # 模板使用计数 +1
+    template.usage_count = (template.usage_count or 0) + 1
+
+    await db.commit()
+    await db.refresh(skill)
+    return skill
+
+
+@router.put("/{skill_id}", response_model=SkillResponse)
+async def update_skill(
+    skill_id: uuid.UUID,
+    data: SkillUpdate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新技能（仅 owner）"""
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    user_id = uuid.UUID(current_user["user_id"])
+    role = current_user.get("role")
+    if skill.owner_id != user_id and role not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权修改他人技能")
+
+    # 按字段更新（仅非 None 值）
+    update_fields = ["display_name", "description", "icon", "prompt_template",
+                     "parameter_schema", "kb_ids", "enable_rag", "enable_attachment",
+                     "llm_config", "output_format", "visibility", "status"]
+    for field in update_fields:
+        value = getattr(data, field)
+        if value is not None:
+            setattr(skill, field, value)
+    await db.commit()
+    await db.refresh(skill)
+    return skill
+
+
+@router.delete("/{skill_id}", response_model=ApiResponse)
+async def delete_skill(
+    skill_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除技能（仅 owner）"""
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    user_id = uuid.UUID(current_user["user_id"])
+    role = current_user.get("role")
+    if skill.owner_id != user_id and role not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权删除他人技能")
+    await db.delete(skill)
+    await db.commit()
+    return ApiResponse(message="技能已删除")
+
+
+@router.post("/{skill_id}/publish", response_model=SkillResponse)
+async def publish_skill(
+    skill_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """发布技能到市场"""
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    user_id = uuid.UUID(current_user["user_id"])
+    if skill.owner_id != user_id:
+        raise HTTPException(status_code=403, detail="无权发布他人技能")
+    skill.visibility = "marketplace"
+    skill.status = "published"
+    await db.commit()
+    await db.refresh(skill)
+    return skill
+
+
+@router.post("/{skill_id}/unpublish", response_model=SkillResponse)
+async def unpublish_skill(
+    skill_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """从市场下架技能"""
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    user_id = uuid.UUID(current_user["user_id"])
+    if skill.owner_id != user_id:
+        raise HTTPException(status_code=403, detail="无权下架他人技能")
+    skill.visibility = "private"
+    await db.commit()
+    await db.refresh(skill)
+    return skill
+
+
+# ==================== 技能执行 ====================
+
+@router.post("/{skill_id}/execute", response_model=ApiResponse)
+async def execute_skill(
+    skill_id: uuid.UUID,
+    data: SkillExecuteRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """直接执行技能（非对话路径，返回完整结果）
+
+    对话内的 /skill_name 命令由 chat.py 处理，走流式返回。
+    此接口用于 API 直接调用，返回完整结果。
+    """
+    skill = await db.get(Skill, skill_id)
+    if not skill or skill.status != "published":
+        raise HTTPException(status_code=404, detail="技能不存在")
+    # 权限校验
+    user_id = uuid.UUID(current_user["user_id"])
+    role = current_user.get("role")
+    if skill.owner_id != user_id and role not in ("super_admin", "admin"):
+        if skill.visibility not in ("marketplace", "shared"):
+            raise HTTPException(status_code=403, detail="无权执行该技能")
+
+    from app.rag.skill_engine import skill_engine
+    try:
+        result = await skill_engine.execute(
+            skill=skill,
+            input_text=data.input_text,
+            input_params=data.input_params,
+            user_context=current_user,
+            session_id=None,
+            message_id=None,
+            stream=False,
+        )
+        return ApiResponse(message="技能执行完成", data=result)
+    except Exception as e:
+        logger.error(f"技能执行失败: {skill.skill_name}, error: {e}")
+        raise HTTPException(status_code=500, detail=f"技能执行失败: {e}")
+
+
+# ==================== 执行历史 ====================
+
+@router.get("/executions", response_model=List[SkillExecutionResponse])
+async def list_my_executions(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """我的技能执行历史"""
+    query = select(SkillExecution).where(
+        SkillExecution.user_id == uuid.UUID(current_user["user_id"])
+    ).order_by(SkillExecution.created_at.desc()).limit(limit).offset(offset)
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.get("/{skill_id}/executions", response_model=List[SkillExecutionResponse])
+async def list_skill_executions(
+    skill_id: uuid.UUID,
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """特定技能的执行历史（仅 owner）"""
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    user_id = uuid.UUID(current_user["user_id"])
+    if skill.owner_id != user_id and current_user.get("role") not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权查看他人技能执行历史")
+
+    query = select(SkillExecution).where(
+        SkillExecution.skill_id == skill_id
+    ).order_by(SkillExecution.created_at.desc()).limit(limit)
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+# ==================== 分类 ====================
+
+@router.get("/categories", response_model=list)
+async def list_categories(
+    current_user: dict = Depends(get_current_user),
+):
+    """获取技能分类列表"""
+    return SKILL_CATEGORIES

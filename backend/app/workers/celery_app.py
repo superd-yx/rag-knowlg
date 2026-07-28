@@ -26,6 +26,10 @@ celery_app.conf.update(
     result_serializer="json",
     timezone="Asia/Shanghai",
     enable_utc=True,
+    # B4: 可靠性配置——worker 崩溃时任务回到队列不丢失；长任务不预取避免卡死
+    task_acks_late=True,
+    task_reject_on_worker_lost=True,
+    worker_prefetch_multiplier=1,
     task_queues={
         "document": {"exchange": "document", "routing_key": "document"},
         "embedding": {"exchange": "embedding", "routing_key": "embedding"},
@@ -40,6 +44,7 @@ celery_app.conf.update(
         "embed_chunks": {"queue": "embedding"},
         "embed_qa_pairs": {"queue": "embedding"},
         "rebuild_index": {"queue": "embedding"},
+        "rebuild_all_embeddings": {"queue": "embedding"},
         # 数据分析 + 审计 + 运维 + 通用任务统一进 analytics 队列
         "daily_report": {"queue": "analytics"},
         "cleanup_old_events": {"queue": "analytics"},

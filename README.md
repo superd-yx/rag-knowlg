@@ -6,12 +6,15 @@
 
 ### 智能对话
 - **SSE 流式问答**：首 token 快速返回，支持多轮对话
-- **附件问答**：上传文档（PDF/DOCX/XLSX/TXT/图片等）→ 服务端解析 → 作为独立上下文送入 LLM
+- **附件问答**：上传文档（9 种格式：TXT/CSV/JSON/MD/PDF/DOCX/DOC/XLSX/XLS，单文件 ≤10MB）→ 服务端解析（截断 50000 字符）→ 作为独立上下文送入 LLM
 - **附件转知识库**：临时附件一键提交审批入库
 - **意图识别**：两级分类（规则匹配 <5ms + LLM 兜底 ~180ms），区分知识问答/闲聊/数据查询/计算推理
 - **查询改写**：多轮对话场景自动改写 query，与 embedding 并行执行
 - **引用追溯**：展示 chunk 内容、相关度百分比、行号区间
 - **反馈机制**：点赞/点踩 + 意见收集
+- **热门问题**：Redis 缓存 6 个热门问题，管理员可手动修改（manual）或自动排序（auto）两种策略，运维配置中心可视化管理
+- **引用历史对话**：支持引用历史 user/assistant 消息作为上下文继续提问
+- **技能调用**：对话搜索框输入 `/` 触发技能选择器，选择后输入框显示紫色技能块；支持 `/技能名 任务内容` 文本命令；有技能+知识条目或附件时允许空输入直接执行
 
 ### RAG 检索引擎
 - **三路混合检索**：Milvus 向量检索 + Elasticsearch BM25 关键词检索 + Neo4j 知识图谱检索，并行执行
@@ -19,6 +22,8 @@
 - **BGE-Reranker 重排序**：CPU CrossEncoder 精排，降级为关键词匹配
 - **阈值过滤**：relevance_score < 0.65 丢弃，抑制 LLM 幻觉
 - **全链路降级**：任一检索路失败不阻塞主流程
+- **密级权限过滤**：检索时传入 user_context（KB 成员资格 Redis 缓存 5min），按密级过滤 chunk；super_admin 返回通配符跳过过滤；全过滤时返回专用兜底话术
+- **权限隔离缓存**：精确缓存/语义缓存/负缓存均含权限维度；super_admin/admin 共享 `role:admin` 缓存；普通用户按 KB 成员资格隔离（`role:user|kb:{hash}`）；权限过滤场景不写负缓存
 
 ### 知识管理
 - **文档处理流水线**：上传 → 解析 → 切片 → BGE-M3 向量化 → Milvus/ES 双写（Celery 异步，全程幂等）
@@ -26,6 +31,15 @@
 - **知识库管理**：CRUD + 成员管理（kb_admin/kb_editor/kb_viewer 三角色）
 - **4 级密级管控**：public（外部公开）/ internal（内部公开）/ confidential（机密）/ secret（绝密）
 - **版本管理**：修改自动创建快照，支持差异对比（unified_diff）与回滚
+- **批量上传**：单次最多 50 个文件，前端自动分批串行调用（2 分钟超时），实时显示进度与错误；支持跳过审批直接入库
+- **知识搜索**：支持按标题、内容模糊搜索，也支持直接输入条目 ID（UUID）精确查找；返回结果附带所属知识库名称
+
+### 技能市场
+- **技能模板**：6 个系统预置模板（文档总结/知识问答/数据分析/流程引导/翻译/其他），支持自定义创建
+- **技能管理**：从模板创建或自定义技能，支持私有/共享/市场三种可见范围，绑定知识库与 RAG 开关
+- **技能执行**：Jinja2 模板渲染 prompt，支持附件文本和知识条目内容作为上下文段注入；执行历史可追溯
+- **对话集成**：智能对话搜索框输入 `/` 触发技能选择器；输入 `#` 引用知识条目；技能+知识条目+附件可组合使用
+- **参数化调用**：技能 prompt 模板支持参数化，UI 表单动态生成输入项
 
 ### 审批工作流
 - **多级审批**：初审 → 复审 → 发布，支持自定义工作流
@@ -34,10 +48,11 @@
 - **异步联动**：审批通过自动触发向量化 + 知识图谱构建
 
 ### 答案缓存
-- **精确缓存**：Redis SHA256(query+fingerprint)，O(1) 查找，知识库变更自动失效
+- **精确缓存**：Redis SHA256(query+fingerprint+permission_key)，O(1) 查找，知识库变更自动失效
 - **语义缓存**：pgvector KNN 余弦相似度 ≥0.95，租户级阈值可配置
 - **负缓存**：RAG 召回为空时标记，抑制热点 miss 雪崩
-- **附件查询跳过缓存**：带附件答案与附件强绑定，不可复用
+- **附件/引用查询跳过缓存**：带附件或引用历史消息的查询完全跳过缓存（精确/语义/负缓存），直接走 RAG 检索
+- **权限隔离**：缓存键含权限维度，不同权限用户查询同一问题隔离缓存
 
 ### 运维管控
 - **13 节点链路追踪**：会话校验/意图识别/缓存查询/查询改写/embedding/三路检索/重排/RAG汇总/LLM生成/持久化，流程图可视化 + 失败节点 AI 诊断
@@ -157,9 +172,10 @@ rag-knowlg/
 │   ├── app/
 │   │   ├── api/v1/             # API 路由
 │   │   │   ├── auth.py         # 认证接口（JWT/MFA/SSO/LDAP）
-│   │   │   ├── chat.py         # 对话接口（SSE 流式 + 13 节点追踪）
-│   │   │   ├── knowledge.py    # 知识库接口（密级/版本/成员）
+│   │   │   ├── chat.py         # 对话接口（SSE 流式 + 13 节点追踪 + 技能调用）
+│   │   │   ├── knowledge.py    # 知识库接口（密级/版本/成员/批量上传/搜索）
 │   │   │   ├── approval.py     # 审批接口（多级/转审/撤回）
+│   │   │   ├── skill.py        # 技能市场接口（模板/技能/执行历史）
 │   │   │   ├── analytics.py    # 数据看板接口
 │   │   │   ├── admin.py        # 管理接口
 │   │   │   └── ops.py          # 运维管控接口（监控/CI/CD/审计/追踪）
@@ -169,29 +185,37 @@ rag-knowlg/
 │   │   │   ├── security.py     # 安全认证（JWT/RBAC/MFA/SSO/LDAP）
 │   │   │   └── data_security.py # 数据安全（加密/脱敏/审计）
 │   │   ├── models/             # 数据模型
+│   │   │   └── skill.py        # 技能市场数据模型
 │   │   ├── schemas/            # Pydantic 校验
 │   │   ├── middleware/         # 中间件（审计/认证/限流）
 │   │   ├── rag/                # RAG 引擎
-│   │   │   ├── retriever.py    # 混合检索器（向量+关键词+图谱）
+│   │   │   ├── retriever.py    # 混合检索器（向量+关键词+图谱+权限过滤）
 │   │   │   ├── generator.py    # LLM 生成器（流式/闲聊/附件）
+│   │   │   ├── skill_engine.py # 技能执行引擎（Jinja2 模板 + 上下文注入）
 │   │   │   ├── intent.py       # 意图识别（规则+LLM）
 │   │   │   ├── embedding.py    # BGE-M3 嵌入
 │   │   │   ├── reranker.py     # BGE-Reranker 重排
 │   │   │   ├── query_rewrite.py # 查询改写
 │   │   │   └── qa_generator.py # QA 对生成（7 Extractor + LLM）
 │   │   └── workers/            # Celery 异步任务
-│   ├── migrations/             # Alembic 数据库迁移
+│   ├── migrations/             # Alembic 数据库迁移（21 个版本）
 │   └── tests/                  # 测试（unit/integration/benchmark）
 ├── frontend/                   # 前端服务
 │   └── src/
 │       ├── app/                # 页面路由
 │       │   ├── chat/           # 智能对话
 │       │   ├── knowledge/      # 知识管理
+│       │   ├── skill-market/   # 技能市场（市场/我的技能/模板/执行历史）
 │       │   ├── approval/       # 审批工作台
 │       │   ├── analytics/      # 数据看板
 │       │   ├── admin/          # 系统管理
-│       │   └── ops/            # 运维管控（监控/流水线/测试/审计/追踪）
-│       ├── components/         # 组件（chat/knowledge/approval/ops/charts）
+│       │   └── ops/            # 运维管控（监控/流水线/测试/审计/追踪/配置）
+│       ├── components/         # 组件
+│       │   ├── chat/           # 对话组件（ChatInputBar/MessageList/SessionList/SourceDrawer）
+│       │   ├── knowledge/      # 知识管理组件（含批量上传）
+│       │   ├── approval/       # 审批组件
+│       │   ├── ops/            # 运维组件（追踪流程图/诊断）
+│       │   └── charts/         # 图表组件
 │       ├── services/           # API 服务层 + SSE 客户端
 │       ├── stores/             # Zustand 状态管理
 │       └── types/              # TypeScript 类型定义

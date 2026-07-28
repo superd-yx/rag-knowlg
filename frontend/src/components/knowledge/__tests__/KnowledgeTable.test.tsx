@@ -40,6 +40,7 @@ const defaultProps = {
   onBaseChange: vi.fn(),
   onSearchChange: vi.fn(),
   onUploadClick: vi.fn(),
+  onBatchUploadClick: vi.fn(),
   onEdit: vi.fn(),
   onViewVersions: vi.fn(),
   onDelete: vi.fn(),

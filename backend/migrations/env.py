@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from app.core.config import settings
 from app.core.database import Base
 # 导入所有 model 以便 autogenerate 能检测到
-from app.models import user, knowledge, chat, approval, analytics  # noqa
+from app.models import user, knowledge, chat, approval, analytics, skill  # noqa
 
 config = context.config
 

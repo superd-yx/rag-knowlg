@@ -3,6 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { Card, Tabs, Form, Input, InputNumber, Button, message, Row, Col } from 'antd';
 import { opsApi } from '@/services/api';
 import PromptConfigForm from './PromptConfigForm';
+import ChatConfigTab from '@/components/admin/ChatConfigTab';
 
 export default function ConfigPage() {
   return (
@@ -13,6 +14,7 @@ export default function ConfigPage() {
           { key: 'pipeline', label: '流水线配置', children: <PipelineConfigForm /> },
           { key: 'tests', label: '测试配置', children: <TestConfigForm /> },
           { key: 'prompts', label: 'Prompt 模板', children: <PromptConfigForm /> },
+          { key: 'chat-config', label: '对话配置', children: <ChatConfigTab /> },
         ]}
       />
     </Card>

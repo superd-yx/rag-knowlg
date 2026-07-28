@@ -1,17 +1,17 @@
 'use client';
 import React, { useState, useEffect, useRef } from 'react';
-import { Input, Button, Card, message, Space, Tag, Typography, Upload } from 'antd';
-import { SendOutlined, FireOutlined, PaperClipOutlined, CloseOutlined, FileTextOutlined, PictureOutlined, MessageOutlined } from '@ant-design/icons';
+import { Button, Card, message, Tag, Typography } from 'antd';
+import { FireOutlined, CloseOutlined, FileTextOutlined, PictureOutlined, MessageOutlined } from '@ant-design/icons';
 import { chatApi, analyticsApi } from '@/services/api';
-import { ChatSession, ChatMessage, HotQuestion } from '@/types';
+import { ChatSession, ChatMessage, HotQuestion, Skill } from '@/types';
 import { useChatStore } from '@/stores';
 import SessionList from '@/components/chat/SessionList';
 import MessageList from '@/components/chat/MessageList';
 import HotQuestions from '@/components/chat/HotQuestions';
 import SourceDrawer, { SourceItem } from '@/components/chat/SourceDrawer';
+import ChatInputBar, { SelectedKnowledgeItem } from '@/components/chat/ChatInputBar';
 
-const { TextArea } = Input;
-const { Text, Title, Paragraph } = Typography;
+const { Text, Title } = Typography;
 
 export default function ChatPage() {
   const { sessions, activeSessionId, messages, setSessions, setActiveSession, setMessages, addMessage, updateLastMessage, removeSession, updateSession } = useChatStore();
@@ -27,6 +27,10 @@ export default function ChatPage() {
   const [quotedMessage, setQuotedMessage] = useState<ChatMessage | null>(null);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
   const [activeSource, setActiveSource] = useState<SourceItem | null>(null);
+  // 技能选择（UI 选择器，优先于 /skill_name 文本命令）
+  const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
+  // 知识条目引用（# 触发选择，可多选）
+  const [selectedKnowledgeItems, setSelectedKnowledgeItems] = useState<SelectedKnowledgeItem[]>([]);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   // B2: 流式优化 — AbortController（切换/删除会话时中断旧流）+ token RAF 节流
   const abortRef = useRef<AbortController | null>(null);
@@ -164,10 +168,28 @@ export default function ChatPage() {
     const attachmentNames = attachments.map(a => a.name);
     // 引用历史对话：发送 quoted_message_id 让后端注入被引用消息内容+附件
     const quotedMessageId = quotedMessage?.id || null;
+    // 技能/知识条目（UI 选择器）：发送 ID 让后端调用技能/注入知识条目上下文
+    const skillId = selectedSkill?.id || null;
+    const knowledgeItemIds = selectedKnowledgeItems.map(i => i.id);
 
-    addMessage({ id: 'temp-user-' + Date.now(), session_id: sessionId, role: 'user', content: text + (attachmentNames.length > 0 ? `\n\n📎 附件: ${attachmentNames.join(', ')}` : ''), sources: [], intent: '', tokens_used: 0, created_at: new Date().toISOString(), attachments: attachments.map(a => ({ attachment_id: a.id, file_name: a.name, file_type: a.type })) });
+    // 用户消息预览：拼装技能/知识条目/附件标记，便于用户辨识本次提问上下文
+    const previewParts: string[] = [];
+    if (selectedSkill) {
+      previewParts.push(`⚡ 技能: ${selectedSkill.display_name}`);
+    }
+    if (knowledgeItemIds.length > 0) {
+      previewParts.push(`📄 知识条目: ${selectedKnowledgeItems.map(i => i.title).join('、')}`);
+    }
+    if (attachmentNames.length > 0) {
+      previewParts.push(`📎 附件: ${attachmentNames.join(', ')}`);
+    }
+    const previewContent = text + (previewParts.length > 0 ? `\n\n${previewParts.join('  |  ')}` : '');
+
+    addMessage({ id: 'temp-user-' + Date.now(), session_id: sessionId, role: 'user', content: previewContent, sources: [], intent: '', tokens_used: 0, created_at: new Date().toISOString(), attachments: attachments.map(a => ({ attachment_id: a.id, file_name: a.name, file_type: a.type })) });
     setAttachments([]);
     setQuotedMessage(null);
+    setSelectedSkill(null);
+    setSelectedKnowledgeItems([]);
     setLoading(true);
 
     // B2: AbortController — 切换/删除会话时中断旧流
@@ -198,7 +220,7 @@ export default function ChatPage() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ content: text, attachment_ids: attachmentIds, quoted_message_id: quotedMessageId }),
+        body: JSON.stringify({ content: text, attachment_ids: attachmentIds, quoted_message_id: quotedMessageId, skill_id: skillId, knowledge_item_ids: knowledgeItemIds }),
         signal: controller.signal,
       });
 
@@ -326,7 +348,10 @@ export default function ChatPage() {
   };
 
   const handleSend = async () => {
-    if (!inputValue.trim() && attachments.length === 0) return;
+    // 有技能+上下文（知识条目或附件）时允许空输入，直接按技能执行
+    const hasSkill = !!selectedSkill;
+    const hasContext = selectedKnowledgeItems.length > 0 || attachments.length > 0;
+    if (!inputValue.trim() && !(hasSkill && hasContext) && attachments.length === 0) return;
 
     // 如果没有活跃会话，先创建一个
     let sessionId = activeSessionId;
@@ -335,7 +360,12 @@ export default function ChatPage() {
       if (!sessionId) return;
     }
 
-    const text = inputValue.trim();
+    let text = inputValue.trim();
+    // 有技能+上下文但输入为空时，填充默认提示文本，便于会话命名和用户消息展示
+    if (!text && hasSkill && hasContext) {
+      const ctxLabel = attachments.length > 0 ? '附件' : '知识条目';
+      text = `请基于以下${ctxLabel}内容执行「${selectedSkill!.display_name}」技能`;
+    }
     setInputValue('');
     await sendMessage(text, sessionId);
   };
@@ -401,45 +431,22 @@ export default function ChatPage() {
               <Text type="secondary">基于 RAG 技术，为您提供专业的制造业知识问答服务</Text>
             </div>
             <HotQuestions questions={hotQuestions} onSelect={handleHotQuestion} />
-            <div style={{ width: '100%', maxWidth: 640, marginTop: 24 }}>
-              <div style={{ display: 'flex', width: '100%', gap: 0, alignItems: 'flex-end' }}>
-                <Upload
-                  showUploadList={false}
-                  beforeUpload={handleFileUpload}
-                  accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg,.gif,.webp"
-                  multiple
-                  disabled={uploadingAttachment}
-                >
-                  <Button
-                    icon={<PaperClipOutlined />}
-                    size="large"
-                    loading={uploadingAttachment}
-                    style={{ height: 40, borderRadius: '6px 0 0 6px', flexShrink: 0 }}
-                  />
-                </Upload>
-                <TextArea
-                  value={inputValue}
-                  onChange={(e) => setInputValue(e.target.value)}
-                  onPressEnter={(e) => { if (!e.shiftKey) { e.preventDefault(); handleSend(); } }}
-                  placeholder="您的问题，按 Enter 发送…"
-                  autoSize={{ minRows: 1, maxRows: 4 }}
-                  disabled={loading}
-                  autoComplete="off"
-                  size="large"
-                  style={{ flex: 1, minHeight: 40, resize: 'none', borderRadius: 0 }}
-                />
-                <Button
-                  type="primary"
-                  icon={<SendOutlined />}
-                  onClick={handleSend}
-                  loading={loading}
-                  size="large"
-                  style={{ height: 40, borderRadius: '0 6px 6px 0', flexShrink: 0 }}
-                />
-              </div>
-              <div style={{ marginTop: 4, color: '#999', fontSize: 12 }}>
-                支持格式: TXT/CSV/JSON/MD/PDF/DOCX/XLSX/图片(PNG/JPG/GIF/WEBP)，单个文件最大 10MB
-              </div>
+            <div style={{ width: '100%', maxWidth: 720, marginTop: 24 }}>
+              <ChatInputBar
+                inputValue={inputValue}
+                onInputChange={setInputValue}
+                onSend={handleSend}
+                loading={loading}
+                attachments={attachments}
+                onUploadAttachment={handleFileUpload}
+                onRemoveAttachment={removeAttachment}
+                uploadingAttachment={uploadingAttachment}
+                selectedSkill={selectedSkill}
+                onSelectedSkillChange={setSelectedSkill}
+                selectedKnowledgeItems={selectedKnowledgeItems}
+                onSelectedKnowledgeItemsChange={setSelectedKnowledgeItems}
+                placeholder="您的问题，按 Enter 发送…"
+              />
             </div>
           </div>
         ) : (
@@ -480,44 +487,21 @@ export default function ChatPage() {
               </div>
             )}
             <div style={{ padding: '12px 16px', borderTop: '1px solid #f0f0f0' }}>
-              <div style={{ display: 'flex', width: '100%', gap: 0, alignItems: 'flex-end' }}>
-                <Upload
-                  showUploadList={false}
-                  beforeUpload={handleFileUpload}
-                  accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.png,.jpg,.jpeg,.gif,.webp"
-                  multiple
-                  disabled={uploadingAttachment}
-                >
-                  <Button
-                    icon={<PaperClipOutlined />}
-                    size="large"
-                    loading={uploadingAttachment}
-                    style={{ height: 40, borderRadius: '6px 0 0 6px', flexShrink: 0 }}
-                  />
-                </Upload>
-                <TextArea
-                  value={inputValue}
-                  onChange={(e) => setInputValue(e.target.value)}
-                  onPressEnter={(e) => { if (!e.shiftKey) { e.preventDefault(); handleSend(); } }}
-                  placeholder="输入您的问题，按 Enter 发送…"
-                  autoSize={{ minRows: 1, maxRows: 4 }}
-                  disabled={loading}
-                  autoComplete="off"
-                  size="large"
-                  style={{ flex: 1, minHeight: 40, resize: 'none', borderRadius: 0 }}
-                />
-                <Button
-                  type="primary"
-                  icon={<SendOutlined />}
-                  onClick={handleSend}
-                  loading={loading}
-                  size="large"
-                  style={{ height: 40, borderRadius: '0 6px 6px 0', flexShrink: 0 }}
-                />
-              </div>
-              <div style={{ marginTop: 4, color: '#999', fontSize: 12 }}>
-                支持格式: TXT/CSV/JSON/MD/PDF/DOCX/XLSX/图片(PNG/JPG/GIF/WEBP)，单个文件最大 10MB
-              </div>
+              <ChatInputBar
+                inputValue={inputValue}
+                onInputChange={setInputValue}
+                onSend={handleSend}
+                loading={loading}
+                attachments={attachments}
+                onUploadAttachment={handleFileUpload}
+                onRemoveAttachment={removeAttachment}
+                uploadingAttachment={uploadingAttachment}
+                selectedSkill={selectedSkill}
+                onSelectedSkillChange={setSelectedSkill}
+                selectedKnowledgeItems={selectedKnowledgeItems}
+                onSelectedKnowledgeItemsChange={setSelectedKnowledgeItems}
+                placeholder="输入您的问题，按 Enter 发送…"
+              />
             </div>
           </>
         )}
