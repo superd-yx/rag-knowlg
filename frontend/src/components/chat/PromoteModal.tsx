@@ -3,6 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { Modal, Select, Input, Form, message } from 'antd';
 import { chatApi, knowledgeApi } from '@/services/api';
 import { CLASSIFICATION_LABELS, KnowledgeClassification } from '@/types';
+import { showErrorMessage } from '@/utils/errorMessage';
 
 export interface PromoteAttachmentMeta {
   attachment_id: string;
@@ -86,7 +87,7 @@ export default function PromoteModal({ open, attachments, onClose, onSuccess }: 
       onSuccess(selectedAttachmentId, ticketId);
       onClose();
     } catch (err: any) {
-      message.error(err.response?.data?.detail || '提交失败');
+      showErrorMessage(err, '提交失败');
     } finally {
       setSubmitting(false);
     }

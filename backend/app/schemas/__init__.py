@@ -386,6 +386,7 @@ class SkillTemplateCreate(BaseModel):
     category: str = Field(default="other", max_length=50)
     parameter_schema: dict = Field(default_factory=dict)
     prompt_template: str
+    prompt_config: dict = Field(default_factory=dict, description="结构化 prompt 配置（简单模式），为空时使用 prompt_template")
     kb_binding_strategy: str = Field(default="optional", max_length=20)
     enable_rag: bool = True
     enable_attachment: bool = True
@@ -402,6 +403,7 @@ class SkillTemplateResponse(UTCSchema):
     category: str
     parameter_schema: dict
     prompt_template: str
+    prompt_config: dict
     kb_binding_strategy: str
     enable_rag: bool
     enable_attachment: bool
@@ -425,6 +427,7 @@ class SkillCreate(BaseModel):
     icon: str = Field(default="ToolOutlined", max_length=50)
     category: str = Field(default="other", max_length=50)
     prompt_template: str
+    prompt_config: dict = Field(default_factory=dict, description="结构化 prompt 配置（简单模式），为空时使用 prompt_template")
     parameter_schema: dict = Field(default_factory=dict)
     kb_ids: List[str] = Field(default_factory=list)
     enable_rag: bool = True
@@ -439,6 +442,7 @@ class SkillFromTemplateCreate(BaseModel):
     skill_name: str = Field(..., max_length=100, description="调用名，用于 /skill_name 命令")
     kb_ids: List[str] = Field(default_factory=list, description="绑定的知识库 ID 列表")
     prompt_template: Optional[str] = None  # 可选覆盖模板 prompt
+    prompt_config: Optional[dict] = None  # 可选覆盖模板 prompt_config
     llm_config: Optional[dict] = None  # 可选覆盖 LLM 配置
     visibility: str = Field(default="private", max_length=20)
 
@@ -448,6 +452,7 @@ class SkillUpdate(BaseModel):
     description: Optional[str] = None
     icon: Optional[str] = Field(default=None, max_length=50)
     prompt_template: Optional[str] = None
+    prompt_config: Optional[dict] = None
     parameter_schema: Optional[dict] = None
     kb_ids: Optional[List[str]] = None
     enable_rag: Optional[bool] = None
@@ -467,6 +472,7 @@ class SkillResponse(UTCSchema):
     category: str
     template_id: Optional[UUID]
     prompt_template: str
+    prompt_config: dict
     parameter_schema: dict
     kb_ids: list
     enable_rag: bool

@@ -1,6 +1,6 @@
 // 全局状态管理
 import { create } from 'zustand';
-import type { User, ChatSession, ChatMessage } from '@/types';
+import type { User, ChatSession, ChatMessage, Skill } from '@/types';
 
 interface AuthStore {
   user: User | null;
@@ -26,10 +26,31 @@ export const useUIStore = create<UIStore>((set) => ({
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
 }));
 
+// 聊天输入区相关状态（切换菜单时需保留）
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  type: string;
+}
+
+export interface ChatSelectedKnowledgeItem {
+  id: string;
+  title: string;
+  kb_name?: string;
+}
+
 interface ChatStore {
   sessions: ChatSession[];
   activeSessionId: string | null;
   messages: ChatMessage[];
+  // 输入区状态（切换菜单保留）
+  inputValue: string;
+  attachments: ChatAttachment[];
+  uploadingAttachment: boolean;
+  selectedSkill: Skill | null;
+  selectedKnowledgeItems: ChatSelectedKnowledgeItem[];
+  quotedMessage: ChatMessage | null;
+
   setSessions: (sessions: ChatSession[]) => void;
   setActiveSession: (id: string | null) => void;
   setMessages: (messages: ChatMessage[]) => void;
@@ -38,12 +59,32 @@ interface ChatStore {
   removeSession: (id: string) => void;
   updateSession: (id: string, title: string) => void;
   reset: () => void;
+
+  // 输入区状态 setter
+  setInputValue: (v: string) => void;
+  setAttachments: (a: ChatAttachment[]) => void;
+  addAttachment: (a: ChatAttachment) => void;
+  removeAttachment: (index: number) => void;
+  clearAttachments: () => void;
+  setUploadingAttachment: (b: boolean) => void;
+  setSelectedSkill: (s: Skill | null) => void;
+  setSelectedKnowledgeItems: (items: ChatSelectedKnowledgeItem[]) => void;
+  setQuotedMessage: (m: ChatMessage | null) => void;
+  // 清空输入区（发送消息后调用）
+  clearInputContext: () => void;
 }
 
 export const useChatStore = create<ChatStore>((set) => ({
   sessions: [],
   activeSessionId: null,
   messages: [],
+  inputValue: '',
+  attachments: [],
+  uploadingAttachment: false,
+  selectedSkill: null,
+  selectedKnowledgeItems: [],
+  quotedMessage: null,
+
   setSessions: (sessions) => set({ sessions }),
   setActiveSession: (id) => set({ activeSessionId: id }),
   setMessages: (messages) => set({ messages }),
@@ -63,5 +104,28 @@ export const useChatStore = create<ChatStore>((set) => ({
   updateSession: (id, title) => set((state) => ({
     sessions: state.sessions.map((s) => (s.id === id ? { ...s, title } : s)),
   })),
-  reset: () => set({ sessions: [], activeSessionId: null, messages: [] }),
+  reset: () => set({
+    sessions: [], activeSessionId: null, messages: [],
+    inputValue: '', attachments: [], uploadingAttachment: false,
+    selectedSkill: null, selectedKnowledgeItems: [], quotedMessage: null,
+  }),
+
+  setInputValue: (v) => set({ inputValue: v }),
+  setAttachments: (a) => set({ attachments: a }),
+  addAttachment: (a) => set((state) => ({ attachments: [...state.attachments, a] })),
+  removeAttachment: (index) => set((state) => ({
+    attachments: state.attachments.filter((_, i) => i !== index),
+  })),
+  clearAttachments: () => set({ attachments: [] }),
+  setUploadingAttachment: (b) => set({ uploadingAttachment: b }),
+  setSelectedSkill: (s) => set({ selectedSkill: s }),
+  setSelectedKnowledgeItems: (items) => set({ selectedKnowledgeItems: items }),
+  setQuotedMessage: (m) => set({ quotedMessage: m }),
+  clearInputContext: () => set({
+    inputValue: '',
+    attachments: [],
+    selectedSkill: null,
+    selectedKnowledgeItems: [],
+    quotedMessage: null,
+  }),
 }));

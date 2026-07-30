@@ -141,7 +141,7 @@ services:
     entrypoint: ["sh", "-c"]
     command: ["ollama serve & sleep 8 && ollama pull qwen2.5:1.5b-instruct-q4_K_M && wait"]
     environment:
-      - OLLAMA_NUM_PARALLEL=2          # 允许 2 并发 stream（意图分类 + 主生成）
+      - OLLAMA_NUM_PARALLEL=3          # 允许 3 并发 stream（意图分类 + 主生成 + 多文档技能并行）
       - OLLAMA_MAX_LOADED_MODELS=1     # 仅 Qwen2.5-1.5B 常驻
       - OLLAMA_KEEP_ALIVE=24h          # 模型常驻显存，避免冷启动
     volumes:

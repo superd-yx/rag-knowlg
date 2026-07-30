@@ -19,6 +19,9 @@ import {
   SKILL_CATEGORY_LABELS, SKILL_CATEGORY_COLORS,
   SKILL_VISIBILITY_LABELS, SKILL_STATUS_LABELS,
 } from '@/types';
+import SkillPromptEditor from '@/components/skill/SkillPromptEditor';
+import SkillPromptEditorField from '@/components/skill/SkillPromptEditorField';
+import { showErrorMessage } from '@/utils/errorMessage';
 import dayjs from 'dayjs';
 
 const { TextArea } = Input;
@@ -117,7 +120,7 @@ export default function SkillMarketPage() {
       });
       setMarketSkills(res.data || []);
     } catch (err: any) {
-      message.error(err.response?.data?.detail || '加载市场技能失败');
+      showErrorMessage(err, '加载市场技能失败');
     } finally {
       setMarketLoading(false);
     }
@@ -129,7 +132,7 @@ export default function SkillMarketPage() {
       const res = await skillApi.listMySkills();
       setMySkills(res.data || []);
     } catch (err: any) {
-      message.error(err.response?.data?.detail || '加载我的技能失败');
+      showErrorMessage(err, '加载我的技能失败');
     } finally {
       setMyLoading(false);
     }
@@ -141,7 +144,7 @@ export default function SkillMarketPage() {
       const res = await skillApi.listTemplates({ category: templateCategory });
       setTemplates(res.data || []);
     } catch (err: any) {
-      message.error(err.response?.data?.detail || '加载模板失败');
+      showErrorMessage(err, '加载模板失败');
     } finally {
       setTemplateLoading(false);
     }
@@ -153,7 +156,7 @@ export default function SkillMarketPage() {
       const res = await skillApi.listMyExecutions({ limit: 100, offset: 0 });
       setExecutions(res.data || []);
     } catch (err: any) {
-      message.error(err.response?.data?.detail || '加载执行历史失败');
+      showErrorMessage(err, '加载执行历史失败');
     } finally {
       setExecLoading(false);
     }
@@ -180,6 +183,7 @@ export default function SkillMarketPage() {
       parameter_schema: {},
       llm_config: {},
       prompt_template: '你是企业知识库助手，请根据以下输入完成任务：\n\n用户输入：{{ input }}\n\n{{ rag_context }}\n\n请按需求输出结果：',
+      prompt_config: {},
     });
     setEditingSkill(null);
     setCreateSkillModalOpen(true);
@@ -194,6 +198,7 @@ export default function SkillMarketPage() {
       category: skill.category,
       icon: skill.icon,
       prompt_template: skill.prompt_template,
+      prompt_config: skill.prompt_config || {},
       kb_ids: skill.kb_ids,
       enable_rag: skill.enable_rag,
       enable_attachment: skill.enable_attachment,
@@ -205,7 +210,15 @@ export default function SkillMarketPage() {
 
   const handleSaveSkill = async (isEdit: boolean) => {
     try {
-      const values = await skillForm.validateFields();
+      await skillForm.validateFields();
+      // prompt_template 和 prompt_config 不是注册的 Form.Item 字段（外层 Form.Item 无 name），
+      // validateFields() 可能不返回它们，必须用 getFieldsValue(true) 获取全部值
+      const values = skillForm.getFieldsValue(true);
+      // 确保 prompt_config 和 prompt_template 有值
+      if (!values.prompt_template && !(values.prompt_config?.role || values.prompt_config?.task)) {
+        message.error('请填写 Prompt 配置（简单模式的角色/任务，或切换到专业模式编辑模板）');
+        return;
+      }
       if (isEdit && editingSkill) {
         await skillApi.updateSkill(editingSkill.id, values);
         message.success('技能更新成功');
@@ -218,8 +231,25 @@ export default function SkillMarketPage() {
       loadMySkills();
       loadMarketSkills();
     } catch (err: any) {
-      if (err.response?.data?.detail) {
-        message.error(err.response.data.detail);
+      console.error('保存技能失败:', err);
+      // 表单校验错误：err.errorFields 存在
+      if (err.errorFields) {
+        const firstError = err.errorFields[0]?.errors?.[0] || '表单填写有误';
+        message.error(firstError);
+        return;
+      }
+      // HTTP 错误：提取 detail（FastAPI 可能返回字符串或数组）
+      const detail = err.response?.data?.detail;
+      if (typeof detail === 'string') {
+        message.error(detail);
+      } else if (Array.isArray(detail) && detail.length > 0) {
+        // FastAPI 422 校验错误，detail 是数组 [{msg: ...}, ...]
+        const firstMsg = detail[0]?.msg || '请求参数校验失败';
+        message.error(firstMsg);
+      } else if (err.message) {
+        message.error(`保存失败：${err.message}`);
+      } else {
+        message.error('保存技能失败，请检查网络或联系管理员');
       }
     }
   };
@@ -239,7 +269,7 @@ export default function SkillMarketPage() {
           loadMySkills();
           loadMarketSkills();
         } catch (err: any) {
-          message.error(err.response?.data?.detail || '删除失败');
+          showErrorMessage(err, '删除失败');
         }
       },
     });
@@ -252,7 +282,7 @@ export default function SkillMarketPage() {
       loadMySkills();
       loadMarketSkills();
     } catch (err: any) {
-      message.error(err.response?.data?.detail || '发布失败');
+      showErrorMessage(err, '发布失败');
     }
   };
 
@@ -263,7 +293,7 @@ export default function SkillMarketPage() {
       loadMySkills();
       loadMarketSkills();
     } catch (err: any) {
-      message.error(err.response?.data?.detail || '下架失败');
+      showErrorMessage(err, '下架失败');
     }
   };
 
@@ -275,6 +305,7 @@ export default function SkillMarketPage() {
       kb_ids: [],
       visibility: 'private',
       prompt_template: template.prompt_template,
+      prompt_config: template.prompt_config || {},
     });
     setCreateFromTemplateOpen(true);
   };
@@ -282,11 +313,13 @@ export default function SkillMarketPage() {
   const handleCreateFromTemplate = async () => {
     if (!selectedTemplate) return;
     try {
-      const values = await skillForm.validateFields();
+      await skillForm.validateFields();
+      const values = skillForm.getFieldsValue(true);
       await skillApi.createSkillFromTemplate(selectedTemplate.id, {
         skill_name: values.skill_name,
         kb_ids: values.kb_ids || [],
         prompt_template: values.prompt_template,
+        prompt_config: values.prompt_config || {},
         visibility: values.visibility,
       });
       message.success('从模板创建技能成功');
@@ -294,8 +327,18 @@ export default function SkillMarketPage() {
       loadMySkills();
       setActiveTab('my');
     } catch (err: any) {
-      if (err.response?.data?.detail) {
-        message.error(err.response.data.detail);
+      console.error('从模板创建技能失败:', err);
+      const detail = err.response?.data?.detail;
+      if (typeof detail === 'string') {
+        message.error(detail);
+      } else if (Array.isArray(detail) && detail.length > 0) {
+        message.error(detail[0]?.msg || '请求参数校验失败');
+      } else if (err.errorFields) {
+        message.error(err.errorFields[0]?.errors?.[0] || '表单填写有误');
+      } else if (err.message) {
+        message.error(`创建失败：${err.message}`);
+      } else {
+        message.error('从模板创建技能失败');
       }
     }
   };
@@ -313,6 +356,7 @@ export default function SkillMarketPage() {
       parameter_schema: '{}',
       llm_config: '{}',
       prompt_template: '你是企业知识库助手，请根据以下输入完成任务：\n\n用户输入：{{ input }}\n\n{{ rag_context }}\n\n请按需求输出结果：',
+      prompt_config: {},
     });
     setEditingTemplate(null);
     setTemplateModalOpen(true);
@@ -330,7 +374,8 @@ export default function SkillMarketPage() {
 
   const handleSaveTemplate = async () => {
     try {
-      const values = await templateForm.validateFields();
+      await templateForm.validateFields();
+      const values = templateForm.getFieldsValue(true);
       // 解析 JSON 字段（TextArea 输入为字符串，后端需要 dict）
       const payload = { ...values };
       if (typeof payload.parameter_schema === 'string') {
@@ -351,8 +396,18 @@ export default function SkillMarketPage() {
       setTemplateModalOpen(false);
       loadTemplates();
     } catch (err: any) {
-      if (err.response?.data?.detail) {
-        message.error(err.response.data.detail);
+      console.error('保存模板失败:', err);
+      const detail = err.response?.data?.detail;
+      if (typeof detail === 'string') {
+        message.error(detail);
+      } else if (Array.isArray(detail) && detail.length > 0) {
+        message.error(detail[0]?.msg || '请求参数校验失败');
+      } else if (err.errorFields) {
+        message.error(err.errorFields[0]?.errors?.[0] || '表单填写有误');
+      } else if (err.message) {
+        message.error(`保存失败：${err.message}`);
+      } else {
+        message.error('保存模板失败');
       }
     }
   };
@@ -375,7 +430,7 @@ export default function SkillMarketPage() {
           message.success('删除成功');
           loadTemplates();
         } catch (err: any) {
-          message.error(err.response?.data?.detail || '删除失败');
+          showErrorMessage(err, '删除失败');
         }
       },
     });
@@ -403,8 +458,14 @@ export default function SkillMarketPage() {
       message.success('技能执行完成');
       loadExecutions();
     } catch (err: any) {
-      setExecResult(`执行失败：${err.response?.data?.detail || err.message}`);
-      message.error(err.response?.data?.detail || '执行失败');
+      const detail = err.response?.data?.detail;
+      const errText = typeof detail === 'string'
+        ? detail
+        : Array.isArray(detail) && detail[0]?.msg
+          ? detail[0].msg
+          : err.message || '执行失败';
+      setExecResult(`执行失败：${errText}`);
+      showErrorMessage(err, '执行失败');
     } finally {
       setExecuting(false);
     }
@@ -777,7 +838,7 @@ export default function SkillMarketPage() {
       <Modal
         title={editingSkill ? '编辑技能' : '创建技能'}
         open={createSkillModalOpen || editSkillModalOpen}
-        onCancel={() => { setCreateSkillModalOpen(false); setEditSkillModalOpen(false); }}
+        onCancel={() => { setCreateSkillModalOpen(false); setEditSkillModalOpen(false); setEditingSkill(null); }}
         onOk={() => handleSaveSkill(!!editingSkill)}
         width={720}
         destroyOnClose
@@ -852,12 +913,11 @@ export default function SkillMarketPage() {
             </Col>
           </Row>
           <Form.Item
-            name="prompt_template"
-            label="Prompt 模板"
-            rules={[{ required: true, message: '请输入 Prompt 模板' }]}
-            tooltip="Jinja2 模板，可用变量：input（用户输入）、rag_context（RAG 检索结果）"
+            label="Prompt 配置"
+            tooltip="简单模式：填表自动生成规范 prompt；专业模式：自由编辑 Jinja2 模板"
+            required
           >
-            <TextArea rows={6} placeholder="可用变量：{{ input }} {{ rag_context }}" />
+            <SkillPromptEditorField form={skillForm} key={editingSkill ? `edit-${editingSkill.id}` : 'create'} />
           </Form.Item>
         </Form>
       </Modal>
@@ -866,9 +926,9 @@ export default function SkillMarketPage() {
       <Modal
         title={`从模板创建：${selectedTemplate?.display_name || ''}`}
         open={createFromTemplateOpen}
-        onCancel={() => setCreateFromTemplateOpen(false)}
+        onCancel={() => { setCreateFromTemplateOpen(false); setSelectedTemplate(null); }}
         onOk={handleCreateFromTemplate}
-        width={640}
+        width={720}
         destroyOnClose
       >
         {selectedTemplate && (
@@ -907,11 +967,11 @@ export default function SkillMarketPage() {
                 ]} />
               </Form.Item>
               <Form.Item
-                name="prompt_template"
                 label="Prompt 模板（可覆盖模板默认值）"
                 tooltip="默认使用模板 prompt，可按需修改"
+                required
               >
-                <TextArea rows={6} />
+                <SkillPromptEditorField form={skillForm} key={selectedTemplate ? `tpl-${selectedTemplate.id}` : 'tpl'} />
               </Form.Item>
             </Form>
           </>
@@ -922,7 +982,7 @@ export default function SkillMarketPage() {
       <Modal
         title={editingTemplate ? '编辑模板' : '创建模板'}
         open={templateModalOpen}
-        onCancel={() => setTemplateModalOpen(false)}
+        onCancel={() => { setTemplateModalOpen(false); setEditingTemplate(null); }}
         onOk={handleSaveTemplate}
         width={720}
         destroyOnClose
@@ -994,12 +1054,11 @@ export default function SkillMarketPage() {
             </Col>
           </Row>
           <Form.Item
-            name="prompt_template"
-            label="Prompt 模板"
-            rules={[{ required: true, message: '请输入 Prompt 模板' }]}
-            tooltip="Jinja2 模板，可用变量：{{ input }}、{{ rag_context }}"
+            label="Prompt 配置"
+            tooltip="简单模式：填表自动生成规范 prompt；专业模式：自由编辑 Jinja2 模板"
+            required
           >
-            <TextArea rows={6} />
+            <SkillPromptEditorField form={templateForm} key={editingTemplate ? `edit-tpl-${editingTemplate.id}` : 'create-tpl'} />
           </Form.Item>
           <Collapse
             size="small"

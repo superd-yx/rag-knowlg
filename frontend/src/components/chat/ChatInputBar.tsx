@@ -1,12 +1,14 @@
 'use client';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Input, Button, Upload, Tag, Popover, List, Empty, Spin, message, Tooltip } from 'antd';
+import Link from 'next/link';
+import { Input, Button, Upload, Popover, List, Empty, Spin, message, Tooltip, Tag } from 'antd';
 import {
-  SendOutlined, PaperClipOutlined, CloseOutlined, FileTextOutlined,
+  ArrowUpOutlined, PaperClipOutlined, CloseOutlined, FileTextOutlined,
   ThunderboltOutlined, SearchOutlined, ThunderboltFilled,
 } from '@ant-design/icons';
 import { skillApi, knowledgeApi } from '@/services/api';
 import { Skill } from '@/types';
+import { showErrorMessage } from '@/utils/errorMessage';
 
 const { TextArea } = Input;
 
@@ -64,8 +66,9 @@ export default function ChatInputBar({
   onSelectedKnowledgeItemsChange,
   placeholder = '输入您的问题，按 Enter 发送…',
 }: ChatInputBarProps) {
-  // 当前打开的选择器：null=关闭，'skill'=技能，'knowledge'=知识条目
   const [activePicker, setActivePicker] = useState<PickerKind>(null);
+  const [focused, setFocused] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
 
   // 技能列表
   const [skillList, setSkillList] = useState<Skill[]>([]);
@@ -79,16 +82,18 @@ export default function ChatInputBar({
   const knowledgeDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const knowledgeSearchRef = useRef<HTMLInputElement>(null);
 
+  const textareaRef = useRef<any>(null);
+
   // ===== 输入框触发逻辑：仅在输入框为空时键入 / 或 # 触发选择器 =====
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
     if (inputValue === '' && val === '/') {
       openSkillPicker();
-      return;  // 不把 / 写入输入框
+      return;
     }
     if (inputValue === '' && val === '#') {
       openKnowledgePicker();
-      return;  // 不把 # 写入输入框
+      return;
     }
     onInputChange(val);
   };
@@ -103,7 +108,7 @@ export default function ChatInputBar({
         setSkillList(res.data || []);
         skillPickerLoadedRef.current = true;
       } catch (err: any) {
-        message.error(err.response?.data?.detail || '加载技能列表失败');
+        showErrorMessage(err, '加载技能列表失败');
       } finally {
         setSkillLoading(false);
       }
@@ -113,6 +118,7 @@ export default function ChatInputBar({
   const handleSelectSkill = (skill: Skill) => {
     onSelectedSkillChange(skill);
     setActivePicker(null);
+    setTimeout(() => textareaRef.current?.focus(), 100);
   };
 
   const handleRemoveSkill = () => {
@@ -165,7 +171,6 @@ export default function ChatInputBar({
       ...selectedKnowledgeItems,
       { id: item.id, title: item.title, kb_name: item.kb_name },
     ]);
-    // 不关闭 Popover，支持继续选择
   };
 
   const handleRemoveKnowledgeItem = (id: string) => {
@@ -181,11 +186,30 @@ export default function ChatInputBar({
     };
   }, []);
 
-  const getFileIcon = (file: { name: string; type: string }) => {
-    return <FileTextOutlined />;
+  // ===== 拖拽上传 =====
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOver(true);
   };
 
-  // 技能 Popover 内容
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOver(false);
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragOver(false);
+    const files = Array.from(e.dataTransfer.files);
+    for (const file of files) {
+      await onUploadAttachment(file);
+    }
+  };
+
+  // ===== Popover 内容 =====
   const skillPopoverContent = (
     <div style={{ width: 320, maxHeight: 400, overflow: 'auto' }}>
       <Spin spinning={skillLoading}>
@@ -196,7 +220,9 @@ export default function ChatInputBar({
             dataSource={skillList}
             renderItem={(skill) => (
               <List.Item
-                style={{ cursor: 'pointer', padding: '8px 12px' }}
+                style={{ cursor: 'pointer', padding: '8px 12px', borderRadius: 6, transition: 'all 0.15s' }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = '#f5f5f5'; e.currentTarget.style.borderLeft = '2px solid #1677ff'; e.currentTarget.style.paddingLeft = '10px'; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = ''; e.currentTarget.style.borderLeft = ''; e.currentTarget.style.paddingLeft = '12px'; }}
                 onClick={() => handleSelectSkill(skill)}
               >
                 <List.Item.Meta
@@ -204,7 +230,7 @@ export default function ChatInputBar({
                   title={
                     <span>
                       <span style={{ fontWeight: 500 }}>{skill.display_name}</span>
-                      <Tag style={{ marginLeft: 8, fontSize: 11 }}>/ {skill.skill_name}</Tag>
+                      <span style={{ marginLeft: 8, fontSize: 11, fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', color: '#722ed1', background: '#f9f0ff', padding: '0 4px', borderRadius: 3 }}>/ {skill.skill_name}</span>
                     </span>
                   }
                   description={
@@ -221,17 +247,17 @@ export default function ChatInputBar({
     </div>
   );
 
-  // 知识条目 Popover 内容
   const knowledgePopoverContent = (
     <div style={{ width: 380 }}>
       <Input
         ref={knowledgeSearchRef as any}
         placeholder="输入条目名称或 ID 搜索…"
-        prefix={<SearchOutlined />}
+        prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
         value={knowledgeKeyword}
         onChange={(e) => handleKnowledgeKeywordChange(e.target.value)}
         allowClear
-        style={{ marginBottom: 8 }}
+        variant="borderless"
+        style={{ marginBottom: 8, borderBottom: '1px solid #f0f0f0', borderRadius: 0 }}
       />
       {selectedKnowledgeItems.length > 0 && (
         <div style={{ marginBottom: 8, display: 'flex', flexWrap: 'wrap', gap: 4 }}>
@@ -261,7 +287,9 @@ export default function ChatInputBar({
                 const selected = selectedKnowledgeItems.find(i => i.id === item.id);
                 return (
                   <List.Item
-                    style={{ cursor: 'pointer', padding: '8px 12px', background: selected ? '#f6ffed' : undefined }}
+                    style={{ cursor: 'pointer', padding: '8px 12px', borderRadius: 6, transition: 'all 0.15s', background: selected ? '#f6ffed' : undefined }}
+                    onMouseEnter={(e) => { if (!selected) e.currentTarget.style.background = '#f5f5f5'; }}
+                    onMouseLeave={(e) => { if (!selected) e.currentTarget.style.background = ''; }}
                     onClick={() => handleSelectKnowledgeItem(item)}
                   >
                     <List.Item.Meta
@@ -269,9 +297,9 @@ export default function ChatInputBar({
                         <span>
                           <span style={{ fontWeight: 500 }}>{item.title}</span>
                           {item.kb_name && (
-                            <Tag style={{ marginLeft: 8, fontSize: 11 }}>{item.kb_name}</Tag>
+                            <span style={{ marginLeft: 8, fontSize: 11, color: '#8c8c8c' }}>{item.kb_name}</span>
                           )}
-                          {selected && <Tag color="success" style={{ marginLeft: 4, fontSize: 11 }}>已选</Tag>}
+                          {selected && <span style={{ marginLeft: 4, fontSize: 11, color: '#52c41a' }}>已选</span>}
                         </span>
                       }
                       description={
@@ -291,122 +319,267 @@ export default function ChatInputBar({
     </div>
   );
 
-  // 根据当前激活的选择器返回对应内容
   const popoverContent = activePicker === 'skill' ? skillPopoverContent : activePicker === 'knowledge' ? knowledgePopoverContent : null;
+
+  const hasContext = selectedSkill || selectedKnowledgeItems.length > 0;
 
   return (
     <div>
-      <div style={{ display: 'flex', width: '100%', gap: 0, alignItems: 'flex-end' }}>
-        <Upload
-          showUploadList={false}
-          beforeUpload={onUploadAttachment}
-          accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls"
-          multiple
-          disabled={uploadingAttachment}
-        >
-          <Button
-            icon={<PaperClipOutlined />}
-            size="large"
-            loading={uploadingAttachment}
-            style={{ height: 40, borderRadius: '6px 0 0 6px', flexShrink: 0 }}
-          />
-        </Upload>
-
-        {/* 技能块 / 知识条目 Tag 作为 TextArea 前缀 */}
-        {(selectedSkill || selectedKnowledgeItems.length > 0) && (
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 4,
-              padding: '0 8px',
-              background: '#fafafa',
-              border: '1px solid #d9d9d9',
-              borderRight: 'none',
-              flexShrink: 0,
-              maxWidth: 420,
-              overflow: 'hidden',
-              height: 40,
-            }}
-          >
+      {/* ===== 统一圆角容器 ===== */}
+      <div
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        style={{
+          borderRadius: 14,
+          border: dragOver
+            ? '2px dashed #1677ff'
+            : focused
+              ? '1px solid #1677ff'
+              : '1px solid #e8e8e8',
+          background: dragOver ? '#f0f7ff' : focused ? '#fff' : '#fafbfc',
+          boxShadow: focused
+            ? '0 0 0 3px rgba(22,119,255,0.08), 0 2px 12px rgba(0,0,0,0.06)'
+            : '0 2px 12px rgba(0,0,0,0.06)',
+          transition: 'all 0.2s ease',
+          overflow: 'hidden',
+          padding: '12px 16px 0 16px',
+        }}
+      >
+        {/* ===== 上下文芯片行（技能 / 知识条目） ===== */}
+        {hasContext && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
             {selectedSkill && (
-              <Tag
-                color="purple"
-                closable
-                closeIcon={<CloseOutlined />}
-                onClose={(e) => { e.preventDefault(); handleRemoveSkill(); }}
-                style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 4 }}
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '2px 8px',
+                  background: '#f3eaff',
+                  border: '1px solid #d3adf7',
+                  borderRadius: 6,
+                  color: '#531dab',
+                  fontSize: 12,
+                  fontWeight: 500,
+                  animation: 'chatChipIn 0.2s ease',
+                }}
               >
                 {getIcon(selectedSkill.icon)}
                 <span style={{ maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {selectedSkill.display_name}
                 </span>
-              </Tag>
+                <CloseOutlined
+                  style={{ fontSize: 10, cursor: 'pointer', opacity: 0.5, marginLeft: 2 }}
+                  onClick={handleRemoveSkill}
+                  onMouseEnter={(e) => { e.currentTarget.style.opacity = '1'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.opacity = '0.5'; }}
+                />
+              </span>
             )}
             {selectedKnowledgeItems.map((item) => (
-              <Tag
+              <span
                 key={item.id}
-                color="blue"
-                closable
-                closeIcon={<CloseOutlined />}
-                onClose={(e) => { e.preventDefault(); handleRemoveKnowledgeItem(item.id); }}
-                style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 4 }}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '2px 8px',
+                  background: '#e6f4ff',
+                  border: '1px solid #91caff',
+                  borderRadius: 6,
+                  color: '#0958d9',
+                  fontSize: 12,
+                  fontWeight: 500,
+                  animation: 'chatChipIn 0.2s ease',
+                }}
               >
-                <FileTextOutlined />
+                <FileTextOutlined style={{ fontSize: 12 }} />
                 <span style={{ maxWidth: 100, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {item.title}
                 </span>
-              </Tag>
+                <CloseOutlined
+                  style={{ fontSize: 10, cursor: 'pointer', opacity: 0.5, marginLeft: 2 }}
+                  onClick={() => handleRemoveKnowledgeItem(item.id)}
+                  onMouseEnter={(e) => { e.currentTarget.style.opacity = '1'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.opacity = '0.5'; }}
+                />
+              </span>
             ))}
           </div>
         )}
 
-        {/* 单个 Popover 包裹 TextArea，通过 activePicker 切换内容 */}
+        {/* ===== 附件预览行 ===== */}
+        {attachments.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
+            {attachments.map((file, idx) => (
+              <span
+                key={idx}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '2px 8px',
+                  background: '#f5f5f5',
+                  border: '1px solid #d9d9d9',
+                  borderRadius: 6,
+                  color: '#595959',
+                  fontSize: 12,
+                }}
+              >
+                <FileTextOutlined style={{ fontSize: 12 }} />
+                <span style={{ maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {file.name}
+                </span>
+                <CloseOutlined
+                  style={{ fontSize: 10, cursor: 'pointer', opacity: 0.5, marginLeft: 2 }}
+                  onClick={() => onRemoveAttachment(idx)}
+                  onMouseEnter={(e) => { e.currentTarget.style.opacity = '1'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.opacity = '0.5'; }}
+                />
+              </span>
+            ))}
+          </div>
+        )}
+
+        {/* ===== 文本输入区 ===== */}
         <Popover
           content={popoverContent}
           open={activePicker !== null}
           onOpenChange={(open) => { if (!open) setActivePicker(null); }}
           trigger="click"
           placement="topLeft"
-          styles={{ body: { padding: 8 } }}
+          styles={{ body: { padding: 8, borderRadius: 10, boxShadow: '0 6px 24px rgba(0,0,0,0.12)' } }}
         >
           <TextArea
+            ref={textareaRef}
             value={inputValue}
             onChange={handleInputChange}
             onPressEnter={(e) => { if (!e.shiftKey) { e.preventDefault(); onSend(); } }}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
             placeholder={placeholder}
             autoSize={{ minRows: 1, maxRows: 4 }}
             disabled={loading}
             autoComplete="off"
-            size="large"
-            style={{ flex: 1, minHeight: 40, resize: 'none', borderRadius: 0 }}
+            variant="borderless"
+            style={{
+              padding: 0,
+              fontSize: 14,
+              resize: 'none',
+              background: 'transparent',
+            }}
           />
         </Popover>
-        <Button
-          type="primary"
-          icon={<SendOutlined />}
-          onClick={onSend}
-          loading={loading}
-          size="large"
-          style={{ height: 40, borderRadius: '0 6px 6px 0', flexShrink: 0 }}
-        />
+
+        {/* ===== 底部操作栏 ===== */}
+        <div
+          style={{
+            borderTop: '1px solid #f0f0f0',
+            margin: '8px -16px 0 -16px',
+            padding: '8px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          {/* 左侧：操作按钮组 */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <Upload
+              showUploadList={false}
+              beforeUpload={onUploadAttachment}
+              accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls"
+              multiple
+              disabled={uploadingAttachment}
+            >
+              <Tooltip title="上传附件">
+                <Button
+                  type="text"
+                  icon={<PaperClipOutlined />}
+                  loading={uploadingAttachment}
+                  size="small"
+                  style={{ color: '#595959', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                />
+              </Tooltip>
+            </Upload>
+            <Tooltip title="输入框为空时键入 / 选择技能">
+              <Button
+                type="text"
+                size="small"
+                onClick={() => { if (inputValue === '') openSkillPicker(); }}
+                style={{ color: '#722ed1', borderRadius: 6, display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 }}
+              >
+                <ThunderboltOutlined />
+                <span style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: '#f9f0ff', padding: '0 4px', borderRadius: 3, fontSize: 11 }}>/</span>
+                技能
+              </Button>
+            </Tooltip>
+            <Tooltip title="输入框为空时键入 # 搜索引用知识条目">
+              <Button
+                type="text"
+                size="small"
+                onClick={() => { if (inputValue === '') openKnowledgePicker(); }}
+                style={{ color: '#0958d9', borderRadius: 6, display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 }}
+              >
+                <FileTextOutlined />
+                <span style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: '#e6f4ff', padding: '0 4px', borderRadius: 3, fontSize: 11 }}>#</span>
+                引用
+              </Button>
+            </Tooltip>
+          </div>
+
+          {/* 右侧：格式提示 + 发送按钮 */}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <span style={{ color: '#bfbfbf', fontSize: 11, userSelect: 'none' }}>
+              支持 TXT/CSV/JSON/MD/PDF/DOCX/DOC/XLSX/XLS · 10MB
+            </span>
+            <Button
+              type="primary"
+              icon={<ArrowUpOutlined />}
+              onClick={onSend}
+              loading={loading}
+              size="small"
+              style={{
+                borderRadius: 8,
+                background: 'linear-gradient(135deg, #1677ff 0%, #4096ff 100%)',
+                border: 'none',
+                boxShadow: '0 2px 6px rgba(22,119,255,0.3)',
+                transition: 'all 0.2s ease',
+                display: 'flex',
+                alignItems: 'center',
+              }}
+              onMouseEnter={(e) => { e.currentTarget.style.transform = 'scale(1.05)'; e.currentTarget.style.boxShadow = '0 4px 12px rgba(22,119,255,0.4)'; }}
+              onMouseLeave={(e) => { e.currentTarget.style.transform = 'scale(1)'; e.currentTarget.style.boxShadow = '0 2px 6px rgba(22,119,255,0.3)'; }}
+            />
+          </div>
+        </div>
       </div>
-      <div style={{ marginTop: 4, color: '#999', fontSize: 12 }}>
-        支持格式: TXT/CSV/JSON/MD/PDF/DOCX/DOC/XLSX/XLS，单个文件最大 10MB
+
+      {/* 底部快捷提示行 */}
+      <div style={{ marginTop: 8, fontSize: 12, display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', color: '#bfbfbf' }}>
+        <span>
+          <ThunderboltFilled style={{ color: '#722ed1', marginRight: 4 }} />
+          输入 <code style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: '#f5f5f5', padding: '0 4px', borderRadius: 2, color: '#722ed1' }}>/</code> 选技能
+        </span>
+        <span>
+          <FileTextOutlined style={{ color: '#0958d9', marginRight: 4 }} />
+          输入 <code style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: '#f5f5f5', padding: '0 4px', borderRadius: 2, color: '#0958d9' }}>#</code> 引用知识条目
+        </span>
+        <span>
+          <PaperClipOutlined style={{ marginRight: 4 }} />
+          拖拽文件到输入框可直接上传
+        </span>
+        <Link style={{ color: '#722ed1', marginLeft: 'auto' }} href="/skill-market">查看技能市场 →</Link>
       </div>
-      <div style={{ marginTop: 2, fontSize: 12, display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-        <Tooltip title="输入框为空时键入 / 选择技能">
-          <span style={{ color: '#722ed1', cursor: 'help' }}>
-            <ThunderboltFilled /> 输入 <code style={{ background: '#f5f5f5', padding: '0 4px', borderRadius: 2 }}>/</code> 选技能
-          </span>
-        </Tooltip>
-        <Tooltip title="输入框为空时键入 # 搜索引用知识条目">
-          <span style={{ color: '#1677ff', cursor: 'help' }}>
-            <FileTextOutlined /> 输入 <code style={{ background: '#f5f5f5', padding: '0 4px', borderRadius: 2 }}>#</code> 引用知识条目
-          </span>
-        </Tooltip>
-        <a style={{ color: '#722ed1' }} href="/skill-market" rel="noopener">查看技能市场 →</a>
-      </div>
+
+      {/* 芯片进入动画 keyframes */}
+      <style>{`
+        @keyframes chatChipIn {
+          from { opacity: 0; transform: translateY(-6px); }
+          to { opacity: 1; transform: translateY(0); }
+        }
+      `}</style>
     </div>
   );
 }

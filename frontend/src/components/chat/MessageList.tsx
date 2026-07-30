@@ -5,6 +5,7 @@ import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined,
 import { ChatMessage } from '@/types';
 import ReactMarkdown from 'react-markdown';
 import PromoteModal, { PromoteAttachmentMeta } from './PromoteModal';
+import ProgressCard from './ProgressCard';
 
 const { Text: TextTypography } = Typography;
 
@@ -116,6 +117,9 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
               background: msg.role === 'user' ? '#1677ff' : '#f5f5f5',
               color: msg.role === 'user' ? '#fff' : '#000',
             }}>
+              {msg.role === 'assistant' && msg.progress && msg.progress.status !== 'all_done' && (
+                <ProgressCard progress={msg.progress} />
+              )}
               <ReactMarkdown>{msg.content}</ReactMarkdown>
               {msg.role === 'user' && msg.attachments && msg.attachments.length > 0 && (
                 <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>

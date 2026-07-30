@@ -139,6 +139,12 @@ export interface ChatMessage {
   tokens_used: number;
   created_at: string;
   feedback?: 'like' | 'dislike' | null;
+  progress?: {
+    completed: number;
+    total: number;
+    doc_name: string;
+    status: string;  // "started" | "completed" | "all_done"
+  } | null;
 }
 
 export interface ApprovalRequest {
@@ -290,6 +296,14 @@ export interface ChatTraceSummary {
 }
 
 // ========== 技能市场 ==========
+export interface SkillPromptConfig {
+  role?: string;                    // 角色定位
+  task?: string;                    // 任务描述
+  output_format?: 'paragraph' | 'list' | 'markdown' | 'json';  // 输出格式
+  constraints?: string[];           // 约束条件列表
+  examples?: Array<{ input: string; output: string }>;  // 示例（可选）
+}
+
 export interface SkillTemplate {
   id: string;
   name: string;
@@ -299,6 +313,7 @@ export interface SkillTemplate {
   category: string;
   parameter_schema: Record<string, any>;
   prompt_template: string;
+  prompt_config: SkillPromptConfig;  // 结构化 prompt 配置（简单模式）
   kb_binding_strategy: 'optional' | 'required' | 'disabled';
   enable_rag: boolean;
   enable_attachment: boolean;
@@ -323,6 +338,7 @@ export interface Skill {
   category: string;
   template_id?: string;
   prompt_template: string;
+  prompt_config: SkillPromptConfig;  // 结构化 prompt 配置（简单模式）
   parameter_schema: Record<string, any>;
   kb_ids: string[];
   enable_rag: boolean;

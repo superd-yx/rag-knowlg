@@ -1,36 +1,38 @@
 'use client';
 import React, { useState, useEffect, useRef } from 'react';
-import { Button, Card, message, Tag, Typography } from 'antd';
-import { FireOutlined, CloseOutlined, FileTextOutlined, PictureOutlined, MessageOutlined } from '@ant-design/icons';
+import { Button, Card, message, Typography } from 'antd';
+import { FireOutlined, CloseOutlined, MessageOutlined } from '@ant-design/icons';
 import { chatApi, analyticsApi } from '@/services/api';
-import { ChatSession, ChatMessage, HotQuestion, Skill } from '@/types';
+import { ChatSession, ChatMessage, HotQuestion } from '@/types';
 import { useChatStore } from '@/stores';
+import { showErrorMessage } from '@/utils/errorMessage';
 import SessionList from '@/components/chat/SessionList';
 import MessageList from '@/components/chat/MessageList';
 import HotQuestions from '@/components/chat/HotQuestions';
 import SourceDrawer, { SourceItem } from '@/components/chat/SourceDrawer';
-import ChatInputBar, { SelectedKnowledgeItem } from '@/components/chat/ChatInputBar';
+import ChatInputBar from '@/components/chat/ChatInputBar';
 
 const { Text, Title } = Typography;
 
 export default function ChatPage() {
-  const { sessions, activeSessionId, messages, setSessions, setActiveSession, setMessages, addMessage, updateLastMessage, removeSession, updateSession } = useChatStore();
-  const [inputValue, setInputValue] = useState('');
+  // 输入区状态（inputValue/attachments/selectedSkill/selectedKnowledgeItems/quotedMessage）放入全局 store，
+  // 切换菜单时组件卸载也不会丢失，返回时仍可恢复输入上下文与附件预览
+  const {
+    sessions, activeSessionId, messages, setSessions, setActiveSession, setMessages, addMessage, updateLastMessage, removeSession, updateSession,
+    inputValue, setInputValue,
+    attachments, addAttachment, removeAttachment,
+    uploadingAttachment, setUploadingAttachment,
+    selectedSkill, setSelectedSkill,
+    selectedKnowledgeItems, setSelectedKnowledgeItems,
+    quotedMessage, setQuotedMessage,
+    clearInputContext,
+  } = useChatStore();
   const [loading, setLoading] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [hotQuestions, setHotQuestions] = useState<HotQuestion[]>([]);
-  // 附件：已上传到服务端，存元信息 {id, name, type}
-  const [attachments, setAttachments] = useState<Array<{id: string; name: string; type: string}>>([]);
-  const [uploadingAttachment, setUploadingAttachment] = useState(false);
-  // 引用历史对话继续提问：被引用消息对象；发送后清空
-  const [quotedMessage, setQuotedMessage] = useState<ChatMessage | null>(null);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
   const [activeSource, setActiveSource] = useState<SourceItem | null>(null);
-  // 技能选择（UI 选择器，优先于 /skill_name 文本命令）
-  const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
-  // 知识条目引用（# 触发选择，可多选）
-  const [selectedKnowledgeItems, setSelectedKnowledgeItems] = useState<SelectedKnowledgeItem[]>([]);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   // B2: 流式优化 — AbortController（切换/删除会话时中断旧流）+ token RAF 节流
   const abortRef = useRef<AbortController | null>(null);
@@ -148,18 +150,14 @@ export default function ChatPage() {
     try {
       const resp = await chatApi.uploadAttachment(sessionId, file);
       const data = resp.data.data;
-      setAttachments((prev) => [...prev, { id: data.attachment_id, name: data.file_name, type: data.file_type }]);
+      addAttachment({ id: data.attachment_id, name: data.file_name, type: data.file_type });
       message.success(`附件 ${data.file_name} 上传成功`);
     } catch (err: any) {
-      message.error(err.response?.data?.detail || '附件上传失败');
+      showErrorMessage(err, '附件上传失败');
     } finally {
       setUploadingAttachment(false);
     }
     return false;
-  };
-
-  const removeAttachment = (index: number) => {
-    setAttachments((prev) => prev.filter((_, i) => i !== index));
   };
 
   const sendMessage = async (text: string, sessionId: string) => {
@@ -186,10 +184,7 @@ export default function ChatPage() {
     const previewContent = text + (previewParts.length > 0 ? `\n\n${previewParts.join('  |  ')}` : '');
 
     addMessage({ id: 'temp-user-' + Date.now(), session_id: sessionId, role: 'user', content: previewContent, sources: [], intent: '', tokens_used: 0, created_at: new Date().toISOString(), attachments: attachments.map(a => ({ attachment_id: a.id, file_name: a.name, file_type: a.type })) });
-    setAttachments([]);
-    setQuotedMessage(null);
-    setSelectedSkill(null);
-    setSelectedKnowledgeItems([]);
+    clearInputContext();
     setLoading(true);
 
     // B2: AbortController — 切换/删除会话时中断旧流
@@ -289,9 +284,27 @@ export default function ChatPage() {
                   id: data.message_id || last.id,
                   sources: data.sources || last.sources,
                   tokens_used: data.tokens_used ?? last.tokens_used,
+                  progress: null,  // 清除进度条
                 };
               }
               setMessages(updated);
+            } else if (eventType === 'progress') {
+              // 多文档处理进度事件 — 更新最后一条 assistant 消息的 progress 字段
+              const currentMessages = useChatStore.getState().messages;
+              const updated = [...currentMessages];
+              const last = updated[updated.length - 1];
+              if (last && last.role === 'assistant') {
+                updated[updated.length - 1] = {
+                  ...last,
+                  progress: {
+                    completed: data.completed,
+                    total: data.total,
+                    doc_name: data.doc_name,
+                    status: data.status,
+                  },
+                };
+                setMessages(updated);
+              }
             } else if (eventType === 'retrieving' || eventType === 'thinking') {
               // 阶段提示事件，可扩展为 UI 提示
             } else if (data.content) {
@@ -386,7 +399,8 @@ export default function ChatPage() {
 
   // 引用对话：再次点击同一条消息则取消引用
   const handleQuote = (msg: ChatMessage) => {
-    setQuotedMessage((prev) => (prev?.id === msg.id ? null : msg));
+    const current = useChatStore.getState().quotedMessage;
+    setQuotedMessage(current?.id === msg.id ? null : msg);
   };
 
   const handleFeedback = async (messageId: string, isHelpful: boolean, comment?: string) => {
@@ -398,11 +412,6 @@ export default function ChatPage() {
     } catch (e) {
       message.error('反馈提交失败');
     }
-  };
-
-  const getFileIcon = (file: { name: string; type: string }) => {
-    if (['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(file.type)) return <PictureOutlined />;
-    return <FileTextOutlined />;
   };
 
   return (
@@ -473,17 +482,6 @@ export default function ChatPage() {
                   </div>
                 </div>
                 <Button type="text" size="small" icon={<CloseOutlined />} onClick={() => setQuotedMessage(null)} aria-label="取消引用" />
-              </div>
-            )}
-            {/* 附件预览 */}
-            {attachments.length > 0 && (
-              <div style={{ padding: '4px 16px', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                {attachments.map((file, idx) => (
-                  <Tag key={idx} closable closeIcon={<CloseOutlined />} onClose={() => removeAttachment(idx)} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                    {getFileIcon(file)}
-                    <span style={{ maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{file.name}</span>
-                  </Tag>
-                ))}
               </div>
             )}
             <div style={{ padding: '12px 16px', borderTop: '1px solid #f0f0f0' }}>

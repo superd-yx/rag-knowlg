@@ -106,6 +106,7 @@ class Settings(BaseSettings):
     LLM_MAX_TOKENS: int = 1024            # 单次回答最大 token 数
     LLM_REQUEST_TIMEOUT: int = 60         # LLM 整体请求超时（秒）
     LLM_STREAM_CHUNK_TIMEOUT: int = 30    # 流式单 chunk 超时（秒）
+    SKILL_MULTI_DOC_CONCURRENCY: int = 3  # 多文档技能执行的并行度（受 GPU 显存限制，4GB GPU 建议≤3）
 
     # RAG 检索参数
     RAG_RETRIEVAL_TOP_K: int = 10         # 各路检索召回数（融合前）

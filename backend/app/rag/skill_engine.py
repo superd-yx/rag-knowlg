@@ -14,7 +14,8 @@
 import asyncio
 import time
 import uuid
-from typing import Dict, Any, Optional, AsyncGenerator, List
+from dataclasses import dataclass
+from typing import Dict, Any, Optional, AsyncGenerator, List, Union
 
 from jinja2.sandbox import SandboxedEnvironment
 from sqlalchemy import select, func
@@ -31,6 +32,20 @@ _jinja_env = SandboxedEnvironment(
     trim_blocks=True,
     lstrip_blocks=True,
 )
+
+
+@dataclass
+class SkillProgressEvent:
+    """多文档处理进度事件（通过 execute_stream yield 传递给 chat.py）
+
+    execute_stream yield Union[str, SkillProgressEvent]：
+    - str: 文本 token，chat.py 发 SSE token 事件
+    - SkillProgressEvent: 进度事件，chat.py 发 SSE progress 事件
+    """
+    completed: int   # 已完成文档数
+    total: int       # 文档总数
+    doc_name: str    # 最近完成的文档名
+    status: str      # "started" | "completed" | "all_done"
 
 
 class SkillEngine:
@@ -63,6 +78,111 @@ class SkillEngine:
             return f"{{ rag_context }}\n\n{{ input_text }}".replace(
                 "{{ rag_context }}", rag_context or ""
             ).replace("{{ input_text }}", input_text or "")
+
+    def assemble_prompt_from_config(
+        self,
+        skill: Skill,
+        input_text: str,
+        rag_context: str = "",
+        doc_text: str = "",
+        doc_name: Optional[str] = None,
+        doc_index: Optional[int] = None,
+        total_docs: Optional[int] = None,
+    ) -> Optional[str]:
+        """从结构化 prompt_config 拼装优化 prompt（简单模式）
+
+        prompt_config 结构：
+        {
+            "role": "企业知识库助手",                    # 角色定位
+            "task": "总结文档核心要点，保留关键流程",     # 任务描述
+            "output_format": "paragraph",               # paragraph/list/markdown/json
+            "constraints": [                             # 约束条件列表
+                "字数控制在 200 字以内",
+                "保留原文术语",
+                "禁止编造"
+            ],
+            "examples": [                                # 输出示例（可选）
+                {"input": "...", "output": "..."}
+            ]
+        }
+
+        返回 None 表示未配置 prompt_config，调用方应回退到 prompt_template。
+        """
+        cfg = getattr(skill, "prompt_config", None) or {}
+        if not cfg or not isinstance(cfg, dict):
+            return None
+        # 至少要有 role 或 task 才认为是有效配置
+        if not cfg.get("role") and not cfg.get("task"):
+            return None
+
+        role = cfg.get("role", "企业知识库助手").strip()
+        task = (cfg.get("task") or "").strip()
+        output_format = cfg.get("output_format", "paragraph")
+        constraints = cfg.get("constraints") or []
+        # 兼容字符串形式（用户可能直接写成字符串而非列表）
+        if isinstance(constraints, str):
+            constraints = [c.strip() for c in constraints.split("\n") if c.strip()]
+        constraints = [c for c in constraints if c]
+        examples = cfg.get("examples") or []
+
+        # 输出格式映射
+        format_desc = {
+            "paragraph": "完整段落（不要使用列表、编号、小标题）",
+            "list": "条目列表（每条一行，带编号）",
+            "markdown": "Markdown 格式（可使用标题、列表、加粗）",
+            "json": "JSON 对象（必须是合法 JSON，不要输出其他内容）",
+        }.get(output_format, "完整段落")
+
+        # 拼装各段
+        parts: List[str] = []
+        parts.append(f"你是{role}。")
+
+        if task:
+            parts.append(f"\n任务：{task}")
+
+        # 多文档上下文（_build_single_doc_prompt 调用时传入）
+        if doc_name and doc_index and total_docs:
+            parts.append(
+                f"\n当前处理文档：「{doc_name}」（第 {doc_index}/{total_docs} 个）"
+                f"，请仅针对这一个文档执行任务。"
+            )
+
+        parts.append(f"\n输出格式：{format_desc}")
+
+        if constraints:
+            parts.append("\n约束：")
+            for c in constraints:
+                parts.append(f"- {c}")
+
+        # 文档内容（多文档模式下传入）
+        if doc_text:
+            truncated = doc_text[:4000]
+            if len(doc_text) > 4000:
+                truncated += "\n...(文档内容已截断)"
+            parts.append(f"\n## 文档内容\n{truncated}")
+
+        # RAG 上下文（单文档模式或技能 enable_rag 时传入）
+        if rag_context:
+            parts.append(f"\n## 知识库参考\n{rag_context}")
+
+        # 用户需求
+        parts.append(f"\n## 用户需求\n{input_text}")
+
+        # 示例
+        if examples and isinstance(examples, list):
+            parts.append("\n## 示例")
+            for ex in examples[:2]:  # 最多 2 个示例
+                if isinstance(ex, dict):
+                    ex_in = ex.get("input", "")
+                    ex_out = ex.get("output", "")
+                    parts.append(f"输入：{ex_in}")
+                    parts.append(f"输出：{ex_out}")
+
+        parts.append(
+            "\n请直接输出结果，不要添加额外说明、前缀或文档标题。"
+        )
+
+        return "\n".join(parts)
 
     async def _retrieve_rag_context(
         self,
@@ -135,25 +255,35 @@ class SkillEngine:
     ) -> str:
         """在 RAG 检索结果之后追加附件与知识条目上下文段
 
-        - 附件段标注 [附件 N]
-        - 知识条目段标注 [知识条目 N]
+        - 附件段标注 [附件 N]，多附件时添加"需全部处理"引导语
+        - 知识条目段标注 [知识条目 N]，多条目时添加"需全部处理"引导语
         - 空文本跳过，非空才拼接
         """
         context = rag_context or ""
 
         if attachment_texts:
-            attachment_section = "\n\n".join(
-                f"[附件 {i+1}]\n{text}" for i, text in enumerate(attachment_texts) if text
-            )
-            if attachment_section:
-                context = (context + "\n\n" if context else "") + attachment_section
+            valid = [t for t in attachment_texts if t]
+            if valid:
+                if len(valid) > 1:
+                    header = f"以下共有 {len(valid)} 个附件，请逐一处理所有附件内容，不要遗漏："
+                else:
+                    header = "附件内容："
+                section = header + "\n\n" + "\n\n".join(
+                    f"===== 附件 {i+1} =====\n{text}" for i, text in enumerate(valid)
+                )
+                context = (context + "\n\n" if context else "") + section
 
         if knowledge_texts:
-            knowledge_section = "\n\n".join(
-                f"[知识条目 {i+1}]\n{text}" for i, text in enumerate(knowledge_texts) if text
-            )
-            if knowledge_section:
-                context = (context + "\n\n" if context else "") + knowledge_section
+            valid = [t for t in knowledge_texts if t]
+            if valid:
+                if len(valid) > 1:
+                    header = f"以下共有 {len(valid)} 个知识条目文档，请逐一处理所有文档内容，不要遗漏任何一个："
+                else:
+                    header = "知识条目内容："
+                section = header + "\n\n" + "\n\n".join(
+                    f"===== 知识条目 {i+1} =====\n{text}" for i, text in enumerate(valid)
+                )
+                context = (context + "\n\n" if context else "") + section
 
         return context
 
@@ -183,6 +313,274 @@ class SkillEngine:
                     llm = generator._llm
         return llm, HumanMessage
 
+    @staticmethod
+    def _extract_word_limit(skill: Optional["Skill"], user_input: str) -> Optional[int]:
+        """从用户输入和技能约束中提取字数限制
+
+        优先级：
+        1. 用户输入中的字数要求（如「200字以内」「150字」）
+        2. 技能 prompt_config.constraints 中的字数约束（如「字数在150字以内」）
+
+        小模型对 prompt 中字数约束的遵循能力很弱，需要后置硬性压缩兜底。
+        此方法确保技能约束中的字数限制也能触发 _compress_to_limit。
+        """
+        import re
+
+        # 1. 优先从用户输入提取
+        match = re.search(r'(\d+)\s*字', user_input or "")
+        if match:
+            return int(match.group(1))
+
+        # 2. 从技能约束提取
+        if skill:
+            cfg = getattr(skill, "prompt_config", None) or {}
+            if isinstance(cfg, dict):
+                constraints = cfg.get("constraints") or []
+                if isinstance(constraints, str):
+                    constraints = [constraints]
+                for c in constraints:
+                    if not isinstance(c, str):
+                        continue
+                    m = re.search(r'(\d+)\s*字', c)
+                    if m:
+                        return int(m.group(1))
+
+        return None
+
+    def _build_single_doc_prompt(
+        self,
+        skill: Skill,
+        user_input: str,
+        doc_text: str,
+        doc_index: int,
+        total_docs: int,
+        doc_name: Optional[str] = None,
+    ) -> str:
+        """为单个文档构建独立的 prompt（多文档 map 阶段使用）
+
+        优先级：
+        1. 若 skill.prompt_config 非空，用 assemble_prompt_from_config 拼装（简单模式）
+        2. 否则用硬编码结构化指令（专业模式 fallback，含字数强化）
+
+        针对小模型指令遵循弱的问题：
+        - 明确要求"完整段落摘要"，禁止列表化输出
+        - 字数限制改为"接近 N 字"而非"以内"，避免过度压缩
+        - 设定字数区间（下限 80% × limit，上限 limit），引导合理长度
+        """
+        import re
+
+        doc_label = doc_name or f"文档 {doc_index}"
+
+        # 提取字数限制：优先从用户输入，其次从技能约束（prompt_config.constraints）
+        limit_val = self._extract_word_limit(skill, user_input)
+        if limit_val:
+            lower_bound = max(int(limit_val * 0.8), 30)
+            limit_instruction = (
+                f"\n\n**【字数要求 - 极其重要】**"
+                f"摘要长度必须接近 {limit_val} 字（{lower_bound}~{limit_val} 字）。"
+                f"- 不要低于 {lower_bound} 字：过短的摘要会丢失关键信息"
+                f"- 不要超过 {limit_val} 字：超长将被压缩"
+                f"- 必须是完整段落，不要使用列表、编号、小标题"
+                f"- 保留文档的核心信息、关键流程、重要参数"
+            )
+        else:
+            limit_instruction = ""
+
+        # 优先用 prompt_config 拼装（简单模式）
+        assembled = self.assemble_prompt_from_config(
+            skill=skill,
+            input_text=user_input,
+            rag_context="",
+            doc_text=doc_text,
+            doc_name=doc_label,
+            doc_index=doc_index,
+            total_docs=total_docs,
+        )
+        if assembled:
+            # prompt_config 已包含任务/约束，追加字数强化指令（若有）
+            return assembled + limit_instruction
+
+        # fallback：硬编码结构化指令
+        truncated = doc_text[:4000]
+        if len(doc_text) > 4000:
+            truncated += "\n...(文档内容已截断)"
+
+        return (
+            f"你是企业知识库助手。现在有 {total_docs} 个文档需要处理，"
+            f"当前处理的是「{doc_label}」（第 {doc_index}/{total_docs} 个）。"
+            f"请仅针对这一个文档执行用户需求。"
+            f"{limit_instruction}\n\n"
+            f"## 文档内容：{doc_label}\n{truncated}\n\n"
+            f"## 用户需求\n{user_input}\n\n"
+            f"请严格按用户需求输出这一个文档的结果。"
+            f"输出格式：直接输出完整段落的摘要，不要添加额外说明、前缀或文档标题。"
+        )
+
+    async def _compress_to_limit(
+        self,
+        llm,
+        text: str,
+        user_input: str,
+        skill: Optional["Skill"] = None,
+    ) -> str:
+        """如果文本超过字数限制，用 LLM 做异步压缩（最多 2 轮）；仍超长则硬截断
+
+        针对小模型指令遵循弱的问题：
+        1. prompt 用明确的角色/指令/输入/输出边界标记，避免模型把描述性语句当作输出
+        2. 压缩后验证字数，仍超长则再压一次（最多 2 轮）
+        3. 压缩目标改为"接近 N 字"而非"越短越好"，避免过度压缩
+        4. 最终兜底硬截断，保证输出严格 ≤ word_limit
+
+        字数限制来源：优先 user_input 中的明确要求，其次 skill.prompt_config.constraints。
+        """
+        import re
+
+        word_limit = self._extract_word_limit(skill, user_input) if skill else None
+        if not word_limit:
+            # skill 为空或约束中无字数限制时，回退到仅从 user_input 提取
+            word_limit_match = re.search(r'(\d+)\s*字', user_input)
+            if not word_limit_match:
+                return text
+            word_limit = int(word_limit_match.group(1))
+
+        lower_bound = max(int(word_limit * 0.7), 30)  # 下限 70%，最少 30 字
+
+        def _char_count(s: str) -> int:
+            return len(re.sub(r'\s', '', s))
+
+        def _hard_truncate(s: str) -> str:
+            cc = _char_count(s)
+            if cc <= word_limit:
+                return s
+            # 按字符数截断到 word_limit，保留完整内容
+            truncated = s[:word_limit].rstrip()
+            return truncated + "..."
+
+        current = text
+        for round_idx in range(2):  # 最多 2 轮压缩
+            cc = _char_count(current)
+            if cc <= word_limit:
+                return current
+
+            # 强化 prompt：明确目标字数区间，避免过度压缩
+            # 注意：f-string 内避免使用双引号（Python 3.11 不允许与外层相同），
+            # 引导语示例用「」书名号包裹
+            compress_prompt = (
+                f"你是文本压缩助手。\n"
+                f"任务：将下方【待压缩文本】压缩到接近 {word_limit} 字（{lower_bound}~{word_limit} 字，不含空格）。\n"
+                f"要求：\n"
+                f"- 保留核心信息、关键流程、重要参数\n"
+                f"- 必须是完整段落，不要使用列表、编号、小标题\n"
+                f"- 不要低于 {lower_bound} 字：过短会丢失关键信息\n"
+                f"- 直接输出压缩后的文本，不要任何前缀、说明、解释\n"
+                f"- 不要复述任务描述\n"
+                f"- 不要输出「以下是压缩后的文本」等引导语\n\n"
+                f"【待压缩文本开始】\n{current}\n【待压缩文本结束】\n\n"
+                f"压缩结果："
+            )
+            try:
+                from langchain_core.messages import HumanMessage as _HM
+                response = await llm.ainvoke([_HM(content=compress_prompt)])
+                compressed = getattr(response, "content", "") or ""
+                if compressed and _char_count(compressed) < cc:
+                    # 至少要变短才算有效压缩
+                    current = compressed
+                else:
+                    # LLM 返回无效或更长，直接硬截断
+                    return _hard_truncate(current)
+            except Exception as e:
+                logger.warning(f"字数压缩失败 (round {round_idx+1}): {e}")
+                return _hard_truncate(current)
+
+        # 2 轮后仍超长，硬截断兜底
+        return _hard_truncate(current)
+
+    async def _process_single_doc(
+        self,
+        llm,
+        skill: Skill,
+        user_input: str,
+        doc_text: str,
+        doc_index: int,
+        total_docs: int,
+        doc_name: Optional[str],
+        semaphore: asyncio.Semaphore,
+    ) -> tuple:
+        """处理单个文档（ainvoke + 字数压缩），受 semaphore 限流
+
+        返回 (0-based-idx, doc_name, summary)
+        """
+        import re as _re
+        async with semaphore:
+            doc_prompt = self._build_single_doc_prompt(
+                skill, user_input, doc_text, doc_index, total_docs, doc_name=doc_name
+            )
+            from langchain_core.messages import HumanMessage as _HM
+            try:
+                response = await llm.ainvoke([_HM(content=doc_prompt)])
+                summary = getattr(response, "content", "") or ""
+            except Exception as e:
+                label = doc_name or f"文档 {doc_index}"
+                logger.warning(f"{label} 处理失败: {e}")
+                summary = f"[{label} 处理失败: {e}]"
+
+            # 过短 summary 检测：可能是 LLM 复述标题或返回不完整
+            label = doc_name or f"文档 {doc_index}"
+            summary_cc = len(_re.sub(r'\s', '', summary))
+            if summary_cc < 20 and not summary.startswith("["):
+                logger.warning(f"{label} 摘要过短 ({summary_cc} 字): {summary[:50]}")
+
+            has_word_limit = self._extract_word_limit(skill, user_input) is not None
+            if has_word_limit and summary and not summary.startswith("["):
+                summary = await self._compress_to_limit(llm, summary, user_input, skill=skill)
+
+            return doc_index - 1, doc_name or f"文档 {doc_index}", summary
+
+    async def _execute_multi_doc(
+        self,
+        skill: Skill,
+        user_input: str,
+        docs: List[str],
+        params: Dict[str, Any],
+        stream: bool = False,
+        doc_names: Optional[List[str]] = None,
+    ) -> tuple:
+        """多文档并行执行：asyncio.gather + Semaphore 有界并行
+
+        每篇文档独立调用 LLM 生成摘要，含字数限制时对每篇单独压缩。
+        返回 (output_text, rendered_prompt_for_record)
+        """
+        llm, HumanMessage = self._build_llm(skill)
+        if llm is None:
+            return "LLM 未配置，无法执行技能。请联系管理员检查 LLM 配置。", ""
+
+        names = doc_names or [None] * len(docs)
+        concurrency = min(settings.SKILL_MULTI_DOC_CONCURRENCY, len(docs))
+        semaphore = asyncio.Semaphore(concurrency)
+
+        tasks = [
+            asyncio.create_task(
+                self._process_single_doc(
+                    llm, skill, user_input, doc, idx + 1, len(docs), names[idx], semaphore
+                )
+            )
+            for idx, doc in enumerate(docs)
+        ]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        sections: List[str] = []
+        for idx in range(len(docs)):
+            result = results[idx]
+            if isinstance(result, Exception):
+                label = names[idx] or f"文档 {idx + 1}"
+                logger.warning(f"{label} 处理失败: {result}")
+                sections.append(f"## {label}\n\n[{label} 处理失败: {result}]")
+            else:
+                _, doc_name, summary = result
+                sections.append(f"## {doc_name}\n\n{summary}")
+
+        return "\n\n".join(sections), "[多文档并行执行]"
+
     async def execute(
         self,
         skill: Skill,
@@ -194,6 +592,8 @@ class SkillEngine:
         stream: bool = False,
         attachment_texts: Optional[List[str]] = None,
         knowledge_texts: Optional[List[str]] = None,
+        attachment_names: Optional[List[str]] = None,
+        knowledge_names: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """非流式执行技能（API 直接调用）
 
@@ -202,15 +602,56 @@ class SkillEngine:
         start_time = time.time()
         params = input_params or {}
 
-        # 1. RAG 检索
-        rag_context = await self._retrieve_rag_context(skill, input_text, user_context or {})
-        # 1.1 追加附件 + 知识条目上下文
-        rag_context = self._augment_context(rag_context, attachment_texts, knowledge_texts)
+        # 1. RAG 检索（当用户已通过 # 引用知识条目或上传附件时，跳过 RAG 检索避免冗余干扰）
+        has_explicit_context = bool(knowledge_texts or attachment_texts)
+        if skill.enable_rag and not has_explicit_context:
+            rag_context = await self._retrieve_rag_context(skill, input_text, user_context or {})
+        else:
+            rag_context = ""
 
-        # 2. 渲染 prompt
-        rendered_prompt = self.render_prompt(
-            skill.prompt_template, input_text, rag_context, params
-        )
+        # 1.1 多文档分批处理：当有多个知识条目/附件时，对每个文档单独执行技能再合并
+        # 避免 Qwen2.5-1.5B 小模型面对长 context 时的"首文档偏见"和"指令遵循弱"问题
+        all_docs: List[str] = []
+        all_names: List[str] = []
+        if knowledge_texts:
+            kn = knowledge_names or []
+            for i, t in enumerate(knowledge_texts):
+                if t:
+                    all_docs.append(t)
+                    all_names.append(kn[i] if i < len(kn) else None)
+                else:
+                    # 空 content 条目（未解析/解析失败），记录日志便于排查
+                    skipped_name = kn[i] if i < len(kn) else f"index_{i}"
+                    logger.warning(f"技能执行跳过空内容知识条目: {skipped_name}")
+        if attachment_texts:
+            an = attachment_names or []
+            for i, t in enumerate(attachment_texts):
+                if t:
+                    all_docs.append(t)
+                    all_names.append(an[i] if i < len(an) else None)
+
+        if len(all_docs) > 1:
+            # 多文档分批：逐文档执行技能，每篇独立压缩字数
+            output_text, rendered_prompt = await self._execute_multi_doc(
+                skill, input_text, all_docs, params, stream=False, doc_names=all_names
+            )
+            rag_context = ""  # 多文档模式下 context 已在 _execute_multi_doc 内处理
+        else:
+            # 单文档或无文档：走原逻辑
+            rag_context = self._augment_context(rag_context, attachment_texts, knowledge_texts)
+            # 优先使用 prompt_config 拼装（简单模式，含约束），
+            # 否则回退到 Jinja2 模板渲染（专业模式）。
+            assembled = self.assemble_prompt_from_config(
+                skill=skill,
+                input_text=input_text,
+                rag_context=rag_context,
+            )
+            if assembled:
+                rendered_prompt = assembled
+            else:
+                rendered_prompt = self.render_prompt(
+                    skill.prompt_template, input_text, rag_context, params
+                )
 
         # 3. 创建执行记录
         user_id = uuid.UUID(user_context["user_id"]) if user_context else None
@@ -220,38 +661,45 @@ class SkillEngine:
             input_text, params, rendered_prompt,
         )
 
-        # 4. LLM 生成
-        output_text = ""
-        try:
-            llm, HumanMessage = self._build_llm(skill)
-            if llm is None:
-                output_text = "LLM 未配置，无法执行技能。请联系管理员检查 LLM 配置。"
-            else:
-                from langchain_core.messages import HumanMessage as _HM
-                response = await llm.ainvoke([_HM(content=rendered_prompt)])
-                output_text = getattr(response, "content", "") or ""
+        # 4. LLM 生成（多文档模式已在 _execute_multi_doc 内完成，跳过）
+        if len(all_docs) <= 1:
+            output_text = ""
+            try:
+                llm, HumanMessage = self._build_llm(skill)
+                if llm is None:
+                    output_text = "LLM 未配置，无法执行技能。请联系管理员检查 LLM 配置。"
+                else:
+                    from langchain_core.messages import HumanMessage as _HM
+                    response = await llm.ainvoke([_HM(content=rendered_prompt)])
+                    output_text = getattr(response, "content", "") or ""
+                    # 字数约束压缩（与 execute_stream 保持一致）
+                    word_limit = self._extract_word_limit(skill, input_text)
+                    if word_limit and output_text:
+                        output_text = await self._compress_to_limit(
+                            llm, output_text, input_text, skill=skill
+                        )
+            except Exception as e:
+                duration_ms = int((time.time() - start_time) * 1000)
+                await self._update_execution_record(
+                    execution_id, status="failed", error_message=str(e),
+                    duration_ms=duration_ms,
+                )
+                raise
 
-            duration_ms = int((time.time() - start_time) * 1000)
-            await self._update_execution_record(
-                execution_id, status="success", output_text=output_text,
-                duration_ms=duration_ms, tokens_used=len(output_text),
-            )
-            await self._increment_usage_count(skill.id)
+        duration_ms = int((time.time() - start_time) * 1000)
+        await self._update_execution_record(
+            execution_id, status="success", output_text=output_text,
+            duration_ms=duration_ms, tokens_used=len(output_text),
+        )
+        await self._increment_usage_count(skill.id)
 
-            return {
-                "execution_id": str(execution_id),
-                "output_text": output_text,
-                "duration_ms": duration_ms,
-                "tokens_used": len(output_text),
-                "rag_context_used": bool(rag_context),
-            }
-        except Exception as e:
-            duration_ms = int((time.time() - start_time) * 1000)
-            await self._update_execution_record(
-                execution_id, status="failed", error_message=str(e),
-                duration_ms=duration_ms,
-            )
-            raise
+        return {
+            "execution_id": str(execution_id),
+            "output_text": output_text,
+            "duration_ms": duration_ms,
+            "tokens_used": len(output_text),
+            "rag_context_used": bool(rag_context),
+        }
 
     async def execute_stream(
         self,
@@ -263,47 +711,190 @@ class SkillEngine:
         message_id: Optional[uuid.UUID] = None,
         attachment_texts: Optional[List[str]] = None,
         knowledge_texts: Optional[List[str]] = None,
-    ) -> AsyncGenerator[str, None]:
+        attachment_names: Optional[List[str]] = None,
+        knowledge_names: Optional[List[str]] = None,
+    ) -> AsyncGenerator[Union[str, SkillProgressEvent], None]:
         """流式执行技能（对话内 /skill_name 命令调用）
 
-        yield 逐 chunk 的 LLM 输出文本。
+        yield Union[str, SkillProgressEvent]：
+        - str: 文本 token
+        - SkillProgressEvent: 多文档处理进度事件
         执行记录在流结束后持久化。
         """
         start_time = time.time()
         params = input_params or {}
 
-        # 1. RAG 检索
-        rag_context = await self._retrieve_rag_context(skill, input_text, user_context or {})
-        # 1.1 追加附件 + 知识条目上下文
-        rag_context = self._augment_context(rag_context, attachment_texts, knowledge_texts)
+        # 1. RAG 检索（当用户已通过 # 引用知识条目或上传附件时，跳过 RAG 检索避免冗余干扰）
+        has_explicit_context = bool(knowledge_texts or attachment_texts)
+        if skill.enable_rag and not has_explicit_context:
+            rag_context = await self._retrieve_rag_context(skill, input_text, user_context or {})
+        else:
+            rag_context = ""
 
-        # 2. 渲染 prompt
-        rendered_prompt = self.render_prompt(
-            skill.prompt_template, input_text, rag_context, params
-        )
+        # 1.1 多文档分批处理：当有多个知识条目/附件时，对每个文档单独执行技能再合并
+        all_docs: List[str] = []
+        all_names: List[str] = []
+        if knowledge_texts:
+            kn = knowledge_names or []
+            for i, t in enumerate(knowledge_texts):
+                if t:
+                    all_docs.append(t)
+                    all_names.append(kn[i] if i < len(kn) else None)
+                else:
+                    # 空 content 条目（未解析/解析失败），记录日志便于排查
+                    skipped_name = kn[i] if i < len(kn) else f"index_{i}"
+                    logger.warning(f"技能执行跳过空内容知识条目: {skipped_name}")
+        if attachment_texts:
+            an = attachment_names or []
+            for i, t in enumerate(attachment_texts):
+                if t:
+                    all_docs.append(t)
+                    all_names.append(an[i] if i < len(an) else None)
 
         # 3. 创建执行记录
         user_id = uuid.UUID(user_context["user_id"]) if user_context else None
         execution_id = uuid.uuid4()
-        await self._create_execution_record(
-            execution_id, skill.id, user_id, session_id, message_id,
-            input_text, params, rendered_prompt,
-        )
-
-        # 4. LLM 流式生成
         full_response = ""
+        rendered_prompt = ""
+
         try:
-            llm, HumanMessage = self._build_llm(skill)
-            if llm is None:
-                full_response = "LLM 未配置，无法执行技能。请联系管理员检查 LLM 配置。"
-                yield full_response
+            if len(all_docs) > 1:
+                # 多文档并行：asyncio.Semaphore 有界并行 + asyncio.Queue 有序输出 + 进度事件
+                llm, HumanMessage = self._build_llm(skill)
+                if llm is None:
+                    full_response = "LLM 未配置，无法执行技能。请联系管理员检查 LLM 配置。"
+                    rendered_prompt = ""
+                    await self._create_execution_record(
+                        execution_id, skill.id, user_id, session_id, message_id,
+                        input_text, params, rendered_prompt,
+                    )
+                    yield full_response
+                else:
+                    rendered_prompt = "[多文档并行执行]"
+                    await self._create_execution_record(
+                        execution_id, skill.id, user_id, session_id, message_id,
+                        input_text, params, rendered_prompt,
+                    )
+
+                    concurrency = min(settings.SKILL_MULTI_DOC_CONCURRENCY, len(all_docs))
+                    semaphore = asyncio.Semaphore(concurrency)
+                    queue: asyncio.Queue = asyncio.Queue()
+
+                    async def _run_doc(idx: int, doc_text: str, doc_name: Optional[str]):
+                        try:
+                            result = await self._process_single_doc(
+                                llm, skill, input_text, doc_text,
+                                idx + 1, len(all_docs), doc_name, semaphore,
+                            )
+                            await queue.put(result)  # (0-based-idx, doc_name, summary)
+                        except Exception as e:
+                            label = doc_name or f"文档 {idx + 1}"
+                            await queue.put((idx, label, f"[{label} 处理失败: {e}]"))
+
+                    # 启动所有文档任务（并行，受 semaphore 限制）
+                    tasks = [
+                        asyncio.create_task(
+                            _run_doc(i, doc, all_names[i] if i < len(all_names) else None)
+                        )
+                        for i, doc in enumerate(all_docs)
+                    ]
+
+                    # 立即发送 started 进度
+                    yield SkillProgressEvent(
+                        completed=0, total=len(all_docs), doc_name="", status="started"
+                    )
+
+                    # 有序消费：按 doc index 顺序输出，缓冲乱序完成的结果
+                    next_to_yield = 0
+                    buffered: dict = {}
+                    completed_count = 0
+
+                    try:
+                        while completed_count < len(all_docs):
+                            idx, doc_name, summary = await queue.get()
+                            buffered[idx] = (doc_name, summary)
+                            completed_count += 1
+
+                            # 发送进度事件
+                            yield SkillProgressEvent(
+                                completed=completed_count, total=len(all_docs),
+                                doc_name=doc_name, status="completed",
+                            )
+
+                            # 按序输出已缓冲的结果
+                            while next_to_yield in buffered:
+                                d_name, d_summary = buffered.pop(next_to_yield)
+                                section = f"## {d_name}\n\n{d_summary}"
+                                if next_to_yield < len(all_docs) - 1:
+                                    section += "\n\n"
+                                full_response += section
+                                yield section  # yield 字符串（token）
+                                next_to_yield += 1
+
+                        yield SkillProgressEvent(
+                            completed=len(all_docs), total=len(all_docs),
+                            doc_name="", status="all_done",
+                        )
+                    finally:
+                        for t in tasks:
+                            if not t.done():
+                                t.cancel()
             else:
-                from langchain_core.messages import HumanMessage as _HM
-                async for chunk in llm.astream([_HM(content=rendered_prompt)]):
-                    content = getattr(chunk, "content", None)
-                    if content:
-                        full_response += content
-                        yield content
+                # 单文档或无文档：走原逻辑
+                rag_context = self._augment_context(rag_context, attachment_texts, knowledge_texts)
+
+                # 优先使用 prompt_config 拼装（简单模式，含约束），
+                # 否则回退到 Jinja2 模板渲染（专业模式）。
+                assembled = self.assemble_prompt_from_config(
+                    skill=skill,
+                    input_text=input_text,
+                    rag_context=rag_context,
+                )
+                if assembled:
+                    rendered_prompt = assembled
+                else:
+                    rendered_prompt = self.render_prompt(
+                        skill.prompt_template, input_text, rag_context, params
+                    )
+
+                # 检测字数限制：技能约束或用户输入中含字数限制时，
+                # 小模型对 prompt 中字数约束的遵循能力很弱，
+                # 必须用非流式 ainvoke + 后置 _compress_to_limit 硬压缩兜底。
+                # 流式输出无法替换已发送内容，因此字数限制场景强制走非流式。
+                word_limit = self._extract_word_limit(skill, input_text)
+
+                await self._create_execution_record(
+                    execution_id, skill.id, user_id, session_id, message_id,
+                    input_text, params, rendered_prompt,
+                )
+
+                llm, HumanMessage = self._build_llm(skill)
+                if llm is None:
+                    full_response = "LLM 未配置，无法执行技能。请联系管理员检查 LLM 配置。"
+                    yield full_response
+                elif word_limit:
+                    # 字数限制场景：非流式获取完整响应 → 压缩 → 一次性推送
+                    from langchain_core.messages import HumanMessage as _HM
+                    try:
+                        response = await llm.ainvoke([_HM(content=rendered_prompt)])
+                        full_response = getattr(response, "content", "") or ""
+                    except Exception as e:
+                        logger.warning(f"技能执行失败(ainvoke): {e}")
+                        full_response = f"技能执行失败: {e}"
+
+                    if full_response and not full_response.startswith("技能执行失败"):
+                        full_response = await self._compress_to_limit(
+                            llm, full_response, input_text, skill=skill
+                        )
+                    yield full_response
+                else:
+                    # 无字数限制：正常流式输出
+                    from langchain_core.messages import HumanMessage as _HM
+                    async for chunk in llm.astream([_HM(content=rendered_prompt)]):
+                        content = getattr(chunk, "content", None)
+                        if content:
+                            full_response += content
+                            yield content
 
             duration_ms = int((time.time() - start_time) * 1000)
             await self._update_execution_record(

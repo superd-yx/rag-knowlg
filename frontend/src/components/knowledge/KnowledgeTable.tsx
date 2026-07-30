@@ -10,8 +10,10 @@ export interface KnowledgeTableProps {
   bases: KnowledgeBase[];
   selectedBase: string | null;
   searchKeyword: string;
+  statusFilter: string | null;
   onBaseChange: (val: string | null) => void;
   onSearchChange: (val: string) => void;
+  onStatusFilterChange: (val: string | null) => void;
   onUploadClick: () => void;
   onBatchUploadClick: () => void;
   onEdit: (record: KnowledgeItem) => void;
@@ -30,8 +32,10 @@ export default function KnowledgeTable({
   bases,
   selectedBase,
   searchKeyword,
+  statusFilter,
   onBaseChange,
   onSearchChange,
+  onStatusFilterChange,
   onUploadClick,
   onBatchUploadClick,
   onEdit,
@@ -40,7 +44,11 @@ export default function KnowledgeTable({
   onDownload,
 }: KnowledgeTableProps) {
   const statusColor: Record<string, string> = {
-    draft: 'default', pending_review: 'processing', approved: 'success', rejected: 'error', archived: 'warning',
+    draft: 'default', pending_review: 'processing', approved: 'success', rejected: 'error', archived: 'warning', parsed: 'cyan', indexed: 'blue', failed: 'error',
+  };
+
+  const statusLabel: Record<string, string> = {
+    draft: '草稿', pending_review: '待审批', approved: '已审批', rejected: '已拒绝', archived: '已归档', parsed: '已解析', indexed: '已索引', failed: '失败',
   };
 
   const columns = [
@@ -57,7 +65,7 @@ export default function KnowledgeTable({
     },
     { title: '文件类型', dataIndex: 'file_type', key: 'file_type', width: 80 },
     { title: '状态', dataIndex: 'status', key: 'status', width: 100,
-      render: (s: string) => <Tag color={statusColor[s] || 'default'}>{s}</Tag> },
+      render: (s: string) => <Tag color={statusColor[s] || 'default'}>{statusLabel[s] || s}</Tag> },
     { title: '版本', dataIndex: 'version', key: 'version', width: 60 },
     { title: '创建者', dataIndex: 'created_by_name', key: 'created_by_name', width: 140, render: (text: string) => text || '-' },
     { title: '最后修改人', dataIndex: 'updated_by_name', key: 'updated_by_name', width: 140, render: (text: string) => text || '-' },
@@ -80,7 +88,7 @@ export default function KnowledgeTable({
 
   return (
     <Card>
-      <Space style={{ marginBottom: 16 }}>
+      <Space style={{ marginBottom: 16 }} wrap>
         <Select
           placeholder="选择知识库筛选…"
           allowClear
@@ -88,6 +96,23 @@ export default function KnowledgeTable({
           value={selectedBase ?? undefined}
           onChange={(val) => onBaseChange(val ?? null)}
           options={bases.map((b) => ({ label: b.name, value: b.id }))}
+        />
+        <Select
+          placeholder="状态筛选…"
+          allowClear
+          style={{ width: 150 }}
+          value={statusFilter ?? undefined}
+          onChange={(val) => onStatusFilterChange(val ?? null)}
+          options={[
+            { label: '已审批', value: 'approved' },
+            { label: '待审批', value: 'pending_review' },
+            { label: '草稿', value: 'draft' },
+            { label: '已拒绝', value: 'rejected' },
+            { label: '已归档', value: 'archived' },
+            { label: '已解析', value: 'parsed' },
+            { label: '已索引', value: 'indexed' },
+            { label: '失败', value: 'failed' },
+          ]}
         />
         <Input.Search
           placeholder="搜索知识…"

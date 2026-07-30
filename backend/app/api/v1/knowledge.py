@@ -1827,6 +1827,11 @@ async def search_knowledge(
         KnowledgeBase.name.label("kb_name"),
     ).where(or_(*conditions)).join(
         KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    ).where(
+        # 过滤掉 content 为 NULL 或空字符串的条目（未解析/解析失败），
+        # 避免用户在对话中引用后无法处理（技能路径下静默跳过会导致输出数量不符）
+        KnowledgeItem.content.isnot(None),
+        KnowledgeItem.content != '',
     )
     if kb_id:
         query = query.where(KnowledgeItem.kb_id == kb_id)

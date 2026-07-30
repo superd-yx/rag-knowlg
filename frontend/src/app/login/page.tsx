@@ -5,6 +5,7 @@ import { UserOutlined, LockOutlined, SafetyOutlined, SyncOutlined } from '@ant-d
 import { useRouter } from 'next/navigation';
 import { authApi, setToken } from '@/services/api';
 import { useAuthStore } from '@/stores';
+import { showErrorMessage } from '@/utils/errorMessage';
 
 const { Text } = Typography;
 
@@ -55,7 +56,7 @@ export default function LoginPage() {
       }
       finishLogin(data);
     } catch (err: any) {
-      message.error(err.response?.data?.detail || '登录失败');
+      showErrorMessage(err, '登录失败');
     } finally {
       setLoading(false);
     }
@@ -76,7 +77,7 @@ export default function LoginPage() {
       setMfaCode('');
       finishLogin(data);
     } catch (err: any) {
-      message.error(err.response?.data?.detail || 'MFA 验证失败');
+      showErrorMessage(err, 'MFA 验证失败');
     } finally {
       setLoading(false);
     }

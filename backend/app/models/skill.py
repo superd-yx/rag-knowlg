@@ -27,6 +27,9 @@ class SkillTemplate(Base):
     parameter_schema: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     # Jinja2 模板，支持 {{input_text}} {{params.xxx}} {{rag_context}}
     prompt_template: Mapped[str] = mapped_column(Text, nullable=False)
+    # 结构化 prompt 配置（简单模式）：{role, task, output_format, constraints, examples}
+    # 为空时使用 prompt_template（专业模式）；非空时由 prompt_assemble 拼装
+    prompt_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     # none/optional/required
     kb_binding_strategy: Mapped[str] = mapped_column(String(20), default="optional", nullable=False)
     enable_rag: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -63,6 +66,9 @@ class Skill(Base):
 
     template_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("skill_templates.id", ondelete="SET NULL"), nullable=True)
     prompt_template: Mapped[str] = mapped_column(Text, nullable=False)
+    # 结构化 prompt 配置（简单模式）：{role, task, output_format, constraints, examples}
+    # 为空时使用 prompt_template（专业模式）；非空时由 prompt_assemble 拼装
+    prompt_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     parameter_schema: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     # 绑定的知识库 ID 列表 ["uuid1","uuid2"]
     kb_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)

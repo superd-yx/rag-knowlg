@@ -27,7 +27,7 @@ from app.core.logging import logger
 from app.rag.retriever import HybridRetriever
 from app.rag.generator import generator
 from app.rag.embedding import embedding_manager
-from app.rag.skill_engine import skill_engine
+from app.rag.skill_engine import skill_engine, SkillProgressEvent
 from app.metrics import (
     rag_ttft_seconds, chat_cache_hits_total, chat_messages_total,
     chat_cache_requests_total,
@@ -839,6 +839,8 @@ async def _execute_skill_stream(
     user_msg: ChatMessage,
     attachment_texts: Optional[List[str]] = None,
     knowledge_texts: Optional[List[str]] = None,
+    attachment_names: Optional[List[str]] = None,
+    knowledge_names: Optional[List[str]] = None,
 ):
     """执行技能并返回 StreamingResponse 生成器
 
@@ -868,6 +870,13 @@ async def _execute_skill_stream(
         await trace.record("graph_search", "skipped", metadata={"reason": "skill_no_rag"})
         await trace.record("rerank", "skipped", metadata={"reason": "skill_no_rag"})
         await trace.record("rag_retrieval", "skipped", metadata={"reason": "skill_no_rag"})
+    else:
+        # 技能启用 RAG：检索步骤由 skill_engine 内部统一执行，链路追踪不细化到子步骤
+        await trace.record("embedding", "success", metadata={"reason": "skill_rag_internal"})
+        await trace.record("vector_search", "success", metadata={"reason": "skill_rag_internal"})
+        await trace.record("keyword_search", "success", metadata={"reason": "skill_rag_internal"})
+        await trace.record("graph_search", "success", metadata={"reason": "skill_rag_internal"})
+        await trace.record("rerank", "success", metadata={"reason": "skill_rag_internal"})
 
     async def _stream():
         # 推送 thinking 事件
@@ -891,13 +900,26 @@ async def _execute_skill_stream(
                 message_id=None,  # assistant 消息尚未创建，后续回填
                 attachment_texts=attachment_texts,
                 knowledge_texts=knowledge_texts,
+                attachment_names=attachment_names,
+                knowledge_names=knowledge_names,
             ):
-                if first_token_time is None:
-                    first_token_time = time.time()
-                    ttft = int((first_token_time - llm_start) * 1000)
-                    rag_ttft_seconds.labels(tenant_id=str(session.tenant_id) if session.tenant_id else "global").observe(ttft / 1000)
-                full_response += chunk
-                yield f"event: token\ndata: {json.dumps({'content': chunk, 'index': 0})}\n\n"
+                if isinstance(chunk, SkillProgressEvent):
+                    # 进度事件 → SSE progress
+                    progress_data = json.dumps({
+                        "completed": chunk.completed,
+                        "total": chunk.total,
+                        "doc_name": chunk.doc_name,
+                        "status": chunk.status,
+                    })
+                    yield f"event: progress\ndata: {progress_data}\n\n"
+                else:
+                    # 文本 token → SSE token
+                    if first_token_time is None:
+                        first_token_time = time.time()
+                        ttft = int((first_token_time - llm_start) * 1000)
+                        rag_ttft_seconds.labels(tenant_id=str(session.tenant_id) if session.tenant_id else "global").observe(ttft / 1000)
+                    full_response += chunk
+                    yield f"event: token\ndata: {json.dumps({'content': chunk, 'index': 0})}\n\n"
 
             # 记录 LLM 节点
             await trace.record("llm_generate", "success",
@@ -1024,6 +1046,19 @@ async def send_message(
             if skill_candidate and _skill_visible_to_user(skill_candidate, current_user):
                 skill_to_execute = skill_candidate
                 logger.info(f"UI 技能选择器命中: skill_id={skill_candidate.id}, name={skill_candidate.skill_name}")
+                # 体验优化：用户通过 UI 选中技能 + 引用知识条目/附件但未输入需求时，
+                # 前端会填充"请基于以下知识条目内容执行「技能名」技能"作为会话展示文本。
+                # 这段文本不应作为 skill_input 传给技能（会污染 prompt 且无字数约束），
+                # 改用简洁默认任务描述，让技能基于 prompt_config.task 执行。
+                # 判断条件：content 等于前端兜底文本模式，或 content 为空。
+                _ui_placeholder_patterns = (
+                    f"请基于以下知识条目内容执行「{skill_candidate.display_name}」技能",
+                    f"请基于以下附件内容执行「{skill_candidate.display_name}」技能",
+                )
+                if not query or query.strip() in _ui_placeholder_patterns:
+                    # 默认任务描述：简洁明确，不含字数限制（字数约束来自 skill.constraints）
+                    skill_input_text = f"请对以下知识条目执行「{skill_candidate.display_name}」技能"
+                    logger.info(f"空输入+技能+上下文，使用默认任务描述: {skill_input_text}")
         except (ValueError, Exception) as e:
             logger.warning(f"skill_id 解析失败: {data.skill_id}, error: {e}")
 
@@ -1045,6 +1080,7 @@ async def send_message(
         trace.intent = "skill"
         # 收集附件文本（技能路径下附件作为上下文段送入 skill_engine）
         attachment_texts_for_skill: List[str] = []
+        attachment_names_for_skill: List[str] = []  # 与 attachment_texts 平行的文件名列表
         attachment_meta: list = []
         if data.attachment_ids:
             att_result = await db.execute(
@@ -1057,6 +1093,7 @@ async def send_message(
             for att in atts:
                 att.message_id = user_msg.id
                 attachment_texts_for_skill.append(att.parsed_text)
+                attachment_names_for_skill.append(att.file_name or "附件")
                 attachment_meta.append({
                     "attachment_id": str(att.id),
                     "file_name": att.file_name,
@@ -1069,6 +1106,7 @@ async def send_message(
 
         # 收集知识条目文本（# 引用的条目）
         knowledge_texts_for_skill: List[str] = []
+        knowledge_names_for_skill: List[str] = []  # 与 knowledge_texts 平行的标题列表
         if data.knowledge_item_ids:
             from app.models.knowledge import KnowledgeItem
             try:
@@ -1081,6 +1119,7 @@ async def send_message(
                 for item in items:
                     if await _knowledge_item_visible_to_user(item, current_user, db):
                         knowledge_texts_for_skill.append(item.content or '')
+                        knowledge_names_for_skill.append(item.title or "知识条目")
             except (ValueError, Exception) as e:
                 logger.warning(f"knowledge_item_ids 解析失败: {e}")
 
@@ -1094,6 +1133,8 @@ async def send_message(
             user_msg=user_msg,
             attachment_texts=attachment_texts_for_skill,
             knowledge_texts=knowledge_texts_for_skill,
+            attachment_names=attachment_names_for_skill,
+            knowledge_names=knowledge_names_for_skill,
         )
 
     # 文本命令未命中技能：返回友好提示（不进入 RAG 流程）

@@ -10,6 +10,7 @@ import {
 import { useRouter, usePathname } from 'next/navigation';
 import { useAuthStore } from '@/stores';
 import { clearToken, authApi } from '@/services/api';
+import { showErrorMessage } from '@/utils/errorMessage';
 
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
@@ -68,7 +69,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       }
       message.success('头像上传成功');
     } catch (err: any) {
-      message.error(err.response?.data?.detail || '头像上传失败');
+      showErrorMessage(err, '头像上传失败');
     }
   };
 
@@ -85,7 +86,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
       passwordForm.resetFields();
     } catch (err: any) {
       if (err.response?.data?.detail) {
-        message.error(err.response.data.detail);
+        showErrorMessage(err, '密码修改失败');
       }
     } finally {
       setPasswordLoading(false);

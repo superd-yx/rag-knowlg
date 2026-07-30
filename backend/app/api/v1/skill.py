@@ -121,6 +121,7 @@ async def create_template(
         category=data.category,
         parameter_schema=data.parameter_schema,
         prompt_template=data.prompt_template,
+        prompt_config=data.prompt_config,
         kb_binding_strategy=data.kb_binding_strategy,
         enable_rag=data.enable_rag,
         enable_attachment=data.enable_attachment,
@@ -156,6 +157,7 @@ async def update_template(
     template.category = data.category
     template.parameter_schema = data.parameter_schema
     template.prompt_template = data.prompt_template
+    template.prompt_config = data.prompt_config
     template.kb_binding_strategy = data.kb_binding_strategy
     template.enable_rag = data.enable_rag
     template.enable_attachment = data.enable_attachment
@@ -224,6 +226,34 @@ async def list_my_skills(
     return result.scalars().all()
 
 
+# ==================== 分类 ====================
+# 注意：静态路径必须声明在动态路径 /{skill_id} 之前，否则会被拦截返回 422
+
+@router.get("/categories", response_model=list)
+async def list_categories(
+    current_user: dict = Depends(get_current_user),
+):
+    """获取技能分类列表"""
+    return SKILL_CATEGORIES
+
+
+# ==================== 执行历史 ====================
+
+@router.get("/executions", response_model=List[SkillExecutionResponse])
+async def list_my_executions(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """我的技能执行历史"""
+    query = select(SkillExecution).where(
+        SkillExecution.user_id == uuid.UUID(current_user["user_id"])
+    ).order_by(SkillExecution.created_at.desc()).limit(limit).offset(offset)
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
 @router.get("/{skill_id}", response_model=SkillResponse)
 async def get_skill(
     skill_id: uuid.UUID,
@@ -274,6 +304,7 @@ async def create_skill(
         icon=data.icon,
         category=data.category,
         prompt_template=data.prompt_template,
+        prompt_config=data.prompt_config,
         parameter_schema=data.parameter_schema,
         kb_ids=data.kb_ids,
         enable_rag=data.enable_rag,
@@ -330,6 +361,7 @@ async def create_skill_from_template(
         category=template.category,
         template_id=template.id,
         prompt_template=data.prompt_template or template.prompt_template,
+        prompt_config=data.prompt_config or template.prompt_config,
         parameter_schema=template.parameter_schema,
         kb_ids=data.kb_ids,
         enable_rag=template.enable_rag,
@@ -368,8 +400,8 @@ async def update_skill(
 
     # 按字段更新（仅非 None 值）
     update_fields = ["display_name", "description", "icon", "prompt_template",
-                     "parameter_schema", "kb_ids", "enable_rag", "enable_attachment",
-                     "llm_config", "output_format", "visibility", "status"]
+                     "prompt_config", "parameter_schema", "kb_ids", "enable_rag",
+                     "enable_attachment", "llm_config", "output_format", "visibility", "status"]
     for field in update_fields:
         value = getattr(data, field)
         if value is not None:
@@ -478,23 +510,6 @@ async def execute_skill(
         raise HTTPException(status_code=500, detail=f"技能执行失败: {e}")
 
 
-# ==================== 执行历史 ====================
-
-@router.get("/executions", response_model=List[SkillExecutionResponse])
-async def list_my_executions(
-    limit: int = Query(50, ge=1, le=200),
-    offset: int = Query(0, ge=0),
-    current_user: dict = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """我的技能执行历史"""
-    query = select(SkillExecution).where(
-        SkillExecution.user_id == uuid.UUID(current_user["user_id"])
-    ).order_by(SkillExecution.created_at.desc()).limit(limit).offset(offset)
-    result = await db.execute(query)
-    return result.scalars().all()
-
-
 @router.get("/{skill_id}/executions", response_model=List[SkillExecutionResponse])
 async def list_skill_executions(
     skill_id: uuid.UUID,
@@ -515,13 +530,3 @@ async def list_skill_executions(
     ).order_by(SkillExecution.created_at.desc()).limit(limit)
     result = await db.execute(query)
     return result.scalars().all()
-
-
-# ==================== 分类 ====================
-
-@router.get("/categories", response_model=list)
-async def list_categories(
-    current_user: dict = Depends(get_current_user),
-):
-    """获取技能分类列表"""
-    return SKILL_CATEGORIES

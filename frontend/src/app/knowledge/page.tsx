@@ -18,6 +18,7 @@ export default function KnowledgePage() {
   const [uploadModalOpen, setUploadModalOpen] = useState(false);
   const [selectedBase, setSelectedBase] = useState<string | null>(null);
   const [searchKeyword, setSearchKeyword] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string | null>(null);
   const [baseSearchKeyword, setBaseSearchKeyword] = useState('');
   const [form] = Form.useForm();
   const [editModalOpen, setEditModalOpen] = useState(false);
@@ -367,14 +368,22 @@ export default function KnowledgePage() {
   };
 
   const filteredItems = useMemo(() => {
-    if (!searchKeyword.trim()) return items;
-    const kw = searchKeyword.trim().toLowerCase();
-    return items.filter((item) =>
-      (item.title || '').toLowerCase().includes(kw) ||
-      (item.content || '').toLowerCase().includes(kw) ||
-      (item.id || '').toLowerCase().includes(kw)
-    );
-  }, [items, searchKeyword]);
+    let result = items;
+    // 状态筛选
+    if (statusFilter) {
+      result = result.filter((item) => item.status === statusFilter);
+    }
+    // 关键词搜索
+    if (searchKeyword.trim()) {
+      const kw = searchKeyword.trim().toLowerCase();
+      result = result.filter((item) =>
+        (item.title || '').toLowerCase().includes(kw) ||
+        (item.content || '').toLowerCase().includes(kw) ||
+        (item.id || '').toLowerCase().includes(kw)
+      );
+    }
+    return result;
+  }, [items, searchKeyword, statusFilter]);
 
   const filteredBases = useMemo(() => {
     if (!baseSearchKeyword.trim()) return bases;
@@ -396,8 +405,10 @@ export default function KnowledgePage() {
             bases={bases}
             selectedBase={selectedBase}
             searchKeyword={searchKeyword}
+            statusFilter={statusFilter}
             onBaseChange={(val) => { setSelectedBase(val); loadItems(val); }}
             onSearchChange={setSearchKeyword}
+            onStatusFilterChange={setStatusFilter}
             onUploadClick={() => setUploadModalOpen(true)}
             onBatchUploadClick={openBatchUploadModal}
             onEdit={handleEdit}
