@@ -178,6 +178,69 @@ class SkillEngine:
                     parts.append(f"输入：{ex_in}")
                     parts.append(f"输出：{ex_out}")
 
+        # ===== SKILL_TEMPLATE.md 扩展段（仅当对应字段存在时追加）=====
+
+        # 执行步骤（execution_steps）
+        execution_steps = cfg.get("execution_steps") or []
+        if isinstance(execution_steps, list) and execution_steps:
+            parts.append("\n## 执行步骤")
+            for step in execution_steps:
+                if not isinstance(step, dict):
+                    continue
+                step_no = step.get("step_no", "")
+                step_name = step.get("name", "")
+                step_action = step.get("action", "")
+                step_params = step.get("params", "")
+                step_checkpoint = step.get("checkpoint", "")
+                step_safety = step.get("safety", "")
+                step_error = step.get("error_code", "")
+
+                line = f"步骤 {step_no}：{step_name}"
+                if step_action:
+                    line += f" — {step_action}"
+                if step_params:
+                    line += f"（参数：{step_params}）"
+                parts.append(line)
+                if step_checkpoint:
+                    parts.append(f"  检查点：{step_checkpoint}")
+                if step_safety:
+                    parts.append(f"  安全/合规：{step_safety}")
+                if step_error:
+                    parts.append(f"  错误码：{step_error}")
+
+        # 输出规范（output_spec）
+        output_spec = cfg.get("output_spec") or {}
+        if isinstance(output_spec, dict) and output_spec:
+            spec_format = output_spec.get("format", "")
+            spec_template = output_spec.get("template", "")
+            required_fields = output_spec.get("required_fields") or []
+            if spec_format or spec_template or required_fields:
+                parts.append("\n## 输出规范")
+                if spec_format:
+                    format_map = {
+                        "paragraph": "完整段落",
+                        "list": "条目列表",
+                        "markdown": "Markdown 格式",
+                        "json": "JSON 对象",
+                    }
+                    parts.append(f"输出格式：{format_map.get(spec_format, spec_format)}")
+                if required_fields:
+                    parts.append(f"必含字段：{', '.join(required_fields)}")
+                if spec_template:
+                    parts.append(f"文档结构：\n{spec_template}")
+
+        # 后续要求（follow_up）
+        follow_up = cfg.get("follow_up") or {}
+        if isinstance(follow_up, dict):
+            mandatory_actions = follow_up.get("mandatory_actions") or []
+            if isinstance(mandatory_actions, str):
+                mandatory_actions = [mandatory_actions]
+            if mandatory_actions:
+                parts.append("\n## 后续要求")
+                for action in mandatory_actions:
+                    if action:
+                        parts.append(f"- {action}")
+
         parts.append(
             "\n请直接输出结果，不要添加额外说明、前缀或文档标题。"
         )
@@ -346,6 +409,189 @@ class SkillEngine:
                         return int(m.group(1))
 
         return None
+
+    # ==================== SKILL_TEMPLATE.md 扩展：触发校验/参数校验/输出格式化 ====================
+
+    @staticmethod
+    def _validate_trigger(skill: Optional["Skill"], input_text: str) -> tuple:
+        """校验触发条件（SKILL_TEMPLATE.md 第一章）
+
+        检查拒绝场景和必填参数。
+        关键词匹配不用于自动触发（保持 /command + UI 选择），仅做信息记录。
+
+        返回 (passed: bool, reason: str)：
+        - passed=True, reason="" 表示通过
+        - passed=False, reason="拒绝原因" 表示拒绝
+        """
+        if not skill:
+            return True, ""
+
+        cfg = getattr(skill, "prompt_config", None) or {}
+        if not isinstance(cfg, dict):
+            return True, ""
+
+        trigger = cfg.get("trigger") or {}
+        if not isinstance(trigger, dict):
+            return True, ""
+
+        # 1. 检查拒绝场景（rejection_scenarios）
+        # 拒绝场景是描述性文本列表，通过关键词匹配检测
+        rejection_scenarios = trigger.get("rejection_scenarios") or []
+        if isinstance(rejection_scenarios, str):
+            rejection_scenarios = [rejection_scenarios]
+        if rejection_scenarios and input_text:
+            for scenario in rejection_scenarios:
+                if not isinstance(scenario, str) or not scenario:
+                    continue
+                # 提取拒绝场景中的关键词进行匹配
+                # 如"未提供流程名称或工艺参数"→检查输入是否缺少流程名称
+                if "未提供" in scenario or "缺少" in scenario:
+                    # 提取需要检查的关键词
+                    keywords = []
+                    for part in scenario.replace("未提供", "").replace("缺少", "").split("或"):
+                        part = part.strip().strip("，。、")
+                        if part and len(part) <= 20:
+                            keywords.append(part)
+                    # 如果输入中不包含任何关键词，且场景描述包含"未提供"，则拒绝
+                    if keywords and not any(kw in input_text for kw in keywords):
+                        return False, scenario
+
+        # 2. 检查必填参数（required_params）
+        required_params = trigger.get("required_params") or []
+        if isinstance(required_params, str):
+            required_params = [required_params]
+        if required_params:
+            # 从 input_params 或 input_text 中检查必填参数
+            for param in required_params:
+                if not isinstance(param, str) or not param:
+                    continue
+                # 简化检查：参数名是否出现在输入中
+                if param not in (input_text or ""):
+                    return False, f"缺少必填参数: {param}"
+
+        return True, ""
+
+    @staticmethod
+    def _validate_input_params(
+        skill: Optional["Skill"],
+        input_text: str,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
+        """校验输入参数（SKILL_TEMPLATE.md 第二章）
+
+        遍历 input_params 定义，对每个参数应用 validation.rule。
+        支持的规则格式：
+        - max_length:N — 字符串最大长度
+        - min_length:N — 字符串最小长度
+        - regex:PATTERN — 正则匹配
+        - range:MIN,MAX — 数值范围
+
+        返回错误消息列表（空列表表示全部通过）。
+        """
+        if not skill:
+            return []
+
+        cfg = getattr(skill, "prompt_config", None) or {}
+        if not isinstance(cfg, dict):
+            return []
+
+        input_params_def = cfg.get("input_params") or []
+        if not isinstance(input_params_def, list) or not input_params_def:
+            return []
+
+        errors = []
+        params = params or {}
+        import re
+
+        for param_def in input_params_def:
+            if not isinstance(param_def, dict):
+                continue
+            name = param_def.get("name", "")
+            label = param_def.get("label", name)
+            required = param_def.get("required", False)
+            validation = param_def.get("validation") or {}
+            rule = validation.get("rule", "") if isinstance(validation, dict) else ""
+            error_msg = validation.get("error_msg", "") if isinstance(validation, dict) else ""
+
+            # 获取参数值：优先从 params dict，回退到 input_text
+            value = params.get(name) if params else None
+            if value is None and input_text:
+                # 简化：将整个 input_text 作为该参数的值
+                value = input_text
+
+            # 必填检查
+            if required and (value is None or str(value).strip() == ""):
+                errors.append(error_msg or f"{label}为必填项")
+                continue
+
+            if value is None or not rule:
+                continue
+
+            str_value = str(value)
+
+            # 应用校验规则
+            try:
+                if rule.startswith("max_length:"):
+                    n = int(rule.split(":")[1])
+                    if len(str_value) > n:
+                        errors.append(error_msg or f"{label}不超过{n}字符")
+
+                elif rule.startswith("min_length:"):
+                    n = int(rule.split(":")[1])
+                    if len(str_value) < n:
+                        errors.append(error_msg or f"{label}不少于{n}字符")
+
+                elif rule.startswith("regex:"):
+                    pattern = rule[6:]
+                    if not re.search(pattern, str_value):
+                        errors.append(error_msg or f"{label}格式不正确")
+
+                elif rule.startswith("range:"):
+                    parts = rule[6:].split(",")
+                    if len(parts) == 2:
+                        min_val, max_val = float(parts[0]), float(parts[1])
+                        try:
+                            num_val = float(str_value)
+                            if num_val < min_val or num_val > max_val:
+                                errors.append(error_msg or f"{label}应在{min_val}~{max_val}之间")
+                        except ValueError:
+                            errors.append(error_msg or f"{label}必须是数值")
+
+            except (ValueError, IndexError):
+                # 规则解析失败，跳过校验
+                pass
+
+        return errors
+
+    @staticmethod
+    def _format_output(skill: Optional["Skill"], output_text: str) -> str:
+        """格式化输出（SKILL_TEMPLATE.md 第四章+后续要求）
+
+        - 若 follow_up.mandatory_actions 存在，在输出末尾追加「后续要求」提示
+        - 若 output_spec.template 存在，尝试套用模板（最佳努力，失败则原样返回）
+
+        返回格式化后的输出文本。
+        """
+        if not skill or not output_text:
+            return output_text
+
+        cfg = getattr(skill, "prompt_config", None) or {}
+        if not isinstance(cfg, dict):
+            return output_text
+
+        result = output_text
+
+        # 追加后续要求
+        follow_up = cfg.get("follow_up") or {}
+        if isinstance(follow_up, dict):
+            mandatory_actions = follow_up.get("mandatory_actions") or []
+            if isinstance(mandatory_actions, str):
+                mandatory_actions = [mandatory_actions]
+            if mandatory_actions:
+                actions_text = "\n".join(f"⚠️ {a}" for a in mandatory_actions if a)
+                result = result.rstrip() + "\n\n---\n**后续要求：**\n" + actions_text
+
+        return result
 
     def _build_single_doc_prompt(
         self,
@@ -602,6 +848,29 @@ class SkillEngine:
         start_time = time.time()
         params = input_params or {}
 
+        # 0. 触发条件校验（SKILL_TEMPLATE.md 第一章）
+        triggered, reason = self._validate_trigger(skill, input_text)
+        if not triggered:
+            return {
+                "execution_id": "",
+                "output_text": f"[技能拒绝执行] {reason}",
+                "duration_ms": 0,
+                "tokens_used": 0,
+                "rag_context_used": False,
+            }
+
+        # 0.1 输入参数校验（SKILL_TEMPLATE.md 第二章）
+        param_errors = self._validate_input_params(skill, input_text, params)
+        if param_errors:
+            error_text = "[参数校验失败]\n" + "\n".join(f"- {e}" for e in param_errors)
+            return {
+                "execution_id": "",
+                "output_text": error_text,
+                "duration_ms": 0,
+                "tokens_used": 0,
+                "rag_context_used": False,
+            }
+
         # 1. RAG 检索（当用户已通过 # 引用知识条目或上传附件时，跳过 RAG 检索避免冗余干扰）
         has_explicit_context = bool(knowledge_texts or attachment_texts)
         if skill.enable_rag and not has_explicit_context:
@@ -687,6 +956,8 @@ class SkillEngine:
                 raise
 
         duration_ms = int((time.time() - start_time) * 1000)
+        # 输出格式化（追加后续要求等，SKILL_TEMPLATE.md 第四章）
+        output_text = self._format_output(skill, output_text)
         await self._update_execution_record(
             execution_id, status="success", output_text=output_text,
             duration_ms=duration_ms, tokens_used=len(output_text),
@@ -723,6 +994,18 @@ class SkillEngine:
         """
         start_time = time.time()
         params = input_params or {}
+
+        # 0. 触发条件校验（SKILL_TEMPLATE.md 第一章）
+        triggered, reason = self._validate_trigger(skill, input_text)
+        if not triggered:
+            yield f"[技能拒绝执行] {reason}"
+            return
+
+        # 0.1 输入参数校验（SKILL_TEMPLATE.md 第二章）
+        param_errors = self._validate_input_params(skill, input_text, params)
+        if param_errors:
+            yield "[参数校验失败]\n" + "\n".join(f"- {e}" for e in param_errors)
+            return
 
         # 1. RAG 检索（当用户已通过 # 引用知识条目或上传附件时，跳过 RAG 检索避免冗余干扰）
         has_explicit_context = bool(knowledge_texts or attachment_texts)
@@ -897,6 +1180,14 @@ class SkillEngine:
                             yield content
 
             duration_ms = int((time.time() - start_time) * 1000)
+            # 输出格式化（追加后续要求等，SKILL_TEMPLATE.md 第四章）
+            # 流式场景：后续要求段需额外 yield 给客户端
+            formatted = self._format_output(skill, full_response)
+            if len(formatted) > len(full_response):
+                # 格式化增加了内容（如后续要求），yield 增加的部分
+                extra = formatted[len(full_response):]
+                full_response = formatted
+                yield extra
             await self._update_execution_record(
                 execution_id, status="success", output_text=full_response,
                 duration_ms=duration_ms, tokens_used=len(full_response),

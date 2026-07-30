@@ -1,14 +1,19 @@
 'use client';
 
-import React, { useState, useMemo, useEffect } from 'react';
-import { Input, Select, Button, Radio, Space, Tag, Tooltip, Divider, message } from 'antd';
+import React, { useState, useMemo } from 'react';
+import {
+  Input, Select, Button, Radio, Tabs, Tag, Tooltip, Divider, message,
+  Switch, InputNumber, Typography,
+} from 'antd';
 import {
   FormOutlined, CodeOutlined, EyeOutlined, PlusOutlined, DeleteOutlined,
-  BulbOutlined, CheckCircleOutlined,
+  BulbOutlined, CheckCircleOutlined, SettingOutlined, ThunderboltOutlined,
+  AppstoreOutlined, FileTextOutlined, CheckSquareOutlined, OrderedListOutlined,
 } from '@ant-design/icons';
 import type { SkillPromptConfig } from '@/types';
 
 const { TextArea } = Input;
+const { Text } = Typography;
 
 export interface SkillPromptEditorProps {
   value: {
@@ -19,25 +24,31 @@ export interface SkillPromptEditorProps {
 }
 
 /**
- * 技能 Prompt 编辑器 — 简单模式 + 专业模式混合
+ * 技能 Prompt 编辑器 — 简单模式（6 Tab 结构化表单）+ 专业模式（Jinja2 模板）
  *
- * 简单模式：结构化表单（角色/任务/输出格式/约束/示例），系统自动拼装高质量 prompt
- * 专业模式：TextArea + 变量提示 + 实时预览，给高级用户完全控制
+ * 简单模式 6 个 Tab（对齐 SKILL_TEMPLATE.md 通用模板）：
+ *   1. 基础配置 — role / task / output_format / constraints / examples / metadata
+ *   2. 触发条件 — trigger (keywords / required_params / rejection_scenarios)
+ *   3. 输入参数 — input_params (数组，含 validation)
+ *   4. 执行步骤 — execution_steps (数组，含 checkpoint / safety / error_code)
+ *   5. 输出规范 — output_spec (template / required_fields / format)
+ *   6. 后续要求 — follow_up (mandatory_actions)
  *
  * 设计要点：
- * - 两种模式切换时保留数据：简单模式字段 ↔ 专业模式 prompt_template（通过"生成"同步）
- * - 简单模式实时预览拼装后的 prompt（只读）
+ * - 两种模式切换时保留数据：简单模式字段 → 专业模式 prompt_template（通过"生成"同步）
+ * - 简单模式底部实时预览拼装后的 prompt（只读）
  * - 专业模式显示可用变量提示和片段快捷插入
+ * - 所有新增字段可选，向后兼容旧 prompt_config
  */
 export default function SkillPromptEditor({ value, onChange }: SkillPromptEditorProps) {
   // 模式：simple（简单模式）/ professional（专业模式）
-  // 默认使用简单模式（结构化表单），用户可手动切换到专业模式
   const [mode, setMode] = useState<'simple' | 'professional'>('simple');
+  const [activeTab, setActiveTab] = useState('basic');
 
   const cfg: SkillPromptConfig = value?.prompt_config || {};
   const promptTemplate: string = value?.prompt_template || '';
 
-  // 简单模式字段更新
+  // ===== 通用更新 =====
   const updateCfg = (patch: Partial<SkillPromptConfig>) => {
     onChange({
       prompt_template: promptTemplate,
@@ -45,52 +56,152 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
     });
   };
 
-  // 添加约束
-  const addConstraint = () => {
-    const constraints = [...(cfg.constraints || []), ''];
-    updateCfg({ constraints });
-  };
-
-  // 更新约束
+  // ===== 基础配置：约束 =====
+  const addConstraint = () => updateCfg({ constraints: [...(cfg.constraints || []), ''] });
   const updateConstraint = (idx: number, val: string) => {
     const constraints = [...(cfg.constraints || [])];
     constraints[idx] = val;
     updateCfg({ constraints });
   };
+  const removeConstraint = (idx: number) =>
+    updateCfg({ constraints: (cfg.constraints || []).filter((_, i) => i !== idx) });
 
-  // 删除约束
-  const removeConstraint = (idx: number) => {
-    const constraints = (cfg.constraints || []).filter((_, i) => i !== idx);
-    updateCfg({ constraints });
-  };
-
-  // 添加示例
-  const addExample = () => {
-    const examples = [...(cfg.examples || []), { input: '', output: '' }];
-    updateCfg({ examples });
-  };
-
-  // 更新示例
+  // ===== 基础配置：示例 =====
+  const addExample = () =>
+    updateCfg({ examples: [...(cfg.examples || []), { input: '', output: '' }] });
   const updateExample = (idx: number, field: 'input' | 'output', val: string) => {
     const examples = [...(cfg.examples || [])];
     examples[idx] = { ...examples[idx], [field]: val };
     updateCfg({ examples });
   };
+  const removeExample = (idx: number) =>
+    updateCfg({ examples: (cfg.examples || []).filter((_, i) => i !== idx) });
 
-  // 删除示例
-  const removeExample = (idx: number) => {
-    const examples = (cfg.examples || []).filter((_, i) => i !== idx);
-    updateCfg({ examples });
+  // ===== 基础配置：元信息 metadata =====
+  const updateMetadata = (patch: Partial<NonNullable<SkillPromptConfig['metadata']>>) =>
+    updateCfg({ metadata: { ...(cfg.metadata || {}), ...patch } });
+
+  // ===== 触发条件 trigger =====
+  const updateTrigger = (patch: Partial<NonNullable<SkillPromptConfig['trigger']>>) =>
+    updateCfg({ trigger: { ...(cfg.trigger || {}), ...patch } });
+
+  const addTriggerKeyword = () =>
+    updateTrigger({ keywords: [...(cfg.trigger?.keywords || []), ''] });
+  const updateTriggerKeyword = (idx: number, val: string) => {
+    const keywords = [...(cfg.trigger?.keywords || [])];
+    keywords[idx] = val;
+    updateTrigger({ keywords });
   };
+  const removeTriggerKeyword = (idx: number) =>
+    updateTrigger({ keywords: (cfg.trigger?.keywords || []).filter((_, i) => i !== idx) });
 
-  // 简单模式实时预览：拼装最终 prompt（与后端 assemble_prompt_from_config 逻辑对齐）
+  const addRequiredParam = () =>
+    updateTrigger({ required_params: [...(cfg.trigger?.required_params || []), ''] });
+  const updateRequiredParam = (idx: number, val: string) => {
+    const required_params = [...(cfg.trigger?.required_params || [])];
+    required_params[idx] = val;
+    updateTrigger({ required_params });
+  };
+  const removeRequiredParam = (idx: number) =>
+    updateTrigger({
+      required_params: (cfg.trigger?.required_params || []).filter((_, i) => i !== idx),
+    });
+
+  const addRejectionScenario = () =>
+    updateTrigger({ rejection_scenarios: [...(cfg.trigger?.rejection_scenarios || []), ''] });
+  const updateRejectionScenario = (idx: number, val: string) => {
+    const rejection_scenarios = [...(cfg.trigger?.rejection_scenarios || [])];
+    rejection_scenarios[idx] = val;
+    updateTrigger({ rejection_scenarios });
+  };
+  const removeRejectionScenario = (idx: number) =>
+    updateTrigger({
+      rejection_scenarios: (cfg.trigger?.rejection_scenarios || []).filter((_, i) => i !== idx),
+    });
+
+  // ===== 输入参数 input_params =====
+  const addInputParam = () =>
+    updateCfg({
+      input_params: [
+        ...(cfg.input_params || []),
+        { name: '', label: '', type: 'text', required: false, description: '' },
+      ],
+    });
+  const updateInputParam = (
+    idx: number,
+    patch: Partial<NonNullable<SkillPromptConfig['input_params']>[0]>
+  ) => {
+    const params = [...(cfg.input_params || [])];
+    params[idx] = { ...params[idx], ...patch };
+    updateCfg({ input_params: params });
+  };
+  const removeInputParam = (idx: number) =>
+    updateCfg({ input_params: (cfg.input_params || []).filter((_, i) => i !== idx) });
+
+  // ===== 执行步骤 execution_steps =====
+  const addExecutionStep = () =>
+    updateCfg({
+      execution_steps: [
+        ...(cfg.execution_steps || []),
+        { step_no: String((cfg.execution_steps?.length || 0) + 1), name: '' },
+      ],
+    });
+  const updateExecutionStep = (
+    idx: number,
+    patch: Partial<NonNullable<SkillPromptConfig['execution_steps']>[0]>
+  ) => {
+    const steps = [...(cfg.execution_steps || [])];
+    steps[idx] = { ...steps[idx], ...patch };
+    updateCfg({ execution_steps: steps });
+  };
+  const removeExecutionStep = (idx: number) =>
+    updateCfg({ execution_steps: (cfg.execution_steps || []).filter((_, i) => i !== idx) });
+
+  // ===== 输出规范 output_spec =====
+  const updateOutputSpec = (patch: Partial<NonNullable<SkillPromptConfig['output_spec']>>) =>
+    updateCfg({ output_spec: { ...(cfg.output_spec || {}), ...patch } });
+
+  const addRequiredField = () =>
+    updateOutputSpec({ required_fields: [...(cfg.output_spec?.required_fields || []), ''] });
+  const updateRequiredField = (idx: number, val: string) => {
+    const required_fields = [...(cfg.output_spec?.required_fields || [])];
+    required_fields[idx] = val;
+    updateOutputSpec({ required_fields });
+  };
+  const removeRequiredField = (idx: number) =>
+    updateOutputSpec({
+      required_fields: (cfg.output_spec?.required_fields || []).filter((_, i) => i !== idx),
+    });
+
+  // ===== 后续要求 follow_up =====
+  const addMandatoryAction = () =>
+    updateCfg({
+      follow_up: {
+        ...(cfg.follow_up || {}),
+        mandatory_actions: [...(cfg.follow_up?.mandatory_actions || []), ''],
+      },
+    });
+  const updateMandatoryAction = (idx: number, val: string) => {
+    const actions = [...(cfg.follow_up?.mandatory_actions || [])];
+    actions[idx] = val;
+    updateCfg({ follow_up: { ...(cfg.follow_up || {}), mandatory_actions: actions } });
+  };
+  const removeMandatoryAction = (idx: number) =>
+    updateCfg({
+      follow_up: {
+        ...(cfg.follow_up || {}),
+        mandatory_actions: (cfg.follow_up?.mandatory_actions || []).filter(
+          (_, i) => i !== idx
+        ),
+      },
+    });
+
+  // ===== 实时预览：拼装最终 prompt（与后端 assemble_prompt_from_config 逻辑对齐）=====
   const previewPrompt = useMemo(() => {
     const parts: string[] = [];
     parts.push(`你是${cfg.role || '企业知识库助手'}。`);
 
-    if (cfg.task) {
-      parts.push(`\n任务：${cfg.task}`);
-    }
+    if (cfg.task) parts.push(`\n任务：${cfg.task}`);
 
     const formatDesc = {
       paragraph: '完整段落（不要使用列表、编号、小标题）',
@@ -98,37 +209,64 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
       markdown: 'Markdown 格式（可使用标题、列表、加粗）',
       json: 'JSON 对象（必须是合法 JSON，不要输出其他内容）',
     }[cfg.output_format || 'paragraph'] || '完整段落';
-
     parts.push(`\n输出格式：${formatDesc}`);
 
-    if (cfg.constraints && cfg.constraints.length > 0) {
+    if (cfg.constraints?.length) {
       parts.push('\n约束：');
       cfg.constraints.filter(c => c).forEach(c => parts.push(`- ${c}`));
     }
 
     parts.push('\n## 知识库参考');
     parts.push('{{ rag_context }}');
-
     parts.push('\n## 用户需求');
     parts.push('{{ input }}');
 
-    if (cfg.examples && cfg.examples.length > 0) {
-      const validExamples = cfg.examples.filter(e => e.input || e.output);
-      if (validExamples.length > 0) {
+    if (cfg.examples?.length) {
+      const valid = cfg.examples.filter(e => e.input || e.output);
+      if (valid.length) {
         parts.push('\n## 示例');
-        validExamples.slice(0, 2).forEach(ex => {
+        valid.slice(0, 2).forEach(ex => {
           parts.push(`输入：${ex.input}`);
           parts.push(`输出：${ex.output}`);
         });
       }
     }
 
-    parts.push('\n请直接输出结果，不要添加额外说明、前缀或文档标题。');
+    // 扩展段（与后端 assemble_prompt_from_config 对齐）
+    if (cfg.execution_steps?.length) {
+      parts.push('\n## 执行步骤');
+      cfg.execution_steps.forEach(step => {
+        let line = `步骤 ${step.step_no || ''}：${step.name || ''}`;
+        if (step.action) line += ` — ${step.action}`;
+        if (step.params) line += `（参数：${step.params}）`;
+        parts.push(line);
+        if (step.checkpoint) parts.push(`  检查点：${step.checkpoint}`);
+        if (step.safety) parts.push(`  安全/合规：${step.safety}`);
+        if (step.error_code) parts.push(`  错误码：${step.error_code}`);
+      });
+    }
 
+    if (cfg.output_spec && (cfg.output_spec.format || cfg.output_spec.template || cfg.output_spec.required_fields?.length)) {
+      parts.push('\n## 输出规范');
+      if (cfg.output_spec.format) {
+        const m = { paragraph: '完整段落', list: '条目列表', markdown: 'Markdown', json: 'JSON' };
+        parts.push(`输出格式：${m[cfg.output_spec.format] || cfg.output_spec.format}`);
+      }
+      if (cfg.output_spec.required_fields?.length)
+        parts.push(`必含字段：${cfg.output_spec.required_fields.join(', ')}`);
+      if (cfg.output_spec.template) parts.push(`文档结构：\n${cfg.output_spec.template}`);
+    }
+
+    if (cfg.follow_up?.mandatory_actions?.length) {
+      parts.push('\n## 后续要求');
+      cfg.follow_up.mandatory_actions.filter(a => a).forEach(a => parts.push(`- ${a}`));
+    }
+
+    parts.push('\n请直接输出结果，不要添加额外说明、前缀或文档标题。');
     return parts.join('\n');
   }, [cfg]);
 
-  // 专业模式：变量快捷插入
+  // ===== 专业模式：变量快捷插入 =====
   const insertVariable = (varName: string) => {
     const newText = promptTemplate + (promptTemplate.endsWith('\n') ? '' : '\n') + varName;
     onChange({ prompt_template: newText, prompt_config: {} });
@@ -141,14 +279,587 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
     message.success('已将简单模式配置生成为 prompt_template');
   };
 
-  // 切换模式
   const switchMode = (newMode: 'simple' | 'professional') => {
     if (newMode === 'professional' && mode === 'simple') {
-      // 简单 → 专业：把配置拼装到 prompt_template
       generateFromConfig();
     }
     setMode(newMode);
   };
+
+  // ===== 通用列表行渲染（约束/关键词/必填参数/拒绝场景/必含字段/后续动作）=====
+  const renderStringList = (
+    items: string[],
+    onAdd: () => void,
+    onUpdate: (idx: number, val: string) => void,
+    onRemove: (idx: number) => void,
+    placeholder: string,
+    addLabel: string
+  ) => (
+    <div className="spe-list">
+      {items.map((item, idx) => (
+        <div key={idx} className="spe-list-row">
+          <Input
+            value={item}
+            onChange={e => onUpdate(idx, e.target.value)}
+            placeholder={placeholder}
+            size="small"
+          />
+          <Button
+            type="text"
+            size="small"
+            icon={<DeleteOutlined />}
+            onClick={() => onRemove(idx)}
+          />
+        </div>
+      ))}
+      <Button type="dashed" size="small" icon={<PlusOutlined />} onClick={onAdd} block>
+        {addLabel}
+      </Button>
+    </div>
+  );
+
+  // ===== Tab 项配置 =====
+  const tabItems = [
+    {
+      key: 'basic',
+      label: <span><FormOutlined /> 基础配置</span>,
+      children: (
+        <div className="spe-tab-body">
+          <div className="spe-field">
+            <label className="spe-label">角色定位 <span className="spe-optional">（可选）</span></label>
+            <Input
+              value={cfg.role || ''}
+              onChange={e => updateCfg({ role: e.target.value })}
+              placeholder="例如：企业知识库助手、文档总结专家"
+              size="small"
+            />
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">任务描述 <span className="spe-required">*必填</span></label>
+            <TextArea
+              value={cfg.task || ''}
+              onChange={e => updateCfg({ task: e.target.value })}
+              placeholder="例如：总结文档核心要点，保留关键流程和重要参数"
+              rows={2}
+              size="small"
+            />
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">输出格式</label>
+            <Select
+              value={cfg.output_format || 'paragraph'}
+              onChange={v => updateCfg({ output_format: v })}
+              size="small"
+              style={{ width: '100%' }}
+              options={[
+                { value: 'paragraph', label: '完整段落（推荐用于摘要）' },
+                { value: 'list', label: '条目列表' },
+                { value: 'markdown', label: 'Markdown 格式' },
+                { value: 'json', label: 'JSON 对象' },
+              ]}
+            />
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">约束条件 <span className="spe-optional">（可选）</span></label>
+            {renderStringList(
+              cfg.constraints || [],
+              addConstraint,
+              updateConstraint,
+              removeConstraint,
+              '例如：字数控制在 200 字以内',
+              '添加约束'
+            )}
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">
+              输出示例 <span className="spe-optional">（可选，有助于提升小模型效果）</span>
+            </label>
+            <div className="spe-list">
+              {(cfg.examples || []).map((ex, idx) => (
+                <div key={idx} className="spe-example-card">
+                  <div className="spe-example-header">
+                    <span>示例 {idx + 1}</span>
+                    <Button
+                      type="text"
+                      size="small"
+                      icon={<DeleteOutlined />}
+                      onClick={() => removeExample(idx)}
+                    />
+                  </div>
+                  <Input.TextArea
+                    value={ex.input}
+                    onChange={e => updateExample(idx, 'input', e.target.value)}
+                    placeholder="示例输入"
+                    rows={1}
+                    size="small"
+                    style={{ marginBottom: 4 }}
+                  />
+                  <Input.TextArea
+                    value={ex.output}
+                    onChange={e => updateExample(idx, 'output', e.target.value)}
+                    placeholder="示例输出"
+                    rows={2}
+                    size="small"
+                  />
+                </div>
+              ))}
+              <Button
+                type="dashed"
+                size="small"
+                icon={<PlusOutlined />}
+                onClick={addExample}
+                block
+              >
+                添加示例
+              </Button>
+            </div>
+          </div>
+
+          {/* 元信息 metadata（折叠区，可选项） */}
+          <Divider style={{ margin: '16px 0 8px' }}>
+            <SettingOutlined /> 元信息（metadata，可选）
+          </Divider>
+          <div className="spe-field">
+            <label className="spe-label">许可证 license</label>
+            <Input
+              value={cfg.metadata?.license || ''}
+              onChange={e => updateMetadata({ license: e.target.value })}
+              placeholder="例如：MIT、Apache-2.0、proprietary"
+              size="small"
+            />
+          </div>
+          <div className="spe-field">
+            <label className="spe-label">兼容性 compatibility</label>
+            <Input
+              value={cfg.metadata?.compatibility || ''}
+              onChange={e => updateMetadata({ compatibility: e.target.value })}
+              placeholder="例如：>= v1.2.0"
+              size="small"
+            />
+          </div>
+          <div className="spe-field">
+            <label className="spe-label">作者 author</label>
+            <Input
+              value={cfg.metadata?.author || ''}
+              onChange={e => updateMetadata({ author: e.target.value })}
+              placeholder="作者标识"
+              size="small"
+            />
+          </div>
+          <div className="spe-field">
+            <label className="spe-label">标签 tags（逗号分隔）</label>
+            <Input
+              value={(cfg.metadata?.tags || []).join(', ')}
+              onChange={e =>
+                updateMetadata({
+                  tags: e.target.value
+                    .split(',')
+                    .map(s => s.trim())
+                    .filter(Boolean),
+                })
+              }
+              placeholder="例如：摘要, 文档, 总结"
+              size="small"
+            />
+          </div>
+          <div className="spe-field">
+            <label className="spe-label">允许工具 allowed_tools（逗号分隔）</label>
+            <Input
+              value={(cfg.metadata?.allowed_tools || []).join(', ')}
+              onChange={e =>
+                updateMetadata({
+                  allowed_tools: e.target.value
+                    .split(',')
+                    .map(s => s.trim())
+                    .filter(Boolean),
+                })
+              }
+              placeholder="例如：rag, attachment, llm"
+              size="small"
+            />
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'trigger',
+      label: <span><ThunderboltOutlined /> 触发条件</span>,
+      children: (
+        <div className="spe-tab-body">
+          <div className="spe-field-hint">
+            <BulbOutlined style={{ color: '#faad14' }} />
+            <span>触发关键词仅用于信息记录，不用于自动触发（保持 /command + UI 选择）。</span>
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">触发关键词 keywords <span className="spe-optional">（可选）</span></label>
+            {renderStringList(
+              cfg.trigger?.keywords || [],
+              addTriggerKeyword,
+              updateTriggerKeyword,
+              removeTriggerKeyword,
+              '例如：总结、摘要、概括',
+              '添加关键词'
+            )}
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">最小关键词匹配数 min_keywords_match</label>
+            <InputNumber
+              value={cfg.trigger?.min_keywords_match ?? 1}
+              min={1}
+              max={10}
+              onChange={v => updateTrigger({ min_keywords_match: (v as number) ?? 1 })}
+              size="small"
+              style={{ width: '100%' }}
+            />
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">
+              必填参数 required_params <span className="spe-optional">（参数名，可选）</span>
+            </label>
+            {renderStringList(
+              cfg.trigger?.required_params || [],
+              addRequiredParam,
+              updateRequiredParam,
+              removeRequiredParam,
+              '参数名，例如：doc_name',
+              '添加必填参数'
+            )}
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">
+              拒绝场景 rejection_scenarios <span className="spe-optional">（描述性文本，可选）</span>
+            </label>
+            {renderStringList(
+              cfg.trigger?.rejection_scenarios || [],
+              addRejectionScenario,
+              updateRejectionScenario,
+              removeRejectionScenario,
+              '例如：未提供流程名称或工艺参数',
+              '添加拒绝场景'
+            )}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'input_params',
+      label: <span><AppstoreOutlined /> 输入参数</span>,
+      children: (
+        <div className="spe-tab-body">
+          <div className="spe-field-hint">
+            <BulbOutlined style={{ color: '#faad14' }} />
+            <span>定义技能接受的输入参数及其校验规则。</span>
+          </div>
+
+          {(cfg.input_params || []).map((p, idx) => (
+            <div key={idx} className="spe-card">
+              <div className="spe-card-header">
+                <Text strong>参数 {idx + 1}</Text>
+                <Button
+                  type="text"
+                  size="small"
+                  icon={<DeleteOutlined />}
+                  onClick={() => removeInputParam(idx)}
+                />
+              </div>
+              <div className="spe-card-grid">
+                <div className="spe-field">
+                  <label className="spe-label">参数名 name</label>
+                  <Input
+                    value={p.name}
+                    onChange={e => updateInputParam(idx, { name: e.target.value })}
+                    placeholder="例如：doc_name"
+                    size="small"
+                  />
+                </div>
+                <div className="spe-field">
+                  <label className="spe-label">显示名 label</label>
+                  <Input
+                    value={p.label}
+                    onChange={e => updateInputParam(idx, { label: e.target.value })}
+                    placeholder="例如：文档名称"
+                    size="small"
+                  />
+                </div>
+                <div className="spe-field">
+                  <label className="spe-label">类型 type</label>
+                  <Select
+                    value={p.type}
+                    onChange={v => updateInputParam(idx, { type: v })}
+                    size="small"
+                    style={{ width: '100%' }}
+                    options={[
+                      { value: 'text', label: '文本 text' },
+                      { value: 'number', label: '数值 number' },
+                      { value: 'select', label: '下拉选择 select' },
+                      { value: 'file', label: '文件 file' },
+                    ]}
+                  />
+                </div>
+                <div className="spe-field">
+                  <label className="spe-label">是否必填 required</label>
+                  <Switch
+                    checked={!!p.required}
+                    onChange={checked => updateInputParam(idx, { required: checked })}
+                  />
+                </div>
+                {p.type === 'select' && (
+                  <div className="spe-field spe-field-full">
+                    <label className="spe-label">选项 options（逗号分隔）</label>
+                    <Input
+                      value={(p.options || []).join(', ')}
+                      onChange={e =>
+                        updateInputParam(idx, {
+                          options: e.target.value
+                            .split(',')
+                            .map(s => s.trim())
+                            .filter(Boolean),
+                        })
+                      }
+                      placeholder="例如：选项1, 选项2, 选项3"
+                      size="small"
+                    />
+                  </div>
+                )}
+                <div className="spe-field spe-field-full">
+                  <label className="spe-label">描述 description</label>
+                  <Input
+                    value={p.description || ''}
+                    onChange={e => updateInputParam(idx, { description: e.target.value })}
+                    placeholder="参数说明"
+                    size="small"
+                  />
+                </div>
+                <div className="spe-field">
+                  <label className="spe-label">校验规则 rule</label>
+                  <Input
+                    value={p.validation?.rule || ''}
+                    onChange={e =>
+                      updateInputParam(idx, {
+                        validation: { ...p.validation, rule: e.target.value },
+                      })
+                    }
+                    placeholder="max_length:200 / min_length:5 / regex:... / range:0,100"
+                    size="small"
+                  />
+                </div>
+                <div className="spe-field">
+                  <label className="spe-label">错误消息 error_msg</label>
+                  <Input
+                    value={p.validation?.error_msg || ''}
+                    onChange={e =>
+                      updateInputParam(idx, {
+                        validation: { ...p.validation, error_msg: e.target.value },
+                      })
+                    }
+                    placeholder="校验失败时提示"
+                    size="small"
+                  />
+                </div>
+              </div>
+            </div>
+          ))}
+
+          <Button
+            type="dashed"
+            size="small"
+            icon={<PlusOutlined />}
+            onClick={addInputParam}
+            block
+          >
+            添加输入参数
+          </Button>
+        </div>
+      ),
+    },
+    {
+      key: 'execution_steps',
+      label: <span><OrderedListOutlined /> 执行步骤</span>,
+      children: (
+        <div className="spe-tab-body">
+          <div className="spe-field-hint">
+            <BulbOutlined style={{ color: '#faad14' }} />
+            <span>定义技能执行的步骤序列，含检查点、安全约束与错误码。</span>
+          </div>
+
+          {(cfg.execution_steps || []).map((s, idx) => (
+            <div key={idx} className="spe-card">
+              <div className="spe-card-header">
+                <Text strong>步骤 {idx + 1}</Text>
+                <Button
+                  type="text"
+                  size="small"
+                  icon={<DeleteOutlined />}
+                  onClick={() => removeExecutionStep(idx)}
+                />
+              </div>
+              <div className="spe-card-grid">
+                <div className="spe-field">
+                  <label className="spe-label">步骤号 step_no</label>
+                  <Input
+                    value={s.step_no}
+                    onChange={e => updateExecutionStep(idx, { step_no: e.target.value })}
+                    placeholder="例如：1 / 1.1 / S1"
+                    size="small"
+                  />
+                </div>
+                <div className="spe-field">
+                  <label className="spe-label">名称 name</label>
+                  <Input
+                    value={s.name}
+                    onChange={e => updateExecutionStep(idx, { name: e.target.value })}
+                    placeholder="步骤名称"
+                    size="small"
+                  />
+                </div>
+                <div className="spe-field spe-field-full">
+                  <label className="spe-label">动作 action</label>
+                  <Input
+                    value={s.action || ''}
+                    onChange={e => updateExecutionStep(idx, { action: e.target.value })}
+                    placeholder="动作描述"
+                    size="small"
+                  />
+                </div>
+                <div className="spe-field spe-field-full">
+                  <label className="spe-label">参数 params</label>
+                  <Input
+                    value={s.params || ''}
+                    onChange={e => updateExecutionStep(idx, { params: e.target.value })}
+                    placeholder="参数说明"
+                    size="small"
+                  />
+                </div>
+                <div className="spe-field spe-field-full">
+                  <label className="spe-label">检查点 checkpoint</label>
+                  <Input
+                    value={s.checkpoint || ''}
+                    onChange={e => updateExecutionStep(idx, { checkpoint: e.target.value })}
+                    placeholder="进入下一步前的检查点"
+                    size="small"
+                  />
+                </div>
+                <div className="spe-field spe-field-full">
+                  <label className="spe-label">安全/合规 safety</label>
+                  <Input
+                    value={s.safety || ''}
+                    onChange={e => updateExecutionStep(idx, { safety: e.target.value })}
+                    placeholder="安全/合规约束"
+                    size="small"
+                  />
+                </div>
+                <div className="spe-field spe-field-full">
+                  <label className="spe-label">错误码 error_code</label>
+                  <Input
+                    value={s.error_code || ''}
+                    onChange={e => updateExecutionStep(idx, { error_code: e.target.value })}
+                    placeholder="例如：E001、E_SUMMARY_FAIL"
+                    size="small"
+                  />
+                </div>
+              </div>
+            </div>
+          ))}
+
+          <Button
+            type="dashed"
+            size="small"
+            icon={<PlusOutlined />}
+            onClick={addExecutionStep}
+            block
+          >
+            添加执行步骤
+          </Button>
+        </div>
+      ),
+    },
+    {
+      key: 'output_spec',
+      label: <span><FileTextOutlined /> 输出规范</span>,
+      children: (
+        <div className="spe-tab-body">
+          <div className="spe-field-hint">
+            <BulbOutlined style={{ color: '#faad14' }} />
+            <span>定义输出结构、必含字段与文档模板（与"输出格式"互补，更具体）。</span>
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">输出格式 format</label>
+            <Select
+              value={cfg.output_spec?.format || ''}
+              onChange={v => updateOutputSpec({ format: v })}
+              size="small"
+              style={{ width: '100%' }}
+              allowClear
+              placeholder="不指定则沿用基础配置的 output_format"
+              options={[
+                { value: 'paragraph', label: '完整段落' },
+                { value: 'list', label: '条目列表' },
+                { value: 'markdown', label: 'Markdown 格式' },
+                { value: 'json', label: 'JSON 对象' },
+              ]}
+            />
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">必含字段 required_fields</label>
+            {renderStringList(
+              cfg.output_spec?.required_fields || [],
+              addRequiredField,
+              updateRequiredField,
+              removeRequiredField,
+              '字段名，例如：summary',
+              '添加必含字段'
+            )}
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">文档结构模板 template</label>
+            <Input.TextArea
+              value={cfg.output_spec?.template || ''}
+              onChange={e => updateOutputSpec({ template: e.target.value })}
+              placeholder={'例如：\n## 摘要\n{{ summary }}\n## 关键要点\n{{ key_points }}'}
+              rows={4}
+              size="small"
+              style={{ fontFamily: 'SF Mono, Monaco, Consolas, monospace', fontSize: 12 }}
+            />
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'follow_up',
+      label: <span><CheckSquareOutlined /> 后续要求</span>,
+      children: (
+        <div className="spe-tab-body">
+          <div className="spe-field-hint">
+            <BulbOutlined style={{ color: '#faad14' }} />
+            <span>技能执行完成后必须执行的后续动作（会追加到输出末尾作为提示）。</span>
+          </div>
+
+          <div className="spe-field">
+            <label className="spe-label">必须执行的后续动作 mandatory_actions</label>
+            {renderStringList(
+              cfg.follow_up?.mandatory_actions || [],
+              addMandatoryAction,
+              updateMandatoryAction,
+              removeMandatoryAction,
+              '例如：执行结果需人工复核后方可发布',
+              '添加后续动作'
+            )}
+          </div>
+        </div>
+      ),
+    },
+  ];
 
   return (
     <div className="skill-prompt-editor">
@@ -162,134 +873,21 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
             <CodeOutlined /> 专业模式
           </Radio.Button>
         </Radio.Group>
-        <Tooltip title="简单模式：填表自动生成规范 prompt；专业模式：自由编辑 Jinja2 模板">
+        <Tooltip title="简单模式：6 Tab 结构化表单自动生成规范 prompt；专业模式：自由编辑 Jinja2 模板">
           <BulbOutlined style={{ color: '#1677ff', marginLeft: 8 }} />
         </Tooltip>
       </div>
 
       {mode === 'simple' ? (
         <>
-          {/* 简单模式：结构化表单 */}
-          <div className="spe-simple-form">
-            <div className="spe-field">
-              <label className="spe-label">
-                角色定位 <span className="spe-optional">（可选）</span>
-              </label>
-              <Input
-                value={cfg.role || ''}
-                onChange={e => updateCfg({ role: e.target.value })}
-                placeholder="例如：企业知识库助手、文档总结专家"
-                size="small"
-              />
-            </div>
-
-            <div className="spe-field">
-              <label className="spe-label">
-                任务描述 <span className="spe-required">*必填</span>
-              </label>
-              <TextArea
-                value={cfg.task || ''}
-                onChange={e => updateCfg({ task: e.target.value })}
-                placeholder="例如：总结文档核心要点，保留关键流程和重要参数"
-                rows={2}
-                size="small"
-              />
-            </div>
-
-            <div className="spe-field">
-              <label className="spe-label">输出格式</label>
-              <Select
-                value={cfg.output_format || 'paragraph'}
-                onChange={v => updateCfg({ output_format: v })}
-                size="small"
-                style={{ width: '100%' }}
-                options={[
-                  { value: 'paragraph', label: '完整段落（推荐用于摘要）' },
-                  { value: 'list', label: '条目列表' },
-                  { value: 'markdown', label: 'Markdown 格式' },
-                  { value: 'json', label: 'JSON 对象' },
-                ]}
-              />
-            </div>
-
-            <div className="spe-field">
-              <label className="spe-label">
-                约束条件 <span className="spe-optional">（可选）</span>
-              </label>
-              <div className="spe-constraints">
-                {(cfg.constraints || []).map((c, idx) => (
-                  <div key={idx} className="spe-constraint-row">
-                    <Input
-                      value={c}
-                      onChange={e => updateConstraint(idx, e.target.value)}
-                      placeholder="例如：字数控制在 200 字以内"
-                      size="small"
-                    />
-                    <Button
-                      type="text"
-                      size="small"
-                      icon={<DeleteOutlined />}
-                      onClick={() => removeConstraint(idx)}
-                    />
-                  </div>
-                ))}
-                <Button
-                  type="dashed"
-                  size="small"
-                  icon={<PlusOutlined />}
-                  onClick={addConstraint}
-                  block
-                >
-                  添加约束
-                </Button>
-              </div>
-            </div>
-
-            <div className="spe-field">
-              <label className="spe-label">
-                输出示例 <span className="spe-optional">（可选，有助于提升小模型效果）</span>
-              </label>
-              <div className="spe-examples">
-                {(cfg.examples || []).map((ex, idx) => (
-                  <div key={idx} className="spe-example-card">
-                    <div className="spe-example-header">
-                      <span>示例 {idx + 1}</span>
-                      <Button
-                        type="text"
-                        size="small"
-                        icon={<DeleteOutlined />}
-                        onClick={() => removeExample(idx)}
-                      />
-                    </div>
-                    <Input.TextArea
-                      value={ex.input}
-                      onChange={e => updateExample(idx, 'input', e.target.value)}
-                      placeholder="示例输入"
-                      rows={1}
-                      size="small"
-                      style={{ marginBottom: 4 }}
-                    />
-                    <Input.TextArea
-                      value={ex.output}
-                      onChange={e => updateExample(idx, 'output', e.target.value)}
-                      placeholder="示例输出"
-                      rows={2}
-                      size="small"
-                    />
-                  </div>
-                ))}
-                <Button
-                  type="dashed"
-                  size="small"
-                  icon={<PlusOutlined />}
-                  onClick={addExample}
-                  block
-                >
-                  添加示例
-                </Button>
-              </div>
-            </div>
-          </div>
+          <Tabs
+            activeKey={activeTab}
+            onChange={setActiveTab}
+            size="small"
+            items={tabItems}
+            type="card"
+            className="spe-tabs"
+          />
 
           {/* 实时预览 */}
           <Divider style={{ margin: '12px 0 8px' }}>
@@ -342,7 +940,10 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           align-items: center;
           margin-bottom: 10px;
         }
-        .spe-simple-form {
+        .spe-tabs :global(.ant-tabs-nav) {
+          margin-bottom: 12px;
+        }
+        .spe-tab-body {
           background: #fafbfc;
           border: 1px solid #f0f0f0;
           border-radius: 8px;
@@ -350,6 +951,11 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
         }
         .spe-field {
           margin-bottom: 12px;
+          flex: 1 1 45%;
+          min-width: 0;
+        }
+        .spe-field-full {
+          flex: 1 1 100%;
         }
         .spe-field:last-child {
           margin-bottom: 0;
@@ -371,15 +977,45 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           font-weight: 400;
           font-size: 11px;
         }
-        .spe-constraints, .spe-examples {
+        .spe-field-hint {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          margin-bottom: 12px;
+          padding: 6px 10px;
+          background: #fffbe6;
+          border: 1px solid #ffe58f;
+          border-radius: 4px;
+          font-size: 11px;
+          color: #666;
+        }
+        .spe-list {
           display: flex;
           flex-direction: column;
           gap: 6px;
         }
-        .spe-constraint-row {
+        .spe-list-row {
           display: flex;
           gap: 4px;
           align-items: center;
+        }
+        .spe-card {
+          background: #fff;
+          border: 1px solid #f0f0f0;
+          border-radius: 6px;
+          padding: 10px;
+          margin-bottom: 10px;
+        }
+        .spe-card-header {
+          display: flex;
+          justify-content: space-between;
+          align-items: center;
+          margin-bottom: 8px;
+        }
+        .spe-card-grid {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 8px 12px;
         }
         .spe-example-card {
           background: #fff;

@@ -297,11 +297,57 @@ export interface ChatTraceSummary {
 
 // ========== 技能市场 ==========
 export interface SkillPromptConfig {
+  // ===== 基础配置（现有） =====
   role?: string;                    // 角色定位
   task?: string;                    // 任务描述
   output_format?: 'paragraph' | 'list' | 'markdown' | 'json';  // 输出格式
   constraints?: string[];           // 约束条件列表
   examples?: Array<{ input: string; output: string }>;  // 示例（可选）
+
+  // ===== SKILL_TEMPLATE.md 扩展（全部可选，向后兼容） =====
+  metadata?: {
+    license?: string;
+    compatibility?: string;
+    tags?: string[];
+    allowed_tools?: string[];
+    author?: string;
+  };
+  trigger?: {
+    keywords?: string[];
+    min_keywords_match?: number;
+    required_params?: string[];
+    rejection_scenarios?: string[];
+  };
+  input_params?: Array<{
+    name: string;
+    label: string;
+    type: 'text' | 'number' | 'select' | 'file';
+    required: boolean;
+    validation?: {
+      rule?: string;
+      script?: string;
+      error_msg?: string;
+    };
+    description?: string;
+    options?: string[];  // type=select 时
+  }>;
+  execution_steps?: Array<{
+    step_no: string;
+    name: string;
+    action?: string;
+    params?: string;
+    checkpoint?: string;
+    safety?: string;
+    error_code?: string;
+  }>;
+  output_spec?: {
+    template?: string;
+    required_fields?: string[];
+    format?: string;
+  };
+  follow_up?: {
+    mandatory_actions?: string[];
+  };
 }
 
 export interface SkillTemplate {
