@@ -45,6 +45,21 @@ def _trigger_chunks_vectorization(knowledge_id: uuid.UUID) -> None:
         logger.warning(f"触发文档向量化失败（不阻塞审批）: {e}")
 
 
+def _trigger_graph_build(knowledge_id: uuid.UUID, title: str, tags: Optional[list] = None) -> None:
+    """审批通过后异步触发知识图谱构建（失败不阻塞审批流程）
+
+    从 KnowledgeItem.title + tags 抽取实体写入 Neo4j，
+    使知识图谱检索（RAG 第三路）能够召回该知识项。
+    与 _trigger_chunks_vectorization 同模式，仅触发不等待。
+    """
+    try:
+        from app.workers.graph_builder import trigger_graph_build
+        trigger_graph_build(knowledge_id, title, tags or [])
+        logger.info(f"已触发知识图谱构建: knowledge_id={knowledge_id}")
+    except Exception as e:
+        logger.warning(f"触发知识图谱构建失败（不阻塞审批）: {e}")
+
+
 class DelegateRequest(BaseModel):
     """Part B: 转审请求体"""
     delegate_to_id: str = Field(..., description="目标审批人 user_id")
@@ -645,6 +660,8 @@ async def approve_request(
             item.approved_by = uuid.UUID(current_user["user_id"])
             # 触发文档切片向量化（异步，不阻塞审批响应）
             _trigger_chunks_vectorization(approval_req.knowledge_id)
+            # 触发知识图谱构建（异步，从 title+tags 抽取实体写入 Neo4j）
+            _trigger_graph_build(item.id, item.title, getattr(item, "tags", None) or [])
     else:
         # 多步流转：保持 pending 状态
         approval_req.status = "pending"

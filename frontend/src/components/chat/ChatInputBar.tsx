@@ -23,6 +23,7 @@ export interface ChatInputBarProps {
   onInputChange: (v: string) => void;
   onSend: () => void;
   loading: boolean;
+  onStop?: () => void;
   // 附件
   attachments: Array<{ id: string; name: string; type: string }>;
   onUploadAttachment: (file: File) => Promise<boolean>;
@@ -56,6 +57,7 @@ export default function ChatInputBar({
   onInputChange,
   onSend,
   loading,
+  onStop,
   attachments,
   onUploadAttachment,
   onRemoveAttachment,
@@ -534,24 +536,48 @@ export default function ChatInputBar({
             <span style={{ color: '#bfbfbf', fontSize: 11, userSelect: 'none' }}>
               支持 TXT/CSV/JSON/MD/PDF/DOCX/DOC/XLSX/XLS · 10MB
             </span>
-            <Button
-              type="primary"
-              icon={<ArrowUpOutlined />}
-              onClick={onSend}
-              loading={loading}
-              size="small"
-              style={{
-                borderRadius: 8,
-                background: 'linear-gradient(135deg, #1677ff 0%, #4096ff 100%)',
-                border: 'none',
-                boxShadow: '0 2px 6px rgba(22,119,255,0.3)',
-                transition: 'all 0.2s ease',
-                display: 'flex',
-                alignItems: 'center',
-              }}
-              onMouseEnter={(e) => { e.currentTarget.style.transform = 'scale(1.05)'; e.currentTarget.style.boxShadow = '0 4px 12px rgba(22,119,255,0.4)'; }}
-              onMouseLeave={(e) => { e.currentTarget.style.transform = 'scale(1)'; e.currentTarget.style.boxShadow = '0 2px 6px rgba(22,119,255,0.3)'; }}
-            />
+            {loading && onStop ? (
+              <Tooltip title="停止生成">
+                <Button
+                  type="primary"
+                  onClick={onStop}
+                  size="small"
+                  style={{
+                    borderRadius: 8,
+                    background: 'linear-gradient(135deg, #ff4d4f 0%, #ff7875 100%)',
+                    border: 'none',
+                    boxShadow: '0 2px 6px rgba(255,77,79,0.3)',
+                    transition: 'all 0.2s ease',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  }}
+                  onMouseEnter={(e) => { e.currentTarget.style.transform = 'scale(1.05)'; e.currentTarget.style.boxShadow = '0 4px 12px rgba(255,77,79,0.4)'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.transform = 'scale(1)'; e.currentTarget.style.boxShadow = '0 2px 6px rgba(255,77,79,0.3)'; }}
+                >
+                  <span style={{ display: 'inline-block', width: 10, height: 10, background: '#fff', borderRadius: 2 }} />
+                </Button>
+              </Tooltip>
+            ) : (
+              <Button
+                type="primary"
+                icon={<ArrowUpOutlined />}
+                onClick={onSend}
+                loading={loading}
+                size="small"
+                style={{
+                  borderRadius: 8,
+                  background: 'linear-gradient(135deg, #1677ff 0%, #4096ff 100%)',
+                  border: 'none',
+                  boxShadow: '0 2px 6px rgba(22,119,255,0.3)',
+                  transition: 'all 0.2s ease',
+                  display: 'flex',
+                  alignItems: 'center',
+                }}
+                onMouseEnter={(e) => { e.currentTarget.style.transform = 'scale(1.05)'; e.currentTarget.style.boxShadow = '0 4px 12px rgba(22,119,255,0.4)'; }}
+                onMouseLeave={(e) => { e.currentTarget.style.transform = 'scale(1)'; e.currentTarget.style.boxShadow = '0 2px 6px rgba(22,119,255,0.3)'; }}
+              />
+            )}
           </div>
         </div>
       </div>

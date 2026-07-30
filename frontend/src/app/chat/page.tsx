@@ -392,6 +392,20 @@ export default function ChatPage() {
     await sendMessage(question, sessionId);
   };
 
+  // 停止生成：flush 最后一帧 token + 中断 fetch 流
+  const handleStop = () => {
+    // 先 flush 未渲染的 token，避免丢失已接收内容
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    if (tokenBufferRef.current) {
+      updateLastMessage(tokenBufferRef.current);
+    }
+    // 中断 fetch（触发 AbortError → finally 中 setLoading(false)）
+    abortRef.current?.abort();
+  };
+
   const handleSourceClick = (source: any) => {
     setActiveSource(source);
     setSourceDrawerOpen(true);
@@ -429,7 +443,7 @@ export default function ChatPage() {
         onRenameSubmit={handleRenameSubmit}
       />
 
-      <Card style={{ flex: 1 }} bodyStyle={{ padding: 0, display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <Card style={{ flex: 1, minWidth: 0 }} bodyStyle={{ padding: 0, display: 'flex', flexDirection: 'column', height: '100%' }}>
         {!activeSessionId ? (
           <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
             <div style={{ textAlign: 'center', marginBottom: 32 }}>
@@ -446,6 +460,7 @@ export default function ChatPage() {
                 onInputChange={setInputValue}
                 onSend={handleSend}
                 loading={loading}
+                onStop={handleStop}
                 attachments={attachments}
                 onUploadAttachment={handleFileUpload}
                 onRemoveAttachment={removeAttachment}
@@ -490,6 +505,7 @@ export default function ChatPage() {
                 onInputChange={setInputValue}
                 onSend={handleSend}
                 loading={loading}
+                onStop={handleStop}
                 attachments={attachments}
                 onUploadAttachment={handleFileUpload}
                 onRemoveAttachment={removeAttachment}

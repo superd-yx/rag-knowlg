@@ -219,7 +219,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
     parts.push('\n## 知识库参考');
     parts.push('{{ rag_context }}');
     parts.push('\n## 用户需求');
-    parts.push('{{ input }}');
+    parts.push('{{ input_text }}');
 
     if (cfg.examples?.length) {
       const valid = cfg.examples.filter(e => e.input || e.output);
@@ -298,22 +298,25 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
     <div className="spe-list">
       {items.map((item, idx) => (
         <div key={idx} className="spe-list-row">
+          <span className="spe-list-num">{idx + 1}</span>
           <Input
             value={item}
             onChange={e => onUpdate(idx, e.target.value)}
             placeholder={placeholder}
             size="small"
+            className="spe-list-input"
           />
           <Button
             type="text"
             size="small"
             icon={<DeleteOutlined />}
             onClick={() => onRemove(idx)}
+            className="spe-list-del"
           />
         </div>
       ))}
-      <Button type="dashed" size="small" icon={<PlusOutlined />} onClick={onAdd} block>
-        {addLabel}
+      <Button type="dashed" size="small" icon={<PlusOutlined />} onClick={onAdd} block className="spe-add-btn">
+        <span className="spe-add-btn-text">{addLabel}</span>
       </Button>
     </div>
   );
@@ -324,9 +327,14 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
       key: 'basic',
       label: <span><FormOutlined /> 基础配置</span>,
       children: (
-        <div className="spe-tab-body">
+        <div className="spe-tab-body" data-tab-key="basic">
+          <div className="spe-tab-section-title">
+            <span className="spe-tab-section-icon"><FormOutlined /></span>
+            <span>核心身份与任务</span>
+            <span className="spe-tab-section-desc">定义角色、任务与输出格式</span>
+          </div>
           <div className="spe-field">
-            <label className="spe-label">角色定位 <span className="spe-optional">（可选）</span></label>
+            <label className="spe-label">角色定位 <span className="spe-optional">可选</span></label>
             <Input
               value={cfg.role || ''}
               onChange={e => updateCfg({ role: e.target.value })}
@@ -336,7 +344,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           </div>
 
           <div className="spe-field">
-            <label className="spe-label">任务描述 <span className="spe-required">*必填</span></label>
+            <label className="spe-label">任务描述 <span className="spe-required">必填</span></label>
             <TextArea
               value={cfg.task || ''}
               onChange={e => updateCfg({ task: e.target.value })}
@@ -363,7 +371,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           </div>
 
           <div className="spe-field">
-            <label className="spe-label">约束条件 <span className="spe-optional">（可选）</span></label>
+            <label className="spe-label">约束条件 <span className="spe-optional">可选</span></label>
             {renderStringList(
               cfg.constraints || [],
               addConstraint,
@@ -376,18 +384,20 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
 
           <div className="spe-field">
             <label className="spe-label">
-              输出示例 <span className="spe-optional">（可选，有助于提升小模型效果）</span>
+              输出示例 <span className="spe-optional">可选，有助于提升小模型效果</span>
             </label>
             <div className="spe-list">
               {(cfg.examples || []).map((ex, idx) => (
                 <div key={idx} className="spe-example-card">
                   <div className="spe-example-header">
-                    <span>示例 {idx + 1}</span>
+                    <span className="spe-example-badge">EX{idx + 1}</span>
+                    <span className="spe-example-label">示例</span>
                     <Button
                       type="text"
                       size="small"
                       icon={<DeleteOutlined />}
                       onClick={() => removeExample(idx)}
+                      className="spe-list-del"
                     />
                   </div>
                   <Input.TextArea
@@ -413,8 +423,9 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
                 icon={<PlusOutlined />}
                 onClick={addExample}
                 block
+                className="spe-add-btn"
               >
-                添加示例
+                <span className="spe-add-btn-text">添加示例</span>
               </Button>
             </div>
           </div>
@@ -423,6 +434,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           <Divider style={{ margin: '16px 0 8px' }}>
             <SettingOutlined /> 元信息（metadata，可选）
           </Divider>
+          <div className="spe-metadata-grid">
           <div className="spe-field">
             <label className="spe-label">许可证 license</label>
             <Input
@@ -482,6 +494,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
               size="small"
             />
           </div>
+          </div>
         </div>
       ),
     },
@@ -489,14 +502,19 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
       key: 'trigger',
       label: <span><ThunderboltOutlined /> 触发条件</span>,
       children: (
-        <div className="spe-tab-body">
+        <div className="spe-tab-body" data-tab-key="trigger">
+          <div className="spe-tab-section-title">
+            <span className="spe-tab-section-icon"><ThunderboltOutlined /></span>
+            <span>触发规则</span>
+            <span className="spe-tab-section-desc">关键词、必填参数与拒绝场景</span>
+          </div>
           <div className="spe-field-hint">
             <BulbOutlined style={{ color: '#faad14' }} />
             <span>触发关键词仅用于信息记录，不用于自动触发（保持 /command + UI 选择）。</span>
           </div>
 
           <div className="spe-field">
-            <label className="spe-label">触发关键词 keywords <span className="spe-optional">（可选）</span></label>
+            <label className="spe-label">触发关键词 keywords <span className="spe-optional">可选</span></label>
             {renderStringList(
               cfg.trigger?.keywords || [],
               addTriggerKeyword,
@@ -521,7 +539,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
 
           <div className="spe-field">
             <label className="spe-label">
-              必填参数 required_params <span className="spe-optional">（参数名，可选）</span>
+              必填参数 required_params <span className="spe-optional">参数名，可选</span>
             </label>
             {renderStringList(
               cfg.trigger?.required_params || [],
@@ -535,7 +553,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
 
           <div className="spe-field">
             <label className="spe-label">
-              拒绝场景 rejection_scenarios <span className="spe-optional">（描述性文本，可选）</span>
+              拒绝场景 rejection_scenarios <span className="spe-optional">描述性文本，可选</span>
             </label>
             {renderStringList(
               cfg.trigger?.rejection_scenarios || [],
@@ -553,7 +571,12 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
       key: 'input_params',
       label: <span><AppstoreOutlined /> 输入参数</span>,
       children: (
-        <div className="spe-tab-body">
+        <div className="spe-tab-body" data-tab-key="input_params">
+          <div className="spe-tab-section-title">
+            <span className="spe-tab-section-icon"><AppstoreOutlined /></span>
+            <span>参数定义</span>
+            <span className="spe-tab-section-desc">技能接受的输入参数与校验规则</span>
+          </div>
           <div className="spe-field-hint">
             <BulbOutlined style={{ color: '#faad14' }} />
             <span>定义技能接受的输入参数及其校验规则。</span>
@@ -562,16 +585,21 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           {(cfg.input_params || []).map((p, idx) => (
             <div key={idx} className="spe-card">
               <div className="spe-card-header">
-                <Text strong>参数 {idx + 1}</Text>
+                <div className="spe-card-title">
+                  <span className="spe-card-badge spe-card-badge--param">P{idx + 1}</span>
+                  <span className="spe-card-name">{p.name || `参数 ${idx + 1}`}</span>
+                  {p.required && <Tag color="red" className="spe-card-tag">必填</Tag>}
+                </div>
                 <Button
                   type="text"
                   size="small"
                   icon={<DeleteOutlined />}
                   onClick={() => removeInputParam(idx)}
+                  className="spe-list-del"
                 />
               </div>
               <div className="spe-card-grid">
-                <div className="spe-field">
+                <div className="spe-field spe-field-half">
                   <label className="spe-label">参数名 name</label>
                   <Input
                     value={p.name}
@@ -580,7 +608,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
                     size="small"
                   />
                 </div>
-                <div className="spe-field">
+                <div className="spe-field spe-field-half">
                   <label className="spe-label">显示名 label</label>
                   <Input
                     value={p.label}
@@ -589,7 +617,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
                     size="small"
                   />
                 </div>
-                <div className="spe-field">
+                <div className="spe-field spe-field-half">
                   <label className="spe-label">类型 type</label>
                   <Select
                     value={p.type}
@@ -604,7 +632,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
                     ]}
                   />
                 </div>
-                <div className="spe-field">
+                <div className="spe-field spe-field-half">
                   <label className="spe-label">是否必填 required</label>
                   <Switch
                     checked={!!p.required}
@@ -674,8 +702,9 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
             icon={<PlusOutlined />}
             onClick={addInputParam}
             block
+            className="spe-add-btn"
           >
-            添加输入参数
+            <span className="spe-add-btn-text">添加输入参数</span>
           </Button>
         </div>
       ),
@@ -684,25 +713,34 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
       key: 'execution_steps',
       label: <span><OrderedListOutlined /> 执行步骤</span>,
       children: (
-        <div className="spe-tab-body">
+        <div className="spe-tab-body" data-tab-key="execution_steps">
+          <div className="spe-tab-section-title">
+            <span className="spe-tab-section-icon"><OrderedListOutlined /></span>
+            <span>执行流程</span>
+            <span className="spe-tab-section-desc">步骤序列、检查点与安全约束</span>
+          </div>
           <div className="spe-field-hint">
             <BulbOutlined style={{ color: '#faad14' }} />
             <span>定义技能执行的步骤序列，含检查点、安全约束与错误码。</span>
           </div>
 
           {(cfg.execution_steps || []).map((s, idx) => (
-            <div key={idx} className="spe-card">
+            <div key={idx} className="spe-card spe-card--step">
               <div className="spe-card-header">
-                <Text strong>步骤 {idx + 1}</Text>
+                <div className="spe-card-title">
+                  <span className="spe-card-badge spe-card-badge--step">{s.step_no || idx + 1}</span>
+                  <span className="spe-card-name">{s.name || `步骤 ${idx + 1}`}</span>
+                </div>
                 <Button
                   type="text"
                   size="small"
                   icon={<DeleteOutlined />}
                   onClick={() => removeExecutionStep(idx)}
+                  className="spe-list-del"
                 />
               </div>
               <div className="spe-card-grid">
-                <div className="spe-field">
+                <div className="spe-field spe-field-half">
                   <label className="spe-label">步骤号 step_no</label>
                   <Input
                     value={s.step_no}
@@ -711,7 +749,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
                     size="small"
                   />
                 </div>
-                <div className="spe-field">
+                <div className="spe-field spe-field-half">
                   <label className="spe-label">名称 name</label>
                   <Input
                     value={s.name}
@@ -775,8 +813,9 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
             icon={<PlusOutlined />}
             onClick={addExecutionStep}
             block
+            className="spe-add-btn"
           >
-            添加执行步骤
+            <span className="spe-add-btn-text">添加执行步骤</span>
           </Button>
         </div>
       ),
@@ -785,7 +824,12 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
       key: 'output_spec',
       label: <span><FileTextOutlined /> 输出规范</span>,
       children: (
-        <div className="spe-tab-body">
+        <div className="spe-tab-body" data-tab-key="output_spec">
+          <div className="spe-tab-section-title">
+            <span className="spe-tab-section-icon"><FileTextOutlined /></span>
+            <span>输出结构</span>
+            <span className="spe-tab-section-desc">必含字段与文档模板</span>
+          </div>
           <div className="spe-field-hint">
             <BulbOutlined style={{ color: '#faad14' }} />
             <span>定义输出结构、必含字段与文档模板（与"输出格式"互补，更具体）。</span>
@@ -839,7 +883,12 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
       key: 'follow_up',
       label: <span><CheckSquareOutlined /> 后续要求</span>,
       children: (
-        <div className="spe-tab-body">
+        <div className="spe-tab-body" data-tab-key="follow_up">
+          <div className="spe-tab-section-title">
+            <span className="spe-tab-section-icon"><CheckSquareOutlined /></span>
+            <span>后续动作</span>
+            <span className="spe-tab-section-desc">技能执行完成后必须执行的步骤</span>
+          </div>
           <div className="spe-field-hint">
             <BulbOutlined style={{ color: '#faad14' }} />
             <span>技能执行完成后必须执行的后续动作（会追加到输出末尾作为提示）。</span>
@@ -890,10 +939,18 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           />
 
           {/* 实时预览 */}
-          <Divider style={{ margin: '12px 0 8px' }}>
-            <EyeOutlined /> 实时预览（拼装后的 prompt）
+          <Divider style={{ margin: '14px 0 10px' }}>
+            <EyeOutlined style={{ color: '#722ed1' }} /> 实时预览（拼装后的 prompt）
           </Divider>
-          <pre className="spe-preview">{previewPrompt}</pre>
+          <div className="spe-preview-wrap">
+            <div className="spe-preview-header">
+              <span className="spe-preview-dot" style={{ background: '#ff5f56' }} />
+              <span className="spe-preview-dot" style={{ background: '#ffbd2e' }} />
+              <span className="spe-preview-dot" style={{ background: '#27c93f' }} />
+              <span className="spe-preview-title">prompt preview</span>
+            </div>
+            <pre className="spe-preview">{previewPrompt}</pre>
+          </div>
 
           <div className="spe-hint">
             <CheckCircleOutlined style={{ color: '#52c41a' }} />
@@ -905,8 +962,8 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           {/* 专业模式：TextArea + 变量提示 */}
           <div className="spe-var-bar">
             <span className="spe-var-label">可用变量（点击插入）：</span>
-            <Tag color="blue" className="spe-var-tag" onClick={() => insertVariable('{{ input }}')}>
-              {'{{ input }}'} 用户输入
+            <Tag color="blue" className="spe-var-tag" onClick={() => insertVariable('{{ input_text }}')}>
+              {'{{ input_text }}'} 用户输入
             </Tag>
             <Tag color="purple" className="spe-var-tag" onClick={() => insertVariable('{{ rag_context }}')}>
               {'{{ rag_context }}'} RAG 检索结果
@@ -920,7 +977,7 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
             value={promptTemplate}
             onChange={e => onChange({ prompt_template: e.target.value, prompt_config: {} })}
             rows={8}
-            placeholder="可用变量：{{ input }} {{ rag_context }}&#10;例如：你是企业知识库助手，请根据以下输入完成任务：&#10;&#10;用户输入：{{ input }}&#10;&#10;{{ rag_context }}&#10;&#10;请按需求输出结果："
+            placeholder="可用变量：{{ input_text }} {{ rag_context }}&#10;例如：你是企业知识库助手，请根据以下输入完成任务：&#10;&#10;用户输入：{{ input_text }}&#10;&#10;{{ rag_context }}&#10;&#10;请按需求输出结果："
             style={{ fontFamily: 'SF Mono, Monaco, Consolas, monospace', fontSize: 12 }}
           />
 
@@ -931,152 +988,518 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
         </>
       )}
 
-      <style jsx>{`
+      <style jsx global>{`
         .skill-prompt-editor {
           width: 100%;
+          --spe-accent: #1677ff;
+          --spe-accent-2: #722ed1;
+          --spe-accent-soft: #f0f5ff;
+          --spe-accent-soft-2: #f9f0ff;
+          --spe-accent-border: #d6e4ff;
         }
+
+        /* ===== 每个 Tab 的专属配色（通过 data-tab-key 切换 CSS 变量）===== */
+        .spe-tab-body[data-tab-key="basic"] {
+          --spe-accent: #1677ff;
+          --spe-accent-2: #722ed1;
+          --spe-accent-soft: #f0f5ff;
+          --spe-accent-soft-2: #f9f0ff;
+          --spe-accent-border: #d6e4ff;
+        }
+        .spe-tab-body[data-tab-key="trigger"] {
+          --spe-accent: #fa8c16;
+          --spe-accent-2: #fa541c;
+          --spe-accent-soft: #fff7e6;
+          --spe-accent-soft-2: #fff2e8;
+          --spe-accent-border: #ffd591;
+        }
+        .spe-tab-body[data-tab-key="input_params"] {
+          --spe-accent: #722ed1;
+          --spe-accent-2: #eb2f96;
+          --spe-accent-soft: #f9f0ff;
+          --spe-accent-soft-2: #fff0f6;
+          --spe-accent-border: #d3adf7;
+        }
+        .spe-tab-body[data-tab-key="execution_steps"] {
+          --spe-accent: #52c41a;
+          --spe-accent-2: #13c2c2;
+          --spe-accent-soft: #f6ffed;
+          --spe-accent-soft-2: #e6fffb;
+          --spe-accent-border: #b7eb8f;
+        }
+        .spe-tab-body[data-tab-key="output_spec"] {
+          --spe-accent: #13c2c2;
+          --spe-accent-2: #1677ff;
+          --spe-accent-soft: #e6fffb;
+          --spe-accent-soft-2: #f0f5ff;
+          --spe-accent-border: #87e8de;
+        }
+        .spe-tab-body[data-tab-key="follow_up"] {
+          --spe-accent: #eb2f96;
+          --spe-accent-2: #fa541c;
+          --spe-accent-soft: #fff0f6;
+          --spe-accent-soft-2: #fff2e8;
+          --spe-accent-border: #ffadd2;
+        }
+
+        /* ===== 模式切换栏 ===== */
         .spe-mode-bar {
           display: flex;
           align-items: center;
-          margin-bottom: 10px;
+          margin-bottom: 14px;
+          padding: 10px 14px;
+          background: linear-gradient(135deg, #f8faff 0%, #f5f0ff 100%);
+          border: 1px solid #e8eef7;
+          border-radius: 10px;
         }
         .spe-tabs :global(.ant-tabs-nav) {
-          margin-bottom: 12px;
+          margin-bottom: 14px;
         }
+        .spe-tabs :global(.ant-tabs-tab) {
+          padding: 6px 14px !important;
+          border-radius: 8px 8px 0 0 !important;
+          transition: all 0.2s;
+        }
+        .spe-tabs :global(.ant-tabs-tab-active) {
+          background: linear-gradient(135deg, #1677ff 0%, #722ed1 100%) !important;
+          color: #fff !important;
+        }
+        .spe-tabs :global(.ant-tabs-tab-active .ant-tabs-tab-btn) {
+          color: #fff !important;
+        }
+        .spe-tabs :global(.ant-tabs-tab-active .ant-tabs-tab-btn span) {
+          color: #fff !important;
+        }
+
+        /* ===== Tab 内容区 ===== */
         .spe-tab-body {
-          background: #fafbfc;
-          border: 1px solid #f0f0f0;
-          border-radius: 8px;
-          padding: 12px;
+          background: linear-gradient(180deg, #fcfdff 0%, #f8faff 100%);
+          border: 1px solid #eef2f8;
+          border-left: 3px solid var(--spe-accent);
+          border-radius: 10px;
+          padding: 20px;
+          position: relative;
         }
+
+        /* ===== Tab 内区块标题 ===== */
+        .spe-tab-section-title {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          margin-bottom: 16px;
+          padding-bottom: 12px;
+          border-bottom: 1px dashed var(--spe-accent-border);
+        }
+        .spe-tab-section-icon {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 26px;
+          height: 26px;
+          border-radius: 8px;
+          background: linear-gradient(135deg, var(--spe-accent) 0%, var(--spe-accent-2) 100%);
+          color: #fff;
+          font-size: 13px;
+          box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+        }
+        .spe-tab-section-title > span:nth-child(2) {
+          font-size: 14px;
+          font-weight: 700;
+          color: #1f1f1f;
+          letter-spacing: 0.3px;
+        }
+        .spe-tab-section-desc {
+          margin-left: auto;
+          font-size: 11px;
+          color: #8c8c8c;
+          font-weight: 400;
+        }
+
+        /* ===== 字段块（左侧色条 + 微妙背景） ===== */
         .spe-field {
-          margin-bottom: 12px;
-          flex: 1 1 45%;
+          margin-bottom: 14px;
+          flex: 1 1 100%;
           min-width: 0;
+          padding: 10px 12px;
+          background: #fff;
+          border: 1px solid #f0f3f8;
+          border-left: 3px solid var(--spe-accent);
+          border-radius: 6px;
+          transition: all 0.2s;
+        }
+        .spe-field:hover {
+          border-left-color: var(--spe-accent-2);
+          box-shadow: 0 2px 8px rgba(22, 119, 255, 0.06);
+          transform: translateY(-1px);
         }
         .spe-field-full {
-          flex: 1 1 100%;
+          flex: 1 1 100% !important;
+          min-width: 100% !important;
         }
         .spe-field:last-child {
           margin-bottom: 0;
         }
         .spe-label {
-          display: block;
+          display: flex;
+          align-items: center;
+          gap: 6px;
           font-size: 12px;
-          color: #666;
-          margin-bottom: 4px;
-          font-weight: 500;
+          color: #555;
+          margin-bottom: 6px;
+          font-weight: 600;
+          letter-spacing: 0.2px;
         }
         .spe-optional {
-          color: #999;
+          color: #8c8c8c;
           font-weight: 400;
-          font-size: 11px;
+          font-size: 10px;
+          padding: 1px 7px;
+          background: var(--spe-accent-soft);
+          border-radius: 8px;
+          border: 1px solid var(--spe-accent-border);
         }
         .spe-required {
           color: #ff4d4f;
-          font-weight: 400;
-          font-size: 11px;
+          font-weight: 500;
+          font-size: 10px;
+          padding: 1px 7px;
+          background: #fff1f0;
+          border-radius: 8px;
+          border: 1px solid #ffccc7;
         }
+
+        /* ===== metadata 网格（单列，避免挤在一起） ===== */
+        .spe-metadata-grid {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+        }
+        .spe-metadata-grid .spe-field {
+          margin-bottom: 0;
+        }
+
+        /* ===== 提示信息 ===== */
         .spe-field-hint {
           display: flex;
           align-items: center;
-          gap: 6px;
-          margin-bottom: 12px;
-          padding: 6px 10px;
-          background: #fffbe6;
+          gap: 8px;
+          margin-bottom: 14px;
+          padding: 8px 12px;
+          background: linear-gradient(135deg, #fffbe6 0%, #fff7e6 100%);
           border: 1px solid #ffe58f;
-          border-radius: 4px;
+          border-left: 3px solid #faad14;
+          border-radius: 6px;
           font-size: 11px;
-          color: #666;
+          color: #8c6d1f;
         }
+
+        /* ===== 列表（约束/关键词等） ===== */
         .spe-list {
           display: flex;
           flex-direction: column;
-          gap: 6px;
+          gap: 12px;
         }
         .spe-list-row {
           display: flex;
-          gap: 4px;
           align-items: center;
+          gap: 12px;
+          padding: 10px 14px;
+          background: #fff;
+          border: 1px solid #eef2f8;
+          border-left: 3px solid var(--spe-accent);
+          border-radius: 8px;
+          transition: all 0.2s;
         }
+        .spe-list-row:hover {
+          border-left-color: var(--spe-accent-2);
+          box-shadow: 0 2px 8px rgba(22, 119, 255, 0.08);
+          transform: translateY(-1px);
+        }
+        .spe-list-num {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          flex-shrink: 0;
+          width: 26px;
+          height: 26px;
+          border-radius: 8px;
+          background: linear-gradient(135deg, var(--spe-accent) 0%, var(--spe-accent-2) 100%);
+          color: #fff;
+          font-size: 12px;
+          font-weight: 700;
+          font-family: 'SF Mono', Monaco, Consolas, monospace;
+          box-shadow: 0 2px 5px rgba(22, 119, 255, 0.25);
+        }
+        .spe-list-input {
+          flex: 1;
+          min-width: 0;
+        }
+        .spe-list-row :global(.ant-input) {
+          background: #fafbfc;
+          border: 1px solid #e8eef7;
+          border-radius: 6px;
+          padding: 6px 12px;
+          height: 32px;
+          transition: all 0.2s;
+        }
+        .spe-list-row :global(.ant-input:hover) {
+          border-color: var(--spe-accent-border);
+        }
+        .spe-list-row :global(.ant-input:focus),
+        .spe-list-row :global(.ant-input-focused) {
+          background: #fff;
+          border-color: var(--spe-accent);
+          box-shadow: 0 0 0 3px rgba(22, 119, 255, 0.1);
+        }
+        .spe-list-del {
+          flex-shrink: 0;
+          width: 32px;
+          height: 32px;
+          border: 1px solid #f0f3f8 !important;
+          background: #fff !important;
+          color: #8c8c8c !important;
+          border-radius: 6px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          transition: all 0.18s;
+        }
+        .spe-list-del:hover {
+          color: #ff4d4f !important;
+          background: #fff1f0 !important;
+          border-color: #ffccc7 !important;
+        }
+
+        /* ===== 添加按钮 ===== */
+        .spe-add-btn {
+          margin-top: 4px;
+          height: 32px !important;
+          border-radius: 8px !important;
+          border-style: dashed !important;
+          border-color: var(--spe-accent-border) !important;
+          background: var(--spe-accent-soft) !important;
+          color: var(--spe-accent) !important;
+          font-weight: 500;
+          transition: all 0.2s !important;
+        }
+        .spe-add-btn:hover {
+          background: linear-gradient(135deg, var(--spe-accent) 0%, var(--spe-accent-2) 100%) !important;
+          border-color: transparent !important;
+          border-style: solid !important;
+          color: #fff !important;
+          transform: translateY(-1px);
+          box-shadow: 0 3px 10px rgba(22, 119, 255, 0.18);
+        }
+        .spe-add-btn :global(.anticon) {
+          transition: transform 0.2s;
+        }
+        .spe-add-btn:hover :global(.anticon) {
+          transform: rotate(90deg);
+        }
+
+        /* ===== 卡片（input_params / execution_steps） ===== */
         .spe-card {
           background: #fff;
-          border: 1px solid #f0f0f0;
-          border-radius: 6px;
-          padding: 10px;
-          margin-bottom: 10px;
+          border: 1px solid #eef2f8;
+          border-left: 3px solid var(--spe-accent);
+          border-radius: 10px;
+          padding: 14px;
+          margin-bottom: 12px;
+          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03);
+          transition: all 0.22s;
+        }
+        .spe-card:hover {
+          box-shadow: 0 6px 16px rgba(114, 46, 209, 0.1);
+          border-left-color: var(--spe-accent-2);
+          transform: translateY(-1px);
+        }
+        .spe-card--step {
+          border-left: 3px solid var(--spe-accent);
         }
         .spe-card-header {
           display: flex;
           justify-content: space-between;
           align-items: center;
-          margin-bottom: 8px;
+          margin-bottom: 12px;
+          padding-bottom: 10px;
+          border-bottom: 1px dashed var(--spe-accent-border);
+        }
+        .spe-card-title {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          min-width: 0;
+        }
+        .spe-card-badge {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          min-width: 28px;
+          height: 24px;
+          padding: 0 8px;
+          border-radius: 7px;
+          background: linear-gradient(135deg, var(--spe-accent) 0%, var(--spe-accent-2) 100%);
+          color: #fff;
+          font-size: 11px;
+          font-weight: 700;
+          font-family: 'SF Mono', Monaco, Consolas, monospace;
+          box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+          letter-spacing: 0.3px;
+        }
+        .spe-card-name {
+          font-size: 13px;
+          font-weight: 600;
+          color: #1f1f1f;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          max-width: 240px;
+        }
+        .spe-card-tag {
+          margin: 0 !important;
+          font-size: 10px !important;
+          line-height: 1.4 !important;
+          padding: 0 6px !important;
         }
         .spe-card-grid {
           display: flex;
           flex-wrap: wrap;
-          gap: 8px 12px;
+          gap: 10px 14px;
         }
+        .spe-card-grid .spe-field {
+          flex: 1 1 100%;
+          margin-bottom: 0;
+        }
+        .spe-card-grid .spe-field-half {
+          flex: 1 1 calc(50% - 14px);
+          min-width: 200px;
+        }
+
+        /* ===== 示例卡片 ===== */
         .spe-example-card {
-          background: #fff;
-          border: 1px solid #f0f0f0;
-          border-radius: 6px;
-          padding: 8px;
+          background: linear-gradient(180deg, #fffdf7 0%, #fffaf0 100%);
+          border: 1px solid #ffe7ba;
+          border-left: 3px solid #fa8c16;
+          border-radius: 10px;
+          padding: 12px;
+          margin-bottom: 8px;
+          transition: all 0.2s;
+        }
+        .spe-example-card:hover {
+          box-shadow: 0 4px 12px rgba(250, 140, 22, 0.1);
         }
         .spe-example-header {
           display: flex;
-          justify-content: space-between;
           align-items: center;
+          gap: 8px;
           font-size: 11px;
-          color: #999;
-          margin-bottom: 6px;
+          color: #d48806;
+          margin-bottom: 10px;
+          font-weight: 600;
+        }
+        .spe-example-badge {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          padding: 2px 7px;
+          border-radius: 6px;
+          background: linear-gradient(135deg, #fa8c16 0%, #fa541c 100%);
+          color: #fff;
+          font-size: 10px;
+          font-weight: 700;
+          font-family: 'SF Mono', Monaco, Consolas, monospace;
+          letter-spacing: 0.3px;
+        }
+        .spe-example-label {
+          flex: 1;
+        }
+
+        /* ===== 预览区（深色 + macOS 风格标题栏） ===== */
+        .spe-preview-wrap {
+          border: 1px solid #313244;
+          border-radius: 8px;
+          overflow: hidden;
+          box-shadow: 0 4px 16px rgba(30, 30, 46, 0.15);
+        }
+        .spe-preview-header {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          padding: 8px 12px;
+          background: #181825;
+          border-bottom: 1px solid #313244;
+        }
+        .spe-preview-dot {
+          display: inline-block;
+          width: 11px;
+          height: 11px;
+          border-radius: 50%;
+        }
+        .spe-preview-title {
+          margin-left: 8px;
+          font-size: 11px;
+          color: #6c7086;
+          font-family: 'SF Mono', Monaco, Consolas, monospace;
+          letter-spacing: 0.5px;
         }
         .spe-preview {
           background: #1e1e2e;
           color: #cdd6f4;
-          padding: 12px;
-          border-radius: 6px;
+          padding: 14px 16px;
+          border-radius: 0;
           font-size: 11px;
-          font-family: 'SF Mono', Monaco, Consolas, monospace;
-          max-height: 240px;
+          font-family: 'SF Mono', Monaco, Consolas, 'Courier New', monospace;
+          max-height: 260px;
           overflow: auto;
           white-space: pre-wrap;
           word-break: break-word;
           margin: 0;
+          border: none;
+          box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.2);
+          line-height: 1.6;
         }
+
+        /* ===== 变量栏 ===== */
         .spe-var-bar {
           display: flex;
           align-items: center;
           flex-wrap: wrap;
-          gap: 4px;
-          margin-bottom: 8px;
-          padding: 6px 8px;
-          background: #fafbfc;
-          border-radius: 6px;
+          gap: 6px;
+          margin-bottom: 10px;
+          padding: 8px 12px;
+          background: linear-gradient(135deg, #f8faff 0%, #f5f0ff 100%);
+          border: 1px solid #e8eef7;
+          border-radius: 8px;
         }
         .spe-var-label {
           font-size: 11px;
           color: #666;
+          font-weight: 600;
         }
         .spe-var-tag {
           cursor: pointer;
           font-size: 11px;
           transition: all 0.2s;
+          border-radius: 6px;
         }
         .spe-var-tag:hover {
-          transform: translateY(-1px);
-          box-shadow: 0 2px 6px rgba(22, 119, 255, 0.2);
+          transform: translateY(-2px);
+          box-shadow: 0 4px 10px rgba(22, 119, 255, 0.18);
         }
+
+        /* ===== 底部提示 ===== */
         .spe-hint {
           display: flex;
           align-items: center;
           gap: 6px;
-          margin-top: 8px;
-          padding: 6px 10px;
-          background: #f6f8fa;
-          border-radius: 4px;
+          margin-top: 10px;
+          padding: 8px 12px;
+          background: linear-gradient(135deg, #f0f9ff 0%, #e6f7ff 100%);
+          border: 1px solid #bae0ff;
+          border-left: 3px solid #1677ff;
+          border-radius: 6px;
           font-size: 11px;
-          color: #666;
+          color: #0958d9;
         }
       `}</style>
     </div>

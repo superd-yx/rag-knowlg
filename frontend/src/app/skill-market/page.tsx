@@ -21,6 +21,7 @@ import {
 } from '@/types';
 import SkillPromptEditor from '@/components/skill/SkillPromptEditor';
 import SkillPromptEditorField from '@/components/skill/SkillPromptEditorField';
+import CategorySelect from '@/components/skill/CategorySelect';
 import { showErrorMessage } from '@/utils/errorMessage';
 import dayjs from 'dayjs';
 
@@ -182,7 +183,7 @@ export default function SkillMarketPage() {
       kb_ids: [],
       parameter_schema: {},
       llm_config: {},
-      prompt_template: '你是企业知识库助手，请根据以下输入完成任务：\n\n用户输入：{{ input }}\n\n{{ rag_context }}\n\n请按需求输出结果：',
+      prompt_template: '你是企业知识库助手，请根据以下输入完成任务：\n\n用户输入：{{ input_text }}\n\n{{ rag_context }}\n\n请按需求输出结果：',
       prompt_config: {},
     });
     setEditingSkill(null);
@@ -355,7 +356,7 @@ export default function SkillMarketPage() {
       output_format: 'markdown',
       parameter_schema: '{}',
       llm_config: '{}',
-      prompt_template: '你是企业知识库助手，请根据以下输入完成任务：\n\n用户输入：{{ input }}\n\n{{ rag_context }}\n\n请按需求输出结果：',
+      prompt_template: '你是企业知识库助手，请根据以下输入完成任务：\n\n用户输入：{{ input_text }}\n\n{{ rag_context }}\n\n请按需求输出结果：',
       prompt_config: {},
     });
     setEditingTemplate(null);
@@ -473,85 +474,88 @@ export default function SkillMarketPage() {
 
   // ====== 渲染辅助 ======
   const renderSkillCard = (skill: Skill, actions: React.ReactNode[]) => (
-    <Card
-      key={skill.id}
-      size="small"
-      hoverable
-      style={{ height: '100%' }}
-      styles={{ body: { padding: 20, display: 'flex', flexDirection: 'column', height: '100%' } }}
-    >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8 }}>
-        <Space>
-          {getIcon(skill.icon)}
-          <Text strong style={{ fontSize: 15 }}>{skill.display_name}</Text>
+    <Col key={skill.id} xs={24} sm={12} lg={8} xl={6}>
+      <Card
+        size="small"
+        hoverable
+        className="skill-card"
+        style={{ height: '100%', borderRadius: 14, overflow: 'hidden', transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)' }}
+        styles={{ body: { padding: 18, display: 'flex', flexDirection: 'column', height: '100%' } }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 }}>
+          <Space>
+            <span className="skill-card-icon">{getIcon(skill.icon)}</span>
+            <Text strong style={{ fontSize: 15 }}>{skill.display_name}</Text>
+          </Space>
+          <Tag color={SKILL_CATEGORY_COLORS[skill.category] || 'default'} style={{ borderRadius: 10, marginRight: 0 }}>
+            {SKILL_CATEGORY_LABELS[skill.category] || skill.category}
+          </Tag>
+        </div>
+        <div style={{ marginBottom: 10 }}>
+          <Text code style={{ fontSize: 12 }}>/{skill.skill_name}</Text>
+          <Tag color={skill.status === 'published' ? 'green' : 'default'} style={{ marginLeft: 8, borderRadius: 10 }}>
+            {SKILL_STATUS_LABELS[skill.status] || skill.status}
+          </Tag>
+          <Tag style={{ borderRadius: 10 }}>{SKILL_VISIBILITY_LABELS[skill.visibility] || skill.visibility}</Tag>
+        </div>
+        <Paragraph type="secondary" ellipsis={{ rows: 2 }} style={{ fontSize: 12, flex: 1, marginBottom: 10, minHeight: 36 }}>
+          {skill.description || '暂无描述'}
+        </Paragraph>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 12, color: '#999' }}>
+          <Space size="small">
+            <Tooltip title="使用次数">
+              <span><RocketOutlined /> {skill.usage_count}</span>
+            </Tooltip>
+            <Tooltip title="评分">
+              <span><StarOutlined /> {skill.rating_avg.toFixed(1)} ({skill.rating_count})</span>
+            </Tooltip>
+          </Space>
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            {dayjs(skill.updated_at).format('YYYY-MM-DD')}
+          </Text>
+        </div>
+        <Space size="middle" wrap>
+          {actions}
         </Space>
-        <Tag color={SKILL_CATEGORY_COLORS[skill.category] || 'default'}>
-          {SKILL_CATEGORY_LABELS[skill.category] || skill.category}
-        </Tag>
-      </div>
-      <div style={{ marginBottom: 8 }}>
-        <Text code style={{ fontSize: 12 }}>/{skill.skill_name}</Text>
-        <Tag color={skill.status === 'published' ? 'green' : 'default'} style={{ marginLeft: 8 }}>
-          {SKILL_STATUS_LABELS[skill.status] || skill.status}
-        </Tag>
-        <Tag>{SKILL_VISIBILITY_LABELS[skill.visibility] || skill.visibility}</Tag>
-      </div>
-      <Paragraph type="secondary" ellipsis={{ rows: 2 }} style={{ fontSize: 12, flex: 1, marginBottom: 8 }}>
-        {skill.description || '暂无描述'}
-      </Paragraph>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, fontSize: 12, color: '#999' }}>
-        <Space size="small">
-          <Tooltip title="使用次数">
-            <span><RocketOutlined /> {skill.usage_count}</span>
-          </Tooltip>
-          <Tooltip title="评分">
-            <span><StarOutlined /> {skill.rating_avg.toFixed(1)} ({skill.rating_count})</span>
-          </Tooltip>
-        </Space>
-        <Text type="secondary" style={{ fontSize: 11 }}>
-          {dayjs(skill.updated_at).format('YYYY-MM-DD')}
-        </Text>
-      </div>
-      <Space size="middle" wrap>
-        {actions}
-      </Space>
-    </Card>
+      </Card>
+    </Col>
   );
 
   const renderTemplateCard = (template: SkillTemplate) => (
-    <Card
-      key={template.id}
-      size="small"
-      hoverable
-      style={{ height: '100%' }}
-      styles={{ body: { padding: 20, display: 'flex', flexDirection: 'column', height: '100%' } }}
-    >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8 }}>
-        <Space>
-          {getIcon(template.icon)}
-          <Text strong style={{ fontSize: 15 }}>{template.display_name}</Text>
-        </Space>
-        <Space size="small">
-          {template.is_system && <Tag color="gold">系统</Tag>}
-          <Tag color={SKILL_CATEGORY_COLORS[template.category] || 'default'}>
-            {SKILL_CATEGORY_LABELS[template.category] || template.category}
-          </Tag>
-        </Space>
-      </div>
-      <Paragraph type="secondary" ellipsis={{ rows: 2 }} style={{ fontSize: 12, flex: 1, marginBottom: 8 }}>
-        {template.description || '暂无描述'}
-      </Paragraph>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, fontSize: 12, color: '#999' }}>
-        <Space size="small">
-          <Tooltip title="使用次数">
-            <span><RocketOutlined /> {template.usage_count}</span>
-          </Tooltip>
-          <Tag style={{ fontSize: 11 }}>v{template.version}</Tag>
-        </Space>
-        <Text type="secondary" style={{ fontSize: 11 }}>
-          KB: {KB_STRATEGY_LABELS[template.kb_binding_strategy] || template.kb_binding_strategy}
-        </Text>
-      </div>
+    <Col key={template.id} xs={24} sm={12} lg={8} xl={6}>
+      <Card
+        size="small"
+        hoverable
+        className="skill-card"
+        style={{ height: '100%', borderRadius: 14, overflow: 'hidden', transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)' }}
+        styles={{ body: { padding: 18, display: 'flex', flexDirection: 'column', height: '100%' } }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 }}>
+          <Space>
+            <span className="skill-card-icon">{getIcon(template.icon)}</span>
+            <Text strong style={{ fontSize: 15 }}>{template.display_name}</Text>
+          </Space>
+          <Space size="small">
+            {template.is_system && <Tag color="gold" style={{ borderRadius: 10 }}>系统</Tag>}
+            <Tag color={SKILL_CATEGORY_COLORS[template.category] || 'default'} style={{ borderRadius: 10, marginRight: 0 }}>
+              {SKILL_CATEGORY_LABELS[template.category] || template.category}
+            </Tag>
+          </Space>
+        </div>
+        <Paragraph type="secondary" ellipsis={{ rows: 2 }} style={{ fontSize: 12, flex: 1, marginBottom: 10, minHeight: 36 }}>
+          {template.description || '暂无描述'}
+        </Paragraph>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 12, color: '#999' }}>
+          <Space size="small">
+            <Tooltip title="使用次数">
+              <span><RocketOutlined /> {template.usage_count}</span>
+            </Tooltip>
+            <Tag style={{ fontSize: 11, borderRadius: 10 }}>v{template.version}</Tag>
+          </Space>
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            KB: {KB_STRATEGY_LABELS[template.kb_binding_strategy] || template.kb_binding_strategy}
+          </Text>
+        </div>
       <Space size="middle" wrap>
         <Button
           type="primary"
@@ -569,6 +573,7 @@ export default function SkillMarketPage() {
         )}
       </Space>
     </Card>
+    </Col>
   );
 
   // ====== 表格列定义 ======
@@ -870,7 +875,7 @@ export default function SkillMarketPage() {
           <Row gutter={16}>
             <Col span={8}>
               <Form.Item name="category" label="分类" rules={[{ required: true }]}>
-                <Select options={categories.map(c => ({ value: c.value, label: c.label }))} />
+                <CategorySelect options={categories.map(c => ({ value: c.value, label: c.label }))} />
               </Form.Item>
             </Col>
             <Col span={8}>
@@ -1014,7 +1019,7 @@ export default function SkillMarketPage() {
           <Row gutter={16}>
             <Col span={8}>
               <Form.Item name="category" label="分类" rules={[{ required: true }]}>
-                <Select options={categories.map(c => ({ value: c.value, label: c.label }))} />
+                <CategorySelect options={categories.map(c => ({ value: c.value, label: c.label }))} />
               </Form.Item>
             </Col>
             <Col span={8}>
@@ -1129,6 +1134,30 @@ export default function SkillMarketPage() {
           </div>
         )}
       </Modal>
+
+      {/* 技能卡片精致样式：hover 上浮 + 图标圆形背景 */}
+      <style jsx global>{`
+        .skill-card {
+          border: 1px solid #eef0f4 !important;
+          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+        }
+        .skill-card:hover {
+          transform: translateY(-4px);
+          box-shadow: 0 12px 28px rgba(22, 119, 255, 0.12), 0 4px 8px rgba(0, 0, 0, 0.06) !important;
+          border-color: #d6e4ff !important;
+        }
+        .skill-card-icon {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 30px;
+          height: 30px;
+          border-radius: 10px;
+          background: linear-gradient(135deg, #e8f0ff 0%, #f0e8ff 100%);
+          color: #1677ff;
+          font-size: 15px;
+        }
+      `}</style>
     </div>
   );
 }

@@ -17,6 +17,7 @@ celery_app = Celery(
         "app.workers.ops_task",
         "app.workers.audit_task",
         "app.workers.hot_questions_task",
+        "app.workers.graph_builder",
     ],
 )
 
@@ -45,6 +46,9 @@ celery_app.conf.update(
         "embed_qa_pairs": {"queue": "embedding"},
         "rebuild_index": {"queue": "embedding"},
         "rebuild_all_embeddings": {"queue": "embedding"},
+        # 知识图谱构建/删除（与文档审批联动，放 document 队列）
+        "build_graph_task": {"queue": "document"},
+        "delete_graph_task": {"queue": "document"},
         # 数据分析 + 审计 + 运维 + 通用任务统一进 analytics 队列
         "daily_report": {"queue": "analytics"},
         "cleanup_old_events": {"queue": "analytics"},

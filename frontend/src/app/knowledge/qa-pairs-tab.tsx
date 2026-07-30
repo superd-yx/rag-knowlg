@@ -27,6 +27,7 @@ export default function QAPairsTab() {
   const [editForm] = Form.useForm();
   const [newItemForm] = Form.useForm();
   const [importText, setImportText] = useState('');
+  const [pageSize, setPageSize] = useState(10);
 
   useEffect(() => {
     loadQAPairs();
@@ -401,9 +402,12 @@ export default function QAPairsTab() {
             onChange: (keys) => setSelectedRowKeys(keys as string[]),
           }}
           pagination={{
-            pageSize: 10,
+            pageSize: pageSize,
             showSizeChanger: true,
+            pageSizeOptions: ['10', '20', '50', '100'],
             showTotal: (total) => `共 ${total} 条`,
+            onShowSizeChange: (_current, size) => setPageSize(size),
+            onChange: (_page, size) => setPageSize(size),
           }}
           scroll={{ x: 1200 }}
         />

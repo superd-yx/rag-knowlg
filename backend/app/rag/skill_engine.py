@@ -416,8 +416,9 @@ class SkillEngine:
     def _validate_trigger(skill: Optional["Skill"], input_text: str) -> tuple:
         """校验触发条件（SKILL_TEMPLATE.md 第一章）
 
-        检查拒绝场景和必填参数。
-        关键词匹配不用于自动触发（保持 /command + UI 选择），仅做信息记录。
+        仅检查结构化的 required_params。
+        rejection_scenarios 是描述性参考文本，不用于机器匹配（避免误判正常用户输入）。
+        关键词匹配不用于自动触发（保持 /command + UI 选择）。
 
         返回 (passed: bool, reason: str)：
         - passed=True, reason="" 表示通过
@@ -434,34 +435,11 @@ class SkillEngine:
         if not isinstance(trigger, dict):
             return True, ""
 
-        # 1. 检查拒绝场景（rejection_scenarios）
-        # 拒绝场景是描述性文本列表，通过关键词匹配检测
-        rejection_scenarios = trigger.get("rejection_scenarios") or []
-        if isinstance(rejection_scenarios, str):
-            rejection_scenarios = [rejection_scenarios]
-        if rejection_scenarios and input_text:
-            for scenario in rejection_scenarios:
-                if not isinstance(scenario, str) or not scenario:
-                    continue
-                # 提取拒绝场景中的关键词进行匹配
-                # 如"未提供流程名称或工艺参数"→检查输入是否缺少流程名称
-                if "未提供" in scenario or "缺少" in scenario:
-                    # 提取需要检查的关键词
-                    keywords = []
-                    for part in scenario.replace("未提供", "").replace("缺少", "").split("或"):
-                        part = part.strip().strip("，。、")
-                        if part and len(part) <= 20:
-                            keywords.append(part)
-                    # 如果输入中不包含任何关键词，且场景描述包含"未提供"，则拒绝
-                    if keywords and not any(kw in input_text for kw in keywords):
-                        return False, scenario
-
-        # 2. 检查必填参数（required_params）
+        # 检查必填参数（required_params）
         required_params = trigger.get("required_params") or []
         if isinstance(required_params, str):
             required_params = [required_params]
         if required_params:
-            # 从 input_params 或 input_text 中检查必填参数
             for param in required_params:
                 if not isinstance(param, str) or not param:
                     continue

@@ -36,7 +36,7 @@ export default function SessionList({
   onRenameSubmit,
 }: SessionListProps) {
   return (
-    <Card title="会话列表" style={{ width: 260, height: '100%', overflow: 'hidden', display: 'flex', flexDirection: 'column' }} bodyStyle={{ padding: 0, flex: 1, overflow: 'hidden' }}>
+    <Card title="会话列表" style={{ width: 260, flexShrink: 0, height: '100%', overflow: 'hidden', display: 'flex', flexDirection: 'column' }} bodyStyle={{ padding: 0, flex: 1, overflow: 'hidden' }}>
       <div style={{ padding: '8px 12px' }}>
         <Button type="dashed" block icon={<PlusOutlined />} onClick={onNewSession}>新建对话</Button>
       </div>

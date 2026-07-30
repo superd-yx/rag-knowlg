@@ -222,10 +222,10 @@ def delete_chunks_from_milvus(chunk_ids: List[str]) -> int:
         logger.warning("Milvus collection 不可用，跳过删除")
         return 0
     try:
-        from pymilvus import Expr
         # Milvus 表达式：chunk_id in ["id1", "id2", ...]
+        # 注意：pymilvus 的 collection.delete() 直接接受字符串表达式，无需 Expr 类
         ids_str = [str(c) for c in chunk_ids]
-        expr = f"chunk_id in {ids_str}"
+        expr = f'chunk_id in {ids_str}'
         collection.delete(expr)
         collection.flush()
         logger.info(f"Milvus 删除 {len(ids_str)} 条向量")

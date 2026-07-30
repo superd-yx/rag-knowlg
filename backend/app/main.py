@@ -53,6 +53,13 @@ async def lifespan(app: FastAPI):
     )
     logger.info("应用启动预热完成")
 
+    # 初始化 Neo4j 知识图谱索引（幂等，失败不阻塞启动）
+    try:
+        from app.rag.graph_init import init_graph_indexes
+        await init_graph_indexes()
+    except Exception as e:
+        logger.warning(f"Neo4j 索引初始化失败（不阻塞启动）: {e}")
+
     # C1: 业务指标采集后台 task（每 30s 采集 Celery 队列长度 + DB 活跃连接数）
     # 替代 celery-worker 内的 update_business_metrics_task，确保 Prometheus scrape backend:8000 时能采到
     async def _business_metrics_collector():

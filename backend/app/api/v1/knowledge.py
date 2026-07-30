@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, update
 from sqlalchemy.orm import aliased
 from app.core.database import get_db
+from app.core.logging import logger
 from app.core.security import get_current_user, verify_file_access_token
 from app.models.knowledge import (
     KnowledgeBase, KnowledgeItem, DocumentChunk, QAPair, KnowledgeVersion,
@@ -565,7 +566,14 @@ async def delete_knowledge_item(
     member = await _check_kb_member(db, item.kb_id, current_user)
     if member is None or member.role != "kb_admin":
         raise HTTPException(status_code=403, detail="需要知识库管理员权限才能删除")
+    item_id_str = str(item.id)
     await db.delete(item)
+    # 异步清理 Neo4j 知识图谱节点（失败不阻塞删除）
+    try:
+        from app.workers.graph_builder import delete_graph_task
+        delete_graph_task.delay(item_id_str)
+    except Exception as e:
+        logger.warning(f"触发图谱节点删除失败（不阻塞）: {e}")
     return ApiResponse(message="知识条目已删除")
 
 

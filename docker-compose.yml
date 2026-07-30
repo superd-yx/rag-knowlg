@@ -207,10 +207,10 @@ services:
       - HF_ENDPOINT=https://hf-mirror.com
       - TRANSFORMERS_CACHE=/data/hf_cache
       - SENTENCE_TRANSFORMERS_HOME=/data/hf_cache
-      - NEO4J_URI=bolt://neo4j:7687
-      - NEO4J_USER=neo4j
-      - NEO4J_PASSWORD=rag_knowlg_2026
-      - RAG_ENABLE_GRAPH=true
+      - NEO4J_URI=${NEO4J_URI:-bolt://neo4j:7687}
+      - NEO4J_USER=${NEO4J_USER:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-rag_knowlg_2026}
+      - RAG_ENABLE_GRAPH=${RAG_ENABLE_GRAPH:-true}
     entrypoint: ["/bin/sh", "/app/entrypoint.sh"]
     depends_on:
       postgres:
@@ -247,7 +247,7 @@ services:
       context: ./backend
       args:
         INSTALL_DEV: "true"  # 安装 pytest 等开发依赖，供 ops.run_tests 任务调用
-    command: celery -A app.workers.celery_app worker -l info -Q document -c=4
+    command: celery -A app.workers.celery_app worker -l info -Q document --concurrency=4
     env_file:
       - .env
     environment:
@@ -266,6 +266,10 @@ services:
       - TRANSFORMERS_CACHE=/data/hf_cache
       - SENTENCE_TRANSFORMERS_HOME=/data/hf_cache
       - API_BASE=http://backend:8000/api/v1
+      - NEO4J_URI=${NEO4J_URI:-bolt://neo4j:7687}
+      - NEO4J_USER=${NEO4J_USER:-neo4j}
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-rag_knowlg_2026}
+      - RAG_ENABLE_GRAPH=${RAG_ENABLE_GRAPH:-true}
     depends_on:
       redis:
         condition: service_healthy
@@ -287,7 +291,7 @@ services:
 
   celery-worker-embedding:
     build: ./backend
-    command: celery -A app.workers.celery_app worker -l info -Q embedding -c=1
+    command: celery -A app.workers.celery_app worker -l info -Q embedding --concurrency=1
     env_file:
       - .env
     environment:
@@ -329,7 +333,7 @@ services:
       context: ./backend
       args:
         INSTALL_DEV: "true"
-    command: celery -A app.workers.celery_app worker -l info -Q analytics -c=1
+    command: celery -A app.workers.celery_app worker -l info -Q analytics --concurrency=1
     env_file:
       - .env
     environment:
