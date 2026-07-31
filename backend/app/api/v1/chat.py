@@ -386,11 +386,17 @@ async def _semantic_cache_lookup(
             from app.core.config import settings as _settings
             # 语义缓存走 HNSW 索引（migration 0010 已从 ivfflat 升级为 HNSW）。
             # SET LOCAL 在独立事务内对 KNN 查询设置 ef_search（召回/速度平衡），
-            # 事务结束后自动失效；pgvector 版本不支持时忽略，退回默认 ef_search
+            # 事务结束后自动失效。
+            # 注意：SET 语句不支持绑定参数（asyncpg 会拼成 $1 触发语法错误并使事务 aborted，
+            # 进而让后续 KNN 查询失败、语义缓存永久 miss）。ef_search 来自配置整数，直接内插安全。
             try:
-                await cache_db.execute(text("SET LOCAL hnsw.ef_search = :ef"), {"ef": _settings.SEMANTIC_CACHE_EF_SEARCH})
+                await cache_db.execute(
+                    text(f"SET LOCAL hnsw.ef_search = {int(_settings.SEMANTIC_CACHE_EF_SEARCH)}")
+                )
             except Exception:
-                pass  # 旧版 pgvector 不支持该参数时忽略，退回默认 ef_search
+                # 旧版 pgvector（<0.5.0）不支持 hnsw.ef_search；SET 失败会使事务进入 aborted，
+                # 回滚后后续 KNN 查询自动开启新事务、退回默认 ef_search，缓存链路仍可用
+                await cache_db.rollback()
             emb_str = "[" + ",".join(str(float(x)) for x in query_embedding) + "]"
             # 严格租户隔离：super_admin 查全局缓存，普通租户只查自己
             if tenant_id is None:
