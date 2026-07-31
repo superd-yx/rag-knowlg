@@ -372,56 +372,59 @@ async def _semantic_cache_lookup(
     - super_admin (tenant_id is None) 仅查询 tenant_id IS NULL 的全局缓存
     - 普通租户仅查询 tenant_id = :tid 的本租户缓存
     避免普通租户读到 super_admin 的全局缓存造成跨租户数据泄漏。
+
+    事务隔离（重要）：全程使用独立 session 执行，绝不使用主事务 db。
+    主事务持有 user 消息/会话标题等 pending 修改；SET LOCAL 或 KNN 查询一旦失败
+    （如 pgvector 版本不支持 hnsw.ef_search），PostgreSQL 事务会进入 aborted 状态，
+    若在此用 db.rollback() 会把主事务的 pending 修改一并丢弃，导致用户消息与会话
+    标题丢失（"新对话"不更名 bug）。独立 session 出错只影响本次缓存查询，主事务无损。
     """
+    from app.core.database import async_session_factory
     try:
-        from sqlalchemy import text
-        from app.core.config import settings as _settings
-        # 语义缓存走 HNSW 索引（migration 0010 已从 ivfflat 升级为 HNSW）。
-        # SET LOCAL 在事务内对 KNN 查询设置 ef_search（召回/速度平衡），
-        # 事务结束后自动失效，不会污染连接池复用的其他事务
-        try:
-            await db.execute(text("SET LOCAL hnsw.ef_search = :ef"), {"ef": _settings.SEMANTIC_CACHE_EF_SEARCH})
-        except Exception:
-            pass  # 旧版 pgvector 不支持该参数时忽略，退回默认 ef_search
-        emb_str = "[" + ",".join(str(float(x)) for x in query_embedding) + "]"
-        # 严格租户隔离：super_admin 查全局缓存，普通租户只查自己
-        if tenant_id is None:
-            tenant_filter = "tenant_id IS NULL"
-            params = {"fp": fingerprint, "emb": emb_str}
-        else:
-            tenant_filter = "tenant_id = CAST(:tid AS uuid)"
-            params = {"tid": str(tenant_id), "fp": fingerprint, "emb": emb_str}
-        sql = text(f"""
-            SELECT answer, sources, ttft_ms, rag_ms,
-                   1 - (query_embedding <=> CAST(:emb AS vector)) AS similarity
-            FROM query_cache
-            WHERE {tenant_filter}
-              AND fingerprint = :fp
-              AND expires_at > NOW()
-            ORDER BY query_embedding <=> CAST(:emb AS vector)
-            LIMIT 1
-        """)
-        result = await db.execute(sql, params)
-        row = result.first()
-        if row and row.similarity is not None and row.similarity >= threshold:
-            import json as _json
-            sources = row.sources
-            if isinstance(sources, str):
-                sources = _json.loads(sources)
-            return {
-                "answer": row.answer,
-                "sources": sources or [],
-                "ttft_ms": row.ttft_ms,
-                "rag_ms": row.rag_ms,
-                "similarity": float(row.similarity),
-            }
+        async with async_session_factory() as cache_db:
+            from sqlalchemy import text
+            from app.core.config import settings as _settings
+            # 语义缓存走 HNSW 索引（migration 0010 已从 ivfflat 升级为 HNSW）。
+            # SET LOCAL 在独立事务内对 KNN 查询设置 ef_search（召回/速度平衡），
+            # 事务结束后自动失效；pgvector 版本不支持时忽略，退回默认 ef_search
+            try:
+                await cache_db.execute(text("SET LOCAL hnsw.ef_search = :ef"), {"ef": _settings.SEMANTIC_CACHE_EF_SEARCH})
+            except Exception:
+                pass  # 旧版 pgvector 不支持该参数时忽略，退回默认 ef_search
+            emb_str = "[" + ",".join(str(float(x)) for x in query_embedding) + "]"
+            # 严格租户隔离：super_admin 查全局缓存，普通租户只查自己
+            if tenant_id is None:
+                tenant_filter = "tenant_id IS NULL"
+                params = {"fp": fingerprint, "emb": emb_str}
+            else:
+                tenant_filter = "tenant_id = CAST(:tid AS uuid)"
+                params = {"tid": str(tenant_id), "fp": fingerprint, "emb": emb_str}
+            sql = text(f"""
+                SELECT answer, sources, ttft_ms, rag_ms,
+                       1 - (query_embedding <=> CAST(:emb AS vector)) AS similarity
+                FROM query_cache
+                WHERE {tenant_filter}
+                  AND fingerprint = :fp
+                  AND expires_at > NOW()
+                ORDER BY query_embedding <=> CAST(:emb AS vector)
+                LIMIT 1
+            """)
+            result = await cache_db.execute(sql, params)
+            row = result.first()
+            if row and row.similarity is not None and row.similarity >= threshold:
+                import json as _json
+                sources = row.sources
+                if isinstance(sources, str):
+                    sources = _json.loads(sources)
+                return {
+                    "answer": row.answer,
+                    "sources": sources or [],
+                    "ttft_ms": row.ttft_ms,
+                    "rag_ms": row.rag_ms,
+                    "similarity": float(row.similarity),
+                }
     except Exception as e:
         logger.warning(f"语义缓存查询失败: {e}")
-        # 缓存查询失败不应污染主事务，否则后续 SQL 会进入 aborted 状态
-        try:
-            await db.rollback()
-        except Exception:
-            pass
     return None
 
 
@@ -435,74 +438,79 @@ async def _semantic_cache_store(
 
     写入前强制 LRU 限制：若当前 tenant+fingerprint 下记录数 >= max_entries，
     按 created_at ASC 删除最老的 (count - max_entries + 1) 条，腾出配额。
+
+    事务隔离（重要）：使用独立 session 执行，写入失败不影响主事务
+    （主事务持有用户消息/会话标题等 pending 修改，被回滚会导致消息丢失）。
     """
+    from app.core.database import async_session_factory
     try:
-        from datetime import datetime, timedelta
-        from sqlalchemy import text
+        async with async_session_factory() as cache_db:
+            from datetime import datetime, timedelta
+            from sqlalchemy import text
 
-        # 严格租户隔离（A3）：super_admin 操作 tenant_id IS NULL，普通租户操作 tenant_id = :tid
-        if tenant_id is None:
-            tenant_filter = "tenant_id IS NULL"
-            lru_params = {"fp": fingerprint}
-        else:
-            tenant_filter = "tenant_id = CAST(:tid AS uuid)"
-            lru_params = {"fp": fingerprint, "tid": str(tenant_id)}
+            # 严格租户隔离（A3）：super_admin 操作 tenant_id IS NULL，普通租户操作 tenant_id = :tid
+            if tenant_id is None:
+                tenant_filter = "tenant_id IS NULL"
+                lru_params = {"fp": fingerprint}
+            else:
+                tenant_filter = "tenant_id = CAST(:tid AS uuid)"
+                lru_params = {"fp": fingerprint, "tid": str(tenant_id)}
 
-        # LRU 配额管控：超量时删除最老记录
-        if max_entries > 0:
-            count_sql = text(
-                f"SELECT COUNT(*) FROM query_cache "
-                f"WHERE fingerprint = :fp AND {tenant_filter}"
+            # LRU 配额管控：超量时删除最老记录
+            if max_entries > 0:
+                count_sql = text(
+                    f"SELECT COUNT(*) FROM query_cache "
+                    f"WHERE fingerprint = :fp AND {tenant_filter}"
+                )
+                count_result = await cache_db.execute(count_sql, lru_params)
+                current_count = count_result.scalar() or 0
+                if current_count >= max_entries:
+                    evict_n = current_count - max_entries + 1
+                    delete_sql = text(
+                        "DELETE FROM query_cache WHERE id IN ("
+                        "  SELECT id FROM query_cache "
+                        f"  WHERE fingerprint = :fp AND {tenant_filter} "
+                        "  ORDER BY created_at ASC LIMIT :n"
+                        ")"
+                    )
+                    delete_params = dict(lru_params)
+                    delete_params["n"] = evict_n
+                    await cache_db.execute(delete_sql, delete_params)
+                    logger.info(f"语义缓存 LRU 淘汰 {evict_n} 条 (tenant={tenant_id}, fp={fingerprint[:16]})")
+
+            # A6: 全局配额保护（跨 fingerprint），防止知识库频繁更新导致旧 fingerprint 记录累积
+            global_max = settings.SEMANTIC_CACHE_GLOBAL_MAX_ENTRIES
+            if global_max > 0:
+                global_count_sql = text(f"SELECT COUNT(*) FROM query_cache WHERE {tenant_filter}")
+                global_count_result = await cache_db.execute(global_count_sql, lru_params)
+                global_count = global_count_result.scalar() or 0
+                if global_count >= global_max:
+                    evict_n = global_count - global_max + 1
+                    global_delete_sql = text(
+                        "DELETE FROM query_cache WHERE id IN ("
+                        "  SELECT id FROM query_cache "
+                        f"  WHERE {tenant_filter} "
+                        "  ORDER BY created_at ASC LIMIT :n"
+                        ")"
+                    )
+                    global_delete_params = dict(lru_params)
+                    global_delete_params["n"] = evict_n
+                    await cache_db.execute(global_delete_sql, global_delete_params)
+                    logger.info(f"语义缓存全局配额淘汰 {evict_n} 条 (tenant={tenant_id})")
+
+            cache_entry = QueryCache(
+                tenant_id=tenant_id,
+                query_text=query,
+                query_embedding=query_embedding,
+                answer=answer,
+                sources=sources if isinstance(sources, (dict, list)) else None,
+                fingerprint=fingerprint,
+                ttft_ms=ttft_ms,
+                rag_ms=rag_ms,
+                expires_at=datetime.utcnow() + timedelta(seconds=ttl),
             )
-            count_result = await db.execute(count_sql, lru_params)
-            current_count = count_result.scalar() or 0
-            if current_count >= max_entries:
-                evict_n = current_count - max_entries + 1
-                delete_sql = text(
-                    "DELETE FROM query_cache WHERE id IN ("
-                    "  SELECT id FROM query_cache "
-                    f"  WHERE fingerprint = :fp AND {tenant_filter} "
-                    "  ORDER BY created_at ASC LIMIT :n"
-                    ")"
-                )
-                delete_params = dict(lru_params)
-                delete_params["n"] = evict_n
-                await db.execute(delete_sql, delete_params)
-                logger.info(f"语义缓存 LRU 淘汰 {evict_n} 条 (tenant={tenant_id}, fp={fingerprint[:16]})")
-
-        # A6: 全局配额保护（跨 fingerprint），防止知识库频繁更新导致旧 fingerprint 记录累积
-        global_max = settings.SEMANTIC_CACHE_GLOBAL_MAX_ENTRIES
-        if global_max > 0:
-            global_count_sql = text(f"SELECT COUNT(*) FROM query_cache WHERE {tenant_filter}")
-            global_count_result = await db.execute(global_count_sql, lru_params)
-            global_count = global_count_result.scalar() or 0
-            if global_count >= global_max:
-                evict_n = global_count - global_max + 1
-                global_delete_sql = text(
-                    "DELETE FROM query_cache WHERE id IN ("
-                    "  SELECT id FROM query_cache "
-                    f"  WHERE {tenant_filter} "
-                    "  ORDER BY created_at ASC LIMIT :n"
-                    ")"
-                )
-                global_delete_params = dict(lru_params)
-                global_delete_params["n"] = evict_n
-                await db.execute(global_delete_sql, global_delete_params)
-                logger.info(f"语义缓存全局配额淘汰 {evict_n} 条 (tenant={tenant_id})")
-
-        cache_entry = QueryCache(
-            tenant_id=tenant_id,
-            query_text=query,
-            query_embedding=query_embedding,
-            answer=answer,
-            sources=sources if isinstance(sources, (dict, list)) else None,
-            fingerprint=fingerprint,
-            ttft_ms=ttft_ms,
-            rag_ms=rag_ms,
-            expires_at=datetime.utcnow() + timedelta(seconds=ttl),
-        )
-        db.add(cache_entry)
-        await db.flush()
+            cache_db.add(cache_entry)
+            await cache_db.commit()
     except Exception as e:
         logger.warning(f"写入语义缓存失败: {e}")
 

@@ -18,6 +18,7 @@ from app.core.security import get_current_user, PermissionChecker
 from app.models.agent import (
     AgentTemplate, AgentSession, AgentStep, AgentRating, AgentMember, AgentTaskType,
 )
+from app.models.user import User
 from app.schemas import (
     AgentTemplateCreate, AgentTemplateUpdate, AgentTemplateResponse,
     AgentExecuteRequest, AgentSessionResponse, AgentStepResponse,
@@ -416,7 +417,26 @@ async def list_agent_members(
         .where(AgentMember.agent_template_id == template_id)
         .order_by(AgentMember.created_at.asc())
     )
-    return result.scalars().all()
+    members = result.scalars().all()
+    if not members:
+        return []
+    # 关联 User 表，填充用户名/姓名/工号供前端展示
+    user_ids = [m.user_id for m in members]
+    users_result = await db.execute(select(User).where(User.id.in_(user_ids)))
+    user_map = {u.id: u for u in users_result.scalars().all()}
+    return [
+        AgentMemberResponse(
+            id=m.id,
+            agent_template_id=m.agent_template_id,
+            user_id=m.user_id,
+            role=m.role,
+            created_at=m.created_at,
+            username=user_map[m.user_id].username if m.user_id in user_map else None,
+            display_name=user_map[m.user_id].display_name if m.user_id in user_map else None,
+            employee_no=user_map[m.user_id].employee_no if m.user_id in user_map else None,
+        )
+        for m in members
+    ]
 
 
 @router.post("/templates/{template_id}/members", response_model=AgentMemberResponse)

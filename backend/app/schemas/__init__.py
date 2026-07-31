@@ -648,6 +648,10 @@ class AgentMemberResponse(UTCSchema):
     user_id: UUID
     role: str
     created_at: datetime
+    # 用户信息（由列表接口关联 User 表填充，供前端展示姓名/工号）
+    username: Optional[str] = None
+    display_name: Optional[str] = None
+    employee_no: Optional[str] = None
 
 
 class SkillMemberCreate(BaseModel):
@@ -661,6 +665,10 @@ class SkillMemberResponse(UTCSchema):
     user_id: UUID
     role: str
     created_at: datetime
+    # 用户信息（由列表接口关联 User 表填充，供前端展示姓名/工号）
+    username: Optional[str] = None
+    display_name: Optional[str] = None
+    employee_no: Optional[str] = None
 
 
 # ==================== Agent 任务类型注册表 ====================

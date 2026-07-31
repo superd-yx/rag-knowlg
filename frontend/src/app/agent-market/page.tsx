@@ -22,6 +22,7 @@ import {
   AGENT_TASK_TYPE_LABELS, AGENT_TOOL_TYPE_LABELS,
 } from '@/types';
 import { showErrorMessage } from '@/utils/errorMessage';
+import MemberPermissionModal, { MemberItem } from '@/components/common/MemberPermissionModal';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import timezone from 'dayjs/plugin/timezone';
@@ -153,10 +154,10 @@ export default function AgentMarketPage() {
   // 新增自定义任务类型弹窗
   const [taskTypeModalOpen, setTaskTypeModalOpen] = useState(false);
   const [taskTypeForm] = Form.useForm();
-  // 成员权限管理（编辑弹窗内）
-  const [members, setMembers] = useState<any[]>([]);
+  // 成员权限管理（卡片"成员"按钮入口）
+  const [members, setMembers] = useState<MemberItem[]>([]);
   const [memberModalOpen, setMemberModalOpen] = useState(false);
-  const [memberForm] = Form.useForm();
+  const [memberTemplate, setMemberTemplate] = useState<AgentTemplate | null>(null);
 
   const loadTaskTypes = useCallback(async () => {
     try {
@@ -590,30 +591,29 @@ export default function AgentMarketPage() {
     setExecuteModalOpen(true);
   };
 
-  // ====== 成员权限管理 ======
-  const handleAddMember = async () => {
-    if (!editingTemplate) return;
-    try {
-      const values = await memberForm.validateFields();
-      await agentApi.addMember(editingTemplate.id, { user_id: values.user_id, role: values.role });
-      message.success('成员已添加');
-      memberForm.resetFields();
-      loadMembers(editingTemplate.id);
-    } catch (e: any) {
-      if (e?.errorFields) return;
-      showErrorMessage(e, '添加成员失败');
-    }
+  // ====== 成员权限管理（卡片"成员"按钮入口） ======
+  const handleOpenMember = (template: AgentTemplate) => {
+    setMemberTemplate(template);
+    loadMembers(template.id);
+    setMemberModalOpen(true);
+  };
+
+  const handleAddMember = async (userId: string, role: string) => {
+    if (!memberTemplate) return;
+    await agentApi.addMember(memberTemplate.id, { user_id: userId, role });
+    loadMembers(memberTemplate.id);
+  };
+
+  const handleUpdateMemberRole = async (userId: string, role: string) => {
+    if (!memberTemplate) return;
+    await agentApi.updateMemberRole(memberTemplate.id, userId, { user_id: userId, role });
+    loadMembers(memberTemplate.id);
   };
 
   const handleRemoveMember = async (userId: string) => {
-    if (!editingTemplate) return;
-    try {
-      await agentApi.removeMember(editingTemplate.id, userId);
-      message.success('成员已移除');
-      loadMembers(editingTemplate.id);
-    } catch (e: any) {
-      showErrorMessage(e, '移除成员失败');
-    }
+    if (!memberTemplate) return;
+    await agentApi.removeMember(memberTemplate.id, userId);
+    loadMembers(memberTemplate.id);
   };
 
   // ====== 新增自定义任务类型 ======
@@ -1028,6 +1028,7 @@ export default function AgentMarketPage() {
                       {filteredMyTemplates.map(t => renderAgentCard(t, [
                         <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(t)}>执行</Button>,
                         !t.is_system && <Button key="edit" size="small" icon={<EditOutlined />} onClick={() => handleOpenEditTemplate(t)}>编辑</Button>,
+                        !t.is_system && <Button key="member" size="small" icon={<UserOutlined />} onClick={() => handleOpenMember(t)}>成员</Button>,
                         !t.is_system && (t.status === 'published'
                           ? <Button key="unpub" size="small" icon={<StopOutlined />} onClick={() => handleUnpublishTemplate(t)}>下架</Button>
                           : <Button key="pub" size="small" icon={<RocketOutlined />} onClick={() => handlePublishTemplate(t)}>上架</Button>),
@@ -1196,16 +1197,6 @@ export default function AgentMarketPage() {
           <Form.Item name="system_prompt" label="系统提示词">
             <TextArea rows={3} placeholder="Agent 的系统提示词..." />
           </Form.Item>
-          {editingTemplate && (
-            <Button
-              icon={<UserOutlined />}
-              onClick={() => { loadMembers(editingTemplate.id); memberForm.resetFields(); setMemberModalOpen(true); }}
-              style={{ marginBottom: 16 }}
-              block
-            >
-              成员权限管理
-            </Button>
-          )}
           <Divider>智能编排</Divider>
           <Form.Item label="需求描述">
             <TextArea
@@ -1319,51 +1310,17 @@ export default function AgentMarketPage() {
         </Form>
       </Modal>
 
-      {/* 成员权限管理 Modal */}
-      <Modal
-        title={`成员权限：${editingTemplate?.display_name || ''}`}
+      {/* 成员权限管理 Modal（卡片"成员"按钮入口） */}
+      <MemberPermissionModal
         open={memberModalOpen}
-        onCancel={() => setMemberModalOpen(false)}
-        footer={null}
-        destroyOnClose
-      >
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Form form={memberForm} layout="inline">
-            <Form.Item name="user_id" rules={[{ required: true, message: '请输入用户ID' }]}>
-              <Input placeholder="用户ID (UUID)" style={{ width: 260 }} />
-            </Form.Item>
-            <Form.Item name="role" initialValue="execute">
-              <Select style={{ width: 100 }} options={[
-                { value: 'read', label: '只读' },
-                { value: 'modify', label: '修改' },
-                { value: 'execute', label: '执行' },
-              ]} />
-            </Form.Item>
-            <Form.Item>
-              <Button type="primary" icon={<PlusOutlined />} onClick={handleAddMember}>添加</Button>
-            </Form.Item>
-          </Form>
-          <Table
-            rowKey="id"
-            size="small"
-            dataSource={members}
-            pagination={false}
-            columns={[
-              { title: '用户ID', dataIndex: 'user_id', ellipsis: true },
-              {
-                title: '角色', dataIndex: 'role', width: 90,
-                render: (r: string) => ({ read: '只读', modify: '修改', execute: '执行' }[r] || r),
-              },
-              {
-                title: '操作', width: 90,
-                render: (_: any, rec: any) => (
-                  <Button danger size="small" icon={<DeleteOutlined />} onClick={() => handleRemoveMember(rec.user_id)}>移除</Button>
-                ),
-              },
-            ]}
-          />
-        </Space>
-      </Modal>
+        title="成员权限"
+        subtitle={memberTemplate ? `Agent「${memberTemplate.display_name}」` : undefined}
+        members={members}
+        onClose={() => { setMemberModalOpen(false); setMemberTemplate(null); }}
+        onAdd={handleAddMember}
+        onUpdateRole={handleUpdateMemberRole}
+        onRemove={handleRemoveMember}
+      />
 
       {/* 新增自定义任务类型 Modal */}
       <Modal

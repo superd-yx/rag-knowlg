@@ -16,6 +16,7 @@ from sqlalchemy import select, func, or_, and_
 from app.core.database import get_db
 from app.core.security import get_current_user, PermissionChecker
 from app.models.skill import SkillTemplate, Skill, SkillExecution, SkillRating, SkillMember
+from app.models.user import User
 from app.schemas import (
     SkillTemplateCreate, SkillTemplateResponse,
     SkillCreate, SkillFromTemplateCreate, SkillUpdate, SkillResponse,
@@ -103,7 +104,26 @@ async def list_skill_members(
     result = await db.execute(
         select(SkillMember).where(SkillMember.skill_id == skill_id).order_by(SkillMember.created_at.asc())
     )
-    return result.scalars().all()
+    members = result.scalars().all()
+    if not members:
+        return []
+    # 关联 User 表，填充用户名/姓名/工号供前端展示
+    user_ids = [m.user_id for m in members]
+    users_result = await db.execute(select(User).where(User.id.in_(user_ids)))
+    user_map = {u.id: u for u in users_result.scalars().all()}
+    return [
+        SkillMemberResponse(
+            id=m.id,
+            skill_id=m.skill_id,
+            user_id=m.user_id,
+            role=m.role,
+            created_at=m.created_at,
+            username=user_map[m.user_id].username if m.user_id in user_map else None,
+            display_name=user_map[m.user_id].display_name if m.user_id in user_map else None,
+            employee_no=user_map[m.user_id].employee_no if m.user_id in user_map else None,
+        )
+        for m in members
+    ]
 
 
 @router.post("/{skill_id}/members", response_model=SkillMemberResponse)

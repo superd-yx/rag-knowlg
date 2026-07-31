@@ -418,8 +418,8 @@ export default function KnowledgePage() {
           />
         </Tabs.TabPane>
         <Tabs.TabPane tab="知识库管理" key="bases">
-          <Card extra={<Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalOpen(true)}>新建知识库</Button>}>
-            <Space style={{ marginBottom: 16 }}>
+          <Card>
+            <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
               <Input.Search
                 placeholder="搜索知识库…"
                 value={baseSearchKeyword}
@@ -427,7 +427,8 @@ export default function KnowledgePage() {
                 prefix={<SearchOutlined />}
                 style={{ width: 300 }}
               />
-            </Space>
+              <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalOpen(true)}>新建知识库</Button>
+            </div>
             <Table
               dataSource={filteredBases}
               rowKey="id"
