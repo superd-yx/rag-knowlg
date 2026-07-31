@@ -4,10 +4,10 @@ import Link from 'next/link';
 import { Input, Button, Upload, Popover, List, Empty, Spin, message, Tooltip, Tag } from 'antd';
 import {
   ArrowUpOutlined, PaperClipOutlined, CloseOutlined, FileTextOutlined,
-  ThunderboltOutlined, SearchOutlined, ThunderboltFilled,
+  ThunderboltOutlined, SearchOutlined, ThunderboltFilled, RobotOutlined,
 } from '@ant-design/icons';
-import { skillApi, knowledgeApi } from '@/services/api';
-import { Skill } from '@/types';
+import { skillApi, knowledgeApi, agentApi } from '@/services/api';
+import { Skill, AgentTemplate } from '@/types';
 import { showErrorMessage } from '@/utils/errorMessage';
 
 const { TextArea } = Input;
@@ -35,6 +35,9 @@ export interface ChatInputBarProps {
   // 知识条目引用
   selectedKnowledgeItems: SelectedKnowledgeItem[];
   onSelectedKnowledgeItemsChange: (items: SelectedKnowledgeItem[]) => void;
+  // Agent 模板选择
+  selectedAgentTemplate: AgentTemplate | null;
+  onSelectedAgentTemplateChange: (a: AgentTemplate | null) => void;
   // 占位符（欢迎页/会话页可定制）
   placeholder?: string;
 }
@@ -50,7 +53,7 @@ function getIcon(name?: string): React.ReactNode {
   return ICON_MAP[name || ''] || <ThunderboltOutlined />;
 }
 
-type PickerKind = 'skill' | 'knowledge' | null;
+type PickerKind = 'skill' | 'knowledge' | 'agent' | null;
 
 export default function ChatInputBar({
   inputValue,
@@ -66,6 +69,8 @@ export default function ChatInputBar({
   onSelectedSkillChange,
   selectedKnowledgeItems,
   onSelectedKnowledgeItemsChange,
+  selectedAgentTemplate,
+  onSelectedAgentTemplateChange,
   placeholder = '输入您的问题，按 Enter 发送…',
 }: ChatInputBarProps) {
   const [activePicker, setActivePicker] = useState<PickerKind>(null);
@@ -84,9 +89,14 @@ export default function ChatInputBar({
   const knowledgeDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const knowledgeSearchRef = useRef<HTMLInputElement>(null);
 
+  // Agent 模板列表
+  const [agentList, setAgentList] = useState<AgentTemplate[]>([]);
+  const [agentLoading, setAgentLoading] = useState(false);
+  const agentPickerLoadedRef = useRef(false);
+
   const textareaRef = useRef<any>(null);
 
-  // ===== 输入框触发逻辑：仅在输入框为空时键入 / 或 # 触发选择器 =====
+  // ===== 输入框触发逻辑：仅在输入框为空时键入 / 或 # 或 @ 触发选择器 =====
   const handleInputChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
     if (inputValue === '' && val === '/') {
@@ -95,6 +105,10 @@ export default function ChatInputBar({
     }
     if (inputValue === '' && val === '#') {
       openKnowledgePicker();
+      return;
+    }
+    if (inputValue === '' && val === '@') {
+      openAgentPicker();
       return;
     }
     onInputChange(val);
@@ -177,6 +191,34 @@ export default function ChatInputBar({
 
   const handleRemoveKnowledgeItem = (id: string) => {
     onSelectedKnowledgeItemsChange(selectedKnowledgeItems.filter(i => i.id !== id));
+  };
+
+  // ===== Agent 模板选择器 =====
+  const openAgentPicker = async () => {
+    setActivePicker('agent');
+    if (!agentPickerLoadedRef.current) {
+      setAgentLoading(true);
+      try {
+        const res = await agentApi.listMarketTemplates();
+        // 后端 /agent/templates/market 返回 List[AgentTemplateResponse]（裸数组），res.data 即为列表
+        setAgentList(res.data || []);
+        agentPickerLoadedRef.current = true;
+      } catch (err: any) {
+        showErrorMessage(err, '加载 Agent 列表失败');
+      } finally {
+        setAgentLoading(false);
+      }
+    }
+  };
+
+  const handleSelectAgent = (agent: AgentTemplate) => {
+    onSelectedAgentTemplateChange(agent);
+    setActivePicker(null);
+    setTimeout(() => textareaRef.current?.focus(), 100);
+  };
+
+  const handleRemoveAgent = () => {
+    onSelectedAgentTemplateChange(null);
   };
 
   // 清理 debounce
@@ -321,9 +363,46 @@ export default function ChatInputBar({
     </div>
   );
 
-  const popoverContent = activePicker === 'skill' ? skillPopoverContent : activePicker === 'knowledge' ? knowledgePopoverContent : null;
+  const agentPopoverContent = (
+    <div style={{ width: 340, maxHeight: 400, overflow: 'auto' }}>
+      <Spin spinning={agentLoading}>
+        {agentList.length === 0 && !agentLoading ? (
+          <Empty description="暂无可用 Agent" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+        ) : (
+          <List
+            dataSource={agentList}
+            renderItem={(agent) => (
+              <List.Item
+                style={{ cursor: 'pointer', padding: '8px 12px', borderRadius: 6, transition: 'all 0.15s' }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = '#f5f5f5'; e.currentTarget.style.borderLeft = '2px solid #13c2c2'; e.currentTarget.style.paddingLeft = '10px'; }}
+                onMouseLeave={(e) => { e.currentTarget.style.background = ''; e.currentTarget.style.borderLeft = ''; e.currentTarget.style.paddingLeft = '12px'; }}
+                onClick={() => handleSelectAgent(agent)}
+              >
+                <List.Item.Meta
+                  avatar={<RobotOutlined style={{ color: '#13c2c2', fontSize: 18 }} />}
+                  title={
+                    <span>
+                      <span style={{ fontWeight: 500 }}>{agent.display_name || agent.name}</span>
+                      <span style={{ marginLeft: 8, fontSize: 11, fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', color: '#08979c', background: '#e6fffb', padding: '0 4px', borderRadius: 3 }}>@ {agent.name}</span>
+                    </span>
+                  }
+                  description={
+                    <span style={{ fontSize: 12, color: '#999' }}>
+                      {agent.description || '暂无描述'}
+                    </span>
+                  }
+                />
+              </List.Item>
+            )}
+          />
+        )}
+      </Spin>
+    </div>
+  );
 
-  const hasContext = selectedSkill || selectedKnowledgeItems.length > 0;
+  const popoverContent = activePicker === 'skill' ? skillPopoverContent : activePicker === 'knowledge' ? knowledgePopoverContent : activePicker === 'agent' ? agentPopoverContent : null;
+
+  const hasContext = selectedSkill || selectedKnowledgeItems.length > 0 || selectedAgentTemplate;
 
   return (
     <div>
@@ -408,6 +487,34 @@ export default function ChatInputBar({
                 />
               </span>
             ))}
+            {selectedAgentTemplate && (
+              <span
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '2px 8px',
+                  background: '#e6fffb',
+                  border: '1px solid #5cdbd3',
+                  borderRadius: 6,
+                  color: '#08979c',
+                  fontSize: 12,
+                  fontWeight: 500,
+                  animation: 'chatChipIn 0.2s ease',
+                }}
+              >
+                <RobotOutlined style={{ fontSize: 12 }} />
+                <span style={{ maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {selectedAgentTemplate.display_name || selectedAgentTemplate.name}
+                </span>
+                <CloseOutlined
+                  style={{ fontSize: 10, cursor: 'pointer', opacity: 0.5, marginLeft: 2 }}
+                  onClick={handleRemoveAgent}
+                  onMouseEnter={(e) => { e.currentTarget.style.opacity = '1'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.opacity = '0.5'; }}
+                />
+              </span>
+            )}
           </div>
         )}
 
@@ -529,6 +636,18 @@ export default function ChatInputBar({
                 引用
               </Button>
             </Tooltip>
+            <Tooltip title="输入框为空时键入 @ 调用 Agent">
+              <Button
+                type="text"
+                size="small"
+                onClick={() => { if (inputValue === '') openAgentPicker(); }}
+                style={{ color: '#08979c', borderRadius: 6, display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 }}
+              >
+                <RobotOutlined />
+                <span style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: '#e6fffb', padding: '0 4px', borderRadius: 3, fontSize: 11 }}>@</span>
+                Agent
+              </Button>
+            </Tooltip>
           </div>
 
           {/* 右侧：格式提示 + 发送按钮 */}
@@ -584,14 +703,6 @@ export default function ChatInputBar({
 
       {/* 底部快捷提示行 */}
       <div style={{ marginTop: 8, fontSize: 12, display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', color: '#bfbfbf' }}>
-        <span>
-          <ThunderboltFilled style={{ color: '#722ed1', marginRight: 4 }} />
-          输入 <code style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: '#f5f5f5', padding: '0 4px', borderRadius: 2, color: '#722ed1' }}>/</code> 选技能
-        </span>
-        <span>
-          <FileTextOutlined style={{ color: '#0958d9', marginRight: 4 }} />
-          输入 <code style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: '#f5f5f5', padding: '0 4px', borderRadius: 2, color: '#0958d9' }}>#</code> 引用知识条目
-        </span>
         <span>
           <PaperClipOutlined style={{ marginRight: 4 }} />
           拖拽文件到输入框可直接上传

@@ -282,6 +282,8 @@ class ChatMessageRequest(BaseModel):
     skill_id: Optional[str] = None
     # 新增：用户通过 # 引用的知识条目 ID 列表
     knowledge_item_ids: List[str] = []
+    # 新增：Agent 模板 ID，携带时走 Agent 执行路径
+    agent_template_id: Optional[str] = None
 
 
 class ChatMessageResponse(UTCSchema):
@@ -512,3 +514,178 @@ class SkillExecutionResponse(UTCSchema):
     error_message: Optional[str]
     llm_tokens_used: int
     created_at: datetime
+
+
+# ========== 技能评分 ==========
+class SkillRatingRequest(BaseModel):
+    """技能评分请求（1-5 星 + 评论）"""
+    score: int = Field(..., ge=1, le=5, description="评分 1-5")
+    comment: Optional[str] = None
+
+
+class SkillRatingResponse(BaseModel):
+    """技能评分响应（更新后的总体评分）"""
+    rating_avg: float
+    rating_count: int
+
+
+class SkillUserRatingResponse(BaseModel):
+    """当前用户对技能的评分（查询响应）"""
+    score: Optional[int] = None
+    comment: Optional[str] = None
+    rating_avg: float
+    rating_count: int
+
+
+# ========== Agent ==========
+class AgentTemplateCreate(BaseModel):
+    name: str = Field(..., max_length=100, description="Agent 模板唯一标识名")
+    display_name: str = Field(..., max_length=200)
+    description: Optional[str] = None
+    icon: str = Field(default="RobotOutlined", max_length=50)
+    allowed_skill_ids: List[str] = Field(default_factory=list)
+    allowed_tool_types: List[str] = Field(default_factory=list)
+    enable_rag: bool = True
+    enable_memory: bool = True
+    task_type: Optional[str] = None
+    plan_template: dict = Field(default_factory=dict)
+    max_steps: int = Field(default=5, ge=1, le=20)
+    max_duration_ms: int = Field(default=60000, ge=1000, le=600000)
+    llm_config: dict = Field(default_factory=dict)
+    system_prompt: Optional[str] = None
+    visibility: str = Field(default="private", max_length=20)
+
+
+class AgentTemplateUpdate(BaseModel):
+    display_name: Optional[str] = Field(default=None, max_length=200)
+    description: Optional[str] = None
+    icon: Optional[str] = Field(default=None, max_length=50)
+    allowed_skill_ids: Optional[List[str]] = None
+    allowed_tool_types: Optional[List[str]] = None
+    enable_rag: Optional[bool] = None
+    enable_memory: Optional[bool] = None
+    task_type: Optional[str] = None
+    plan_template: Optional[dict] = None
+    max_steps: Optional[int] = Field(default=None, ge=1, le=20)
+    max_duration_ms: Optional[int] = Field(default=None, ge=1000, le=600000)
+    llm_config: Optional[dict] = None
+    system_prompt: Optional[str] = None
+    visibility: Optional[str] = Field(default=None, max_length=20)
+    status: Optional[str] = Field(default=None, max_length=20)
+
+
+class AgentTemplateResponse(UTCSchema):
+    id: UUID
+    name: str
+    display_name: str
+    description: Optional[str]
+    icon: str
+    allowed_skill_ids: list
+    allowed_tool_types: list
+    enable_rag: bool
+    enable_memory: bool
+    task_type: Optional[str]
+    plan_template: dict
+    max_steps: int
+    max_duration_ms: int
+    llm_config: dict
+    system_prompt: Optional[str]
+    is_system: bool
+    owner_id: Optional[UUID]
+    tenant_id: Optional[UUID]
+    visibility: str
+    status: str
+    version: str
+    usage_count: int
+    rating_avg: float = 0.0
+    rating_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+
+
+class AgentRatingRequest(BaseModel):
+    """Agent 评分请求（1-5 星 + 评论）"""
+    score: int = Field(..., ge=1, le=5, description="评分 1-5")
+    comment: Optional[str] = None
+
+
+class AgentRatingResponse(BaseModel):
+    """Agent 评分响应（更新后的总体评分）"""
+    rating_avg: float
+    rating_count: int
+
+
+class AgentUserRatingResponse(BaseModel):
+    """当前用户对 Agent 的评分（查询响应）"""
+    score: Optional[int] = None
+    comment: Optional[str] = None
+    rating_avg: float
+    rating_count: int
+
+
+class AgentExecuteRequest(BaseModel):
+    agent_template_id: Optional[str] = None
+    input_text: str
+    chat_session_id: Optional[str] = None
+    knowledge_item_ids: List[str] = Field(default_factory=list)
+    attachment_ids: List[str] = Field(default_factory=list)
+
+
+class AgentSessionResponse(UTCSchema):
+    id: UUID
+    chat_session_id: Optional[UUID]
+    user_id: UUID
+    agent_template_id: Optional[UUID]
+    name: str
+    description: Optional[str]
+    status: str
+    task_type: Optional[str]
+    input_text: Optional[str]
+    plan: dict
+    current_step: int
+    final_output: Optional[str]
+    total_duration_ms: Optional[int]
+    total_tokens: int
+    tool_call_count: int
+    error_message: Optional[str]
+    created_at: datetime
+    updated_at: datetime
+    completed_at: Optional[datetime]
+
+
+class AgentStepResponse(UTCSchema):
+    id: UUID
+    agent_session_id: UUID
+    step_index: int
+    step_name: Optional[str]
+    tool_type: Optional[str]
+    skill_id: Optional[UUID]
+    input_text: Optional[str]
+    input_params: dict
+    output_text: Optional[str]
+    output_structured: Optional[dict]
+    status: str
+    duration_ms: Optional[int]
+    tokens_used: int
+    error_message: Optional[str]
+    depends_on: Optional[list]
+    created_at: datetime
+    completed_at: Optional[datetime]
+
+
+class AgentSessionDetailResponse(AgentSessionResponse):
+    steps: List[AgentStepResponse] = Field(default_factory=list)
+
+
+# ========== Agent 自动编排 ==========
+class AutoPlanRequest(BaseModel):
+    """Agent 自动编排请求：用户需求 + 可用技能列表"""
+    requirement: str = Field(..., description="用户需求描述")
+    available_skills: list = Field(default_factory=list, description="可用技能列表 [{id, name, description}]")
+
+
+class AutoPlanResponse(BaseModel):
+    """Agent 自动编排响应：步骤列表 + 系统提示词 + 任务类型"""
+    steps: list
+    system_prompt: str
+    task_type: str

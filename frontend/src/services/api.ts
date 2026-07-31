@@ -441,6 +441,43 @@ export const skillApi = {
     api.get('/skill/executions', { params }),
   listSkillExecutions: (skillId: string, params?: { limit?: number }) =>
     api.get(`/skill/${skillId}/executions`, { params }),
+  // 评分
+  rateSkill: (skillId: string, data: { score: number; comment?: string }) =>
+    api.post(`/skill/${skillId}/rate`, data),
+  getSkillRating: (skillId: string) => api.get(`/skill/${skillId}/rating`),
+};
+
+// ========== Agent ==========
+export const agentApi = {
+  // 模板
+  listTemplates: () => api.get('/agent/templates'),
+  listMarketTemplates: () => api.get('/agent/templates/market'),
+  listMyTemplates: () => api.get('/agent/templates/my'),
+  listAllTemplates: () => api.get('/agent/templates/all'),
+  getTemplate: (id: string) => api.get(`/agent/templates/${id}`),
+  createTemplate: (data: any) => api.post('/agent/templates', data),
+  updateTemplate: (id: string, data: any) => api.put(`/agent/templates/${id}`, data),
+  deleteTemplate: (id: string) => api.delete(`/agent/templates/${id}`),
+  publishTemplate: (id: string) => api.post(`/agent/templates/${id}/publish`),
+  unpublishTemplate: (id: string) => api.post(`/agent/templates/${id}/unpublish`),
+  // 评分
+  rateTemplate: (id: string, data: { score: number; comment?: string }) =>
+    api.post(`/agent/templates/${id}/rate`, data),
+  getTemplateRating: (id: string) => api.get(`/agent/templates/${id}/rating`),
+  // 统计
+  getStats: () => api.get('/agent/stats'),
+  // 自动编排：根据需求描述生成步骤与系统提示词
+  autoPlan: (data: { requirement: string; available_skills?: any[] }) => api.post('/agent/auto-plan', data),
+  // 执行
+  executeStreamUrl: () => `${API_BASE}/api/v1/agent/execute/stream`,
+  execute: (data: { agent_template_id?: string; input_text: string; chat_session_id?: string; knowledge_item_ids?: string[]; attachment_ids?: string[] }) =>
+    api.post('/agent/execute', data),
+  // 会话
+  listSessions: (params?: { limit?: number; offset?: number }) =>
+    api.get('/agent/sessions', { params }),
+  getSession: (id: string) => api.get(`/agent/sessions/${id}`),
+  getSessionSteps: (id: string) => api.get(`/agent/sessions/${id}/steps`),
+  cancelSession: (id: string) => api.post(`/agent/sessions/${id}/cancel`),
 };
 
 export default api;

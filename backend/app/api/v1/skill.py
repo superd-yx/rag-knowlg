@@ -15,11 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, and_
 from app.core.database import get_db
 from app.core.security import get_current_user, PermissionChecker
-from app.models.skill import SkillTemplate, Skill, SkillExecution
+from app.models.skill import SkillTemplate, Skill, SkillExecution, SkillRating
 from app.schemas import (
     SkillTemplateCreate, SkillTemplateResponse,
     SkillCreate, SkillFromTemplateCreate, SkillUpdate, SkillResponse,
     SkillExecuteRequest, SkillExecutionResponse,
+    SkillRatingRequest, SkillRatingResponse, SkillUserRatingResponse,
     ApiResponse,
 )
 from app.core.logging import logger
@@ -314,6 +315,7 @@ async def create_skill(
         owner_id=uuid.UUID(current_user["user_id"]),
         tenant_id=tenant_id,
         visibility=data.visibility,
+        status="draft",
     )
     db.add(skill)
     await db.commit()
@@ -371,6 +373,7 @@ async def create_skill_from_template(
         owner_id=uuid.UUID(current_user["user_id"]),
         tenant_id=tenant_id,
         visibility=data.visibility,
+        status="draft",
     )
     db.add(skill)
 
@@ -530,3 +533,99 @@ async def list_skill_executions(
     ).order_by(SkillExecution.created_at.desc()).limit(limit)
     result = await db.execute(query)
     return result.scalars().all()
+
+
+# ==================== 技能评分 ====================
+
+@router.post("/{skill_id}/rate", response_model=SkillRatingResponse)
+async def rate_skill(
+    skill_id: uuid.UUID,
+    data: SkillRatingRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """用户对技能评分（1-5星）+ 评论
+
+    Upsert 逻辑：同一用户对同一技能仅一条评分记录。
+    - 若已评过分：更新 score 和 comment
+    - 否则：创建新评分记录
+
+    评分后重新计算 Skill.rating_avg 和 Skill.rating_count 并返回。
+    """
+    skill = await db.get(Skill, skill_id)
+    if not skill or skill.status not in ("published", "draft"):
+        raise HTTPException(status_code=404, detail="技能不存在")
+
+    user_id = uuid.UUID(current_user["user_id"])
+
+    # 查询用户是否已对该技能评分（upsert）
+    existing_q = select(SkillRating).where(
+        SkillRating.skill_id == skill_id,
+        SkillRating.user_id == user_id,
+    )
+    result = await db.execute(existing_q)
+    rating = result.scalar_one_or_none()
+
+    if rating:
+        # 已存在评分：更新
+        rating.score = data.score
+        rating.comment = data.comment
+    else:
+        # 新建评分
+        rating = SkillRating(
+            skill_id=skill_id,
+            user_id=user_id,
+            score=data.score,
+            comment=data.comment,
+        )
+        db.add(rating)
+
+    # flush 以确保新记录写入会话，便于后续聚合查询
+    await db.flush()
+
+    # 重新计算该技能的平均分和评分数
+    stats_q = select(
+        func.avg(SkillRating.score).label("avg"),
+        func.count(SkillRating.id).label("cnt"),
+    ).where(SkillRating.skill_id == skill_id)
+    stats_result = await db.execute(stats_q)
+    stats = stats_result.one()
+
+    skill.rating_avg = round(float(stats.avg or 0), 2)
+    skill.rating_count = int(stats.cnt or 0)
+
+    await db.commit()
+    await db.refresh(skill)
+
+    return SkillRatingResponse(
+        rating_avg=skill.rating_avg,
+        rating_count=skill.rating_count,
+    )
+
+
+@router.get("/{skill_id}/rating", response_model=SkillUserRatingResponse)
+async def get_skill_rating(
+    skill_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """返回当前用户对该技能的评分（如果有）+ 该技能的总体评分"""
+    skill = await db.get(Skill, skill_id)
+    if not skill or skill.status not in ("published", "draft"):
+        raise HTTPException(status_code=404, detail="技能不存在")
+
+    user_id = uuid.UUID(current_user["user_id"])
+
+    q = select(SkillRating).where(
+        SkillRating.skill_id == skill_id,
+        SkillRating.user_id == user_id,
+    )
+    result = await db.execute(q)
+    rating = result.scalar_one_or_none()
+
+    return SkillUserRatingResponse(
+        score=rating.score if rating else None,
+        comment=rating.comment if rating else None,
+        rating_avg=skill.rating_avg,
+        rating_count=skill.rating_count,
+    )

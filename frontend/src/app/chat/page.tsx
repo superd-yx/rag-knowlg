@@ -24,6 +24,7 @@ export default function ChatPage() {
     uploadingAttachment, setUploadingAttachment,
     selectedSkill, setSelectedSkill,
     selectedKnowledgeItems, setSelectedKnowledgeItems,
+    selectedAgentTemplate, setSelectedAgentTemplate,
     quotedMessage, setQuotedMessage,
     clearInputContext,
   } = useChatStore();
@@ -169,9 +170,14 @@ export default function ChatPage() {
     // 技能/知识条目（UI 选择器）：发送 ID 让后端调用技能/注入知识条目上下文
     const skillId = selectedSkill?.id || null;
     const knowledgeItemIds = selectedKnowledgeItems.map(i => i.id);
+    // Agent 模板（UI 选择器）：发送 agent_template_id 让后端调用 Agent 执行
+    const agentTemplateId = selectedAgentTemplate?.id || null;
 
-    // 用户消息预览：拼装技能/知识条目/附件标记，便于用户辨识本次提问上下文
+    // 用户消息预览：拼装技能/知识条目/Agent/附件标记，便于用户辨识本次提问上下文
     const previewParts: string[] = [];
+    if (selectedAgentTemplate) {
+      previewParts.push(`🤖 Agent: ${selectedAgentTemplate.display_name || selectedAgentTemplate.name}`);
+    }
     if (selectedSkill) {
       previewParts.push(`⚡ 技能: ${selectedSkill.display_name}`);
     }
@@ -215,7 +221,7 @@ export default function ChatPage() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ content: text, attachment_ids: attachmentIds, quoted_message_id: quotedMessageId, skill_id: skillId, knowledge_item_ids: knowledgeItemIds }),
+        body: JSON.stringify({ content: text, attachment_ids: attachmentIds, quoted_message_id: quotedMessageId, skill_id: skillId, knowledge_item_ids: knowledgeItemIds, agent_template_id: agentTemplateId }),
         signal: controller.signal,
       });
 
@@ -363,8 +369,9 @@ export default function ChatPage() {
   const handleSend = async () => {
     // 有技能+上下文（知识条目或附件）时允许空输入，直接按技能执行
     const hasSkill = !!selectedSkill;
+    const hasAgent = !!selectedAgentTemplate;
     const hasContext = selectedKnowledgeItems.length > 0 || attachments.length > 0;
-    if (!inputValue.trim() && !(hasSkill && hasContext) && attachments.length === 0) return;
+    if (!inputValue.trim() && !(hasSkill && hasContext) && !(hasAgent && hasContext) && attachments.length === 0) return;
 
     // 如果没有活跃会话，先创建一个
     let sessionId = activeSessionId;
@@ -374,10 +381,12 @@ export default function ChatPage() {
     }
 
     let text = inputValue.trim();
-    // 有技能+上下文但输入为空时，填充默认提示文本，便于会话命名和用户消息展示
-    if (!text && hasSkill && hasContext) {
+    // 有技能/Agent+上下文但输入为空时，填充默认提示文本，便于会话命名和用户消息展示
+    if (!text && (hasSkill || hasAgent) && hasContext) {
       const ctxLabel = attachments.length > 0 ? '附件' : '知识条目';
-      text = `请基于以下${ctxLabel}内容执行「${selectedSkill!.display_name}」技能`;
+      const execName = hasAgent ? (selectedAgentTemplate!.display_name || selectedAgentTemplate!.name) : selectedSkill!.display_name;
+      const execType = hasAgent ? 'Agent' : '技能';
+      text = `请基于以下${ctxLabel}内容执行「${execName}」${execType}`;
     }
     setInputValue('');
     await sendMessage(text, sessionId);
@@ -469,6 +478,8 @@ export default function ChatPage() {
                 onSelectedSkillChange={setSelectedSkill}
                 selectedKnowledgeItems={selectedKnowledgeItems}
                 onSelectedKnowledgeItemsChange={setSelectedKnowledgeItems}
+                selectedAgentTemplate={selectedAgentTemplate}
+                onSelectedAgentTemplateChange={setSelectedAgentTemplate}
                 placeholder="您的问题，按 Enter 发送…"
               />
             </div>
@@ -514,6 +525,8 @@ export default function ChatPage() {
                 onSelectedSkillChange={setSelectedSkill}
                 selectedKnowledgeItems={selectedKnowledgeItems}
                 onSelectedKnowledgeItemsChange={setSelectedKnowledgeItems}
+                selectedAgentTemplate={selectedAgentTemplate}
+                onSelectedAgentTemplateChange={setSelectedAgentTemplate}
                 placeholder="输入您的问题，按 Enter 发送…"
               />
             </div>

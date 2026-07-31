@@ -3,12 +3,12 @@ import React, { useState, useEffect, useMemo } from 'react';
 import {
   Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message,
   Tabs, Tooltip, Statistic, Row, Col, Empty, Spin,
-  Switch, Collapse, Typography, Divider, Alert,
+  Switch, Collapse, Typography, Divider, Alert, Rate,
 } from 'antd';
 import {
   PlusOutlined, SearchOutlined, DeleteOutlined, EditOutlined,
   ThunderboltOutlined, ShopOutlined, UserOutlined, AppstoreOutlined,
-  HistoryOutlined, PlayCircleOutlined, StarOutlined,
+  HistoryOutlined, PlayCircleOutlined, StarOutlined, StarFilled,
   ExclamationCircleOutlined, CheckCircleOutlined, StopOutlined,
   FileTextOutlined, BarChartOutlined, ExperimentOutlined,
   TranslationOutlined, ToolOutlined, RocketOutlined,
@@ -69,6 +69,9 @@ export default function SkillMarketPage() {
   const [marketCategory, setMarketCategory] = useState<string | undefined>();
   const [marketKeyword, setMarketKeyword] = useState('');
   const [templateCategory, setTemplateCategory] = useState<string | undefined>();
+  const [templateKeyword, setTemplateKeyword] = useState('');
+  const [myCategory, setMyCategory] = useState<string | undefined>();
+  const [myKeyword, setMyKeyword] = useState('');
   // 弹窗
   const [createSkillModalOpen, setCreateSkillModalOpen] = useState(false);
   const [createFromTemplateOpen, setCreateFromTemplateOpen] = useState(false);
@@ -85,6 +88,13 @@ export default function SkillMarketPage() {
   const [execForm] = Form.useForm();
   const [executing, setExecuting] = useState(false);
   const [execResult, setExecResult] = useState<string | null>(null);
+  // 评分弹框
+  const [ratingModalOpen, setRatingModalOpen] = useState(false);
+  const [ratingSkill, setRatingSkill] = useState<Skill | null>(null);
+  const [ratingScore, setRatingScore] = useState(0);
+  const [ratingComment, setRatingComment] = useState('');
+  const [ratingSubmitting, setRatingSubmitting] = useState(false);
+  const [userRating, setUserRating] = useState<{ score: number; comment: string | null } | null>(null);
 
   useEffect(() => {
     // 首次加载：并行请求所有数据，全部完成后关闭全屏加载动画
@@ -279,11 +289,11 @@ export default function SkillMarketPage() {
   const handlePublishSkill = async (skill: Skill) => {
     try {
       await skillApi.publishSkill(skill.id);
-      message.success('技能已发布到市场');
+      message.success('技能已上架到市场');
       loadMySkills();
       loadMarketSkills();
     } catch (err: any) {
-      showErrorMessage(err, '发布失败');
+      showErrorMessage(err, '上架失败');
     }
   };
 
@@ -445,6 +455,44 @@ export default function SkillMarketPage() {
     setExecuteModalOpen(true);
   };
 
+  const handleOpenRating = async (skill: Skill) => {
+    setRatingSkill(skill);
+    setRatingModalOpen(true);
+    setRatingScore(0);
+    setRatingComment('');
+    setUserRating(null);
+    try {
+      const res = await skillApi.getSkillRating(skill.id);
+      if (res.data.user_score !== null) {
+        setRatingScore(res.data.user_score);
+        setRatingComment(res.data.user_comment || '');
+        setUserRating({ score: res.data.user_score, comment: res.data.user_comment });
+      }
+    } catch (e) {
+      // 忽略错误，用户可能未评分过
+    }
+  };
+
+  const handleSubmitRating = async () => {
+    if (!ratingSkill || ratingScore === 0) {
+      message.warning('请选择评分');
+      return;
+    }
+    setRatingSubmitting(true);
+    try {
+      await skillApi.rateSkill(ratingSkill.id, { score: ratingScore, comment: ratingComment || undefined });
+      message.success('评分成功');
+      setRatingModalOpen(false);
+      // 刷新技能列表以更新评分显示
+      loadMarketSkills();
+      loadMySkills();
+    } catch (e) {
+      showErrorMessage(e);
+    } finally {
+      setRatingSubmitting(false);
+    }
+  };
+
   const handleExecuteSkill = async () => {
     if (!selectedSkillForExec) return;
     try {
@@ -474,7 +522,7 @@ export default function SkillMarketPage() {
 
   // ====== 渲染辅助 ======
   const renderSkillCard = (skill: Skill, actions: React.ReactNode[]) => (
-    <Col key={skill.id} xs={24} sm={12} lg={8} xl={6}>
+    <Col key={skill.id} xs={24} sm={12} lg={12} xl={8}>
       <Card
         size="small"
         hoverable
@@ -506,15 +554,17 @@ export default function SkillMarketPage() {
             <Tooltip title="使用次数">
               <span><RocketOutlined /> {skill.usage_count}</span>
             </Tooltip>
-            <Tooltip title="评分">
-              <span><StarOutlined /> {skill.rating_avg.toFixed(1)} ({skill.rating_count})</span>
+            <Tooltip title="点击评分">
+              <span style={{ cursor: 'pointer', color: '#faad14' }} onClick={() => handleOpenRating(skill)}>
+                <StarFilled /> {skill.rating_avg.toFixed(1)} ({skill.rating_count})
+              </span>
             </Tooltip>
           </Space>
           <Text type="secondary" style={{ fontSize: 11 }}>
             {dayjs(skill.updated_at).format('YYYY-MM-DD')}
           </Text>
         </div>
-        <Space size="middle" wrap>
+        <Space size="small" wrap>
           {actions}
         </Space>
       </Card>
@@ -522,7 +572,7 @@ export default function SkillMarketPage() {
   );
 
   const renderTemplateCard = (template: SkillTemplate) => (
-    <Col key={template.id} xs={24} sm={12} lg={8} xl={6}>
+    <Col key={template.id} xs={24} sm={12} lg={12} xl={8}>
       <Card
         size="small"
         hoverable
@@ -673,6 +723,35 @@ export default function SkillMarketPage() {
     successCount: executions.filter(e => e.status === 'success').length,
   }), [marketSkills, mySkills, templates, executions]);
 
+  // ====== 我的技能 / 模板 客户端筛选（模糊搜索 + 分类） ======
+  const filteredMySkills = useMemo(() => {
+    let list = mySkills;
+    if (myCategory) list = list.filter(s => s.category === myCategory);
+    if (myKeyword.trim()) {
+      const kw = myKeyword.trim().toLowerCase();
+      list = list.filter(s =>
+        (s.display_name || '').toLowerCase().includes(kw) ||
+        (s.skill_name || '').toLowerCase().includes(kw) ||
+        (s.description || '').toLowerCase().includes(kw)
+      );
+    }
+    return list;
+  }, [mySkills, myCategory, myKeyword]);
+
+  const filteredTemplates = useMemo(() => {
+    let list = templates;
+    if (templateCategory) list = list.filter(t => t.category === templateCategory);
+    if (templateKeyword.trim()) {
+      const kw = templateKeyword.trim().toLowerCase();
+      list = list.filter(t =>
+        (t.display_name || '').toLowerCase().includes(kw) ||
+        (t.name || '').toLowerCase().includes(kw) ||
+        (t.description || '').toLowerCase().includes(kw)
+      );
+    }
+    return list;
+  }, [templates, templateCategory, templateKeyword]);
+
   // 首次加载：全屏 Spin 过渡，避免渲染空壳页面造成闪烁
   if (initialLoading) {
     return (
@@ -763,22 +842,39 @@ export default function SkillMarketPage() {
             label: <span><UserOutlined /> 我的技能</span>,
             children: (
               <div>
-                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between' }}>
-                  <Text type="secondary">管理你创建的技能，可发布到市场或私有使用</Text>
+                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Space>
+                    <Select
+                      allowClear
+                      placeholder="分类筛选"
+                      style={{ width: 160 }}
+                      value={myCategory}
+                      onChange={setMyCategory}
+                      options={categories.map(c => ({ value: c.value, label: c.label }))}
+                    />
+                    <Input
+                      allowClear
+                      placeholder="搜索技能名/调用名/描述"
+                      style={{ width: 260 }}
+                      prefix={<SearchOutlined />}
+                      value={myKeyword}
+                      onChange={(e) => setMyKeyword(e.target.value)}
+                    />
+                  </Space>
                   <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenCreateSkill}>创建技能</Button>
                 </div>
                 <Spin spinning={myLoading}>
-                  {mySkills.length === 0 && !myLoading ? (
-                    <Empty description="还没有技能，点击右上角创建" />
+                  {filteredMySkills.length === 0 && !myLoading ? (
+                    <Empty description={mySkills.length === 0 ? "还没有技能，点击右上角创建" : "没有匹配的技能"} />
                   ) : (
                     <Row gutter={[24, 24]}>
-                      {mySkills.map(skill => renderSkillCard(skill, [
+                      {filteredMySkills.map(skill => renderSkillCard(skill, [
                         <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(skill)}>执行</Button>,
                         <Button key="edit" size="small" icon={<EditOutlined />} onClick={() => handleOpenEditSkill(skill)}>编辑</Button>,
                         skill.status === 'published'
                           ? <Button key="unpub" size="small" icon={<StopOutlined />} onClick={() => handleUnpublishSkill(skill)}>下架</Button>
-                          : <Button key="pub" size="small" icon={<RocketOutlined />} onClick={() => handlePublishSkill(skill)}>发布</Button>,
-                        <Button key="del" size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteSkill(skill)} />,
+                          : <Button key="pub" size="small" icon={<RocketOutlined />} onClick={() => handlePublishSkill(skill)}>上架</Button>,
+                        <Button key="del" size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteSkill(skill)}>删除</Button>,
                       ]))}
                     </Row>
                   )}
@@ -791,7 +887,7 @@ export default function SkillMarketPage() {
             label: <span><AppstoreOutlined /> 技能模板</span>,
             children: (
               <div>
-                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between' }}>
+                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                   <Space>
                     <Select
                       allowClear
@@ -801,15 +897,23 @@ export default function SkillMarketPage() {
                       onChange={setTemplateCategory}
                       options={categories.map(c => ({ value: c.value, label: c.label }))}
                     />
+                    <Input
+                      allowClear
+                      placeholder="搜索模板名/描述"
+                      style={{ width: 260 }}
+                      prefix={<SearchOutlined />}
+                      value={templateKeyword}
+                      onChange={(e) => setTemplateKeyword(e.target.value)}
+                    />
                   </Space>
                   <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenCreateTemplate}>创建模板</Button>
                 </div>
                 <Spin spinning={templateLoading}>
-                  {templates.length === 0 && !templateLoading ? (
-                    <Empty description="暂无模板" />
+                  {filteredTemplates.length === 0 && !templateLoading ? (
+                    <Empty description={templates.length === 0 ? "暂无模板" : "没有匹配的模板"} />
                   ) : (
                     <Row gutter={[24, 24]}>
-                      {templates.map(t => renderTemplateCard(t))}
+                      {filteredTemplates.map(t => renderTemplateCard(t))}
                     </Row>
                   )}
                 </Spin>
@@ -1133,6 +1237,44 @@ export default function SkillMarketPage() {
             )}
           </div>
         )}
+      </Modal>
+
+      {/* 评分 Modal */}
+      <Modal
+        title={`评分：${ratingSkill?.display_name || ''}`}
+        open={ratingModalOpen}
+        onCancel={() => setRatingModalOpen(false)}
+        onOk={handleSubmitRating}
+        confirmLoading={ratingSubmitting}
+        okText="提交评分"
+        width={480}
+        destroyOnClose
+      >
+        <div style={{ textAlign: 'center', padding: '20px 0' }}>
+          <div style={{ marginBottom: 16 }}>
+            <Text type="secondary">当前评分：{ratingSkill?.rating_avg.toFixed(1)} ({ratingSkill?.rating_count} 人评分)</Text>
+          </div>
+          {userRating && (
+            <div style={{ marginBottom: 12 }}>
+              <Text type="secondary" style={{ fontSize: 12 }}>您已评过 {userRating.score} 分，可修改评分</Text>
+            </div>
+          )}
+          <Rate
+            value={ratingScore}
+            onChange={setRatingScore}
+            style={{ fontSize: 32 }}
+          />
+          <div style={{ marginTop: 16, textAlign: 'left' }}>
+            <TextArea
+              rows={3}
+              placeholder="写下您的评论（可选）"
+              value={ratingComment}
+              onChange={e => setRatingComment(e.target.value)}
+              maxLength={500}
+              showCount
+            />
+          </div>
+        </div>
       </Modal>
 
       {/* 技能卡片精致样式：hover 上浮 + 图标圆形背景 */}

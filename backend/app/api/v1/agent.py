@@ -1,0 +1,801 @@
+"""
+Agent API 接口 - Phase 1 MVP
+
+功能：
+- Agent 模板 CRUD
+- Agent 执行（流式 SSE）
+- Agent 会话查询
+- 步骤查询
+"""
+import uuid
+from typing import Optional, List, Tuple
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, func, or_
+from app.core.database import get_db
+from app.core.security import get_current_user, PermissionChecker
+from app.models.agent import AgentTemplate, AgentSession, AgentStep, AgentRating
+from app.schemas import (
+    AgentTemplateCreate, AgentTemplateUpdate, AgentTemplateResponse,
+    AgentExecuteRequest, AgentSessionResponse, AgentStepResponse,
+    AgentSessionDetailResponse, ApiResponse,
+    AutoPlanRequest, AutoPlanResponse,
+    AgentRatingRequest, AgentRatingResponse, AgentUserRatingResponse,
+)
+from app.core.logging import logger
+
+router = APIRouter()
+
+
+def _get_tenant_filter(tenant_id: Optional[uuid.UUID]):
+    """租户过滤：系统模板 + 同租户自定义"""
+    if tenant_id is None:
+        return None
+    return or_(AgentTemplate.tenant_id == tenant_id, AgentTemplate.tenant_id.is_(None))
+
+
+async def _knowledge_item_visible_to_user(item, current_user: dict, db: AsyncSession) -> bool:
+    """检查知识条目对当前用户是否可见（租户隔离）
+
+    - super_admin：全局可见
+    - 其他用户：仅可见本租户条目
+    """
+    if current_user.get("role") == "super_admin":
+        return True
+    from app.models.knowledge import KnowledgeBase
+    user_tenant = current_user.get("tenant_id")
+    if user_tenant is None:
+        result = await db.execute(
+            select(KnowledgeBase.tenant_id).where(KnowledgeBase.id == item.kb_id)
+        )
+        row = result.first()
+        return row is not None and row[0] is None
+    result = await db.execute(
+        select(KnowledgeBase.tenant_id).where(
+            KnowledgeBase.id == item.kb_id,
+            KnowledgeBase.tenant_id == uuid.UUID(user_tenant),
+        )
+    )
+    return result.first() is not None
+
+
+async def _collect_agent_context(
+    knowledge_item_ids: List[str],
+    attachment_ids: List[str],
+    current_user: dict,
+    db: AsyncSession,
+) -> Tuple[Optional[List[str]], Optional[List[str]]]:
+    """从数据库收集知识条目文本和附件文本，作为 Agent 执行的额外上下文"""
+    knowledge_texts: List[str] = []
+    attachment_texts: List[str] = []
+
+    # 收集附件文本
+    if attachment_ids:
+        from app.models.chat import ChatAttachment
+        try:
+            att_result = await db.execute(
+                select(ChatAttachment).where(
+                    ChatAttachment.id.in_([uuid.UUID(aid) for aid in attachment_ids]),
+                    ChatAttachment.user_id == uuid.UUID(current_user["user_id"]),
+                )
+            )
+            for att in att_result.scalars().all():
+                attachment_texts.append(att.parsed_text)
+        except (ValueError, Exception) as e:
+            logger.warning(f"Agent 路径 attachment_ids 解析失败: {e}")
+
+    # 收集知识条目文本
+    if knowledge_item_ids:
+        from app.models.knowledge import KnowledgeItem
+        try:
+            ki_result = await db.execute(
+                select(KnowledgeItem).where(
+                    KnowledgeItem.id.in_([uuid.UUID(kid) for kid in knowledge_item_ids]),
+                )
+            )
+            for item in ki_result.scalars().all():
+                if await _knowledge_item_visible_to_user(item, current_user, db):
+                    knowledge_texts.append(item.content or '')
+        except (ValueError, Exception) as e:
+            logger.warning(f"Agent 路径 knowledge_item_ids 解析失败: {e}")
+
+    return (knowledge_texts or None), (attachment_texts or None)
+
+
+# ==================== Agent 自动编排 ====================
+
+# 任务类型 -> 中文描述映射（用于自动生成 system_prompt）
+_TASK_TYPE_DESCRIPTIONS = {
+    "multi_doc_summary": "多文档摘要与整合",
+    "compare_analysis": "对比分析与差异识别",
+    "fault_diagnosis": "设备故障诊断与排查",
+    "report_generate": "结构化报告生成",
+    "single_skill": "技能调用执行",
+    "free_qa": "知识库问答",
+}
+
+
+async def _infer_task_type(requirement: str) -> str:
+    """根据需求文本推断任务类型（复用 Planner 的规则分类）"""
+    try:
+        from app.rag.agent_engine import Planner
+        return await Planner.classify_task_type(requirement)
+    except Exception as e:
+        logger.warning(f"auto-plan 任务类型推断失败，回退 free_qa: {e}")
+        return "free_qa"
+
+
+async def _call_llm_for_plan(prompt: str) -> list:
+    """调用本地 LLM (Qwen2.5-1.5B via Ollama OpenAI 兼容协议) 拆解需求为步骤列表
+
+    复用项目既有 ChatOpenAI 调用方式（参考 app/rag/qa_generator.py）。
+    返回规范化后的步骤列表；调用失败或解析失败时返回空列表（由调用方兜底）。
+    """
+    import json
+    from app.core.config import settings
+
+    if not settings.LLM_API_KEY:
+        logger.warning("auto-plan: LLM_API_KEY 未配置，使用兜底计划")
+        return []
+
+    try:
+        from langchain_openai import ChatOpenAI
+        from langchain_core.messages import HumanMessage
+    except ImportError:
+        logger.warning("auto-plan: langchain_openai 不可用，使用兜底计划")
+        return []
+
+    base_url = settings.LLM_BASE_URL or "http://ollama:11434/v1"
+    # 温度 0.3：更确定性的输出，便于稳定解析 JSON
+    llm = ChatOpenAI(
+        model=settings.LLM_MODEL,
+        api_key=settings.LLM_API_KEY,
+        base_url=base_url,
+        temperature=0.3,
+        max_tokens=1024,
+        timeout=30,
+    )
+
+    try:
+        response = await llm.ainvoke([HumanMessage(content=prompt)])
+        text = (response.content or "").strip()
+        # 去除可能的 markdown 代码块标记 ```json ... ```
+        if text.startswith("```"):
+            lines = text.split("\n")
+            if lines[-1].strip() == "```":
+                text = "\n".join(lines[1:-1])
+            else:
+                text = "\n".join(lines[1:])
+        steps = json.loads(text)
+        if not isinstance(steps, list):
+            return []
+        # 规范化每个步骤字段，避免 LLM 返回结构不一致
+        normalized: list = []
+        for s in steps:
+            if not isinstance(s, dict):
+                continue
+            tool_type = str(s.get("tool_type") or "function")
+            if tool_type not in ("rag_search", "prompt_skill", "function"):
+                tool_type = "function"
+            normalized.append({
+                "step_name": str(s.get("step_name") or "")[:200],
+                "tool_type": tool_type,
+                "skill_id": s.get("skill_id"),
+                "description": str(s.get("description") or ""),
+                "depends_on": s.get("depends_on") or [],
+            })
+        return normalized
+    except Exception as e:
+        logger.warning(f"auto-plan: LLM 调用或 JSON 解析失败: {e}")
+        return []
+
+
+def _generate_system_prompt(requirement: str, task_type: str) -> str:
+    """基于用户需求和任务类型自动生成 Agent 系统提示词"""
+    task_desc = _TASK_TYPE_DESCRIPTIONS.get(task_type, "智能问答")
+    return (
+        f"你是一个 Agent，专注于{task_desc}。"
+        f"用户需求：{requirement[:200]}。"
+        "请基于可用工具和知识库，按步骤完成用户需求，并在每一步给出明确说明。"
+    )
+
+
+@router.post("/auto-plan", response_model=AutoPlanResponse)
+async def auto_plan(
+    data: AutoPlanRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """Agent 自动编排：根据用户需求自动拆解为执行步骤
+
+    调用本地 LLM (Qwen2.5-1.5B) 将需求描述拆解为 JSON 格式的步骤列表。
+    若 LLM 不可用或解析失败，返回简单的单步骤兜底计划。
+    同时基于需求自动生成 Agent 系统提示词与推荐任务类型。
+    """
+    # 构造可用技能列表文本
+    if data.available_skills:
+        skills_lines = []
+        for s in data.available_skills:
+            if not isinstance(s, dict):
+                continue
+            sid = s.get("id", "")
+            sname = s.get("name", "")
+            sdesc = s.get("description", "")
+            skills_lines.append(f"- ID: {sid}, 名称: {sname}, 描述: {sdesc}")
+        skills_text = "\n".join(skills_lines) if skills_lines else "（无可用技能）"
+    else:
+        skills_text = "（无可用技能）"
+
+    # 推断任务类型
+    task_type = await _infer_task_type(data.requirement)
+
+    # 构造编排 prompt（注意：使用英文引号避免 f-string 中文双引号问题）
+    plan_prompt = (
+        "你是一个 Agent 编排专家。请根据用户需求，将其拆解为具体的执行步骤。\n\n"
+        f"可用技能列表：\n{skills_text}\n\n"
+        f"用户需求：\n{data.requirement}\n\n"
+        "请返回 JSON 数组，每个元素包含：\n"
+        "- step_name: 步骤名称\n"
+        "- tool_type: 工具类型 (rag_search/prompt_skill/function)\n"
+        "- skill_id: 如果是技能调用，填入技能ID，否则为null\n"
+        "- description: 步骤说明\n"
+        "- depends_on: 依赖的前置步骤序号列表（从0开始）\n\n"
+        "只返回JSON数组，不要其他文字。"
+    )
+
+    # 调用 LLM 拆解步骤
+    steps = await _call_llm_for_plan(plan_prompt)
+
+    # 兜底：LLM 不可用或解析失败时返回单步骤计划
+    if not steps:
+        steps = [{
+            "step_name": "执行用户需求",
+            "tool_type": "rag_search",
+            "skill_id": None,
+            "description": f"基于知识库回答用户需求：{data.requirement[:100]}",
+            "depends_on": [],
+        }]
+
+    # 生成系统提示词
+    system_prompt = _generate_system_prompt(data.requirement, task_type)
+
+    return AutoPlanResponse(
+        steps=steps,
+        system_prompt=system_prompt,
+        task_type=task_type,
+    )
+
+
+# ==================== Agent 模板 ====================
+
+@router.get("/templates", response_model=List[AgentTemplateResponse])
+async def list_templates(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取 Agent 模板列表（系统模板 + 同租户自定义模板）"""
+    query = select(AgentTemplate).where(AgentTemplate.status == "published")
+    tenant_id = current_user.get("tenant_id")
+    tenant_filter = _get_tenant_filter(tenant_id)
+    if tenant_filter is not None:
+        query = query.where(tenant_filter)
+    query = query.order_by(AgentTemplate.is_system.desc(), AgentTemplate.created_at.asc())
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.get("/templates/market", response_model=List[AgentTemplateResponse])
+async def list_market_templates(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取市场中已发布的 Agent 模板（Agent 市场页签）
+
+    筛选条件：status='published' 且 visibility in ['marketplace','shared']
+    """
+    query = select(AgentTemplate).where(
+        AgentTemplate.status == "published",
+        AgentTemplate.visibility.in_(["marketplace", "shared"]),
+    ).order_by(AgentTemplate.created_at.asc())
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.get("/templates/my", response_model=List[AgentTemplateResponse])
+async def list_my_templates(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取当前用户创建的所有模板（我的 Agent 页签，所有状态）"""
+    query = select(AgentTemplate).where(
+        AgentTemplate.owner_id == uuid.UUID(current_user["user_id"])
+    ).order_by(AgentTemplate.created_at.desc())
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.get("/templates/all", response_model=List[AgentTemplateResponse])
+async def list_all_templates(
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取所有模板（仅 admin，Agent 模板页签）"""
+    query = select(AgentTemplate).order_by(AgentTemplate.created_at.desc())
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.post("/templates/{template_id}/publish", response_model=AgentTemplateResponse)
+async def publish_template(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """发布模板（上架到市场：status='published' + visibility='marketplace'）"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    template.status = "published"
+    template.visibility = "marketplace"
+    await db.commit()
+    await db.refresh(template)
+    return template
+
+
+@router.post("/templates/{template_id}/unpublish", response_model=AgentTemplateResponse)
+async def unpublish_template(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """下架模板（status='archived' + visibility='private'；系统模板不可下架）"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    if template.is_system:
+        raise HTTPException(status_code=403, detail="系统模板不可下架")
+    template.status = "archived"
+    template.visibility = "private"
+    await db.commit()
+    await db.refresh(template)
+    return template
+
+
+# ==================== Agent 评分 ====================
+
+@router.post("/templates/{template_id}/rate", response_model=AgentRatingResponse)
+async def rate_template(
+    template_id: uuid.UUID,
+    data: AgentRatingRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """用户对 Agent 模板评分（1-5星）+ 评论
+
+    Upsert 逻辑：同一用户对同一 Agent 模板仅一条评分记录。
+    - 若已评过分：更新 score 和 comment
+    - 否则：创建新评分记录
+
+    评分后重新计算 AgentTemplate.rating_avg 和 rating_count 并返回。
+    """
+    template = await db.get(AgentTemplate, template_id)
+    if not template or template.status not in ("published", "draft", "archived"):
+        raise HTTPException(status_code=404, detail="Agent 模板不存在")
+
+    user_id = uuid.UUID(current_user["user_id"])
+
+    # upsert：查询用户是否已对该 Agent 评分
+    existing_q = select(AgentRating).where(
+        AgentRating.agent_template_id == template_id,
+        AgentRating.user_id == user_id,
+    )
+    result = await db.execute(existing_q)
+    rating = result.scalar_one_or_none()
+
+    if rating:
+        rating.score = data.score
+        rating.comment = data.comment
+    else:
+        rating = AgentRating(
+            agent_template_id=template_id,
+            user_id=user_id,
+            score=data.score,
+            comment=data.comment,
+        )
+        db.add(rating)
+
+    await db.flush()
+
+    # 重新计算平均分和评分数
+    stats_q = select(
+        func.avg(AgentRating.score).label("avg"),
+        func.count(AgentRating.id).label("cnt"),
+    ).where(AgentRating.agent_template_id == template_id)
+    stats_result = await db.execute(stats_q)
+    stats = stats_result.one()
+
+    template.rating_avg = round(float(stats.avg or 0), 2)
+    template.rating_count = int(stats.cnt or 0)
+
+    await db.commit()
+    await db.refresh(template)
+
+    return AgentRatingResponse(
+        rating_avg=template.rating_avg,
+        rating_count=template.rating_count,
+    )
+
+
+@router.get("/templates/{template_id}/rating", response_model=AgentUserRatingResponse)
+async def get_template_rating(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """返回当前用户对该 Agent 模板的评分（如果有）+ 该模板的总体评分"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template or template.status not in ("published", "draft", "archived"):
+        raise HTTPException(status_code=404, detail="Agent 模板不存在")
+
+    user_id = uuid.UUID(current_user["user_id"])
+
+    q = select(AgentRating).where(
+        AgentRating.agent_template_id == template_id,
+        AgentRating.user_id == user_id,
+    )
+    result = await db.execute(q)
+    rating = result.scalar_one_or_none()
+
+    return AgentUserRatingResponse(
+        score=rating.score if rating else None,
+        comment=rating.comment if rating else None,
+        rating_avg=template.rating_avg,
+        rating_count=template.rating_count,
+    )
+
+
+@router.get("/templates/{template_id}", response_model=AgentTemplateResponse)
+async def get_template(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取 Agent 模板详情"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template or template.status != "published":
+        raise HTTPException(status_code=404, detail="模板不存在")
+    tenant_id = current_user.get("tenant_id")
+    if template.tenant_id is not None and template.tenant_id != tenant_id and tenant_id is not None:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    return template
+
+
+@router.post("/templates", response_model=AgentTemplateResponse)
+async def create_template(
+    data: AgentTemplateCreate,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """创建自定义 Agent 模板（仅 admin）"""
+    existing = await db.execute(select(AgentTemplate).where(AgentTemplate.name == data.name))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"模板 name '{data.name}' 已存在")
+
+    template = AgentTemplate(
+        name=data.name,
+        display_name=data.display_name,
+        description=data.description,
+        icon=data.icon,
+        allowed_skill_ids=data.allowed_skill_ids,
+        allowed_tool_types=data.allowed_tool_types,
+        enable_rag=data.enable_rag,
+        enable_memory=data.enable_memory,
+        task_type=data.task_type,
+        plan_template=data.plan_template,
+        max_steps=data.max_steps,
+        max_duration_ms=data.max_duration_ms,
+        llm_config=data.llm_config,
+        system_prompt=data.system_prompt,
+        is_system=False,
+        owner_id=uuid.UUID(current_user["user_id"]),
+        tenant_id=current_user.get("tenant_id"),
+        visibility=data.visibility,
+    )
+    db.add(template)
+    await db.commit()
+    await db.refresh(template)
+    return template
+
+
+@router.put("/templates/{template_id}", response_model=AgentTemplateResponse)
+async def update_template(
+    template_id: uuid.UUID,
+    data: AgentTemplateUpdate,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新自定义 Agent 模板（系统模板不可编辑）"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    if template.is_system:
+        raise HTTPException(status_code=403, detail="系统模板不可编辑")
+
+    update_fields = [
+        "display_name", "description", "icon", "allowed_skill_ids",
+        "allowed_tool_types", "enable_rag", "enable_memory",
+        "task_type", "plan_template", "max_steps", "max_duration_ms",
+        "llm_config", "system_prompt", "visibility", "status",
+    ]
+    for field in update_fields:
+        value = getattr(data, field)
+        if value is not None:
+            setattr(template, field, value)
+    await db.commit()
+    await db.refresh(template)
+    return template
+
+
+@router.delete("/templates/{template_id}", response_model=ApiResponse)
+async def delete_template(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除自定义 Agent 模板（系统模板不可删）"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    if template.is_system:
+        raise HTTPException(status_code=403, detail="系统模板不可删除")
+    await db.delete(template)
+    await db.commit()
+    return ApiResponse(message="模板已删除")
+
+
+# ==================== Agent 执行 ====================
+
+@router.post("/execute/stream")
+async def execute_agent_stream(
+    data: AgentExecuteRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """流式执行 Agent（SSE）
+
+    前端通过 EventSource 接收：
+    - progress 事件：{ step_index, step_name, status, total_steps, message }
+    - token 事件：文本内容
+    - done 事件：执行完成
+    """
+    if data.agent_template_id:
+        template = await db.get(AgentTemplate, uuid.UUID(data.agent_template_id))
+        if not template or template.status != "published":
+            raise HTTPException(status_code=404, detail="Agent 模板不存在")
+    else:
+        # 默认使用 knowledge_agent
+        q = select(AgentTemplate).where(
+            AgentTemplate.name == "knowledge_agent",
+            AgentTemplate.status == "published",
+        )
+        result = await db.execute(q)
+        template = result.scalar_one_or_none()
+        if not template:
+            raise HTTPException(status_code=404, detail="默认 Agent 模板不存在")
+
+    from app.rag.agent_engine import agent_orchestrator, AgentProgressEvent
+    import json as _json
+
+    knowledge_texts, attachment_texts = await _collect_agent_context(
+        data.knowledge_item_ids, data.attachment_ids, current_user, db
+    )
+
+    async def _stream():
+        try:
+            async for chunk in agent_orchestrator.execute(
+                template=template,
+                user_input=data.input_text,
+                chat_session_id=data.chat_session_id,
+                user_context=current_user,
+                knowledge_texts=knowledge_texts,
+                attachment_texts=attachment_texts,
+            ):
+                if isinstance(chunk, AgentProgressEvent):
+                    yield f"event: progress\ndata: {_json.dumps({'step_index': chunk.step_index, 'step_name': chunk.step_name, 'status': chunk.status, 'total_steps': chunk.total_steps, 'message': chunk.message}, ensure_ascii=False)}\n\n"
+                else:
+                    yield f"data: {_json.dumps({'token': str(chunk)}, ensure_ascii=False)}\n\n"
+            yield "event: done\ndata: {}\n\n"
+        except Exception as e:
+            logger.error(f"Agent 流式执行失败: {e}")
+            yield f"event: error\ndata: {_json.dumps({'error': str(e)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        _stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/execute", response_model=ApiResponse)
+async def execute_agent(
+    data: AgentExecuteRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """非流式执行 Agent（返回完整结果）"""
+    if data.agent_template_id:
+        template = await db.get(AgentTemplate, uuid.UUID(data.agent_template_id))
+        if not template or template.status != "published":
+            raise HTTPException(status_code=404, detail="Agent 模板不存在")
+    else:
+        q = select(AgentTemplate).where(
+            AgentTemplate.name == "knowledge_agent",
+            AgentTemplate.status == "published",
+        )
+        result = await db.execute(q)
+        template = result.scalar_one_or_none()
+        if not template:
+            raise HTTPException(status_code=404, detail="默认 Agent 模板不存在")
+
+    from app.rag.agent_engine import agent_orchestrator, AgentProgressEvent
+
+    knowledge_texts, attachment_texts = await _collect_agent_context(
+        data.knowledge_item_ids, data.attachment_ids, current_user, db
+    )
+
+    final_output = ""
+    try:
+        async for chunk in agent_orchestrator.execute(
+            template=template,
+            user_input=data.input_text,
+            chat_session_id=data.chat_session_id,
+            user_context=current_user,
+            knowledge_texts=knowledge_texts,
+            attachment_texts=attachment_texts,
+        ):
+            if not isinstance(chunk, AgentProgressEvent):
+                final_output += str(chunk)
+    except Exception as e:
+        logger.error(f"Agent 执行失败: {e}")
+        raise HTTPException(status_code=500, detail=f"Agent 执行失败: {e}")
+
+    return ApiResponse(message="Agent 执行完成", data={"output": final_output})
+
+
+# ==================== Agent 会话 ====================
+
+@router.get("/sessions", response_model=List[AgentSessionResponse])
+async def list_sessions(
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取当前用户的 Agent 会话列表"""
+    query = select(AgentSession).where(
+        AgentSession.user_id == uuid.UUID(current_user["user_id"])
+    ).order_by(AgentSession.created_at.desc()).limit(limit).offset(offset)
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.get("/sessions/{session_id}", response_model=AgentSessionDetailResponse)
+async def get_session(
+    session_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取 Agent 会话详情（含步骤列表）"""
+    session = await db.get(AgentSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if session.user_id != uuid.UUID(current_user["user_id"]) and current_user.get("role") not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权查看他人会话")
+
+    # 加载步骤
+    steps_q = select(AgentStep).where(
+        AgentStep.agent_session_id == session_id
+    ).order_by(AgentStep.step_index)
+    steps_result = await db.execute(steps_q)
+    steps = steps_result.scalars().all()
+
+    # 构造响应
+    response = AgentSessionDetailResponse.model_validate(session)
+    response.steps = [AgentStepResponse.model_validate(s) for s in steps]
+    return response
+
+
+@router.get("/sessions/{session_id}/steps", response_model=List[AgentStepResponse])
+async def list_session_steps(
+    session_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取 Agent 会话的步骤列表"""
+    session = await db.get(AgentSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if session.user_id != uuid.UUID(current_user["user_id"]) and current_user.get("role") not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权查看他人会话")
+
+    query = select(AgentStep).where(
+        AgentStep.agent_session_id == session_id
+    ).order_by(AgentStep.step_index)
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.post("/sessions/{session_id}/cancel", response_model=ApiResponse)
+async def cancel_session(
+    session_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """取消 Agent 执行"""
+    session = await db.get(AgentSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if session.user_id != uuid.UUID(current_user["user_id"]) and current_user.get("role") not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权操作他人会话")
+
+    session.status = "failed"
+    session.error_message = "用户手动取消"
+    await db.commit()
+    return ApiResponse(message="已取消")
+
+
+# ==================== 统计 ====================
+
+@router.get("/stats", response_model=ApiResponse)
+async def get_agent_stats(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """返回 Agent 统计数据
+
+    - market_count: 市场中已发布模板数
+    - my_count: 当前用户创建的模板数
+    - template_count: 模板总数
+    - exec_count: Agent 会话总数
+    - success_count: 成功完成的会话数
+    - success_rate: 成功率（百分比，0-100）
+    """
+    user_id = uuid.UUID(current_user["user_id"])
+
+    market_count = (await db.execute(
+        select(func.count()).select_from(AgentTemplate).where(
+            AgentTemplate.status == "published",
+            AgentTemplate.visibility.in_(["marketplace", "shared"]),
+        )
+    )).scalar() or 0
+    my_count = (await db.execute(
+        select(func.count()).select_from(AgentTemplate).where(
+            AgentTemplate.owner_id == user_id
+        )
+    )).scalar() or 0
+    template_count = (await db.execute(
+        select(func.count()).select_from(AgentTemplate)
+    )).scalar() or 0
+    exec_count = (await db.execute(
+        select(func.count()).select_from(AgentSession)
+    )).scalar() or 0
+    success_count = (await db.execute(
+        select(func.count()).select_from(AgentSession).where(
+            AgentSession.status == "completed"
+        )
+    )).scalar() or 0
+
+    success_rate = round(success_count / exec_count * 100, 2) if exec_count > 0 else 0.0
+
+    return ApiResponse(data={
+        "market_count": market_count,
+        "my_count": my_count,
+        "template_count": template_count,
+        "exec_count": exec_count,
+        "success_count": success_count,
+        "success_rate": success_rate,
+    })

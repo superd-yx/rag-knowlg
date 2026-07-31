@@ -139,6 +139,7 @@ from app.api.v1.analytics import router as analytics_router
 from app.api.v1.admin import router as admin_router
 from app.api.v1.ops import router as ops_router
 from app.api.v1.skill import router as skill_router
+from app.api.v1.agent import router as agent_router
 
 app.include_router(auth_router, prefix="/api/v1/auth", tags=["认证"])
 app.include_router(knowledge_router, prefix="/api/v1/knowledge", tags=["知识库"])
@@ -148,3 +149,4 @@ app.include_router(analytics_router, prefix="/api/v1/analytics", tags=["数据�
 app.include_router(admin_router, prefix="/api/v1/admin", tags=["管理"])
 app.include_router(ops_router, prefix="/api/v1/ops", tags=["运维管控"])
 app.include_router(skill_router, prefix="/api/v1/skill", tags=["技能市场"])
+app.include_router(agent_router, prefix="/api/v1/agent", tags=["Agent"])

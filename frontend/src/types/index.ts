@@ -456,3 +456,132 @@ export const SKILL_STATUS_LABELS: Record<string, string> = {
   published: '已发布',
   archived: '已归档',
 };
+
+// ========== Agent ==========
+export interface AgentTemplate {
+  id: string;
+  name: string;
+  display_name: string;
+  description?: string;
+  icon: string;
+  allowed_skill_ids: string[];
+  allowed_tool_types: string[];
+  enable_rag: boolean;
+  enable_memory: boolean;
+  task_type?: string;
+  plan_template: Record<string, any>;
+  max_steps: number;
+  max_duration_ms: number;
+  llm_config: Record<string, any>;
+  system_prompt?: string;
+  is_system: boolean;
+  owner_id?: string;
+  tenant_id?: string;
+  visibility: 'private' | 'shared' | 'marketplace';
+  status: string;
+  version: string;
+  usage_count: number;
+  rating_avg: number;
+  rating_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentSession {
+  id: string;
+  chat_session_id?: string;
+  user_id: string;
+  agent_template_id?: string;
+  name: string;
+  description?: string;
+  status: 'pending' | 'planning' | 'executing' | 'waiting_input' | 'completed' | 'failed';
+  task_type?: string;
+  input_text?: string;
+  plan: Record<string, any>;
+  current_step: number;
+  final_output?: string;
+  total_duration_ms?: number;
+  total_tokens: number;
+  tool_call_count: number;
+  error_message?: string;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface AgentStep {
+  id: string;
+  agent_session_id: string;
+  step_index: number;
+  step_name?: string;
+  tool_type?: string;
+  skill_id?: string;
+  input_text?: string;
+  input_params: Record<string, any>;
+  output_text?: string;
+  output_structured?: Record<string, any>;
+  status: 'pending' | 'running' | 'success' | 'failed' | 'skipped';
+  duration_ms?: number;
+  tokens_used: number;
+  error_message?: string;
+  depends_on?: number[];
+  created_at: string;
+  completed_at?: string;
+}
+
+export interface AgentSessionDetail extends AgentSession {
+  steps: AgentStep[];
+}
+
+export interface AgentProgressEvent {
+  step_index: number;
+  step_name: string;
+  status: 'running' | 'success' | 'failed';
+  total_steps: number;
+  message: string;
+}
+
+export const AGENT_STATUS_LABELS: Record<string, string> = {
+  pending: '待执行',
+  planning: '规划中',
+  executing: '执行中',
+  waiting_input: '等待输入',
+  completed: '已完成',
+  failed: '失败',
+};
+
+export const AGENT_STATUS_COLORS: Record<string, string> = {
+  pending: 'default',
+  planning: 'processing',
+  executing: 'processing',
+  waiting_input: 'warning',
+  completed: 'success',
+  failed: 'error',
+};
+
+export const AGENT_TEMPLATE_STATUS_LABELS: Record<string, string> = {
+  published: '已发布',
+  draft: '草稿',
+  archived: '已下架',
+};
+
+export const AGENT_TEMPLATE_STATUS_COLORS: Record<string, string> = {
+  published: 'success',
+  draft: 'default',
+  archived: 'warning',
+};
+
+export const AGENT_TASK_TYPE_LABELS: Record<string, string> = {
+  free_qa: '自由问答',
+  multi_doc_summary: '多文档摘要',
+  compare_analysis: '对比分析',
+  fault_diagnosis: '故障诊断',
+  report_generate: '报告生成',
+  single_skill: '单技能',
+};
+
+export const AGENT_TOOL_TYPE_LABELS: Record<string, string> = {
+  rag_search: 'RAG检索',
+  prompt_skill: '技能调用',
+  function: '函数',
+};

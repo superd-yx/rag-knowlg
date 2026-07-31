@@ -49,6 +49,7 @@ class _TraceCollector:
     """
 
     # 13 个必经数据节点定义：(node_name, node_label, node_order)
+    # 扩展 Agent 节点（14-17），当请求携带 agent_template_id 时使用
     NODE_DEFINITIONS = [
         ("session_check", "会话校验", 1),
         ("intent_recognition", "意图识别", 2),
@@ -63,6 +64,11 @@ class _TraceCollector:
         ("rag_retrieval", "RAG 检索汇总", 11),
         ("llm_generate", "LLM 流式生成", 12),
         ("persist", "持久化+缓存回写", 13),
+        # Agent 扩展节点
+        ("agent_planning", "Agent 规划", 14),
+        ("agent_tool_call", "Agent 工具调用", 15),
+        ("agent_memory_read", "Agent 记忆读取", 16),
+        ("agent_memory_write", "Agent 记忆写入", 17),
     ]
 
     def __init__(self, session_id: uuid.UUID, tenant_id: Optional[uuid.UUID], user_id: Optional[uuid.UUID]):
@@ -829,6 +835,190 @@ async def _knowledge_item_visible_to_user(item, current_user: dict, db: AsyncSes
     return result.first() is not None
 
 
+async def _execute_agent_in_chat(
+    agent_template_id: str,
+    input_text: str,
+    session_id: uuid.UUID,
+    session: ChatSession,
+    current_user: dict,
+    trace: _TraceCollector,
+    user_msg: ChatMessage,
+    data: ChatMessageRequest,
+    db: AsyncSession,
+):
+    """在对话中执行 Agent（SSE 流式）
+
+    当用户消息携带 agent_template_id 时，走 Agent 编排路径：
+    1. 加载 Agent 模板
+    2. 收集附件/知识条目文本
+    3. 调用 AgentOrchestrator 流式执行
+    4. SSE 推送进度 + token + 完成
+    5. 持久化 assistant 消息
+    """
+    from app.models.agent import AgentTemplate
+    from app.rag.agent_engine import agent_orchestrator, AgentProgressEvent
+
+    # 加载 Agent 模板
+    try:
+        template_uuid = uuid.UUID(agent_template_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="agent_template_id 格式无效")
+
+    template = await db.get(AgentTemplate, template_uuid)
+    if not template or template.status != "published":
+        raise HTTPException(status_code=404, detail="Agent 模板不存在或未发布")
+
+    trace.user_query = input_text
+    trace.intent = "agent"
+
+    # 收集附件文本
+    attachment_texts: List[str] = []
+    attachment_meta: list = []
+    if data.attachment_ids:
+        att_result = await db.execute(
+            select(ChatAttachment).where(
+                ChatAttachment.id.in_([uuid.UUID(aid) for aid in data.attachment_ids]),
+                ChatAttachment.session_id == session_id,
+            )
+        )
+        atts = att_result.scalars().all()
+        for att in atts:
+            att.message_id = user_msg.id
+            attachment_texts.append(att.parsed_text)
+            attachment_meta.append({
+                "attachment_id": str(att.id),
+                "file_name": att.file_name,
+                "file_type": att.file_type,
+            })
+        await db.flush()
+    if attachment_meta:
+        user_msg.attachments = attachment_meta
+
+    # 收集知识条目文本
+    knowledge_texts: List[str] = []
+    if data.knowledge_item_ids:
+        from app.models.knowledge import KnowledgeItem
+        try:
+            ki_result = await db.execute(
+                select(KnowledgeItem).where(
+                    KnowledgeItem.id.in_([uuid.UUID(kid) for kid in data.knowledge_item_ids]),
+                )
+            )
+            items = ki_result.scalars().all()
+            for item in items:
+                if await _knowledge_item_visible_to_user(item, current_user, db):
+                    knowledge_texts.append(item.content or '')
+        except (ValueError, Exception) as e:
+            logger.warning(f"Agent 路径 knowledge_item_ids 解析失败: {e}")
+
+    # 标记跳过的常规节点
+    await trace.record("intent_recognition", "skipped", metadata={"reason": "agent_path"})
+    await trace.record("cache_exact", "skipped", metadata={"reason": "agent_path"})
+    await trace.record("cache_semantic", "skipped", metadata={"reason": "agent_path"})
+    await trace.record("query_rewrite", "skipped", metadata={"reason": "agent_path"})
+    await trace.record("embedding", "skipped", metadata={"reason": "agent_path"})
+    await trace.record("vector_search", "skipped", metadata={"reason": "agent_path"})
+    await trace.record("keyword_search", "skipped", metadata={"reason": "agent_path"})
+    await trace.record("graph_search", "skipped", metadata={"reason": "agent_path"})
+    await trace.record("rerank", "skipped", metadata={"reason": "agent_path"})
+    await trace.record("rag_retrieval", "skipped", metadata={"reason": "agent_path"})
+    await trace.record("llm_generate", "skipped", metadata={"reason": "agent_path"})
+
+    # Agent 规划节点
+    plan_start = time.time()
+    await trace.record("agent_planning", "running")
+    try:
+        # 验证模板可用
+        await trace.record("agent_planning", "success",
+                           duration_ms=int((time.time() - plan_start) * 1000),
+                           metadata={"template": template.name, "task_type": template.task_type})
+    except Exception as e:
+        await trace.record("agent_planning", "failed", error_message=str(e))
+
+    # Agent 记忆读取节点
+    mem_start = time.time()
+    await trace.record("agent_memory_read", "running")
+    if template.enable_memory:
+        try:
+            from app.rag.agent_engine import MemoryManager
+            # 读取短期记忆（不阻塞主流程）
+            await MemoryManager.read_short_term(str(session_id))
+            await trace.record("agent_memory_read", "success",
+                               duration_ms=int((time.time() - mem_start) * 1000))
+        except Exception as e:
+            await trace.record("agent_memory_read", "failed", error_message=str(e))
+    else:
+        await trace.record("agent_memory_read", "skipped", metadata={"reason": "memory_disabled"})
+
+    async def _stream():
+        final_output = ""
+        tool_start = time.time()
+        await trace.record("agent_tool_call", "running")
+        try:
+            async for chunk in agent_orchestrator.execute(
+                template=template,
+                user_input=input_text,
+                chat_session_id=str(session_id),
+                user_context=current_user,
+                knowledge_texts=knowledge_texts or None,
+                attachment_texts=attachment_texts or None,
+            ):
+                if isinstance(chunk, AgentProgressEvent):
+                    yield f"event: progress\ndata: {json.dumps({'step_index': chunk.step_index, 'step_name': chunk.step_name, 'status': chunk.status, 'total_steps': chunk.total_steps, 'message': chunk.message}, ensure_ascii=False)}\n\n"
+                elif isinstance(chunk, str):
+                    final_output += chunk
+                    yield f"event: token\ndata: {json.dumps({'content': chunk, 'index': 0})}\n\n"
+            await trace.record("agent_tool_call", "success",
+                               duration_ms=int((time.time() - tool_start) * 1000))
+        except Exception as e:
+            await trace.record("agent_tool_call", "failed", error_message=str(e))
+            logger.error(f"Agent 执行失败: {e}")
+            error_msg = f"Agent 执行失败: {e}"
+            yield f"event: token\ndata: {json.dumps({'content': error_msg, 'index': 0})}\n\n"
+            final_output = error_msg
+
+        # Agent 记忆写入节点
+        if template.enable_memory and final_output:
+            try:
+                from app.rag.agent_engine import MemoryManager
+                await MemoryManager.write_short_term(
+                    str(session_id), "last_output", final_output[:2000]
+                )
+                await trace.record("agent_memory_write", "success")
+            except Exception as e:
+                await trace.record("agent_memory_write", "failed", error_message=str(e))
+        else:
+            await trace.record("agent_memory_write", "skipped", metadata={"reason": "memory_disabled"})
+
+        # 持久化 assistant 消息
+        try:
+            async with async_session_factory() as save_session:
+                assistant_msg = ChatMessage(
+                    session_id=session_id, role="assistant",
+                    content=final_output, sources=[], intent="agent",
+                    tokens_used=len(final_output),
+                )
+                save_session.add(assistant_msg)
+                sess_result = await save_session.execute(select(ChatSession).where(ChatSession.id == session_id))
+                sess_obj = sess_result.scalar_one_or_none()
+                if sess_obj:
+                    sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                await save_session.commit()
+            await trace.record("persist", "success",
+                               metadata={"message_id": str(assistant_msg.id), "reason": "agent"})
+            await trace.flush(message_id=assistant_msg.id)
+        except Exception as e:
+            await trace.record("persist", "failed", error_message=str(e))
+            await trace.flush()
+
+        chat_messages_total.labels(
+            tenant_id=str(session.tenant_id) if session.tenant_id else "global", role="assistant"
+        ).inc()
+        yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': 'agent', 'agent_template': template.name})}\n\n"
+
+    return StreamingResponse(_stream(), media_type="text/event-stream")
+
+
 async def _execute_skill_stream(
     skill: Skill,
     skill_input: str,
@@ -1032,6 +1222,21 @@ async def send_message(
     # 意图识别和 RAG 检索使用原始 data.content（不含附件文本，避免污染）
     # 附件文本作为独立上下文段送入 generator（与 RAG 参考文档分开）
     query = data.content  # 意图识别 / RAG 检索 / LLM 用户问题段均使用原始问题
+
+    # ===== Agent 执行路径（优先级最高）=====
+    # 当请求携带 agent_template_id 时，走 Agent 编排路径，跳过技能/RAG
+    if data.agent_template_id:
+        return await _execute_agent_in_chat(
+            agent_template_id=data.agent_template_id,
+            input_text=query,
+            session_id=session_id,
+            session=session,
+            current_user=current_user,
+            trace=trace,
+            user_msg=user_msg,
+            data=data,
+            db=db,
+        )
 
     # ===== 技能调用检测（双路径）=====
     # 路径 A：UI 选择器传入 skill_id（优先）；路径 B：回退到 /skill_name 文本解析

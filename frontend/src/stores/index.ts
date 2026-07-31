@@ -1,6 +1,6 @@
 // 全局状态管理
 import { create } from 'zustand';
-import type { User, ChatSession, ChatMessage, Skill } from '@/types';
+import type { User, ChatSession, ChatMessage, Skill, AgentTemplate } from '@/types';
 
 interface AuthStore {
   user: User | null;
@@ -49,6 +49,7 @@ interface ChatStore {
   uploadingAttachment: boolean;
   selectedSkill: Skill | null;
   selectedKnowledgeItems: ChatSelectedKnowledgeItem[];
+  selectedAgentTemplate: AgentTemplate | null;
   quotedMessage: ChatMessage | null;
 
   setSessions: (sessions: ChatSession[]) => void;
@@ -69,6 +70,7 @@ interface ChatStore {
   setUploadingAttachment: (b: boolean) => void;
   setSelectedSkill: (s: Skill | null) => void;
   setSelectedKnowledgeItems: (items: ChatSelectedKnowledgeItem[]) => void;
+  setSelectedAgentTemplate: (a: AgentTemplate | null) => void;
   setQuotedMessage: (m: ChatMessage | null) => void;
   // 清空输入区（发送消息后调用）
   clearInputContext: () => void;
@@ -83,6 +85,7 @@ export const useChatStore = create<ChatStore>((set) => ({
   uploadingAttachment: false,
   selectedSkill: null,
   selectedKnowledgeItems: [],
+  selectedAgentTemplate: null,
   quotedMessage: null,
 
   setSessions: (sessions) => set({ sessions }),
@@ -107,7 +110,7 @@ export const useChatStore = create<ChatStore>((set) => ({
   reset: () => set({
     sessions: [], activeSessionId: null, messages: [],
     inputValue: '', attachments: [], uploadingAttachment: false,
-    selectedSkill: null, selectedKnowledgeItems: [], quotedMessage: null,
+    selectedSkill: null, selectedKnowledgeItems: [], selectedAgentTemplate: null, quotedMessage: null,
   }),
 
   setInputValue: (v) => set({ inputValue: v }),
@@ -120,12 +123,14 @@ export const useChatStore = create<ChatStore>((set) => ({
   setUploadingAttachment: (b) => set({ uploadingAttachment: b }),
   setSelectedSkill: (s) => set({ selectedSkill: s }),
   setSelectedKnowledgeItems: (items) => set({ selectedKnowledgeItems: items }),
+  setSelectedAgentTemplate: (a) => set({ selectedAgentTemplate: a }),
   setQuotedMessage: (m) => set({ quotedMessage: m }),
   clearInputContext: () => set({
     inputValue: '',
     attachments: [],
     selectedSkill: null,
     selectedKnowledgeItems: [],
+    selectedAgentTemplate: null,
     quotedMessage: null,
   }),
 }));

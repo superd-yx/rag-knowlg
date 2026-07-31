@@ -5,9 +5,11 @@
 - SkillTemplate: 技能模板（系统预置 + 管理员自定义）
 - Skill: 技能实例（用户从模板创建或自定义，skill_name 用于 /skill_name 命令调用）
 - SkillExecution: 技能执行记录
+- SkillRating: 技能评分（用户对技能的 1-5 星评分 + 评论）
 """
 import uuid
 from datetime import datetime
+from typing import Optional
 from sqlalchemy import String, Text, Integer, Float, Boolean, DateTime, ForeignKey, func, Uuid, JSON, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
@@ -115,3 +117,19 @@ class SkillExecution(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     skill: Mapped["Skill"] = relationship(back_populates="executions")
+
+
+class SkillRating(Base):
+    """技能评分：用户对技能的 1-5 星评分 + 评论（同一用户对同一技能仅一条记录）"""
+    __tablename__ = "skill_ratings"
+    __table_args__ = (
+        UniqueConstraint("skill_id", "user_id", name="uq_skill_user_rating"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    skill_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("skills.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
+    score: Mapped[int] = mapped_column(Integer, nullable=False)  # 1-5
+    comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
