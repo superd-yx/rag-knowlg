@@ -1,5 +1,5 @@
 'use client';
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message,
   Tabs, Tooltip, Statistic, Row, Col, Empty, Spin,
@@ -95,6 +95,45 @@ export default function SkillMarketPage() {
   const [ratingComment, setRatingComment] = useState('');
   const [ratingSubmitting, setRatingSubmitting] = useState(false);
   const [userRating, setUserRating] = useState<{ score: number; comment: string | null } | null>(null);
+  // 成员权限管理
+  const [memberModalOpen, setMemberModalOpen] = useState(false);
+  const [memberSkill, setMemberSkill] = useState<Skill | null>(null);
+  const [skillMembers, setSkillMembers] = useState<any[]>([]);
+  const [memberForm] = Form.useForm();
+
+  const loadSkillMembers = useCallback(async (skillId: string) => {
+    try {
+      const res = await skillApi.listMembers(skillId);
+      setSkillMembers(res.data || []);
+    } catch {
+      setSkillMembers([]);
+    }
+  }, []);
+
+  const handleAddSkillMember = async () => {
+    if (!memberSkill) return;
+    try {
+      const values = await memberForm.validateFields();
+      await skillApi.addMember(memberSkill.id, { user_id: values.user_id, role: values.role });
+      message.success('成员已添加');
+      memberForm.resetFields();
+      loadSkillMembers(memberSkill.id);
+    } catch (e: any) {
+      if (e?.errorFields) return;
+      showErrorMessage(e, '添加成员失败');
+    }
+  };
+
+  const handleRemoveSkillMember = async (userId: string) => {
+    if (!memberSkill) return;
+    try {
+      await skillApi.removeMember(memberSkill.id, userId);
+      message.success('成员已移除');
+      loadSkillMembers(memberSkill.id);
+    } catch (e: any) {
+      showErrorMessage(e, '移除成员失败');
+    }
+  };
 
   useEffect(() => {
     // 首次加载：并行请求所有数据，全部完成后关闭全屏加载动画
@@ -871,6 +910,7 @@ export default function SkillMarketPage() {
                       {filteredMySkills.map(skill => renderSkillCard(skill, [
                         <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(skill)}>执行</Button>,
                         <Button key="edit" size="small" icon={<EditOutlined />} onClick={() => handleOpenEditSkill(skill)}>编辑</Button>,
+                        <Button key="member" size="small" icon={<UserOutlined />} onClick={() => { setMemberSkill(skill); loadSkillMembers(skill.id); memberForm.resetFields(); setMemberModalOpen(true); }}>成员</Button>,
                         skill.status === 'published'
                           ? <Button key="unpub" size="small" icon={<StopOutlined />} onClick={() => handleUnpublishSkill(skill)}>下架</Button>
                           : <Button key="pub" size="small" icon={<RocketOutlined />} onClick={() => handlePublishSkill(skill)}>上架</Button>,
@@ -1237,6 +1277,52 @@ export default function SkillMarketPage() {
             )}
           </div>
         )}
+      </Modal>
+
+      {/* 成员权限 Modal */}
+      <Modal
+        title={`成员权限：${memberSkill?.display_name || ''}`}
+        open={memberModalOpen}
+        onCancel={() => setMemberModalOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Space direction="vertical" style={{ width: '100%' }}>
+          <Form form={memberForm} layout="inline">
+            <Form.Item name="user_id" rules={[{ required: true, message: '请输入用户ID' }]}>
+              <Input placeholder="用户ID (UUID)" style={{ width: 260 }} />
+            </Form.Item>
+            <Form.Item name="role" initialValue="execute">
+              <Select style={{ width: 100 }} options={[
+                { value: 'read', label: '只读' },
+                { value: 'modify', label: '修改' },
+                { value: 'execute', label: '执行' },
+              ]} />
+            </Form.Item>
+            <Form.Item>
+              <Button type="primary" icon={<PlusOutlined />} onClick={handleAddSkillMember}>添加</Button>
+            </Form.Item>
+          </Form>
+          <Table
+            rowKey="id"
+            size="small"
+            dataSource={skillMembers}
+            pagination={false}
+            columns={[
+              { title: '用户ID', dataIndex: 'user_id', ellipsis: true },
+              {
+                title: '角色', dataIndex: 'role', width: 90,
+                render: (r: string) => ({ read: '只读', modify: '修改', execute: '执行' }[r] || r),
+              },
+              {
+                title: '操作', width: 90,
+                render: (_: any, rec: any) => (
+                  <Button danger size="small" icon={<DeleteOutlined />} onClick={() => handleRemoveSkillMember(rec.user_id)}>移除</Button>
+                ),
+              },
+            ]}
+          />
+        </Space>
       </Modal>
 
       {/* 评分 Modal */}

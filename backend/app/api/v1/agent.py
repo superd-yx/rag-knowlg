@@ -15,17 +15,80 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_
 from app.core.database import get_db
 from app.core.security import get_current_user, PermissionChecker
-from app.models.agent import AgentTemplate, AgentSession, AgentStep, AgentRating
+from app.models.agent import (
+    AgentTemplate, AgentSession, AgentStep, AgentRating, AgentMember, AgentTaskType,
+)
 from app.schemas import (
     AgentTemplateCreate, AgentTemplateUpdate, AgentTemplateResponse,
     AgentExecuteRequest, AgentSessionResponse, AgentStepResponse,
     AgentSessionDetailResponse, ApiResponse,
     AutoPlanRequest, AutoPlanResponse,
     AgentRatingRequest, AgentRatingResponse, AgentUserRatingResponse,
+    AgentMemberCreate, AgentMemberResponse,
+    AgentTaskTypeCreate, AgentTaskTypeUpdate, AgentTaskTypeResponse,
 )
 from app.core.logging import logger
 
 router = APIRouter()
+
+
+def _user_agent_permission(
+    template: AgentTemplate, current_user: dict, db: AsyncSession
+) -> Optional[str]:
+    """返回当前用户对 Agent 模板的最高权限角色；无权限返回 None
+
+    角色优先级：owner/admin(全局) > member.role > None
+    - owner 或全局 admin/super_admin → "owner"（拥有全部权限）
+    - AgentMember.role: read / modify / execute
+    """
+    if not template:
+        return None
+    role = current_user.get("role")
+    user_id = uuid.UUID(current_user["user_id"])
+    # 全局管理员 / 模板创建者：全权限
+    if role in ("super_admin", "admin") or template.owner_id == user_id:
+        return "owner"
+    return None
+
+
+async def _agent_member_role(template_id, current_user: dict, db: AsyncSession) -> Optional[str]:
+    """查询当前用户在 Agent 成员表中的角色（无记录返回 None）"""
+    role = current_user.get("role")
+    if role in ("super_admin", "admin"):
+        return "owner"
+    user_id = uuid.UUID(current_user["user_id"])
+    result = await db.execute(
+        select(AgentMember).where(
+            AgentMember.agent_template_id == template_id,
+            AgentMember.user_id == user_id,
+        )
+    )
+    member = result.scalar_one_or_none()
+    return member.role if member else None
+
+
+async def _require_agent_modify(template, current_user: dict, db: AsyncSession) -> None:
+    """校验用户对 Agent 有修改权限（owner/admin 或 member.role=modify），否则 403"""
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    if _user_agent_permission(template, current_user, db) == "owner":
+        return
+    member_role = await _agent_member_role(template.id, current_user, db)
+    if member_role == "modify":
+        return
+    raise HTTPException(status_code=403, detail="您没有修改该 Agent 的权限")
+
+
+async def _require_agent_execute(template, current_user: dict, db: AsyncSession) -> None:
+    """校验用户对 Agent 有执行权限（owner/admin 或 member.role in execute/modify），否则 403"""
+    if not template:
+        raise HTTPException(status_code=404, detail="Agent 模板不存在")
+    if _user_agent_permission(template, current_user, db) == "owner":
+        return
+    member_role = await _agent_member_role(template.id, current_user, db)
+    if member_role in ("execute", "modify"):
+        return
+    raise HTTPException(status_code=403, detail="您没有权限使用该 Agent")
 
 
 def _get_tenant_filter(tenant_id: Optional[uuid.UUID]):
@@ -132,42 +195,24 @@ async def _call_llm_for_plan(prompt: str) -> list:
     复用项目既有 ChatOpenAI 调用方式（参考 app/rag/qa_generator.py）。
     返回规范化后的步骤列表；调用失败或解析失败时返回空列表（由调用方兜底）。
     """
-    import json
-    from app.core.config import settings
-
-    if not settings.LLM_API_KEY:
-        logger.warning("auto-plan: LLM_API_KEY 未配置，使用兜底计划")
-        return []
+    from app.rag.llm_router import get_llm_for, TASK_AGENT_PLAN
+    from app.rag.llm_output import parse_json_llm_output
 
     try:
-        from langchain_openai import ChatOpenAI
         from langchain_core.messages import HumanMessage
     except ImportError:
-        logger.warning("auto-plan: langchain_openai 不可用，使用兜底计划")
+        logger.warning("auto-plan: langchain 不可用，使用兜底计划")
         return []
 
-    base_url = settings.LLM_BASE_URL or "http://ollama:11434/v1"
     # 温度 0.3：更确定性的输出，便于稳定解析 JSON
-    llm = ChatOpenAI(
-        model=settings.LLM_MODEL,
-        api_key=settings.LLM_API_KEY,
-        base_url=base_url,
-        temperature=0.3,
-        max_tokens=1024,
-        timeout=30,
-    )
+    llm = get_llm_for(TASK_AGENT_PLAN)
+    if llm is None:
+        logger.warning("auto-plan: LLM 客户端不可用，使用兜底计划")
+        return []
 
     try:
         response = await llm.ainvoke([HumanMessage(content=prompt)])
-        text = (response.content or "").strip()
-        # 去除可能的 markdown 代码块标记 ```json ... ```
-        if text.startswith("```"):
-            lines = text.split("\n")
-            if lines[-1].strip() == "```":
-                text = "\n".join(lines[1:-1])
-            else:
-                text = "\n".join(lines[1:])
-        steps = json.loads(text)
+        steps = parse_json_llm_output(response.content)
         if not isinstance(steps, list):
             return []
         # 规范化每个步骤字段，避免 LLM 返回结构不一致
@@ -264,6 +309,208 @@ async def auto_plan(
         system_prompt=system_prompt,
         task_type=task_type,
     )
+
+
+# ==================== Agent 任务类型注册表（自定义类型） ====================
+
+@router.get("/task-types", response_model=List[AgentTaskTypeResponse])
+async def list_task_types(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取全部任务类型（系统预置 + 自定义，status=active；前端下拉拉取）"""
+    result = await db.execute(
+        select(AgentTaskType)
+        .where(AgentTaskType.status == "active")
+        .order_by(AgentTaskType.is_system.desc(), AgentTaskType.created_at.asc())
+    )
+    return result.scalars().all()
+
+
+@router.post("/task-types", response_model=AgentTaskTypeResponse)
+async def create_task_type(
+    data: AgentTaskTypeCreate,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """新增自定义任务类型（admin）"""
+    value = data.value.strip()
+    if not value:
+        raise HTTPException(status_code=400, detail="value 不能为空")
+    existing = await db.execute(select(AgentTaskType).where(AgentTaskType.value == value))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"任务类型 '{value}' 已存在")
+    task_type = AgentTaskType(
+        value=value,
+        label=data.label.strip() or value,
+        description=data.description,
+        is_system=False,
+        created_by=uuid.UUID(current_user["user_id"]),
+    )
+    db.add(task_type)
+    await db.commit()
+    await db.refresh(task_type)
+    return task_type
+
+
+@router.put("/task-types/{task_type_id}", response_model=AgentTaskTypeResponse)
+async def update_task_type(
+    task_type_id: uuid.UUID,
+    data: AgentTaskTypeUpdate,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新自定义任务类型（admin；系统类型不可编辑）"""
+    task_type = await db.get(AgentTaskType, task_type_id)
+    if not task_type:
+        raise HTTPException(status_code=404, detail="任务类型不存在")
+    if task_type.is_system:
+        raise HTTPException(status_code=403, detail="系统任务类型不可编辑")
+    if data.label is not None:
+        task_type.label = data.label.strip() or task_type.label
+    if data.description is not None:
+        task_type.description = data.description
+    if data.status is not None:
+        task_type.status = data.status
+    await db.commit()
+    await db.refresh(task_type)
+    return task_type
+
+
+@router.delete("/task-types/{task_type_id}", response_model=ApiResponse)
+async def delete_task_type(
+    task_type_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除自定义任务类型（admin；系统类型不可删）"""
+    task_type = await db.get(AgentTaskType, task_type_id)
+    if not task_type:
+        raise HTTPException(status_code=404, detail="任务类型不存在")
+    if task_type.is_system:
+        raise HTTPException(status_code=403, detail="系统任务类型不可删除")
+    await db.delete(task_type)
+    await db.commit()
+    return ApiResponse(message="任务类型已删除")
+
+
+# ==================== Agent 成员权限管理 ====================
+
+@router.get("/templates/{template_id}/members", response_model=List[AgentMemberResponse])
+async def list_agent_members(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取 Agent 成员列表（需有查看权限）"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    # 无任何权限的用户不暴露成员信息
+    if _user_agent_permission(template, current_user, db) != "owner":
+        member_role = await _agent_member_role(template_id, current_user, db)
+        if not member_role:
+            raise HTTPException(status_code=403, detail="您没有权限查看该 Agent 的成员")
+    result = await db.execute(
+        select(AgentMember)
+        .where(AgentMember.agent_template_id == template_id)
+        .order_by(AgentMember.created_at.asc())
+    )
+    return result.scalars().all()
+
+
+@router.post("/templates/{template_id}/members", response_model=AgentMemberResponse)
+async def add_agent_member(
+    template_id: uuid.UUID,
+    data: AgentMemberCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """添加 Agent 成员（owner/admin 可操作）"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_agent_modify(template, current_user, db)
+
+    try:
+        user_uuid = uuid.UUID(data.user_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="user_id 格式无效")
+    if template.owner_id == user_uuid:
+        raise HTTPException(status_code=400, detail="创建者已拥有全部权限，无需添加")
+
+    existing = await db.execute(
+        select(AgentMember).where(
+            AgentMember.agent_template_id == template_id,
+            AgentMember.user_id == user_uuid,
+        )
+    )
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="该用户已是成员")
+
+    member = AgentMember(
+        agent_template_id=template_id,
+        user_id=user_uuid,
+        role=data.role,
+    )
+    db.add(member)
+    await db.commit()
+    await db.refresh(member)
+    return member
+
+
+@router.put("/templates/{template_id}/members/{user_id}", response_model=AgentMemberResponse)
+async def update_agent_member_role(
+    template_id: uuid.UUID,
+    user_id: uuid.UUID,
+    data: AgentMemberCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """修改 Agent 成员角色（owner/admin 可操作）"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_agent_modify(template, current_user, db)
+    result = await db.execute(
+        select(AgentMember).where(
+            AgentMember.agent_template_id == template_id,
+            AgentMember.user_id == user_id,
+        )
+    )
+    member = result.scalar_one_or_none()
+    if not member:
+        raise HTTPException(status_code=404, detail="成员不存在")
+    member.role = data.role
+    await db.commit()
+    await db.refresh(member)
+    return member
+
+
+@router.delete("/templates/{template_id}/members/{user_id}", response_model=ApiResponse)
+async def remove_agent_member(
+    template_id: uuid.UUID,
+    user_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """移除 Agent 成员（owner/admin 可操作）"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_agent_modify(template, current_user, db)
+    result = await db.execute(
+        select(AgentMember).where(
+            AgentMember.agent_template_id == template_id,
+            AgentMember.user_id == user_id,
+        )
+    )
+    member = result.scalar_one_or_none()
+    if not member:
+        raise HTTPException(status_code=404, detail="成员不存在")
+    await db.delete(member)
+    await db.commit()
+    return ApiResponse(message="成员已移除")
 
 
 # ==================== Agent 模板 ====================
@@ -494,6 +741,7 @@ async def create_template(
         plan_template=data.plan_template,
         max_steps=data.max_steps,
         max_duration_ms=data.max_duration_ms,
+        schedule=data.schedule,
         llm_config=data.llm_config,
         system_prompt=data.system_prompt,
         is_system=False,
@@ -511,21 +759,23 @@ async def create_template(
 async def update_template(
     template_id: uuid.UUID,
     data: AgentTemplateUpdate,
-    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """更新自定义 Agent 模板（系统模板不可编辑）"""
+    """更新自定义 Agent 模板（系统模板不可编辑；需 owner/admin 或成员 modify 权限）"""
     template = await db.get(AgentTemplate, template_id)
     if not template:
         raise HTTPException(status_code=404, detail="模板不存在")
     if template.is_system:
         raise HTTPException(status_code=403, detail="系统模板不可编辑")
+    # 成员级修改权限：owner/admin 或 AgentMember.role=modify
+    await _require_agent_modify(template, current_user, db)
 
     update_fields = [
         "display_name", "description", "icon", "allowed_skill_ids",
         "allowed_tool_types", "enable_rag", "enable_memory",
         "task_type", "plan_template", "max_steps", "max_duration_ms",
-        "llm_config", "system_prompt", "visibility", "status",
+        "llm_config", "system_prompt", "visibility", "status", "schedule",
     ]
     for field in update_fields:
         value = getattr(data, field)
@@ -582,6 +832,9 @@ async def execute_agent_stream(
         template = result.scalar_one_or_none()
         if not template:
             raise HTTPException(status_code=404, detail="默认 Agent 模板不存在")
+
+    # 成员级执行权限：owner/admin 或 AgentMember.role in (execute, modify)
+    await _require_agent_execute(template, current_user, db)
 
     from app.rag.agent_engine import agent_orchestrator, AgentProgressEvent
     import json as _json
@@ -640,6 +893,9 @@ async def execute_agent(
         template = result.scalar_one_or_none()
         if not template:
             raise HTTPException(status_code=404, detail="默认 Agent 模板不存在")
+
+    # 成员级执行权限：owner/admin 或 AgentMember.role in (execute, modify)
+    await _require_agent_execute(template, current_user, db)
 
     from app.rag.agent_engine import agent_orchestrator, AgentProgressEvent
 

@@ -1,10 +1,12 @@
 """文档解析异步任务"""
 import asyncio
+import hashlib
 import uuid
 
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
 from app.core.logging import logger
+from app.core.item_status_machine import transition_status, InvalidTransitionError
 from app.models.knowledge import KnowledgeItem, DocumentChunk, QAPair, KnowledgeBase
 from app.api.v1.knowledge import parse_document_content, chunk_document
 from app.rag.qa_generator import qa_generator
@@ -65,7 +67,13 @@ def parse_document_task(document_id: str, file_path: str, file_type: str):
                 ))
 
             item.content = text
-            item.status = "parsed"
+            try:
+                item.status = transition_status(item.status, "parsed")
+            except InvalidTransitionError as e:
+                logger.warning(f"状态迁移被拒绝，保留原状态: {e}")
+            # 内容哈希：基于切片内容拼接计算，与向量化粒度一致；
+            # vector_hash 保持不变（不相等）→ 下次 embed 必然执行
+            item.content_hash = hashlib.sha256("\n".join(chunks_text).encode("utf-8")).hexdigest()
 
         logger.info(f"文档解析完成: {document_id}, 切片数: {len(chunks_text)}")
 
@@ -153,6 +161,9 @@ def _mark_item_failed(item_id: uuid.UUID):
         with sync_session_scope() as db:
             item = db.get(KnowledgeItem, item_id)
             if item is not None:
-                item.status = "failed"
+                try:
+                    item.status = transition_status(item.status, "failed")
+                except InvalidTransitionError as e:
+                    logger.warning(f"状态迁移被拒绝，保留原状态: {e}")
     except Exception as inner:
         logger.error(f"更新失败状态失败: {item_id}, {inner}")

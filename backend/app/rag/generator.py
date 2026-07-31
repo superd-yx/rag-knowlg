@@ -35,25 +35,14 @@ class ResponseGenerator:
         self._init_llm()
 
     def _init_llm(self):
-        """初始化单例 LLM 客户端（若 LangChain 可用且配置了 api_key）"""
-        if not _LANGCHAIN_AVAILABLE or not self.api_key:
+        """初始化单例 LLM 客户端（按 main 任务路由，未配置回退全局默认）"""
+        if not _LANGCHAIN_AVAILABLE:
             return
         try:
-            base_url = self.base_url or "http://localhost:11434/v1"
-            # seed 必须作为顶层参数传入，不能放在 model_kwargs 里（LangChain 校验限制）
-            init_kwargs: Dict[str, Any] = {
-                "model": self.model,
-                "api_key": self.api_key,
-                "base_url": base_url,
-                "temperature": settings.LLM_TEMPERATURE,
-                "max_tokens": settings.LLM_MAX_TOKENS,
-                "streaming": True,
-                "timeout": settings.LLM_REQUEST_TIMEOUT,
-            }
-            if settings.LLM_SEED is not None:
-                init_kwargs["seed"] = settings.LLM_SEED
-            self._llm = ChatOpenAI(**init_kwargs)
-            logger.info(f"LLM 客户端初始化: model={self.model}, base_url={base_url}, temp={settings.LLM_TEMPERATURE}")
+            from app.rag.llm_router import get_llm_for, TASK_MAIN
+            self._llm = get_llm_for(TASK_MAIN)
+            if self._llm is not None:
+                logger.info(f"LLM 客户端初始化: model={self.model}, base_url={self.base_url}, temp={settings.LLM_TEMPERATURE}")
         except Exception as e:
             logger.warning(f"LLM 客户端初始化失败: {e}")
             self._llm = None

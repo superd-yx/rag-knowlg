@@ -274,29 +274,21 @@ class QAGenerator:
     # ==================== LLM 兜底生成 ====================
 
     async def _llm_fallback_generate(self, chunk_text: str, existing_qa: list, title: str) -> List[Dict]:
-        """本地 Qwen2.5-1.5B 兜底 QA 生成（仅在规则提取不足时触发）
+        """本地 LLM 兜底 QA 生成（仅在规则提取不足时触发）
 
-        复用 LangChain ChatOpenAI 客户端（OpenAI 兼容协议），通过 LLM_BASE_URL 切换后端。
+        复用 LangChain ChatOpenAI 客户端（OpenAI 兼容协议），通过 LLM_ROUTING 路由配置切换后端。
         不走外部 API，符合本地优先架构。
         """
         try:
-            from langchain_openai import ChatOpenAI
             from langchain_core.messages import HumanMessage
         except ImportError:
             return []
 
-        if not settings.LLM_API_KEY:
+        from app.rag.llm_router import get_llm_for, TASK_QA_GENERATE
+        from app.rag.llm_output import parse_json_llm_output
+        llm = get_llm_for(TASK_QA_GENERATE)
+        if llm is None:
             return []
-
-        base_url = settings.LLM_BASE_URL or "http://localhost:11434/v1"
-        llm = ChatOpenAI(
-            model=settings.LLM_MODEL,
-            api_key=settings.LLM_API_KEY,
-            base_url=base_url,
-            temperature=0.3,
-            max_tokens=512,
-            timeout=30,
-        )
 
         max_qa = settings.QA_LLM_FALLBACK_MAX_PER_CHUNK
         existing_summary = json.dumps(
@@ -319,41 +311,29 @@ class QAGenerator:
 
         try:
             response = await llm.ainvoke([HumanMessage(content=prompt)])
-            return self._parse_llm_qa_response(response.content)
+            parsed = parse_json_llm_output(response.content)
+            return self._parse_llm_qa_response(parsed)
         except Exception as e:
             logger.warning(f"LLM 兜底 QA 生成调用失败: {e}")
             return []
 
-    def _parse_llm_qa_response(self, response_text: str) -> List[Dict]:
-        """解析 LLM 返回的 QA JSON，容错处理"""
-        if not response_text:
+    def _parse_llm_qa_response(self, parsed: Any) -> List[Dict]:
+        """解析 LLM 返回的 QA JSON（parse_json_llm_output 已做代码块剥离与重试）"""
+        if not isinstance(parsed, list):
             return []
-        # 尝试提取 JSON 数组（LLM 可能返回带 markdown 代码块的文本）
-        text = response_text.strip()
-        # 去除可能的 markdown 代码块标记
-        if text.startswith("```"):
-            lines = text.split("\n")
-            text = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
-
-        try:
-            pairs = json.loads(text)
-            if not isinstance(pairs, list):
-                return []
-            results = []
-            for p in pairs:
-                if isinstance(p, dict) and "question" in p and "answer" in p:
-                    q = str(p["question"]).strip()
-                    a = str(p["answer"]).strip()
-                    if q and a and len(q) > 5 and len(a) > 5:
-                        results.append({
-                            "question": q,
-                            "answer": a,
-                            "qa_type": "factual",
-                            "source": "llm",
-                        })
-            return results[:settings.QA_LLM_FALLBACK_MAX_PER_CHUNK]
-        except (json.JSONDecodeError, TypeError):
-            return []
+        results = []
+        for p in parsed:
+            if isinstance(p, dict) and "question" in p and "answer" in p:
+                q = str(p["question"]).strip()
+                a = str(p["answer"]).strip()
+                if q and a and len(q) > 5 and len(a) > 5:
+                    results.append({
+                        "question": q,
+                        "answer": a,
+                        "qa_type": "factual",
+                        "source": "llm",
+                    })
+        return results[:settings.QA_LLM_FALLBACK_MAX_PER_CHUNK]
 
     # ==================== 打分 ====================
 

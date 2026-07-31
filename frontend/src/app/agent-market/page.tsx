@@ -4,7 +4,7 @@ import {
   Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message,
   Tabs, Tooltip, Statistic, Row, Col, Empty, Spin, Switch, Typography,
   Divider, Timeline, Steps, DatePicker, TimePicker, InputNumber, Alert,
-  Collapse, Rate,
+  Collapse, Rate, Radio,
 } from 'antd';
 import {
   PlusOutlined, RobotOutlined, DeleteOutlined, EditOutlined,
@@ -50,7 +50,8 @@ const ICON_OPTIONS = [
   { value: 'ToolOutlined', label: '工具' },
 ];
 
-const TASK_TYPE_OPTIONS = [
+// 任务类型选项：系统预置兜底（实际运行时从 /agent/task-types 拉取，含用户自定义类型）
+const DEFAULT_TASK_TYPE_OPTIONS = [
   { value: 'free_qa', label: '自由问答' },
   { value: 'multi_doc_summary', label: '多文档摘要' },
   { value: 'compare_analysis', label: '对比分析' },
@@ -147,6 +148,36 @@ export default function AgentMarketPage() {
   const [ratingComment, setRatingComment] = useState('');
   const [ratingSubmitting, setRatingSubmitting] = useState(false);
   const [userRating, setUserRating] = useState<{ score: number; comment: string | null } | null>(null);
+  // 任务类型注册表（含用户自定义类型）
+  const [taskTypeOptions, setTaskTypeOptions] = useState(DEFAULT_TASK_TYPE_OPTIONS);
+  // 新增自定义任务类型弹窗
+  const [taskTypeModalOpen, setTaskTypeModalOpen] = useState(false);
+  const [taskTypeForm] = Form.useForm();
+  // 成员权限管理（编辑弹窗内）
+  const [members, setMembers] = useState<any[]>([]);
+  const [memberModalOpen, setMemberModalOpen] = useState(false);
+  const [memberForm] = Form.useForm();
+
+  const loadTaskTypes = useCallback(async () => {
+    try {
+      const res = await agentApi.listTaskTypes();
+      const list = res.data || [];
+      if (Array.isArray(list) && list.length > 0) {
+        setTaskTypeOptions(list.map((t: any) => ({ value: t.value, label: t.label })));
+      }
+    } catch {
+      // 接口不可用时使用默认选项
+    }
+  }, []);
+
+  const loadMembers = useCallback(async (templateId: string) => {
+    try {
+      const res = await agentApi.listMembers(templateId);
+      setMembers(res.data || []);
+    } catch {
+      setMembers([]);
+    }
+  }, []);
 
   // ====== 数据加载 ======
   const loadStats = useCallback(async () => {
@@ -236,6 +267,7 @@ export default function AgentMarketPage() {
       loadSessions(),
       loadMarketSkills(),
       loadKnowledgeItems(),
+      loadTaskTypes(),
     ]).finally(() => setInitialLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -558,6 +590,46 @@ export default function AgentMarketPage() {
     setExecuteModalOpen(true);
   };
 
+  // ====== 成员权限管理 ======
+  const handleAddMember = async () => {
+    if (!editingTemplate) return;
+    try {
+      const values = await memberForm.validateFields();
+      await agentApi.addMember(editingTemplate.id, { user_id: values.user_id, role: values.role });
+      message.success('成员已添加');
+      memberForm.resetFields();
+      loadMembers(editingTemplate.id);
+    } catch (e: any) {
+      if (e?.errorFields) return;
+      showErrorMessage(e, '添加成员失败');
+    }
+  };
+
+  const handleRemoveMember = async (userId: string) => {
+    if (!editingTemplate) return;
+    try {
+      await agentApi.removeMember(editingTemplate.id, userId);
+      message.success('成员已移除');
+      loadMembers(editingTemplate.id);
+    } catch (e: any) {
+      showErrorMessage(e, '移除成员失败');
+    }
+  };
+
+  // ====== 新增自定义任务类型 ======
+  const handleCreateTaskType = async () => {
+    try {
+      const values = await taskTypeForm.validateFields();
+      await agentApi.createTaskType({ value: values.value, label: values.label, description: values.description });
+      message.success('任务类型已创建');
+      setTaskTypeModalOpen(false);
+      loadTaskTypes();
+    } catch (e: any) {
+      if (e?.errorFields) return;
+      showErrorMessage(e, '创建任务类型失败');
+    }
+  };
+
   const handleRunAgent = async () => {
     if (!selectedTemplateForExec) return;
     let values: any;
@@ -567,9 +639,23 @@ export default function AgentMarketPage() {
       if (err?.errorFields) return;
       return;
     }
-    // 定时调度：选了日期+时间则创建定时任务，不立即执行
-    if (values.schedule_date && values.schedule_time) {
-      message.success('已创建定时任务');
+    // 定时调度：真实提交到 Agent 配置（每天/每周/每月），不立即执行
+    const scheduleType = values.schedule_type || 'none';
+    if (scheduleType !== 'none') {
+      try {
+        const schedule = {
+          type: scheduleType,
+          time: values.schedule_time ? values.schedule_time.format('HH:mm') : '00:00',
+          weekday: values.schedule_weekday ?? 0,
+          day_of_month: values.schedule_day ?? 1,
+          enabled: true,
+        };
+        await agentApi.updateTemplate(selectedTemplateForExec.id, { schedule });
+        message.success('已设置定时调度');
+        loadMyTemplates();
+      } catch (e: any) {
+        showErrorMessage(e, '设置定时调度失败');
+      }
       setExecuteModalOpen(false);
       return;
     }
@@ -882,7 +968,7 @@ export default function AgentMarketPage() {
                       style={{ width: 160 }}
                       value={marketTaskType}
                       onChange={setMarketTaskType}
-                      options={TASK_TYPE_OPTIONS}
+                      options={taskTypeOptions}
                     />
                     <Input
                       allowClear
@@ -921,7 +1007,7 @@ export default function AgentMarketPage() {
                       style={{ width: 160 }}
                       value={myTaskType}
                       onChange={setMyTaskType}
-                      options={TASK_TYPE_OPTIONS}
+                      options={taskTypeOptions}
                     />
                     <Input
                       allowClear
@@ -966,7 +1052,7 @@ export default function AgentMarketPage() {
                       style={{ width: 160 }}
                       value={allTaskType}
                       onChange={setAllTaskType}
-                      options={TASK_TYPE_OPTIONS}
+                      options={taskTypeOptions}
                     />
                     <Input
                       allowClear
@@ -1056,7 +1142,25 @@ export default function AgentMarketPage() {
             </Col>
             <Col span={8}>
               <Form.Item name="task_type" label="任务类型">
-                <Select options={TASK_TYPE_OPTIONS} placeholder="选择任务类型" allowClear />
+                <Select
+                  options={taskTypeOptions}
+                  placeholder="选择任务类型"
+                  allowClear
+                  dropdownRender={(menu) => (
+                    <>
+                      {menu}
+                      <Divider style={{ margin: '8px 0' }} />
+                      <Button
+                        type="text"
+                        block
+                        icon={<PlusOutlined />}
+                        onClick={() => { taskTypeForm.resetFields(); setTaskTypeModalOpen(true); }}
+                      >
+                        新增自定义类型
+                      </Button>
+                    </>
+                  )}
+                />
               </Form.Item>
             </Col>
             <Col span={8}>
@@ -1092,6 +1196,16 @@ export default function AgentMarketPage() {
           <Form.Item name="system_prompt" label="系统提示词">
             <TextArea rows={3} placeholder="Agent 的系统提示词..." />
           </Form.Item>
+          {editingTemplate && (
+            <Button
+              icon={<UserOutlined />}
+              onClick={() => { loadMembers(editingTemplate.id); memberForm.resetFields(); setMemberModalOpen(true); }}
+              style={{ marginBottom: 16 }}
+              block
+            >
+              成员权限管理
+            </Button>
+          )}
           <Divider>智能编排</Divider>
           <Form.Item label="需求描述">
             <TextArea
@@ -1205,6 +1319,74 @@ export default function AgentMarketPage() {
         </Form>
       </Modal>
 
+      {/* 成员权限管理 Modal */}
+      <Modal
+        title={`成员权限：${editingTemplate?.display_name || ''}`}
+        open={memberModalOpen}
+        onCancel={() => setMemberModalOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Space direction="vertical" style={{ width: '100%' }}>
+          <Form form={memberForm} layout="inline">
+            <Form.Item name="user_id" rules={[{ required: true, message: '请输入用户ID' }]}>
+              <Input placeholder="用户ID (UUID)" style={{ width: 260 }} />
+            </Form.Item>
+            <Form.Item name="role" initialValue="execute">
+              <Select style={{ width: 100 }} options={[
+                { value: 'read', label: '只读' },
+                { value: 'modify', label: '修改' },
+                { value: 'execute', label: '执行' },
+              ]} />
+            </Form.Item>
+            <Form.Item>
+              <Button type="primary" icon={<PlusOutlined />} onClick={handleAddMember}>添加</Button>
+            </Form.Item>
+          </Form>
+          <Table
+            rowKey="id"
+            size="small"
+            dataSource={members}
+            pagination={false}
+            columns={[
+              { title: '用户ID', dataIndex: 'user_id', ellipsis: true },
+              {
+                title: '角色', dataIndex: 'role', width: 90,
+                render: (r: string) => ({ read: '只读', modify: '修改', execute: '执行' }[r] || r),
+              },
+              {
+                title: '操作', width: 90,
+                render: (_: any, rec: any) => (
+                  <Button danger size="small" icon={<DeleteOutlined />} onClick={() => handleRemoveMember(rec.user_id)}>移除</Button>
+                ),
+              },
+            ]}
+          />
+        </Space>
+      </Modal>
+
+      {/* 新增自定义任务类型 Modal */}
+      <Modal
+        title="新增自定义任务类型"
+        open={taskTypeModalOpen}
+        onCancel={() => setTaskTypeModalOpen(false)}
+        onOk={handleCreateTaskType}
+        okText="创建"
+        destroyOnClose
+      >
+        <Form form={taskTypeForm} layout="vertical">
+          <Form.Item name="value" label="类型标识" rules={[{ required: true, message: '请输入类型标识' }]}>
+            <Input placeholder="如：data_analysis_custom" />
+          </Form.Item>
+          <Form.Item name="label" label="展示名称" rules={[{ required: true, message: '请输入展示名称' }]}>
+            <Input placeholder="如：数据分析" />
+          </Form.Item>
+          <Form.Item name="description" label="描述">
+            <TextArea rows={2} placeholder="可选描述" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
       {/* 执行 Agent Modal */}
       <Modal
         title={`执行 Agent：${selectedTemplateForExec?.display_name || ''}`}
@@ -1246,13 +1428,46 @@ export default function AgentMarketPage() {
               />
             </Form.Item>
             <Form.Item label="定时调度">
-              <Space>
-                <Form.Item name="schedule_date" noStyle><DatePicker placeholder="选择日期" disabled={executing} /></Form.Item>
-                <Form.Item name="schedule_time" noStyle><TimePicker placeholder="选择时间" disabled={executing} /></Form.Item>
+              <Space direction="vertical" style={{ width: '100%' }}>
+                <Form.Item name="schedule_type" noStyle initialValue="none">
+                  <Radio.Group disabled={executing}>
+                    <Radio.Button value="none">不调度</Radio.Button>
+                    <Radio.Button value="daily">每天</Radio.Button>
+                    <Radio.Button value="weekly">每周</Radio.Button>
+                    <Radio.Button value="monthly">每月</Radio.Button>
+                  </Radio.Group>
+                </Form.Item>
                 <Form.Item shouldUpdate noStyle>
                   {() => {
-                    const scheduled = execForm.getFieldValue('schedule_date') && execForm.getFieldValue('schedule_time');
-                    return scheduled
+                    const st = execForm.getFieldValue('schedule_type') || 'none';
+                    if (st === 'none') return null;
+                    return (
+                      <Space>
+                        <Form.Item name="schedule_time" noStyle initialValue={dayjs('00:00', 'HH:mm')}>
+                          <TimePicker format="HH:mm" placeholder="时间" disabled={executing} />
+                        </Form.Item>
+                        {st === 'weekly' && (
+                          <Form.Item name="schedule_weekday" noStyle initialValue={0}>
+                            <Select
+                              style={{ width: 110 }}
+                              options={[0, 1, 2, 3, 4, 5, 6].map(i => ({ value: i, label: `周${'一二三四五六日'[i]}` }))}
+                              disabled={executing}
+                            />
+                          </Form.Item>
+                        )}
+                        {st === 'monthly' && (
+                          <Form.Item name="schedule_day" noStyle initialValue={1}>
+                            <InputNumber min={1} max={31} placeholder="几号" disabled={executing} />
+                          </Form.Item>
+                        )}
+                      </Space>
+                    );
+                  }}
+                </Form.Item>
+                <Form.Item shouldUpdate noStyle>
+                  {() => {
+                    const st = execForm.getFieldValue('schedule_type') || 'none';
+                    return st !== 'none'
                       ? <Tag color="blue" style={{ borderRadius: 10 }}>定时执行</Tag>
                       : <Tag style={{ borderRadius: 10 }}>立即执行</Tag>;
                   }}
@@ -1291,10 +1506,10 @@ export default function AgentMarketPage() {
               <Button onClick={() => setExecuteModalOpen(false)} disabled={executing}>关闭</Button>
               <Form.Item shouldUpdate noStyle>
                 {() => {
-                  const scheduled = execForm.getFieldValue('schedule_date') && execForm.getFieldValue('schedule_time');
+                  const st = execForm.getFieldValue('schedule_type') || 'none';
                   return (
                     <Button type="primary" icon={<PlayCircleOutlined />} onClick={handleRunAgent} loading={executing}>
-                      {scheduled ? '定时执行' : '执行'}
+                      {st !== 'none' ? '定时执行' : '执行'}
                     </Button>
                   );
                 }}

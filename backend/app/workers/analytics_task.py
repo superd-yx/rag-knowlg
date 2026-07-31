@@ -1,13 +1,17 @@
 """数据分析异步任务"""
+import json
+import os
 from datetime import datetime, timedelta, date
+from pathlib import Path
 
 from sqlalchemy import func, delete
 
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
 from app.core.logging import logger
-from app.models.knowledge import KnowledgeItem
-from app.models.chat import ChatSession, ChatFeedback
+from app.models.knowledge import KnowledgeItem, QAPair
+from app.models.chat import ChatSession, ChatMessage, ChatFeedback
+from app.models.skill import SkillExecution
 from app.models.analytics import TrackingEvent
 
 
@@ -88,4 +92,120 @@ def cleanup_old_events_task(days: int = 90):
         return {"status": "success", "days": days, "deleted": deleted}
     except Exception as e:
         logger.error(f"清理失败: {e}")
+        return {"status": "error", "error": str(e)}
+
+
+# QLoRA 微调数据导出配置
+_LORA_OUTPUT_DIR = Path(__file__).resolve().parents[3] / "data" / "lora_training"
+_MAX_INSTRUCTION_LEN = 2000  # 指令（用户输入）最大字符数
+_MAX_OUTPUT_LEN = 4000       # 输出（模型回答）最大字符数
+
+
+@celery_app.task(name="export_lora_training_data")
+def export_lora_training_data_task(days: int = 30):
+    """导出 QLoRA 微调训练数据：点赞问答 + 优质 QA 对 + 成功技能执行
+
+    数据来源（均为"高质量"标注）：
+    1. chat_messages：用户点赞（is_helpful=true 或 rating>=4）的 assistant 回答及其 user 问题
+    2. qa_pairs：quality_score >= 0.8 的优质 QA 对
+    3. skill_executions：status=success 且字数合规的输入/输出
+
+    输出：data/lora_training/{YYYYMMDD}.jsonl
+    每条格式：{"instruction": 指令, "input": "", "output": 期望输出}（对齐 QLoRA 微调数据规范）
+    由 celery-beat 每日触发，或 POST /ops/lora/export 手动触发。
+    """
+    logger.info(f"开始导出 QLoRA 训练数据（近 {days} 天）")
+    try:
+        since = datetime.now() - timedelta(days=days)
+        records: list = []
+        seen: set = set()
+        stat = {"liked_chat": 0, "qa_pairs": 0, "skill_executions": 0}
+
+        def _add(instruction: str, output: str, source: str) -> None:
+            instruction = (instruction or "").strip()
+            output = (output or "").strip()
+            if not instruction or not output:
+                return
+            if len(instruction) < 5 or len(output) < 5:
+                return
+            if len(instruction) > _MAX_INSTRUCTION_LEN or len(output) > _MAX_OUTPUT_LEN:
+                return
+            key = (instruction[:200], output[:200])
+            if key in seen:
+                return
+            seen.add(key)
+            records.append({
+                "instruction": instruction,
+                "input": "",
+                "output": output,
+            })
+            stat[source] = stat.get(source, 0) + 1
+
+        with sync_session_scope() as db:
+            # 1. 点赞的 assistant 回答 → 回溯同 session 前一条 user 消息
+            liked_messages = (
+                db.query(ChatMessage, ChatFeedback)
+                .join(ChatFeedback, ChatFeedback.message_id == ChatMessage.id)
+                .filter(ChatMessage.role == "assistant")
+                .filter(
+                    (ChatFeedback.is_helpful.is_(True)) | (ChatFeedback.rating >= 4)
+                )
+                .filter(ChatFeedback.created_at >= since)
+                .all()
+            )
+            for msg, _fb in liked_messages:
+                prev_user = (
+                    db.query(ChatMessage)
+                    .filter(
+                        ChatMessage.session_id == msg.session_id,
+                        ChatMessage.role == "user",
+                        ChatMessage.created_at < msg.created_at,
+                    )
+                    .order_by(ChatMessage.created_at.desc())
+                    .first()
+                )
+                if prev_user:
+                    _add(prev_user.content, msg.content, "liked_chat")
+
+            # 2. 优质 QA 对
+            qa_pairs = (
+                db.query(QAPair)
+                .filter(QAPair.quality_score >= 0.8, QAPair.created_at >= since)
+                .all()
+            )
+            for qa in qa_pairs:
+                _add(qa.question, qa.answer, "qa_pairs")
+
+            # 3. 成功技能执行
+            executions = (
+                db.query(SkillExecution)
+                .filter(
+                    SkillExecution.status == "success",
+                    SkillExecution.created_at >= since,
+                )
+                .all()
+            )
+            for ex in executions:
+                _add(ex.input_text, ex.output_text, "skill_executions")
+
+        if not records:
+            logger.info(f"QLoRA 导出完成: 近 {days} 天无符合条件的数据")
+            return {"status": "success", "exported": 0, "output_file": None}
+
+        # 写 jsonl
+        _LORA_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        output_file = _LORA_OUTPUT_DIR / f"{date.today().strftime('%Y%m%d')}.jsonl"
+        with open(output_file, "w", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+        logger.info(f"QLoRA 导出完成: {len(records)} 条 -> {output_file}")
+        return {
+            "status": "success",
+            "exported": len(records),
+            "output_file": str(output_file),
+            "sources": stat,
+        }
+    except Exception as e:
+        logger.error(f"QLoRA 导出失败: {e}")
         return {"status": "error", "error": str(e)}

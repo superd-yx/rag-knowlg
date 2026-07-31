@@ -36,6 +36,10 @@ class AgentTemplate(Base):
     max_steps: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     max_duration_ms: Mapped[int] = mapped_column(Integer, default=60000, nullable=False)
 
+    # 定时调度配置（{"type": daily|weekly|monthly|none, "time": "00:00",
+    # weekday: 0=周一..6=周日, day_of_month: 1-31, enabled: bool}）
+    schedule: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+
     # LLM 配置
     llm_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     system_prompt: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -58,6 +62,9 @@ class AgentTemplate(Base):
 
     sessions: Mapped[list["AgentSession"]] = relationship(back_populates="template")
     ratings: Mapped[list["AgentRating"]] = relationship(back_populates="template", cascade="all, delete-orphan")
+    members: Mapped[list["AgentMember"]] = relationship(
+        back_populates="template", cascade="all, delete-orphan"
+    )
 
 
 class AgentSession(Base):
@@ -136,6 +143,44 @@ class AgentStep(Base):
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
     session: Mapped["AgentSession"] = relationship(back_populates="steps")
+
+
+class AgentMember(Base):
+    """Agent 成员权限：owner / 全局 admin 之外，为指定用户授予 read/modify/execute 角色
+
+    role 取值：
+    - read:    只读（可查看，不可修改、不可执行）
+    - modify:  可修改配置（隐含 execute）
+    - execute: 可执行（不含修改）
+    """
+    __tablename__ = "agent_members"
+    __table_args__ = (
+        UniqueConstraint("agent_template_id", "user_id", name="uq_agent_member"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    agent_template_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("agent_templates.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    role: Mapped[str] = mapped_column(String(20), default="execute", nullable=False)  # read|modify|execute
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    template: Mapped["AgentTemplate"] = relationship(back_populates="members")
+
+
+class AgentTaskType(Base):
+    """Agent 任务类型注册表：系统预置 + 用户自定义（前端下拉动态拉取）"""
+    __tablename__ = "agent_task_types"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    value: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
+    label: Mapped[str] = mapped_column(String(100), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    is_system: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)  # active|disabled
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 
 class AgentRating(Base):

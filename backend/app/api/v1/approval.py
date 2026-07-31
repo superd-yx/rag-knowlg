@@ -13,6 +13,7 @@ from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.security import get_current_user, create_file_access_token
 from app.core.logging import logger
+from app.core.item_status_machine import transition_status, InvalidTransitionError
 from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalRecord, ApprovalAssignee
 from app.models.knowledge import KnowledgeItem, KnowledgeBase, QAPair
 from app.models.user import User
@@ -656,7 +657,10 @@ async def approve_request(
             # 不修改 item.status（与 knowledge_item 类型不同）
         else:
             # 知识条目审批：更新 KnowledgeItem 状态
-            item.status = "approved"
+            try:
+                item.status = transition_status(item.status, "approved")
+            except InvalidTransitionError as e:
+                raise HTTPException(status_code=409, detail=f"知识条目状态不允许审批通过: {e}")
             item.approved_by = uuid.UUID(current_user["user_id"])
             # 触发文档切片向量化（异步，不阻塞审批响应）
             _trigger_chunks_vectorization(approval_req.knowledge_id)
@@ -765,7 +769,10 @@ async def reject_request(
             qa.approval_request_id = None
     else:
         # 知识条目审批：更新 KnowledgeItem 状态
-        item.status = "rejected"
+        try:
+            item.status = transition_status(item.status, "rejected")
+        except InvalidTransitionError as e:
+            raise HTTPException(status_code=409, detail=f"知识条目状态不允许驳回: {e}")
 
     await db.flush()
     return ApiResponse(message="审批已驳回")
@@ -1098,7 +1105,7 @@ async def submit_for_approval(
     )
     db.add(approval_req)
 
-    item.status = "pending_review"
+    item.status = transition_status(item.status, "pending_review")
     await db.flush()
 
     # Task 10.7: 初始化当前步骤的 current_assignee_id 和 approval_assignees

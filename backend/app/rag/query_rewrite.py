@@ -132,12 +132,14 @@ class QueryRewriter:
             )
 
     async def _call_llm(self, query: str, history: List[dict]) -> str:
-        """调用 Qwen2.5-1.5B 改写查询"""
+        """调用本地 LLM 改写查询（模型配置经 llm_router 路由，未配置回退全局默认）"""
         import httpx
+        from app.rag.llm_router import get_task_llm_config, TASK_REWRITE
         prompt = await self._build_rewrite_prompt(query, history)
-        base_url = settings.LLM_BASE_URL or "http://localhost:11434/v1"
-        api_key = settings.LLM_API_KEY or "ollama"
-        model = settings.LLM_MODEL or "qwen2.5:1.5b-instruct-q4_K_M"
+        cfg = get_task_llm_config(TASK_REWRITE)
+        base_url = cfg["base_url"]
+        api_key = cfg["api_key"]
+        model = cfg["model"]
 
         async with httpx.AsyncClient(timeout=settings.QUERY_REWRITE_LLM_TIMEOUT) as client:
             resp = await client.post(

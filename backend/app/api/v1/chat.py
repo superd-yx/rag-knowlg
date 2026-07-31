@@ -16,6 +16,7 @@ from sqlalchemy import select, func, or_
 from app.core.config import settings
 from app.core.database import get_db, async_session_factory
 from app.core.security import get_current_user, get_redis
+from app.core.item_status_machine import transition_status, InvalidTransitionError
 from app.models.chat import ChatSession, ChatMessage, ChatFeedback, HotQuestion, ChatAttachment
 from app.models.knowledge import QueryCache
 from app.models.skill import Skill
@@ -374,7 +375,14 @@ async def _semantic_cache_lookup(
     """
     try:
         from sqlalchemy import text
-        # 用原生 SQL 走 ivfflat 索引
+        from app.core.config import settings as _settings
+        # 语义缓存走 HNSW 索引（migration 0010 已从 ivfflat 升级为 HNSW）。
+        # SET LOCAL 在事务内对 KNN 查询设置 ef_search（召回/速度平衡），
+        # 事务结束后自动失效，不会污染连接池复用的其他事务
+        try:
+            await db.execute(text("SET LOCAL hnsw.ef_search = :ef"), {"ef": _settings.SEMANTIC_CACHE_EF_SEARCH})
+        except Exception:
+            pass  # 旧版 pgvector 不支持该参数时忽略，退回默认 ef_search
         emb_str = "[" + ",".join(str(float(x)) for x in query_embedding) + "]"
         # 严格租户隔离：super_admin 查全局缓存，普通租户只查自己
         if tenant_id is None:
@@ -835,6 +843,183 @@ async def _knowledge_item_visible_to_user(item, current_user: dict, db: AsyncSes
     return result.first() is not None
 
 
+# ==================== Agent 配置修改指令（对话中修改定时调度等配置） ====================
+
+def _detect_agent_config_modify(query: str) -> bool:
+    """规则检测：是否包含"修改 Agent 配置/定时调度"意图"""
+    if not query:
+        return False
+    q = query.strip()
+    agent_hint = "agent" in q.lower() or "智能体" in q or "调度" in q or "定时" in q
+    action_hint = any(kw in q for kw in ("改成", "改为", "调整为", "设置成", "设置为", "修改", "调整", "设置", "变更"))
+    schedule_hint = any(kw in q for kw in ("调度", "定时", "周期", "每天", "每周", "每月"))
+    return agent_hint and action_hint and schedule_hint
+
+
+async def _handle_agent_config_modify(
+    query: str,
+    session_id: uuid.UUID,
+    current_user: dict,
+    trace,
+    user_msg,
+    db: AsyncSession,
+):
+    """解析"修改 Agent 配置"指令 → 定位 Agent → 校验 modify 权限 → 更新 schedule → 回复确认"""
+    import json as _json
+    from app.rag.llm_router import get_task_llm_config, TASK_AGENT_PLAN
+    from app.rag.llm_output import parse_json_llm_output
+
+    parsed = None
+    try:
+        cfg = get_task_llm_config(TASK_AGENT_PLAN)
+        import httpx as _httpx
+        prompt = (
+            "你是 Agent 配置解析助手。用户想修改某个 Agent 的定时调度配置。\n"
+            f"用户输入：{query}\n"
+            "请提取：agent 名称（display_name 或 name，不含'Agent'后缀）、"
+            "调度类型（daily/weekly/monthly/none，none 表示关闭定时）、"
+            "时间（HH:MM 格式）、星期（0=周一,1=周二,...,6=周日，仅 weekly 需要）、"
+            "几号（1-31，仅 monthly 需要）。\n"
+            "只输出 JSON，不要其他文字，格式："
+            '{"agent_name":"...","schedule":{"type":"weekly","time":"00:00","weekday":0,"day_of_month":1,"enabled":true}}'
+        )
+        async with _httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                f"{cfg['base_url']}/chat/completions",
+                json={
+                    "model": cfg["model"],
+                    "messages": [
+                        {"role": "system", "content": "你是配置解析助手，只输出 JSON。"},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 200,
+                    "stream": False,
+                },
+                headers={"Authorization": f"Bearer {cfg['api_key']}"},
+            )
+            resp.raise_for_status()
+            parsed = parse_json_llm_output(resp.json()["choices"][0]["message"]["content"])
+    except Exception as e:
+        logger.warning(f"Agent 配置修改解析失败: {e}")
+
+    async def _reply(msg: str, intent: str = "config_modify"):
+        async def _stream():
+            yield f"event: thinking\ndata: {_json.dumps({'status': 'analyzing', 'intent': intent})}\n\n"
+            yield f"event: token\ndata: {_json.dumps({'content': msg, 'index': 0})}\n\n"
+            try:
+                async with async_session_factory() as save_session:
+                    assistant_msg = ChatMessage(
+                        session_id=session_id, role="assistant", content=msg,
+                        sources=[], intent=intent, tokens_used=len(msg),
+                    )
+                    save_session.add(assistant_msg)
+                    sess_result = await save_session.execute(select(ChatSession).where(ChatSession.id == session_id))
+                    sess_obj = sess_result.scalar_one_or_none()
+                    if sess_obj:
+                        sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                    await save_session.commit()
+                await trace.record("persist", "success", metadata={"reason": "config_modify"})
+                await trace.flush(message_id=assistant_msg.id)
+            except Exception as e:
+                await trace.record("persist", "failed", error_message=str(e))
+                await trace.flush()
+            yield f"event: done\ndata: {_json.dumps({'sources': [], 'intent': intent})}\n\n"
+        return StreamingResponse(_stream(), media_type="text/event-stream")
+
+    trace.user_query = query
+    trace.intent = "config_modify"
+    await trace.record("intent_recognition", "skipped", metadata={"reason": "config_modify"})
+    await trace.record("cache_exact", "skipped", metadata={"reason": "config_modify"})
+    await trace.record("cache_semantic", "skipped", metadata={"reason": "config_modify"})
+    await trace.record("query_rewrite", "skipped", metadata={"reason": "config_modify"})
+    await trace.record("embedding", "skipped", metadata={"reason": "config_modify"})
+    await trace.record("vector_search", "skipped", metadata={"reason": "config_modify"})
+    await trace.record("keyword_search", "skipped", metadata={"reason": "config_modify"})
+    await trace.record("graph_search", "skipped", metadata={"reason": "config_modify"})
+    await trace.record("rerank", "skipped", metadata={"reason": "config_modify"})
+    await trace.record("rag_retrieval", "skipped", metadata={"reason": "config_modify"})
+    await trace.record("llm_generate", "skipped", metadata={"reason": "config_modify"})
+    await trace.record("agent_planning", "skipped", metadata={"reason": "config_modify"})
+
+    if not parsed or not isinstance(parsed, dict) or not parsed.get("agent_name"):
+        return await _reply(
+            "抱歉，我未能识别出您想修改哪个 Agent 的调度配置。请按以下格式说明：\n"
+            "「把[Agent名称]的定时调度改为[每天/每周X/每月X日] [时间]」",
+            "config_modify_parse_failed",
+        )
+
+    agent_name = str(parsed["agent_name"]).strip()
+    schedule = parsed.get("schedule") or {}
+    sched_type = str(schedule.get("type") or "none")
+    if sched_type not in ("daily", "weekly", "monthly", "none"):
+        return await _reply("抱歉，定时调度类型仅支持：每天/每周/每月/关闭。", "config_modify_parse_failed")
+
+    # 定位 Agent（display_name/name 精确 → 模糊）
+    tq = select(AgentTemplate).where(
+        AgentTemplate.status == "published",
+        or_(AgentTemplate.display_name == agent_name, AgentTemplate.name == agent_name),
+    )
+    result = await db.execute(tq)
+    template = result.scalars().first()
+    if not template:
+        result = await db.execute(
+            select(AgentTemplate).where(
+                AgentTemplate.status == "published",
+                AgentTemplate.display_name.ilike(f"%{agent_name}%"),
+            )
+        )
+        template = result.scalars().first()
+    if not template:
+        return await _reply(f"未找到名为「{agent_name}」的 Agent，请检查名称是否正确。", "config_modify_not_found")
+
+    # 校验修改权限：owner/admin 或 AgentMember.role=modify
+    from app.models.agent import AgentMember as AgentMemberModel
+    _u_role = current_user.get("role")
+    _u_id = uuid.UUID(current_user["user_id"])
+    _can_modify = _u_role in ("super_admin", "admin") or template.owner_id == _u_id
+    if not _can_modify:
+        _am_res = await db.execute(
+            select(AgentMemberModel).where(
+                AgentMemberModel.agent_template_id == template.id,
+                AgentMemberModel.user_id == _u_id,
+            )
+        )
+        _am = _am_res.scalar_one_or_none()
+        _can_modify = bool(_am and _am.role == "modify")
+    if not _can_modify:
+        return await _reply(
+            f"您没有修改 Agent「{template.display_name}」配置的权限。请联系创建者或管理员为您授权。",
+            "config_modify_denied",
+        )
+
+    # 更新 schedule（保留未覆盖字段）
+    normalized = {
+        "type": sched_type,
+        "time": str(schedule.get("time") or "00:00"),
+        "weekday": int(schedule.get("weekday") or 0),
+        "day_of_month": int(schedule.get("day_of_month") or 1),
+        "enabled": bool(schedule.get("enabled", True)) if sched_type != "none" else False,
+    }
+    if sched_type == "none":
+        normalized["enabled"] = False
+    current = template.schedule or {}
+    current.update(normalized)
+    template.schedule = current
+    await db.commit()
+
+    if sched_type == "none":
+        confirm = f"已关闭 Agent「{template.display_name}」的定时调度。"
+    else:
+        desc = {
+            "daily": "每天",
+            "weekly": f"每周{['一','二','三','四','五','六','日'][normalized['weekday'] % 7]}",
+            "monthly": f"每月{normalized['day_of_month']}日",
+        }[sched_type]
+        confirm = f"已将 Agent「{template.display_name}」的定时调度设置为：{desc} {normalized['time']}。"
+    return await _reply(confirm)
+
+
 async def _execute_agent_in_chat(
     agent_template_id: str,
     input_text: str,
@@ -867,6 +1052,38 @@ async def _execute_agent_in_chat(
     template = await db.get(AgentTemplate, template_uuid)
     if not template or template.status != "published":
         raise HTTPException(status_code=404, detail="Agent 模板不存在或未发布")
+
+    # 成员级执行权限校验：owner/admin 或 AgentMember.role in (execute, modify)
+    # 无权限直接返回兜底话术，不执行 Agent 编排
+    from app.models.agent import AgentMember as AgentMemberModel
+    _u_role = current_user.get("role")
+    _u_id = uuid.UUID(current_user["user_id"])
+    _agent_ok = (
+        _u_role in ("super_admin", "admin")
+        or template.owner_id == _u_id
+    )
+    if not _agent_ok:
+        _am_res = await db.execute(
+            select(AgentMemberModel).where(
+                AgentMemberModel.agent_template_id == template.id,
+                AgentMemberModel.user_id == _u_id,
+            )
+        )
+        _am = _am_res.scalar_one_or_none()
+        _agent_ok = bool(_am and _am.role in ("execute", "modify"))
+    if not _agent_ok:
+        async def _agent_denied_stream():
+            yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': 'agent_permission_denied'})}\n\n"
+            denied_msg = (
+                f"您没有权限使用 Agent「{template.display_name}」。"
+                f"如需使用，请联系 Agent 创建者或管理员为您授权。"
+            )
+            yield f"event: token\ndata: {json.dumps({'content': denied_msg, 'index': 0})}\n\n"
+            yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': 'agent_permission_denied'})}\n\n"
+
+        await trace.record("agent_planning", "skipped", metadata={"reason": "agent_permission_denied"})
+        await trace.record("agent_tool_call", "skipped", metadata={"reason": "agent_permission_denied"})
+        return StreamingResponse(_agent_denied_stream(), media_type="text/event-stream")
 
     trace.user_query = input_text
     trace.intent = "agent"
@@ -1238,6 +1455,19 @@ async def send_message(
             db=db,
         )
 
+    # ===== Agent 配置修改指令检测（config_modify）=====
+    # 场景：对话中用户说"把多文档摘要Agent的定时调度改为每周一00:00"，
+    # 无 agent_template_id，命中后解析目标 Agent 与字段，校验修改权限后更新配置
+    if _detect_agent_config_modify(query):
+        return await _handle_agent_config_modify(
+            query=query,
+            session_id=session_id,
+            current_user=current_user,
+            trace=trace,
+            user_msg=user_msg,
+            db=db,
+        )
+
     # ===== 技能调用检测（双路径）=====
     # 路径 A：UI 选择器传入 skill_id（优先）；路径 B：回退到 /skill_name 文本解析
     skill_to_execute: Optional[Skill] = None
@@ -1281,6 +1511,70 @@ async def send_message(
                 skill_not_found_name = skill_name
 
     if skill_to_execute:
+        # 技能成员权限校验：owner/admin 或成员 execute/modify 可执行；
+        # marketplace/shared 保持原可见性规则；无权限返回兜底话术，不执行检索
+        from app.models.skill import SkillMember as SkillMemberModel
+        _u_role = current_user.get("role")
+        _u_id = uuid.UUID(current_user["user_id"])
+        if (
+            skill_to_execute.owner_id != _u_id
+            and _u_role not in ("super_admin", "admin")
+            and skill_to_execute.visibility not in ("marketplace", "shared")
+        ):
+            _sm_res = await db.execute(
+                select(SkillMemberModel).where(
+                    SkillMemberModel.skill_id == skill_to_execute.id,
+                    SkillMemberModel.user_id == _u_id,
+                )
+            )
+            _sm = _sm_res.scalar_one_or_none()
+            if not _sm or _sm.role not in ("execute", "modify"):
+                trace.user_query = data.content
+                trace.intent = "skill_permission_denied"
+                async def _skill_denied_stream():
+                    yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': 'skill_permission_denied'})}\n\n"
+                    denied_msg = (
+                        f"您没有权限使用技能「{skill_to_execute.display_name}」。"
+                        f"如需使用，请联系技能创建者或管理员为您授权。"
+                    )
+                    yield f"event: token\ndata: {json.dumps({'content': denied_msg, 'index': 0})}\n\n"
+                    try:
+                        async with async_session_factory() as save_session:
+                            assistant_msg = ChatMessage(
+                                session_id=session_id, role="assistant",
+                                content=denied_msg, sources=[], intent="skill_permission_denied",
+                                tokens_used=len(denied_msg),
+                            )
+                            save_session.add(assistant_msg)
+                            sess_result = await save_session.execute(
+                                select(ChatSession).where(ChatSession.id == session_id)
+                            )
+                            sess_obj = sess_result.scalar_one_or_none()
+                            if sess_obj:
+                                sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                            await save_session.commit()
+                        await trace.record("persist", "success",
+                                           metadata={"reason": "skill_permission_denied"})
+                        await trace.flush(message_id=assistant_msg.id)
+                    except Exception as e:
+                        await trace.record("persist", "failed", error_message=str(e))
+                        await trace.flush()
+                    yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': 'skill_permission_denied'})}\n\n"
+
+                await trace.record("intent_recognition", "skipped", metadata={"reason": "skill_permission_denied"})
+                await trace.record("cache_exact", "skipped", metadata={"reason": "skill_permission_denied"})
+                await trace.record("cache_semantic", "skipped", metadata={"reason": "skill_permission_denied"})
+                await trace.record("query_rewrite", "skipped", metadata={"reason": "skill_permission_denied"})
+                await trace.record("embedding", "skipped", metadata={"reason": "skill_permission_denied"})
+                await trace.record("vector_search", "skipped", metadata={"reason": "skill_permission_denied"})
+                await trace.record("keyword_search", "skipped", metadata={"reason": "skill_permission_denied"})
+                await trace.record("graph_search", "skipped", metadata={"reason": "skill_permission_denied"})
+                await trace.record("rerank", "skipped", metadata={"reason": "skill_permission_denied"})
+                await trace.record("rag_retrieval", "skipped", metadata={"reason": "skill_permission_denied"})
+                await trace.record("llm_generate", "skipped", metadata={"reason": "skill_permission_denied"})
+
+                return StreamingResponse(_skill_denied_stream(), media_type="text/event-stream")
+
         trace.user_query = data.content
         trace.intent = "skill"
         # 收集附件文本（技能路径下附件作为上下文段送入 skill_engine）
@@ -1460,17 +1754,22 @@ async def send_message(
                 # - 引用 assistant 消息：取其前一条 user 消息的 attachments
                 #   （附件元信息只存在 user 消息上，assistant 消息没有 attachments 字段）
                 source_msg_for_atts = quoted_msg
-                if quoted_msg.role == "assistant":
-                    prev_user_result = await db.execute(
-                        select(ChatMessage).where(
-                            ChatMessage.session_id == session_id,
-                            ChatMessage.role == "user",
-                            ChatMessage.created_at < quoted_msg.created_at,
-                        ).order_by(ChatMessage.created_at.desc()).limit(1)
-                    )
-                    prev_user = prev_user_result.scalar_one_or_none()
-                    if prev_user:
-                        source_msg_for_atts = prev_user
+                # 回溯查找最近的带附件 user 消息（含被引用消息自身）：
+                # 附件可能在更早的消息上（"先传附件提问 → 回答 → 引用回答追问"），
+                # 若只看紧邻前一条 user 消息会导致附件继承失败，追问走 RAG 检索为空，
+                # 错误返回"无法回答您的问题"。向前回溯最多 20 条 user 消息取最近带附件者。
+                prev_users_result = await db.execute(
+                    select(ChatMessage).where(
+                        ChatMessage.session_id == session_id,
+                        ChatMessage.role == "user",
+                        ChatMessage.created_at <= quoted_msg.created_at,
+                    ).order_by(ChatMessage.created_at.desc()).limit(20)
+                )
+                prev_users = prev_users_result.scalars().all()
+                source_msg_for_atts = next(
+                    (u for u in prev_users if u.attachments),
+                    prev_users[0] if prev_users else None,
+                )
 
                 src_atts = source_msg_for_atts.attachments or [] if source_msg_for_atts else []
                 quoted_att_ids = [a.get("attachment_id") for a in src_atts if a.get("attachment_id")]
@@ -1556,7 +1855,15 @@ async def send_message(
     # ===== chitchat/other 链路：跳过 RAG，直接返回固定兜底话术 =====
     # INTENT_OTHER 也走兜底：other 是模糊意图，走 RAG 风险大（可能返回不相关文档），
     # 走兜底话术更安全，引导用户明确提问
-    if intent_result.intent in (INTENT_CHITCHAT, INTENT_OTHER):
+    # 注意：带附件或引用历史消息时不能走兜底——附件文本已继承到 attachment_texts，
+    # 用户引用附件后追问（如"继续""再详细点"）可能被小模型误判为 chitchat/other，
+    # 此时必须走附件问答链路，否则附件上下文被丢弃、错误返回"无法回答您的问题"
+    if (
+        intent_result.intent in (INTENT_CHITCHAT, INTENT_OTHER)
+        and not attachment_texts
+        and not data.attachment_ids
+        and not quoted_message_id
+    ):
         # 标记后续 RAG 节点为 skipped（reason=intent_chitchat）
         await trace.record("cache_exact", "skipped", metadata={"reason": "intent_chitchat"})
         await trace.record("cache_semantic", "skipped", metadata={"reason": "intent_chitchat"})
@@ -2404,7 +2711,10 @@ async def promote_attachment_to_knowledge(
         auto_check_result=auto_check,
     )
     db.add(approval_req)
-    new_item.status = "pending_review"
+    try:
+        new_item.status = transition_status(new_item.status, "pending_review")
+    except InvalidTransitionError as e:
+        raise HTTPException(status_code=409, detail=f"知识条目状态不允许提交审批: {e}")
     await db.flush()
 
     # 初始化当前步骤的 assignees

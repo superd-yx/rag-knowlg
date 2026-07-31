@@ -15,17 +15,185 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, and_
 from app.core.database import get_db
 from app.core.security import get_current_user, PermissionChecker
-from app.models.skill import SkillTemplate, Skill, SkillExecution, SkillRating
+from app.models.skill import SkillTemplate, Skill, SkillExecution, SkillRating, SkillMember
 from app.schemas import (
     SkillTemplateCreate, SkillTemplateResponse,
     SkillCreate, SkillFromTemplateCreate, SkillUpdate, SkillResponse,
     SkillExecuteRequest, SkillExecutionResponse,
     SkillRatingRequest, SkillRatingResponse, SkillUserRatingResponse,
+    SkillMemberCreate, SkillMemberResponse,
     ApiResponse,
 )
 from app.core.logging import logger
 
 router = APIRouter()
+
+
+def _user_skill_permission(skill: Skill, current_user: dict) -> Optional[str]:
+    """返回当前用户对技能的最高权限角色；无权限返回 None
+
+    - 全局 admin/super_admin 或技能 owner → "owner"
+    - SkillMember.role: read / modify / execute（由调用方查表）
+    """
+    if not skill:
+        return None
+    role = current_user.get("role")
+    user_id = uuid.UUID(current_user["user_id"])
+    if role in ("super_admin", "admin") or skill.owner_id == user_id:
+        return "owner"
+    return None
+
+
+async def _skill_member_role(skill_id, current_user: dict, db: AsyncSession) -> Optional[str]:
+    """查询当前用户在技能成员表中的角色（无记录返回 None）"""
+    role = current_user.get("role")
+    if role in ("super_admin", "admin"):
+        return "owner"
+    user_id = uuid.UUID(current_user["user_id"])
+    result = await db.execute(
+        select(SkillMember).where(
+            SkillMember.skill_id == skill_id,
+            SkillMember.user_id == user_id,
+        )
+    )
+    member = result.scalar_one_or_none()
+    return member.role if member else None
+
+
+async def _require_skill_modify(skill: Skill, current_user: dict, db: AsyncSession) -> None:
+    """校验用户对技能有修改权限（owner/admin 或 member.role=modify），否则 403"""
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    if _user_skill_permission(skill, current_user) == "owner":
+        return
+    member_role = await _skill_member_role(skill.id, current_user, db)
+    if member_role == "modify":
+        return
+    raise HTTPException(status_code=403, detail="您没有修改该技能的权限")
+
+
+async def _require_skill_execute(skill: Skill, current_user: dict, db: AsyncSession) -> None:
+    """校验用户对技能有执行权限（owner/admin 或 member.role in execute/modify），否则 403"""
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    if _user_skill_permission(skill, current_user) == "owner":
+        return
+    member_role = await _skill_member_role(skill.id, current_user, db)
+    if member_role in ("execute", "modify"):
+        return
+    raise HTTPException(status_code=403, detail="您没有权限使用该技能")
+
+
+# ==================== 技能成员权限管理 ====================
+
+@router.get("/{skill_id}/members", response_model=List[SkillMemberResponse])
+async def list_skill_members(
+    skill_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取技能成员列表（需有查看权限）"""
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    if _user_skill_permission(skill, current_user) != "owner":
+        member_role = await _skill_member_role(skill_id, current_user, db)
+        if not member_role:
+            raise HTTPException(status_code=403, detail="您没有权限查看该技能的成员")
+    result = await db.execute(
+        select(SkillMember).where(SkillMember.skill_id == skill_id).order_by(SkillMember.created_at.asc())
+    )
+    return result.scalars().all()
+
+
+@router.post("/{skill_id}/members", response_model=SkillMemberResponse)
+async def add_skill_member(
+    skill_id: uuid.UUID,
+    data: SkillMemberCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """添加技能成员（owner/admin 可操作）"""
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    await _require_skill_modify(skill, current_user, db)
+
+    try:
+        user_uuid = uuid.UUID(data.user_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="user_id 格式无效")
+    if skill.owner_id == user_uuid:
+        raise HTTPException(status_code=400, detail="创建者已拥有全部权限，无需添加")
+
+    existing = await db.execute(
+        select(SkillMember).where(
+            SkillMember.skill_id == skill_id,
+            SkillMember.user_id == user_uuid,
+        )
+    )
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="该用户已是成员")
+
+    member = SkillMember(skill_id=skill_id, user_id=user_uuid, role=data.role)
+    db.add(member)
+    await db.commit()
+    await db.refresh(member)
+    return member
+
+
+@router.put("/{skill_id}/members/{user_id}", response_model=SkillMemberResponse)
+async def update_skill_member_role(
+    skill_id: uuid.UUID,
+    user_id: uuid.UUID,
+    data: SkillMemberCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """修改技能成员角色（owner/admin 可操作）"""
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    await _require_skill_modify(skill, current_user, db)
+    result = await db.execute(
+        select(SkillMember).where(
+            SkillMember.skill_id == skill_id,
+            SkillMember.user_id == user_id,
+        )
+    )
+    member = result.scalar_one_or_none()
+    if not member:
+        raise HTTPException(status_code=404, detail="成员不存在")
+    member.role = data.role
+    await db.commit()
+    await db.refresh(member)
+    return member
+
+
+@router.delete("/{skill_id}/members/{user_id}", response_model=ApiResponse)
+async def remove_skill_member(
+    skill_id: uuid.UUID,
+    user_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """移除技能成员（owner/admin 可操作）"""
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    await _require_skill_modify(skill, current_user, db)
+    result = await db.execute(
+        select(SkillMember).where(
+            SkillMember.skill_id == skill_id,
+            SkillMember.user_id == user_id,
+        )
+    )
+    member = result.scalar_one_or_none()
+    if not member:
+        raise HTTPException(status_code=404, detail="成员不存在")
+    await db.delete(member)
+    await db.commit()
+    return ApiResponse(message="成员已移除")
 
 # skill_name 命名规则：中英文 + 数字 + 下划线，1-50 字符，不能以数字开头
 _SKILL_NAME_PATTERN = re.compile(r'^[a-zA-Z\u4e00-\u9fa5][a-zA-Z0-9\u4e00-\u9fa5_]{0,49}$')
@@ -489,12 +657,15 @@ async def execute_skill(
     skill = await db.get(Skill, skill_id)
     if not skill or skill.status != "published":
         raise HTTPException(status_code=404, detail="技能不存在")
-    # 权限校验
+    # 权限校验：owner/admin 或成员 execute/modify 优先；
+    # 其次维持原可见性规则（marketplace/shared 对普通用户可见可执行）
     user_id = uuid.UUID(current_user["user_id"])
     role = current_user.get("role")
     if skill.owner_id != user_id and role not in ("super_admin", "admin"):
-        if skill.visibility not in ("marketplace", "shared"):
-            raise HTTPException(status_code=403, detail="无权执行该技能")
+        member_role = await _skill_member_role(skill_id, current_user, db)
+        if member_role not in ("execute", "modify"):
+            if skill.visibility not in ("marketplace", "shared"):
+                raise HTTPException(status_code=403, detail="您没有权限使用该技能")
 
     from app.rag.skill_engine import skill_engine
     try:

@@ -487,9 +487,11 @@ async def diagnose_service(
         # 调用 LLM
         try:
             import httpx as _httpx
-            base_url = settings.LLM_BASE_URL or "http://localhost:11434/v1"
-            api_key = settings.LLM_API_KEY or "ollama"
-            model = settings.LLM_MODEL or "qwen2.5:1.5b-instruct-q4_K_M"
+            from app.rag.llm_router import get_task_llm_config, TASK_AGENT_DIAGNOSE
+            _cfg = get_task_llm_config(TASK_AGENT_DIAGNOSE)
+            base_url = _cfg["base_url"]
+            api_key = _cfg["api_key"]
+            model = _cfg["model"]
             async with _httpx.AsyncClient(timeout=120.0) as client:
                 async with client.stream(
                     "POST",
@@ -540,6 +542,27 @@ async def diagnose_service(
             "X-Accel-Buffering": "no",  # nginx 不缓冲
         },
     )
+
+
+class LoraExportRequest(BaseModel):
+    """QLoRA 训练数据导出请求参数"""
+    days: int = 30  # 回溯天数
+
+
+@router.post("/lora/export", response_model=ApiResponse)
+async def export_lora_training_data(
+    body: LoraExportRequest | None = None,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+):
+    """手动触发 QLoRA 训练数据导出（点赞问答 + 优质 QA 对 + 成功技能执行 → jsonl）"""
+    from app.workers.analytics_task import export_lora_training_data_task
+    days = max(1, min((body.days if body else 30), 365))
+    try:
+        result = export_lora_training_data_task.delay(days=days)
+        return ApiResponse(code=0, message="导出任务已提交", data={"task_id": result.id, "days": days})
+    except Exception as e:
+        logger.error(f"提交 QLoRA 导出任务失败: {e}")
+        return ApiResponse(code=1, message=f"提交失败: {e}", data=None)
 
 
 @router.get("/monitoring/grafana-dashboards", response_model=ApiResponse)
@@ -4123,9 +4146,11 @@ async def diagnose_trace_node(
         # 调用 LLM
         try:
             import httpx as _httpx
-            base_url = settings.LLM_BASE_URL or "http://localhost:11434/v1"
-            api_key = settings.LLM_API_KEY or "ollama"
-            model = settings.LLM_MODEL or "qwen2.5:1.5b-instruct-q4_K_M"
+            from app.rag.llm_router import get_task_llm_config, TASK_AGENT_DIAGNOSE
+            _cfg = get_task_llm_config(TASK_AGENT_DIAGNOSE)
+            base_url = _cfg["base_url"]
+            api_key = _cfg["api_key"]
+            model = _cfg["model"]
 
             async with _httpx.AsyncClient(timeout=120.0) as client:
                 async with client.stream(

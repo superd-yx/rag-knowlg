@@ -15,6 +15,7 @@ from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.logging import logger
 from app.core.security import get_current_user, verify_file_access_token
+from app.core.item_status_machine import transition_status, InvalidTransitionError
 from app.models.knowledge import (
     KnowledgeBase, KnowledgeItem, DocumentChunk, QAPair, KnowledgeVersion,
     KnowledgeBaseMember, DocumentAccessToken,
@@ -538,6 +539,10 @@ async def update_knowledge_item(
     update_data = data.model_dump(exclude_unset=True, exclude={"change_reason"})
     for key, value in update_data.items():
         setattr(item, key, value)
+    # 三写一致性：content 变化时清空内容哈希，触发下次向量化重算
+    # （content_hash=None → embed 时 vector_hash != content_hash 必然执行）
+    if "content" in update_data and update_data["content"] != old_version.content:
+        item.content_hash = None
     item.version += 1
     item.updated_by = uuid.UUID(current_user["user_id"])
     await db.flush()
@@ -951,7 +956,7 @@ async def upload_document(
         existing_item.file_path = file_path
         existing_item.file_size = len(content_bytes)
         existing_item.version += 1
-        existing_item.status = "pending"
+        existing_item.status = transition_status(existing_item.status, "pending")
         existing_item.classification = _classification
         existing_item.updated_by = uuid.UUID(current_user["user_id"])
         existing_item.updated_at = datetime.utcnow()
@@ -1201,7 +1206,7 @@ async def upload_documents_batch(
             existing_item.file_path = file_path
             existing_item.file_size = len(content_bytes)
             existing_item.version += 1
-            existing_item.status = "pending"
+            existing_item.status = transition_status(existing_item.status, "pending")
             existing_item.classification = _classification
             existing_item.updated_by = uuid.UUID(current_user["user_id"])
             existing_item.updated_at = datetime.utcnow()

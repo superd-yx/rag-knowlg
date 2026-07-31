@@ -19,6 +19,7 @@
 - 仅对 knowledge/items/{uuid} 等支持 diff 的资源路径预读快照
 """
 import json
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -240,73 +241,152 @@ class AuditMiddleware(BaseHTTPMiddleware):
 
     # ==================== Task 2: diff 快照辅助方法 ====================
 
+    # ===== 快照注册表（注册表驱动通用 before/after 快照）=====
+    # 每个条目：path_pattern 正则（?P<id> 捕获资源 UUID）、model 动态 import 路径、
+    # exclude_fields 排除敏感/审计无关列。
+    # 新增 PUT/PATCH 资源时在此注册即可获得 diff 快照能力，无需修改 if/elif。
+    AUDIT_SNAPSHOT_REGISTRY = {
+        "knowledge_item": {
+            "path_pattern": r"^/api/v1/knowledge/items/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.knowledge.KnowledgeItem",
+            "exclude_fields": {"created_at", "updated_at"},
+        },
+        "knowledge_base": {
+            "path_pattern": r"^/api/v1/knowledge/bases/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.knowledge.KnowledgeBase",
+            "exclude_fields": {"created_at"},
+        },
+        "qa_pair": {
+            "path_pattern": r"^/api/v1/knowledge/qa-pairs/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.knowledge.QAPair",
+            "exclude_fields": {"created_at"},
+        },
+        "kb_member": {
+            "path_pattern": r"^/api/v1/knowledge/bases/[0-9a-f-]{36}/members/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.knowledge.KnowledgeBaseMember",
+            "exclude_fields": {"granted_at"},
+        },
+        "admin_user": {
+            "path_pattern": r"^/api/v1/admin/users/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.user.User",
+            "exclude_fields": {"created_at", "updated_at", "hashed_password", "mfa_secret"},
+        },
+        "tenant": {
+            "path_pattern": r"^/api/v1/admin/tenants/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.user.Tenant",
+            "exclude_fields": {"created_at"},
+        },
+        "chat_session": {
+            "path_pattern": r"^/api/v1/chat/sessions/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.chat.ChatSession",
+            "exclude_fields": {"created_at", "updated_at"},
+        },
+        "skill": {
+            "path_pattern": r"^/api/v1/skill/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.skill.Skill",
+            "exclude_fields": {"created_at", "updated_at"},
+        },
+        "skill_template": {
+            "path_pattern": r"^/api/v1/skill/templates/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.skill.SkillTemplate",
+            "exclude_fields": {"created_at", "updated_at"},
+        },
+        "agent_template": {
+            "path_pattern": r"^/api/v1/agent/templates/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.agent.AgentTemplate",
+            "exclude_fields": {"created_at", "updated_at"},
+        },
+        "test_case": {
+            "path_pattern": r"^/api/v1/ops/test-cases/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.ops.TestCase",
+            "exclude_fields": {"created_at", "updated_at"},
+        },
+        "audit_rule": {
+            "path_pattern": r"^/api/v1/ops/audit/rules/(?P<id>[0-9a-f-]{36})$",
+            "model": "app.models.analytics.AuditRule",
+            "exclude_fields": {"created_at", "updated_at"},
+        },
+    }
+
+    # 敏感列默认排除清单（防密码/密钥进审计快照）
+    SENSITIVE_SNAPSHOT_FIELDS = {
+        "hashed_password", "mfa_secret", "password_hash", "secret_key", "api_key", "encryption_key",
+    }
+
     def _parse_diff_resource(self, path: str) -> Tuple[Optional[str], Optional[uuid.UUID]]:
         """解析需要 diff 的资源类型和 ID
 
-        仅返回支持 before/after 快照的资源：
-        - /api/v1/knowledge/items/{uuid} → ("knowledge_item", UUID)
-        - /api/v1/admin/users/{uuid}     → ("admin_user", UUID)
-        其他路径返回 (None, None)
+        遍历 AUDIT_SNAPSHOT_REGISTRY 正则匹配 URL 路径，返回 (kind, UUID)。
+        未注册的资源返回 (None, None)（无 before/after 快照）。
         """
-        parts = path.strip("/").split("/")
-        if len(parts) < 5 or parts[0] != "api" or parts[1] != "v1":
-            return (None, None)
-        if parts[2] == "knowledge" and parts[3] == "items":
-            try:
-                return ("knowledge_item", uuid.UUID(parts[4]))
-            except ValueError:
-                return (None, None)
-        if parts[2] == "admin" and parts[3] == "users":
-            try:
-                return ("admin_user", uuid.UUID(parts[4]))
-            except ValueError:
-                return (None, None)
+        for kind, cfg in self.AUDIT_SNAPSHOT_REGISTRY.items():
+            match = re.match(cfg["path_pattern"], path)
+            if match:
+                try:
+                    return (kind, uuid.UUID(match.group("id")))
+                except (ValueError, IndexError):
+                    return (kind, None)
         return (None, None)
 
     async def _read_before_snapshot(self, request: Request) -> Optional[dict]:
-        """Task 2.1: 读取旧资源快照（仅对支持的资源类型）
+        """读取旧资源快照（注册表驱动，通用化）
 
         使用独立 session 查询，不影响主请求事务。
-        资源不存在或路径不匹配时返回 None。
+        资源不存在、路径未注册或查询失败时返回 None（不阻塞请求）。
         """
         resource_kind, resource_id = self._parse_diff_resource(request.url.path)
         if resource_kind is None or resource_id is None:
             return None
 
-        async with async_session_factory() as db:
-            if resource_kind == "knowledge_item":
-                from app.models.knowledge import KnowledgeItem
-                result = await db.execute(
-                    select(KnowledgeItem).where(KnowledgeItem.id == resource_id)
-                )
-                item = result.scalar_one_or_none()
-                if item is None:
+        cfg = self.AUDIT_SNAPSHOT_REGISTRY.get(resource_kind)
+        if cfg is None:
+            return None
+
+        # 动态 import 模型（避免中间件顶部全量 import 造成循环依赖）
+        try:
+            import importlib
+            module_name, _, class_name = cfg["model"].rpartition(".")
+            model_cls = getattr(importlib.import_module(module_name), class_name)
+        except Exception as e:
+            logger.warning(f"审计快照模型导入失败: {cfg.get('model')}: {e}")
+            return None
+
+        exclude = set(cfg.get("exclude_fields") or ()) | self.SENSITIVE_SNAPSHOT_FIELDS
+        try:
+            from sqlalchemy import inspect as sa_inspect
+            async with async_session_factory() as db:
+                result = await db.execute(select(model_cls).where(model_cls.id == resource_id))
+                obj = result.scalar_one_or_none()
+                if obj is None:
                     return None
-                return {
-                    "title": item.title,
-                    "content": item.content,
-                    "content_type": item.content_type,
-                    "tags": list(item.tags) if item.tags else [],
-                    "classification": item.classification,
-                    "status": item.status,
-                    "version": item.version,
-                }
-            if resource_kind == "admin_user":
-                from app.models.user import User
-                result = await db.execute(
-                    select(User).where(User.id == resource_id)
-                )
-                user = result.scalar_one_or_none()
-                if user is None:
-                    return None
-                return {
-                    "username": user.username,
-                    "email": user.email,
-                    "role": user.role,
-                    "status": user.status,
-                    "display_name": user.display_name,
-                }
-        return None
+                snapshot = {}
+                for col in sa_inspect(model_cls).mapper.column_attrs:
+                    if col.key in exclude or col.key == "id":
+                        continue
+                    value = getattr(obj, col.key, None)
+                    snapshot[col.key] = self._snapshot_value(value)
+                return snapshot
+        except Exception as e:
+            logger.warning(f"读取 before_snapshot 失败: {resource_kind}: {e}")
+            return None
+
+    @staticmethod
+    def _snapshot_value(value):
+        """快照值序列化：datetime/UUID → str，list/dict → JSON，长文本截断防膨胀"""
+        if value is None:
+            return None
+        if isinstance(value, (datetime,)):
+            return value.isoformat()
+        if isinstance(value, uuid.UUID):
+            return str(value)
+        if isinstance(value, (list, dict)):
+            try:
+                return json.dumps(value, ensure_ascii=False, default=str)
+            except Exception:
+                return str(value)
+        if isinstance(value, str) and len(value) > 2000:
+            return value[:2000] + "..."
+        return value
 
     async def _extract_after_value(self, response) -> Tuple:
         """Task 2.2: 读取响应 body 流并解析 after_value，重新包装响应以让 body 可被后续读取

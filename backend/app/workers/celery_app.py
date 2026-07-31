@@ -18,6 +18,7 @@ celery_app = Celery(
         "app.workers.audit_task",
         "app.workers.hot_questions_task",
         "app.workers.graph_builder",
+        "app.workers.agent_scheduler",
     ],
 )
 
@@ -53,6 +54,7 @@ celery_app.conf.update(
         "daily_report": {"queue": "analytics"},
         "cleanup_old_events": {"queue": "analytics"},
         "cleanup_expired_query_cache": {"queue": "analytics"},
+        "export_lora_training_data": {"queue": "analytics"},
         "audit.anomaly_check": {"queue": "analytics"},
         "audit.retention_cleanup": {"queue": "analytics"},
         "audit.report_daily": {"queue": "analytics"},
@@ -63,6 +65,8 @@ celery_app.conf.update(
         "ops.run_scheduled_tests": {"queue": "analytics"},
         # 热门问题自动排名
         "refresh_hot_questions": {"queue": "analytics"},
+        # Agent 定时调度扫描（每分钟）
+        "agent_schedule_check": {"queue": "analytics"},
     },
     # celery-beat 定时任务（Asia/Shanghai 时区）
     beat_schedule={
@@ -111,6 +115,18 @@ celery_app.conf.update(
         "refresh-hot-questions": {
             "task": "refresh_hot_questions",
             "schedule": crontab(minute=0),  # 每小时整点
+            "options": {"queue": "analytics"},
+        },
+        # === QLoRA 训练数据导出（每日 04:00，取近 30 天数据） ===
+        "export-lora-training-data": {
+            "task": "export_lora_training_data",
+            "schedule": crontab(hour=4, minute=0),
+            "options": {"queue": "analytics"},
+        },
+        # === Agent 定时调度扫描（每分钟，命中 schedule.enabled 的 Agent 触发执行） ===
+        "agent-schedule-check": {
+            "task": "agent_schedule_check",
+            "schedule": crontab(minute="*"),
             "options": {"queue": "analytics"},
         },
     },

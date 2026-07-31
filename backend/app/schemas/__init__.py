@@ -554,6 +554,8 @@ class AgentTemplateCreate(BaseModel):
     llm_config: dict = Field(default_factory=dict)
     system_prompt: Optional[str] = None
     visibility: str = Field(default="private", max_length=20)
+    # 定时调度配置：{"type": daily|weekly|monthly|none, "time": "00:00", "weekday": 0-6, "day_of_month": 1-31, "enabled": bool}
+    schedule: dict = Field(default_factory=dict)
 
 
 class AgentTemplateUpdate(BaseModel):
@@ -572,6 +574,7 @@ class AgentTemplateUpdate(BaseModel):
     system_prompt: Optional[str] = None
     visibility: Optional[str] = Field(default=None, max_length=20)
     status: Optional[str] = Field(default=None, max_length=20)
+    schedule: Optional[dict] = None
 
 
 class AgentTemplateResponse(UTCSchema):
@@ -588,6 +591,7 @@ class AgentTemplateResponse(UTCSchema):
     plan_template: dict
     max_steps: int
     max_duration_ms: int
+    schedule: dict = Field(default_factory=dict)
     llm_config: dict
     system_prompt: Optional[str]
     is_system: bool
@@ -629,6 +633,59 @@ class AgentExecuteRequest(BaseModel):
     chat_session_id: Optional[str] = None
     knowledge_item_ids: List[str] = Field(default_factory=list)
     attachment_ids: List[str] = Field(default_factory=list)
+
+
+# ==================== Agent 成员权限 ====================
+
+class AgentMemberCreate(BaseModel):
+    user_id: str = Field(..., description="被授权用户 ID")
+    role: str = Field(default="execute", pattern="^(read|modify|execute)$")
+
+
+class AgentMemberResponse(UTCSchema):
+    id: UUID
+    agent_template_id: UUID
+    user_id: UUID
+    role: str
+    created_at: datetime
+
+
+class SkillMemberCreate(BaseModel):
+    user_id: str = Field(..., description="被授权用户 ID")
+    role: str = Field(default="execute", pattern="^(read|modify|execute)$")
+
+
+class SkillMemberResponse(UTCSchema):
+    id: UUID
+    skill_id: UUID
+    user_id: UUID
+    role: str
+    created_at: datetime
+
+
+# ==================== Agent 任务类型注册表 ====================
+
+class AgentTaskTypeCreate(BaseModel):
+    value: str = Field(..., max_length=50, description="任务类型标识（唯一）")
+    label: str = Field(..., max_length=100, description="展示名称")
+    description: Optional[str] = None
+
+
+class AgentTaskTypeUpdate(BaseModel):
+    label: Optional[str] = Field(default=None, max_length=100)
+    description: Optional[str] = None
+    status: Optional[str] = Field(default=None, pattern="^(active|disabled)$")
+
+
+class AgentTaskTypeResponse(UTCSchema):
+    id: UUID
+    value: str
+    label: str
+    description: Optional[str]
+    is_system: bool
+    created_by: Optional[UUID]
+    status: str
+    created_at: datetime
 
 
 class AgentSessionResponse(UTCSchema):

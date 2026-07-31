@@ -445,6 +445,14 @@ export const skillApi = {
   rateSkill: (skillId: string, data: { score: number; comment?: string }) =>
     api.post(`/skill/${skillId}/rate`, data),
   getSkillRating: (skillId: string) => api.get(`/skill/${skillId}/rating`),
+  // 成员权限
+  listMembers: (skillId: string) => api.get(`/skill/${skillId}/members`),
+  addMember: (skillId: string, data: { user_id: string; role: string }) =>
+    api.post(`/skill/${skillId}/members`, data),
+  updateMemberRole: (skillId: string, userId: string, data: { user_id: string; role: string }) =>
+    api.put(`/skill/${skillId}/members/${userId}`, data),
+  removeMember: (skillId: string, userId: string) =>
+    api.delete(`/skill/${skillId}/members/${userId}`),
 };
 
 // ========== Agent ==========
@@ -466,6 +474,18 @@ export const agentApi = {
   getTemplateRating: (id: string) => api.get(`/agent/templates/${id}/rating`),
   // 统计
   getStats: () => api.get('/agent/stats'),
+  // 任务类型注册表
+  listTaskTypes: () => api.get('/agent/task-types'),
+  createTaskType: (data: { value: string; label: string; description?: string }) =>
+    api.post('/agent/task-types', data),
+  // 成员权限
+  listMembers: (templateId: string) => api.get(`/agent/templates/${templateId}/members`),
+  addMember: (templateId: string, data: { user_id: string; role: string }) =>
+    api.post(`/agent/templates/${templateId}/members`, data),
+  updateMemberRole: (templateId: string, userId: string, data: { user_id: string; role: string }) =>
+    api.put(`/agent/templates/${templateId}/members/${userId}`, data),
+  removeMember: (templateId: string, userId: string) =>
+    api.delete(`/agent/templates/${templateId}/members/${userId}`),
   // 自动编排：根据需求描述生成步骤与系统提示词
   autoPlan: (data: { requirement: string; available_skills?: any[] }) => api.post('/agent/auto-plan', data),
   // 执行

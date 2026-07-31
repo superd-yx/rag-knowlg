@@ -55,6 +55,10 @@ class KnowledgeItem(Base):
     classification: Mapped[str] = mapped_column(String(20), default="internal", nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(20), default="draft")
     version: Mapped[int] = mapped_column(Integer, default=1)
+    # 三写一致性（哈希比对）：content_hash 为内容哈希（解析/编辑后写入），
+    # vector_hash 为最近一次成功向量化的内容哈希；两者相等且状态已索引/审批时跳过重复向量化
+    content_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    vector_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     updated_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     approved_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)

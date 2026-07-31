@@ -180,12 +180,14 @@ class IntentClassifier:
             return None
 
     async def _call_llm(self, query: str, history: List[dict]) -> tuple:
-        """调用 Qwen2.5-1.5B 分类，返回 (intent, confidence)"""
+        """调用 LLM 分类，返回 (intent, confidence)"""
         import httpx
+        from app.rag.llm_router import get_task_llm_config, TASK_INTENT
         prompt = await self._build_classify_prompt(query, history)
-        base_url = settings.LLM_BASE_URL or "http://localhost:11434/v1"
-        api_key = settings.LLM_API_KEY or "ollama"
-        model = settings.LLM_MODEL or "qwen2.5:1.5b-instruct-q4_K_M"
+        cfg = get_task_llm_config(TASK_INTENT)
+        base_url = cfg["base_url"]
+        api_key = cfg["api_key"]
+        model = cfg["model"]
 
         async with httpx.AsyncClient(timeout=settings.INTENT_LLM_TIMEOUT) as client:
             resp = await client.post(

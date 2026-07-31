@@ -93,6 +93,31 @@ class Skill(Base):
 
     template: Mapped["SkillTemplate"] = relationship(back_populates="skills")
     executions: Mapped[list["SkillExecution"]] = relationship(back_populates="skill", cascade="all, delete-orphan")
+    members: Mapped[list["SkillMember"]] = relationship(back_populates="skill", cascade="all, delete-orphan")
+
+
+class SkillMember(Base):
+    """技能成员权限：owner / 全局 admin 之外，为指定用户授予 read/modify/execute 角色
+
+    role 取值：
+    - read:    只读（可查看，不可修改、不可执行）
+    - modify:  可修改配置（隐含 execute）
+    - execute: 可执行（不含修改）
+    """
+    __tablename__ = "skill_members"
+    __table_args__ = (
+        UniqueConstraint("skill_id", "user_id", name="uq_skill_member"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    skill_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("skills.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    role: Mapped[str] = mapped_column(String(20), default="execute", nullable=False)  # read|modify|execute
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    skill: Mapped["Skill"] = relationship(back_populates="members")
 
 
 class SkillExecution(Base):

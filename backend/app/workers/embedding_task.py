@@ -6,6 +6,7 @@ import json
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
 from app.core.logging import logger
+from app.core.item_status_machine import transition_status, InvalidTransitionError
 from app.models.knowledge import KnowledgeItem, KnowledgeBase, DocumentChunk, QAPair
 from app.rag.embedding import embedding_manager
 from app.rag.milvus_client import (
@@ -25,10 +26,14 @@ def _to_uuid(value) -> uuid.UUID:
 
 
 @celery_app.task(name="embed_chunks")
-def embed_chunks_task(knowledge_id: str, chunk_ids: list = None):
+def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = False):
     """异步向量化文档切片：embed -> 写入 Milvus + ES -> 更新状态为 indexed
 
     chunk_ids 为空时，向量化该 KnowledgeItem 的全部切片。
+
+    force=False（默认）：当 item.vector_hash == item.content_hash 且状态已
+    indexed/approved 时跳过（内容未变，避免审批通过后重复向量化）；
+    force=True：跳过哈希比对强制执行（索引重建/全量重向量场景）。
     """
     logger.info(f"开始向量化: {knowledge_id}, 指定切片数: {len(chunk_ids) if chunk_ids else 0}")
     item_id = _to_uuid(knowledge_id)
@@ -55,6 +60,17 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None):
             kb = db.get(KnowledgeBase, kb_id)
             tenant_id = str(kb.tenant_id) if kb and kb.tenant_id else ""
             chunk_payload = [(c.id, c.content) for c in chunks]
+
+        # 哈希比对短路：内容未变且已向量化时跳过（审批通过后重复触发场景）
+        # content_hash 为空表示尚未解析（无哈希可比对），正常执行
+        if (
+            not force
+            and item.content_hash
+            and item.vector_hash == item.content_hash
+            and item.status in ("indexed", "approved")
+        ):
+            logger.info(f"内容未变化，跳过重复向量化: {knowledge_id} (reason=content_unchanged)")
+            return {"status": "skipped", "reason": "content_unchanged", "knowledge_id": knowledge_id}
 
         if not chunk_payload:
             logger.warning(f"无切片可向量化: {knowledge_id}")
@@ -105,7 +121,14 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None):
         with sync_session_scope() as db:
             item = db.get(KnowledgeItem, item_id)
             if item is not None and item.status in ("parsed", "failed"):
-                item.status = "indexed"
+                try:
+                    item.status = transition_status(item.status, "indexed")
+                except InvalidTransitionError as e:
+                    logger.warning(f"状态迁移被拒绝，保留原状态: {e}")
+            # 三写一致性：向量化成功后记录本次向量化的内容哈希，
+            # 下次触发时 content_hash == vector_hash 直接跳过，避免重复向量化
+            if item is not None and item.content_hash:
+                item.vector_hash = item.content_hash
 
         logger.info(
             f"向量化完成: {knowledge_id}, 切片数: {len(chunk_payload)}, "
@@ -168,7 +191,7 @@ def rebuild_index_task(kb_id: str = None):
         triggered = 0
         for item_id in item_ids:
             try:
-                embed_chunks_task.delay(item_id)
+                embed_chunks_task.delay(item_id, force=True)
                 triggered += 1
             except Exception as e:
                 logger.warning(f"触发向量化失败: {item_id}, {e}")
@@ -215,7 +238,7 @@ def rebuild_all_embeddings_task(kb_id: str = None):
         failed = 0
         for item_id in item_ids:
             try:
-                embed_chunks_task.delay(item_id)
+                embed_chunks_task.delay(item_id, force=True)
                 triggered += 1
             except Exception as e:
                 logger.warning(f"A6: 触发重向量失败: {item_id}, {e}")
@@ -243,7 +266,10 @@ def _mark_item_failed(item_id: uuid.UUID):
         with sync_session_scope() as db:
             item = db.get(KnowledgeItem, item_id)
             if item is not None:
-                item.status = "failed"
+                try:
+                    item.status = transition_status(item.status, "failed")
+                except InvalidTransitionError as e:
+                    logger.warning(f"状态迁移被拒绝，保留原状态: {e}")
     except Exception as inner:
         logger.error(f"更新失败状态失败: {item_id}, {inner}")
 

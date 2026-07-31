@@ -100,6 +100,9 @@ class Settings(BaseSettings):
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "gpt-4"
     LLM_BASE_URL: Optional[str] = None
+    # 任务类型路由（可配置）：{"main": {"model":..., "base_url":..., "api_key":..., "temperature":..., "max_tokens":...}, ...}
+    # 空配置 → 全部任务回退全局默认（LLM_MODEL/LLM_BASE_URL/LLM_API_KEY），兼容现有部署
+    LLM_ROUTING: dict = {}
     # 生成参数（控制回答一致性 + 流式超时）
     LLM_TEMPERATURE: float = 0.0          # 0=确定性输出，消除回答不一致
     LLM_SEED: Optional[int] = 42          # 配合 temperature=0 固定采样
@@ -146,6 +149,7 @@ class Settings(BaseSettings):
     CHAT_ANSWER_CACHE_TTL: int = 3600  # 缓存 TTL（秒），默认 1 小时
     SEMANTIC_CACHE_ENABLED: bool = True
     SEMANTIC_CACHE_THRESHOLD: float = 0.95  # 余弦相似度阈值
+    SEMANTIC_CACHE_EF_SEARCH: int = 40  # HNSW 索引查询 ef_search（召回/速度平衡，pgvector 默认推荐值）
     SEMANTIC_CACHE_MAX_ENTRIES: int = 10000  # 每租户+每个 fingerprint 最大缓存条数
     SEMANTIC_CACHE_GLOBAL_MAX_ENTRIES: int = 20000  # A6: 每租户全局最大缓存条数（跨 fingerprint）
     # A1: 负缓存（Negative Cache）防热点 miss 雪崩
