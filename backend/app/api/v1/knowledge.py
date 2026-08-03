@@ -1275,6 +1275,10 @@ async def upload_documents_batch(
             results[-1]["task_id"] = None
             results[-1]["task_error"] = str(e)
 
+    # 显式 flush：确保所有 KnowledgeItem 先写入数据库，避免 autoflush 触发时
+    # ApprovalRequest 因 knowledge_id 外键未就绪而报错
+    await db.flush()
+
     # B2: 原子 UPDATE doc_count（仅新增条目数）
     if new_items_count > 0:
         await db.execute(
