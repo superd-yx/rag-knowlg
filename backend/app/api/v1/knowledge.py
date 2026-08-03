@@ -1241,6 +1241,9 @@ async def upload_documents_batch(
                 status="pending",
             )
             db.add(item)
+            # 立即 flush 使 KnowledgeItem 入库，确保后续 ApprovalRequest 的
+            # knowledge_id 外键引用有效（无 relationship 时 SQLAlchemy 无法自动排序）
+            await db.flush()
             new_items_count += 1
 
             # 自动建审批请求（仅 auto_approve=False 时）
