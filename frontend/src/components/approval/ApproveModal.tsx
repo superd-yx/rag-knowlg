@@ -1,6 +1,6 @@
 'use client';
 import React, { useState, useEffect } from 'react';
-import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button, Divider, message, Empty, Timeline, Watermark, Alert } from 'antd';
+import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button, Divider, message, Empty, Timeline, Watermark, Alert, Space } from 'antd';
 import { SwapOutlined } from '@ant-design/icons';
 import { ApprovalRequest, VersionDiff, QAPair, ApprovalRecordItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
 import { useAuthStore } from '@/stores';
@@ -67,6 +67,7 @@ export interface ApproveModalProps {
   qaDeletionLoading: boolean;
   // Task 17: 转审成功回调（刷新列表 + 关闭主 Modal）
   onSuccess?: () => void;
+  readOnly?: boolean;  // NEW: for history detail viewing
 }
 
 /**
@@ -101,6 +102,7 @@ export default function ApproveModal({
   qaDeletionData,
   qaDeletionLoading,
   onSuccess,
+  readOnly,
 }: ApproveModalProps) {
   // 当前登录用户（用于文件预览水印）
   const currentUser = useAuthStore((s) => s.user);
@@ -109,8 +111,10 @@ export default function ApproveModal({
     : '';
   const isQaPairs = request?.request_type === 'qa_pairs';
   const isQaDeletion = request?.request_type === 'qa_deletion';
+  const isKnowledgeDeletion = request?.request_type === 'knowledge_deletion';
   const isDocumentAccess = request?.request_type === 'document_access';
   const [contentExpanded, setContentExpanded] = useState(false);
+  const [selectedQaIds, setSelectedQaIds] = useState<string[]>([]);
   // Task 17: 转审相关 state
   const [delegateModalOpen, setDelegateModalOpen] = useState(false);
   const [delegateToId, setDelegateToId] = useState<string>('');
@@ -135,11 +139,17 @@ export default function ApproveModal({
   }, [request?.id, open]);
 
   const modalTitle = (() => {
+    if (readOnly) {
+      return '审批详情';
+    }
     if (isQaPairs) {
       return action === 'approve' ? '批量审批 QA 对' : '驳回 QA 对审批';
     }
     if (isQaDeletion) {
       return action === 'approve' ? '审批删除 QA 对' : '驳回删除 QA 对审批';
+    }
+    if (isKnowledgeDeletion) {
+      return action === 'approve' ? '审批删除知识条目' : '驳回删除知识条目审批';
     }
     if (isDocumentAccess) {
       return action === 'approve' ? '审批文档访问申请' : '驳回文档访问申请';
@@ -171,6 +181,18 @@ export default function ApproveModal({
     }
   };
 
+  const handlePartialQA = async (action: 'approve' | 'reject') => {
+    if (!request || selectedQaIds.length === 0) return;
+    try {
+      const res = await approvalApi.partialQAAction(request.id, selectedQaIds, action, comment);
+      message.success(res.data.message);
+      setSelectedQaIds([]);
+      onSuccess?.();
+    } catch (e: any) {
+      message.error(e?.response?.data?.detail || '操作失败');
+    }
+  };
+
   const qaColumns = [
     { title: '#', key: 'idx', width: 50,
       render: (_: any, __: any, idx: number) => idx + 1 },
@@ -193,7 +215,9 @@ export default function ApproveModal({
       onCancel={onCancel}
       width={isQaPairs || isQaDeletion ? 900 : (isDocumentAccess ? 720 : (action === 'approve' ? 900 : 520))}
       styles={{ body: { maxHeight: '65vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
-      footer={[
+      footer={readOnly ? [
+        <Button key="close" onClick={onCancel}>关闭</Button>
+      ] : [
         <Button key="cancel" onClick={onCancel}>取消</Button>,
         <Button
           key="delegate"
@@ -244,7 +268,19 @@ export default function ApproveModal({
               rowKey="id"
               size="small"
               pagination={qaPairs.length > 10 ? { pageSize: 10 } : false}
+              rowSelection={{
+                selectedRowKeys: selectedQaIds,
+                onChange: (keys) => setSelectedQaIds(keys as string[]),
+              }}
             />
+          )}
+          {!readOnly && isQaPairs && selectedQaIds.length > 0 && (
+            <div style={{ marginBottom: 12, marginTop: 12 }}>
+              <Space>
+                <Button size="small" type="primary" onClick={() => handlePartialQA('approve')}>通过选中 ({selectedQaIds.length})</Button>
+                <Button size="small" danger onClick={() => handlePartialQA('reject')}>驳回选中 ({selectedQaIds.length})</Button>
+              </Space>
+            </div>
           )}
         </div>
       ) : isQaDeletion ? (
@@ -300,6 +336,39 @@ export default function ApproveModal({
             {action === 'approve' ? '确认删除以上问答对？此操作不可撤销。' : '确认驳回此删除申请？驳回后问答对将保持原状。'}
           </p>
         </div>
+      ) : isKnowledgeDeletion ? (
+        <div style={{ marginBottom: 16 }}>
+          <Alert
+            type="warning"
+            message="知识条目删除审批"
+            description="审批通过后将删除该知识条目及其所有关联内容（QA 对、文档切片、向量数据等），此操作不可撤销。"
+            style={{ marginBottom: 16 }}
+            showIcon
+          />
+          {/* Show knowledge item info */}
+          {itemData && (
+            <div style={{ padding: 16, background: '#fafafa', borderRadius: 4, border: '1px solid #f0f0f0' }}>
+              <div style={{ marginBottom: 8, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                <Text strong style={{ fontSize: 14 }}>{itemData.title}</Text>
+                {itemData.file_type && <Tag>{itemData.file_type}</Tag>}
+                <Tag color="blue">v{itemData.version}</Tag>
+                {itemData.kb_name && <Tag color="geekblue">{itemData.kb_name}</Tag>}
+                <Tag color="orange">{itemData.status}</Tag>
+              </div>
+              {itemData.content && (
+                <Paragraph
+                  style={{ fontSize: 13, color: '#333', marginBottom: 0, whiteSpace: 'pre-wrap' }}
+                  ellipsis={contentExpanded ? false : { rows: 4, expandable: true, symbol: '展开全部' }}
+                >
+                  {itemData.content}
+                </Paragraph>
+              )}
+            </div>
+          )}
+          <p style={{ marginTop: 12 }}>
+            {action === 'approve' ? '确认删除该知识条目？此操作不可撤销。' : '确认驳回此删除申请？驳回后知识条目将保持原状。'}
+          </p>
+        </div>
       ) : isDocumentAccess ? (
         <>
           {/* 模块 A：document_access 类型展示访问申请详情 */}
@@ -341,6 +410,40 @@ export default function ApproveModal({
               <Text style={{ fontSize: 13, marginLeft: 4 }}>{request?.submitter_name || '-'}</Text>
             </div>
           </div>
+          {/* Document content preview for document_access */}
+          {itemData && (
+            <div style={{ marginTop: 16 }}>
+              <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>文档内容预览：</div>
+              <div style={{ padding: 16, background: '#fafafa', borderRadius: 4, border: '1px solid #f0f0f0' }}>
+                <Paragraph
+                  style={{ fontSize: 13, color: '#333', marginBottom: 0, whiteSpace: 'pre-wrap' }}
+                  ellipsis={contentExpanded ? false : { rows: 6, expandable: true, symbol: '展开全部' }}
+                >
+                  {itemData.content || '(无内容)'}
+                </Paragraph>
+                {itemData.content && itemData.content.length > 300 && (
+                  <Button type="link" size="small" style={{ padding: 0, marginTop: 4 }} onClick={() => setContentExpanded(!contentExpanded)}>
+                    {contentExpanded ? '收起' : '展开全部'}
+                  </Button>
+                )}
+                {itemData.file_url && (
+                  <>
+                    <Divider style={{ margin: '12px 0' }} />
+                    <Watermark content={watermarkContent} gap={[120, 120]} font={{ color: 'rgba(0,0,0,0.15)', fontSize: 14 }}>
+                      <div style={{ maxHeight: 400, overflow: 'auto', border: '1px solid #f0f0f0', borderRadius: 4, padding: 8 }}>
+                        <FilePreview
+                          fileUrl={itemData.file_url}
+                          fileType={itemData.file_type}
+                          fileName={itemData.title}
+                          content={itemData.content}
+                        />
+                      </div>
+                    </Watermark>
+                  </>
+                )}
+              </div>
+            </div>
+          )}
           <p>{action === 'approve' ? '确认通过此访问申请？' : '确认驳回此访问申请？'}</p>
         </>
       ) : (
@@ -473,12 +576,14 @@ export default function ApproveModal({
         />
       )}
 
-      <Input.TextArea
-        placeholder="审批意见（选填）…"
-        value={comment}
-        onChange={(e) => onCommentChange(e.target.value)}
-        rows={3}
-      />
+      {!readOnly && (
+        <Input.TextArea
+          placeholder="审批意见（选填）…"
+          value={comment}
+          onChange={(e) => onCommentChange(e.target.value)}
+          rows={3}
+        />
+      )}
     </Modal>
 
     {/* Task 17: 转审二级 Modal */}

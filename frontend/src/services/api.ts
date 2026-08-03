@@ -222,6 +222,24 @@ export const approvalApi = {
   getRecords: (requestId: string) => api.get(`/approval/${requestId}/records`),
   withdraw: (requestId: string, comment?: string) =>
     api.post(`/approval/${requestId}/withdraw`, { comment }),
+  // 新增：统计
+  getStats: () => api.get('/approval/stats'),
+  // 新增：通知
+  listNotifications: (params?: { page?: number; page_size?: number; unread_only?: boolean }) =>
+    api.get('/approval/notifications', { params }),
+  markNotificationRead: (notificationId: string) =>
+    api.post(`/approval/notifications/${notificationId}/read`),
+  markAllNotificationsRead: () =>
+    api.post('/approval/notifications/read-all'),
+  // 新增：批量审批
+  batchAction: (requestIds: string[], action: 'approve' | 'reject', comment?: string) =>
+    api.post('/approval/batch-action', { request_ids: requestIds, action, comment }),
+  // 新增：部分 QA 对操作
+  partialQAAction: (requestId: string, qaIds: string[], action: 'approve' | 'reject', comment?: string) =>
+    api.post(`/approval/${requestId}/partial-qa`, { qa_ids: qaIds, action, comment }),
+  // 新增：超时设置
+  setTimeoutSettings: (requestIds: string[], timeoutHours: number, timeoutAction: string) =>
+    api.post('/approval/timeout-settings', { request_ids: requestIds, timeout_hours: timeoutHours, timeout_action: timeoutAction }),
 };
 
 // ========== 数据分析 ==========

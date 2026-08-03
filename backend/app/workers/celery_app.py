@@ -19,6 +19,7 @@ celery_app = Celery(
         "app.workers.hot_questions_task",
         "app.workers.graph_builder",
         "app.workers.agent_scheduler",
+        "app.workers.approval_timeout",
     ],
 )
 
@@ -127,6 +128,12 @@ celery_app.conf.update(
         "agent-schedule-check": {
             "task": "agent_schedule_check",
             "schedule": crontab(minute="*"),
+            "options": {"queue": "analytics"},
+        },
+        # === 审批超时检查（每 30 分钟扫描 pending 请求） ===
+        "approval-timeout-check": {
+            "task": "approval_timeout_check",
+            "schedule": crontab(minute="*/30"),
             "options": {"queue": "analytics"},
         },
     },

@@ -61,6 +61,30 @@ def _trigger_graph_build(knowledge_id: uuid.UUID, title: str, tags: Optional[lis
         logger.warning(f"触发知识图谱构建失败（不阻塞审批）: {e}")
 
 
+async def _create_notification(
+    db: AsyncSession,
+    user_id: uuid.UUID,
+    title: str,
+    content: str,
+    notification_type: str = "info",
+    request_id: Optional[uuid.UUID] = None,
+) -> None:
+    """创建审批通知（失败不阻塞主流程）"""
+    try:
+        from app.models.approval import ApprovalNotification
+        notification = ApprovalNotification(
+            user_id=user_id,
+            request_id=request_id,
+            title=title,
+            content=content,
+            notification_type=notification_type,
+        )
+        db.add(notification)
+        await db.flush()
+    except Exception as e:
+        logger.warning(f"创建审批通知失败（不阻塞主流程）: {e}")
+
+
 class DelegateRequest(BaseModel):
     """Part B: 转审请求体"""
     delegate_to_id: str = Field(..., description="目标审批人 user_id")
@@ -175,6 +199,11 @@ def _find_first_manual_step(steps: list) -> int:
 async def list_pending_approvals(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    request_type: Optional[str] = Query(None, description="按审批类型过滤"),
+    keyword: Optional[str] = Query(None, description="按知识条目标题搜索"),
+    start_date: Optional[str] = Query(None, description="起始日期 (ISO)"),
+    end_date: Optional[str] = Query(None, description="截止日期 (ISO)"),
+    scope: Optional[str] = Query(None, description="my_submissions: 仅看我提交的"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -183,6 +212,10 @@ async def list_pending_approvals(
     Task 10.1 (BREAKING): 仅返回当前用户是 current_assignee_id 或在 approval_assignees 中的请求；
     super_admin 可见全部。
     Task 10.2: 响应追加 current_assignee_name / current_assignee_employee_no。
+
+    增强:
+    - 支持 request_type / keyword / start_date / end_date 过滤搜索
+    - scope="my_submissions" 时返回当前用户自己提交的待审批请求（含 super_admin）
     """
     submitter = aliased(User)
     current_assignee = aliased(User)
@@ -201,7 +234,7 @@ async def list_pending_approvals(
         submitter, ApprovalRequest.submitter_id == submitter.id
     ).join(
         KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
-    ).join(
+    ).outerjoin(
         ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
     ).outerjoin(
         current_assignee, ApprovalRequest.current_assignee_id == current_assignee.id
@@ -220,19 +253,54 @@ async def list_pending_approvals(
         query = query.where(False)
         count_query = count_query.where(False)
 
-    # Task 10.1: 非超管仅返回当前用户是处理人的请求（current_assignee_id 命中 OR 在 approval_assignees 中）
-    if current_user.get("role") != "super_admin":
+    if scope == "my_submissions":
+        # 仅返回当前用户自己提交的待审批请求（含 super_admin）
         user_id = uuid.UUID(current_user["user_id"])
-        assignee_exists = select(ApprovalAssignee).where(
-            ApprovalAssignee.request_id == ApprovalRequest.id,
-            ApprovalAssignee.user_id == user_id,
-        ).exists()
-        assignee_filter = or_(
-            ApprovalRequest.current_assignee_id == user_id,
-            assignee_exists,
-        )
-        query = query.where(assignee_filter)
-        count_query = count_query.where(assignee_filter)
+        query = query.where(ApprovalRequest.submitter_id == user_id)
+        count_query = count_query.where(ApprovalRequest.submitter_id == user_id)
+    else:
+        # Task 10.1: 非超管仅返回当前用户是处理人的请求（current_assignee_id 命中 OR 在 approval_assignees 中）
+        if current_user.get("role") != "super_admin":
+            user_id = uuid.UUID(current_user["user_id"])
+            assignee_exists = select(ApprovalAssignee).where(
+                ApprovalAssignee.request_id == ApprovalRequest.id,
+                ApprovalAssignee.user_id == user_id,
+            ).exists()
+            assignee_filter = or_(
+                ApprovalRequest.current_assignee_id == user_id,
+                assignee_exists,
+            )
+            query = query.where(assignee_filter)
+            count_query = count_query.where(assignee_filter)
+
+    # 过滤: request_type
+    if request_type:
+        query = query.where(ApprovalRequest.request_type == request_type)
+        count_query = count_query.where(ApprovalRequest.request_type == request_type)
+
+    # 搜索: keyword (匹配知识条目标题)
+    if keyword:
+        keyword_filter = KnowledgeItem.title.ilike(f"%{keyword}%")
+        query = query.where(keyword_filter)
+        count_query = count_query.join(
+            KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
+        ).where(keyword_filter)
+
+    # 过滤: start_date / end_date (按 created_at)
+    if start_date:
+        try:
+            start_dt = datetime.fromisoformat(start_date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="start_date 格式无效")
+        query = query.where(ApprovalRequest.created_at >= start_dt)
+        count_query = count_query.where(ApprovalRequest.created_at >= start_dt)
+    if end_date:
+        try:
+            end_dt = datetime.fromisoformat(end_date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="end_date 格式无效")
+        query = query.where(ApprovalRequest.created_at <= end_dt)
+        count_query = count_query.where(ApprovalRequest.created_at <= end_dt)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
@@ -284,6 +352,7 @@ async def list_pending_approvals(
             "current_assignee_employee_no": row.current_assignee_employee_no,
             "created_at": to_utc_iso(req.created_at),
             "updated_at": to_utc_iso(req.updated_at),
+            "batch_group": str(req.batch_group) if hasattr(req, 'batch_group') and req.batch_group else None,
         })
 
     return ApiResponse(data={
@@ -299,12 +368,18 @@ async def list_pending_approvals(
 async def list_approval_history(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    request_type: Optional[str] = Query(None, description="按审批类型过滤"),
+    keyword: Optional[str] = Query(None, description="按知识条目标题搜索"),
+    start_date: Optional[str] = Query(None, description="起始日期 (ISO)"),
+    end_date: Optional[str] = Query(None, description="截止日期 (ISO)"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """获取审批历史
 
     Task 10.2: 响应追加 current_assignee_name / current_assignee_employee_no。
+
+    增强: 支持 request_type / keyword / start_date / end_date 过滤搜索
     """
     submitter = aliased(User)
     current_assignee = aliased(User)
@@ -323,7 +398,7 @@ async def list_approval_history(
         submitter, ApprovalRequest.submitter_id == submitter.id
     ).join(
         KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
-    ).join(
+    ).outerjoin(
         ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
     ).outerjoin(
         current_assignee, ApprovalRequest.current_assignee_id == current_assignee.id
@@ -336,6 +411,35 @@ async def list_approval_history(
         user_id = uuid.UUID(current_user["user_id"])
         query = query.where(ApprovalRequest.submitter_id == user_id)
         count_query = count_query.where(ApprovalRequest.submitter_id == user_id)
+
+    # 过滤: request_type
+    if request_type:
+        query = query.where(ApprovalRequest.request_type == request_type)
+        count_query = count_query.where(ApprovalRequest.request_type == request_type)
+
+    # 搜索: keyword (匹配知识条目标题)
+    if keyword:
+        keyword_filter = KnowledgeItem.title.ilike(f"%{keyword}%")
+        query = query.where(keyword_filter)
+        count_query = count_query.join(
+            KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
+        ).where(keyword_filter)
+
+    # 过滤: start_date / end_date (按 created_at)
+    if start_date:
+        try:
+            start_dt = datetime.fromisoformat(start_date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="start_date 格式无效")
+        query = query.where(ApprovalRequest.created_at >= start_dt)
+        count_query = count_query.where(ApprovalRequest.created_at >= start_dt)
+    if end_date:
+        try:
+            end_dt = datetime.fromisoformat(end_date)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="end_date 格式无效")
+        query = query.where(ApprovalRequest.created_at <= end_dt)
+        count_query = count_query.where(ApprovalRequest.created_at <= end_dt)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
@@ -387,6 +491,7 @@ async def list_approval_history(
             "current_assignee_employee_no": row.current_assignee_employee_no,
             "created_at": to_utc_iso(req.created_at),
             "updated_at": to_utc_iso(req.updated_at),
+            "batch_group": str(req.batch_group) if hasattr(req, 'batch_group') and req.batch_group else None,
         })
 
     return ApiResponse(data={
@@ -655,6 +760,16 @@ async def approve_request(
             db.add(token)
             msg = "访问审批已通过，已发放 30 分钟访问令牌"
             # 不修改 item.status（与 knowledge_item 类型不同）
+        elif approval_req.request_type == "knowledge_deletion":
+            # 知识条目删除审批通过：物理删除知识条目
+            # 先清理图谱节点
+            try:
+                from app.workers.graph_builder import delete_graph_task
+                delete_graph_task.delay(str(item.id))
+            except Exception as e:
+                logger.warning(f"触发图谱节点删除失败（不阻塞）: {e}")
+            await db.delete(item)
+            msg = "审批已通过（流程完成），知识条目已删除"
         else:
             # 知识条目审批：更新 KnowledgeItem 状态
             try:
@@ -686,6 +801,15 @@ async def approve_request(
         comment=data.comment,
     )
     db.add(record)
+
+    # 通知提交人审批进展
+    await _create_notification(
+        db, approval_req.submitter_id,
+        "审批已通过" if is_final else "审批步骤已通过",
+        f"您的审批请求（{approval_req.request_type}）已{'通过' if is_final else '通过当前步骤'}",
+        "approval_approved" if is_final else "info",
+        approval_req.id,
+    )
 
     await db.flush()
     return ApiResponse(
@@ -767,6 +891,12 @@ async def reject_request(
             qa.status = "approved"
             # 清除审批请求关联，避免后续混淆
             qa.approval_request_id = None
+    elif approval_req.request_type == "knowledge_deletion":
+        # 知识条目删除审批驳回：恢复知识条目状态为 approved
+        try:
+            item.status = transition_status(item.status, "approved")
+        except InvalidTransitionError as e:
+            raise HTTPException(status_code=409, detail=f"知识条目状态不允许恢复: {e}")
     else:
         # 知识条目审批：更新 KnowledgeItem 状态
         try:
@@ -774,8 +904,120 @@ async def reject_request(
         except InvalidTransitionError as e:
             raise HTTPException(status_code=409, detail=f"知识条目状态不允许驳回: {e}")
 
+    # 通知提交人审批被驳回
+    await _create_notification(
+        db, approval_req.submitter_id,
+        "审批已驳回",
+        f"您的审批请求（{approval_req.request_type}）已被驳回",
+        "approval_rejected",
+        approval_req.id,
+    )
+
     await db.flush()
     return ApiResponse(message="审批已驳回")
+
+
+class PartialQAActionRequest(BaseModel):
+    """部分 QA 对审批请求体"""
+    qa_ids: list[str] = Field(..., description="要操作的 QA 对 ID 列表")
+    action: str = Field(..., description="approve 或 reject")
+    comment: str = Field("", max_length=500)
+
+
+@router.post("/{request_id}/partial-qa", response_model=ApiResponse)
+async def partial_qa_action(
+    request_id: uuid.UUID,
+    data: PartialQAActionRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """部分 QA 对通过/驳回（仅 qa_pairs 类型可用）"""
+    result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
+    approval_req = result.scalar_one_or_none()
+    if not approval_req:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    if approval_req.status != "pending":
+        raise HTTPException(status_code=400, detail="该审批已处理")
+    if approval_req.request_type != "qa_pairs":
+        raise HTTPException(status_code=400, detail="仅 QA 对批量审批支持部分操作")
+    if not await _check_approver_permission(db, approval_req, current_user):
+        raise HTTPException(status_code=403, detail="您不是当前步骤的审批人")
+
+    # Tenant check
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    qa_ids = [uuid.UUID(qid) for qid in data.qa_ids]
+    qa_result = await db.execute(
+        select(QAPair).where(
+            QAPair.approval_request_id == request_id,
+            QAPair.id.in_(qa_ids),
+        )
+    )
+    qa_pairs = qa_result.scalars().all()
+    if not qa_pairs:
+        raise HTTPException(status_code=400, detail="未找到匹配的 QA 对")
+
+    affected_ids = []
+    for qa in qa_pairs:
+        if data.action == "approve":
+            qa.status = "approved"
+        else:
+            qa.status = "rejected"
+        affected_ids.append(qa.id)
+
+    # Update qa_count in auto_check_result
+    remaining_result = await db.execute(
+        select(func.count()).select_from(QAPair).where(
+            QAPair.approval_request_id == request_id,
+            QAPair.status == "pending_review",
+        )
+    )
+    remaining = remaining_result.scalar() or 0
+    existing = approval_req.auto_check_result or {}
+    approval_req.auto_check_result = {**existing, "qa_count": remaining}
+
+    # If no remaining QA pairs, auto-complete the approval
+    if remaining == 0:
+        approval_req.status = "approved"
+        approval_req.current_assignee_id = None
+        await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == request_id))
+
+    # Record
+    record = ApprovalRecord(
+        request_id=request_id,
+        approver_id=uuid.UUID(current_user["user_id"]),
+        step=approval_req.current_step,
+        action="approve" if data.action == "approve" else "reject",
+        comment=f"部分QA对{data.action}: {data.comment}" if data.comment else f"部分QA对{data.action}",
+    )
+    db.add(record)
+
+    # Trigger vectorization for approved QA pairs
+    if data.action == "approve" and affected_ids:
+        _trigger_qa_vectorization(approval_req.knowledge_id, affected_ids)
+
+    # Notify submitter
+    await _create_notification(
+        db, approval_req.submitter_id,
+        f"QA 对已部分{'通过' if data.action == 'approve' else '驳回'}",
+        f"审批请求中有 {len(affected_ids)} 条 QA 对已被{'通过' if data.action == 'approve' else '驳回'}",
+        "info",
+        approval_req.id,
+    )
+
+    await db.flush()
+    return ApiResponse(
+        message=f"已{'通过' if data.action == 'approve' else '驳回'} {len(affected_ids)} 条 QA 对",
+        data={"affected_count": len(affected_ids), "remaining": remaining},
+    )
 
 
 @router.post("/{request_id}/delegate", response_model=ApiResponse)
@@ -856,6 +1098,15 @@ async def delegate_approval(
     )
     db.add(record)
 
+    # 通知新审批人收到转审任务
+    await _create_notification(
+        db, delegate_to_id,
+        "收到转审任务",
+        f"有一条审批请求已转给您处理",
+        "approval_delegated",
+        approval_req.id,
+    )
+
     await db.flush()
     return ApiResponse(message="转审成功", data={
         "request_id": str(approval_req.id),
@@ -914,6 +1165,17 @@ async def withdraw_request(
                 qa.status = "pending_review"
             # 清除审批请求关联
             qa.approval_request_id = None
+    elif approval_req.request_type == "knowledge_deletion":
+        # 删除审批撤回：恢复知识条目状态为 approved
+        wd_item_result = await db.execute(
+            select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id)
+        )
+        wd_item = wd_item_result.scalar_one_or_none()
+        if wd_item is not None:
+            try:
+                wd_item.status = transition_status(wd_item.status, "approved")
+            except Exception:
+                pass  # 状态恢复失败不阻塞撤回
 
     await db.flush()
     return ApiResponse(message="审批已撤回")
@@ -1053,6 +1315,177 @@ async def list_workflows(
     return ApiResponse(data=data)
 
 
+@router.get("/stats", response_model=ApiResponse)
+async def get_approval_stats(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """审批统计概览"""
+    # Base query for tenant filtering
+    user_tenant = _user_tenant_filter(current_user)
+    tenant_filter = []
+    if user_tenant is not None:
+        tenant_filter.append(User.tenant_id == user_tenant)
+
+    # Total counts by status
+    status_query = select(
+        ApprovalRequest.status,
+        func.count(ApprovalRequest.id)
+    ).join(User, ApprovalRequest.submitter_id == User.id)
+    if user_tenant is not None:
+        status_query = status_query.where(User.tenant_id == user_tenant)
+    status_query = status_query.group_by(ApprovalRequest.status)
+    status_result = await db.execute(status_query)
+    status_counts = {row[0]: row[1] for row in status_result.all()}
+
+    # Counts by request_type
+    type_query = select(
+        ApprovalRequest.request_type,
+        func.count(ApprovalRequest.id)
+    ).join(User, ApprovalRequest.submitter_id == User.id)
+    if user_tenant is not None:
+        type_query = type_query.where(User.tenant_id == user_tenant)
+    type_query = type_query.group_by(ApprovalRequest.request_type)
+    type_result = await db.execute(type_query)
+    type_counts = {row[0]: row[1] for row in type_result.all()}
+
+    # Today's pending count
+    today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    today_pending = await db.execute(
+        select(func.count()).select_from(ApprovalRequest).where(
+            ApprovalRequest.status == "pending",
+            ApprovalRequest.created_at >= today_start,
+        )
+    )
+
+    # Average processing time (for approved/rejected)
+    avg_time_query = select(
+        func.avg(
+            func.extract('epoch', ApprovalRequest.updated_at - ApprovalRequest.created_at)
+        )
+    ).where(ApprovalRequest.status.in_(["approved", "rejected"]))
+    avg_time_result = await db.execute(avg_time_query)
+    avg_processing_seconds = avg_time_result.scalar()
+
+    # Pending by type
+    pending_by_type_query = select(
+        ApprovalRequest.request_type,
+        func.count(ApprovalRequest.id)
+    ).join(User, ApprovalRequest.submitter_id == User.id).where(
+        ApprovalRequest.status == "pending"
+    )
+    if user_tenant is not None:
+        pending_by_type_query = pending_by_type_query.where(User.tenant_id == user_tenant)
+    pending_by_type_query = pending_by_type_query.group_by(ApprovalRequest.request_type)
+    pending_by_type_result = await db.execute(pending_by_type_query)
+    pending_by_type = {row[0]: row[1] for row in pending_by_type_result.all()}
+
+    return ApiResponse(data={
+        "status_counts": status_counts,
+        "type_counts": type_counts,
+        "pending_by_type": pending_by_type,
+        "today_pending": today_pending.scalar() or 0,
+        "avg_processing_hours": round((avg_processing_seconds or 0) / 3600, 1),
+        "total_pending": status_counts.get("pending", 0),
+        "total_approved": status_counts.get("approved", 0),
+        "total_rejected": status_counts.get("rejected", 0),
+    })
+
+
+@router.get("/notifications", response_model=ApiResponse)
+async def list_notifications(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    unread_only: bool = Query(False),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取当前用户的通知列表"""
+    from app.models.approval import ApprovalNotification
+    user_id = uuid.UUID(current_user["user_id"])
+    query = select(ApprovalNotification).where(ApprovalNotification.user_id == user_id)
+    count_query = select(func.count()).select_from(ApprovalNotification).where(ApprovalNotification.user_id == user_id)
+    if unread_only:
+        query = query.where(ApprovalNotification.is_read == False)
+        count_query = count_query.where(ApprovalNotification.is_read == False)
+
+    total = (await db.execute(count_query)).scalar()
+    result = await db.execute(
+        query.order_by(ApprovalNotification.created_at.desc())
+        .offset((page - 1) * page_size).limit(page_size)
+    )
+    notifications = result.scalars().all()
+
+    # Count unread
+    unread_count_result = await db.execute(
+        select(func.count()).select_from(ApprovalNotification).where(
+            ApprovalNotification.user_id == user_id,
+            ApprovalNotification.is_read == False,
+        )
+    )
+    unread_count = unread_count_result.scalar() or 0
+
+    return ApiResponse(data={
+        "items": [
+            {
+                "id": str(n.id),
+                "title": n.title,
+                "content": n.content,
+                "notification_type": n.notification_type,
+                "is_read": n.is_read,
+                "request_id": str(n.request_id) if n.request_id else None,
+                "created_at": to_utc_iso(n.created_at),
+            }
+            for n in notifications
+        ],
+        "total": total,
+        "unread_count": unread_count,
+        "page": page,
+        "page_size": page_size,
+    })
+
+
+@router.post("/notifications/{notification_id}/read", response_model=ApiResponse)
+async def mark_notification_read(
+    notification_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """标记通知为已读"""
+    from app.models.approval import ApprovalNotification
+    result = await db.execute(
+        select(ApprovalNotification).where(ApprovalNotification.id == notification_id)
+    )
+    notification = result.scalar_one_or_none()
+    if not notification:
+        raise HTTPException(status_code=404, detail="通知不存在")
+    if notification.user_id != uuid.UUID(current_user["user_id"]):
+        raise HTTPException(status_code=403, detail="无权操作")
+    notification.is_read = True
+    await db.flush()
+    return ApiResponse(message="已标记为已读")
+
+
+@router.post("/notifications/read-all", response_model=ApiResponse)
+async def mark_all_notifications_read(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """标记所有通知为已读"""
+    from app.models.approval import ApprovalNotification
+    user_id = uuid.UUID(current_user["user_id"])
+    result = await db.execute(
+        select(ApprovalNotification).where(
+            ApprovalNotification.user_id == user_id,
+            ApprovalNotification.is_read == False,
+        )
+    )
+    for n in result.scalars().all():
+        n.is_read = True
+    await db.flush()
+    return ApiResponse(message="已全部标记为已读")
+
+
 @router.post("/submit/{knowledge_id}", response_model=ApiResponse)
 async def submit_for_approval(
     knowledge_id: uuid.UUID,
@@ -1147,3 +1580,129 @@ async def auto_check_item(item: KnowledgeItem) -> dict:
         "warnings": warnings,
         "score": 1.0 if len(issues) == 0 else 0.5,
     }
+
+
+class BatchApproveRequest(BaseModel):
+    """批量审批请求体"""
+    request_ids: list[str] = Field(..., description="审批请求 ID 列表")
+    action: str = Field(..., description="approve 或 reject")
+    comment: str = Field("", max_length=500)
+
+
+@router.post("/batch-action", response_model=ApiResponse)
+async def batch_approval_action(
+    data: BatchApproveRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """批量审批操作（同一 batch_group 的请求一起通过/驳回）"""
+    if not data.request_ids:
+        raise HTTPException(status_code=400, detail="请提供审批请求 ID 列表")
+    if data.action not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="无效的操作类型")
+
+    request_ids = [uuid.UUID(rid) for rid in data.request_ids]
+    result = await db.execute(
+        select(ApprovalRequest).where(ApprovalRequest.id.in_(request_ids))
+    )
+    requests = result.scalars().all()
+    if not requests:
+        raise HTTPException(status_code=404, detail="未找到审批请求")
+
+    success_count = 0
+    errors = []
+    for req in requests:
+        if req.status != "pending":
+            errors.append({"id": str(req.id), "error": "该审批已处理"})
+            continue
+        # Check permission
+        if not await _check_approver_permission(db, req, current_user):
+            errors.append({"id": str(req.id), "error": "无权操作"})
+            continue
+
+        # Perform action
+        if data.action == "approve":
+            req.status = "approved"
+            req.current_assignee_id = None
+            # Update associated item
+            item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == req.knowledge_id))
+            item = item_result.scalar_one_or_none()
+            if item:
+                try:
+                    item.status = transition_status(item.status, "approved")
+                    item.approved_by = uuid.UUID(current_user["user_id"])
+                except Exception:
+                    pass
+                _trigger_chunks_vectorization(req.knowledge_id)
+        else:
+            req.status = "rejected"
+            req.current_assignee_id = None
+            item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == req.knowledge_id))
+            item = item_result.scalar_one_or_none()
+            if item:
+                try:
+                    item.status = transition_status(item.status, "rejected")
+                except Exception:
+                    pass
+
+        # Clean assignees
+        await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == req.id))
+
+        # Record
+        record = ApprovalRecord(
+            request_id=req.id,
+            approver_id=uuid.UUID(current_user["user_id"]),
+            step=req.current_step,
+            action=data.action,
+            comment=data.comment,
+        )
+        db.add(record)
+
+        # Notify
+        await _create_notification(
+            db, req.submitter_id,
+            f"审批已{'通过' if data.action == 'approve' else '驳回'}",
+            f"您的审批请求已{'通过' if data.action == 'approve' else '驳回'}",
+            "approval_approved" if data.action == "approve" else "approval_rejected",
+            req.id,
+        )
+        success_count += 1
+
+    await db.flush()
+    return ApiResponse(
+        message=f"已{'通过' if data.action == 'approve' else '驳回'} {success_count} 条审批",
+        data={"success_count": success_count, "errors": errors},
+    )
+
+
+class TimeoutSettingsRequest(BaseModel):
+    """审批超时设置"""
+    timeout_hours: int = Field(..., ge=1, le=720, description="超时小时数")
+    timeout_action: str = Field("notify_only", description="超时动作: auto_approve/auto_reject/notify_only")
+    request_ids: list[str] = Field(..., description="要设置的审批请求 ID 列表")
+
+
+@router.post("/timeout-settings", response_model=ApiResponse)
+async def set_approval_timeout(
+    data: TimeoutSettingsRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """设置审批超时参数"""
+    if data.timeout_action not in ("auto_approve", "auto_reject", "notify_only"):
+        raise HTTPException(status_code=400, detail="无效的超时动作")
+
+    request_ids = [uuid.UUID(rid) for rid in data.request_ids]
+    result = await db.execute(
+        select(ApprovalRequest).where(
+            ApprovalRequest.id.in_(request_ids),
+            ApprovalRequest.status == "pending",
+        )
+    )
+    requests = result.scalars().all()
+    for req in requests:
+        req.timeout_hours = data.timeout_hours
+        req.timeout_action = data.timeout_action
+
+    await db.flush()
+    return ApiResponse(message=f"已设置 {len(requests)} 条审批的超时参数")

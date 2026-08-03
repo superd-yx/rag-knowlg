@@ -12,6 +12,7 @@ export interface ApprovalTableProps {
   onAction?: (record: ApprovalRequest, action: 'approve' | 'reject') => void;
   onPreview?: (record: ApprovalRequest) => void;
   onWithdraw?: (record: ApprovalRequest) => void;
+  onRowClick?: (record: ApprovalRequest) => void;
 }
 
 /**
@@ -19,7 +20,7 @@ export interface ApprovalTableProps {
  * - 预览文件按钮：始终显示（只要传入 onPreview）
  * - 通过/驳回按钮：仅当当前登录用户是该请求的当前处理人时显示
  */
-export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview, onWithdraw }: ApprovalTableProps) {
+export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview, onWithdraw, onRowClick }: ApprovalTableProps) {
   const statusColor: Record<string, string> = {
     pending: 'processing', approved: 'success', rejected: 'error', recalled: 'warning', withdrawn: 'default',
   };
@@ -36,6 +37,7 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
         if (t === 'qa_pairs') return <Tag color="purple">QA对批量</Tag>;
         if (t === 'qa_deletion') return <Tag color="red">QA对删除</Tag>;
         if (t === 'document_access') return <Tag color="magenta">文档访问</Tag>;
+        if (t === 'knowledge_deletion') return <Tag color="volcano">知识删除</Tag>;
         return <Tag color="blue">知识条目</Tag>;
       } },
     { title: '知识条目/QA对所属', dataIndex: 'knowledge_title', key: 'knowledge_title', width: 200, ellipsis: true,
@@ -109,7 +111,7 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
       <Space>
         {onPreview && (
           <Button size="small" icon={<EyeOutlined />} onClick={() => onPreview(record)}>
-            {record.request_type === 'qa_deletion' ? '查看 QA 对' : (record.request_type === 'qa_pairs' ? '查看 QA 对' : '预览文件')}
+            {record.request_type === 'qa_deletion' || record.request_type === 'qa_pairs' ? '查看 QA 对' : '预览文件'}
           </Button>
         )}
         {showActions && onAction && record.status === 'pending' && isCurrentAssignee(record) && (
@@ -131,7 +133,16 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
   });
 
   return (
-    <Table columns={columns} dataSource={dataSource} rowKey="id" loading={loading}
-      pagination={{ pageSize: 20 }} />
+    <Table
+      columns={columns}
+      dataSource={dataSource}
+      rowKey="id"
+      loading={loading}
+      pagination={{ pageSize: 20 }}
+      onRow={(record) => ({
+        onClick: () => onRowClick?.(record),
+        style: { cursor: onRowClick ? 'pointer' : 'default' },
+      })}
+    />
   );
 }

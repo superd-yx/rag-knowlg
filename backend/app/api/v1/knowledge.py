@@ -555,7 +555,11 @@ async def delete_knowledge_item(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """删除知识条目"""
+    """删除知识条目
+
+    已审批通过的知识条目需走审批流程（knowledge_deletion 类型），
+    其他状态可直接删除。
+    """
     result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == item_id))
     item = result.scalar_one_or_none()
     if not item:
@@ -571,6 +575,42 @@ async def delete_knowledge_item(
     member = await _check_kb_member(db, item.kb_id, current_user)
     if member is None or member.role != "kb_admin":
         raise HTTPException(status_code=403, detail="需要知识库管理员权限才能删除")
+
+    # 已审批通过的知识条目删除需走审批流程
+    if item.status == "approved":
+        # 检查是否已存在 pending 的 knowledge_deletion 审批请求
+        existing_req = await db.execute(
+            select(ApprovalRequest).where(
+                ApprovalRequest.knowledge_id == item_id,
+                ApprovalRequest.request_type == "knowledge_deletion",
+                ApprovalRequest.status == "pending",
+            ).limit(1)
+        )
+        deletion_req = existing_req.scalar_one_or_none()
+        if deletion_req is None:
+            wf_result = await db.execute(
+                select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
+            )
+            workflow = wf_result.scalar_one_or_none()
+            deletion_req = ApprovalRequest(
+                workflow_id=workflow.id if workflow else None,
+                knowledge_id=item_id,
+                submitter_id=uuid.UUID(current_user["user_id"]),
+                status="pending",
+                current_step=0,
+                request_type="knowledge_deletion",
+                auto_check_result={"passed": True, "issues": []},
+            )
+            db.add(deletion_req)
+            await db.flush()
+
+        item.status = "pending_deletion"
+        return ApiResponse(
+            message="该知识条目已审批通过，删除请求已提交审批",
+            data={"approval_request_id": str(deletion_req.id), "needs_approval": True},
+        )
+
+    # 非已审批状态直接删除
     item_id_str = str(item.id)
     await db.delete(item)
     # 异步清理 Neo4j 知识图谱节点（失败不阻塞删除）
@@ -1153,6 +1193,9 @@ async def upload_documents_batch(
     new_items_count = 0
     _security_flag = _classification in ("confidential", "secret")
 
+    # 批量上传分组：同一批次的所有 ApprovalRequest 共享同一 batch_group
+    batch_group_id = uuid.uuid4() if not auto_approve else None
+
     for file in files:
         # 校验扩展名
         ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
@@ -1211,6 +1254,23 @@ async def upload_documents_batch(
             existing_item.updated_by = uuid.UUID(current_user["user_id"])
             existing_item.updated_at = datetime.utcnow()
 
+            # 覆盖已存在条目时同样进入审批流，并与本批次共享 batch_group
+            if not auto_approve and workflow:
+                _auto_check = {"passed": True, "issues": []}
+                if _security_flag:
+                    _auto_check["requires_security_review"] = True
+                    _auto_check["classification"] = _classification
+                db.add(ApprovalRequest(
+                    workflow_id=workflow.id,
+                    knowledge_id=existing_item.id,
+                    submitter_id=uuid.UUID(current_user["user_id"]),
+                    status="pending",
+                    current_step=1,
+                    request_type="knowledge_item",
+                    auto_check_result=_auto_check,
+                    batch_group=batch_group_id,
+                ))
+
             item_id = existing_item.id
             results.append({
                 "filename": file.filename,
@@ -1260,6 +1320,7 @@ async def upload_documents_batch(
                     current_step=1,
                     request_type="knowledge_item",
                     auto_check_result=_auto_check,
+                    batch_group=batch_group_id,
                 ))
 
             results.append({
@@ -1553,6 +1614,9 @@ async def _get_or_create_qa_approval_request(
     )
     approval_req = existing.scalar_one_or_none()
     if approval_req is not None:
+        # Bump updated_at to signal frontend that new QA pairs were added
+        approval_req.updated_at = datetime.utcnow()
+        await db.flush()
         return approval_req
 
     # 创建新的 qa_pairs 类型审批请求
@@ -1606,6 +1670,9 @@ async def _get_or_create_qa_deletion_request(
     )
     approval_req = existing.scalar_one_or_none()
     if approval_req is not None:
+        # Bump updated_at to signal frontend that new QA pairs were added
+        approval_req.updated_at = datetime.utcnow()
+        await db.flush()
         return approval_req
 
     wf_result = await db.execute(

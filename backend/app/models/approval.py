@@ -9,6 +9,7 @@ from sqlalchemy import (
     Text,
     Integer,
     DateTime,
+    Boolean,
     ForeignKey,
     UniqueConstraint,
     func,
@@ -35,15 +36,21 @@ class ApprovalRequest(Base):
     __tablename__ = "approval_requests"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    workflow_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("approval_workflows.id"), nullable=False)
+    workflow_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("approval_workflows.id"), nullable=True)
     knowledge_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("knowledge_items.id"), nullable=False)
     submitter_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="pending")
     current_step: Mapped[int] = mapped_column(Integer, default=0)
     auto_check_result: Mapped[dict] = mapped_column(JSON, default=dict)
     # Phase D: 审批请求类型，区分"知识条目审批"与"QA 对批量审批"与"文档访问审批"
-    # knowledge_item | qa_pairs | document_access（模块 A）
+    # knowledge_item | qa_pairs | qa_deletion | document_access | batch_upload | knowledge_deletion
     request_type: Mapped[str] = mapped_column(String(20), default="knowledge_item")
+    # 批量上传分组：同一批上传的多个审批请求共享同一 batch_group
+    batch_group: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    # 审批超时配置（小时数）
+    timeout_hours: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # 超时处理动作：'auto_approve' | 'auto_reject' | 'notify_only'
+    timeout_action: Mapped[str] = mapped_column(String(20), nullable=True)
     # Part B: 当前步骤主审批人（单人选一人主负责），由应用层在提交/推进/转审时设置
     current_assignee_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         Uuid, ForeignKey("users.id"), nullable=True
@@ -103,3 +110,20 @@ class ApprovalAssignee(Base):
             "request_id", "step", "user_id", name="uq_approval_assignees"
         ),
     )
+
+
+class ApprovalNotification(Base):
+    """审批通知模型"""
+    __tablename__ = "approval_notifications"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
+    request_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("approval_requests.id"), nullable=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    notification_type: Mapped[str] = mapped_column(String(30), default="info")
+    # info | approval_pending | approval_approved | approval_rejected | approval_delegated | approval_timeout_warning | approval_timeout
+    is_read: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

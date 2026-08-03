@@ -160,12 +160,17 @@ export interface ApprovalRequest {
   current_step_name?: string;
   workflow_steps?: any[];
   workflow_name?: string;
-  request_type?: string;  // 'knowledge_item' | 'qa_pairs' | 'qa_deletion' | 'document_access'
+  request_type?: string;  // 'knowledge_item' | 'qa_pairs' | 'qa_deletion' | 'document_access' | 'knowledge_deletion'
   qa_count?: number;      // 关联 QA 对数量（仅 qa_pairs 类型）
   // 模块 A：document_access 类型字段
   access_type?: 'preview' | 'download';
   doc_classification?: string;
   doc_item_title?: string;
+  // 批量分组
+  batch_group?: string;
+  // 超时配置
+  timeout_hours?: number;
+  timeout_action?: 'auto_approve' | 'auto_reject' | 'notify_only';
   created_at: string;
   updated_at?: string;
   current_assignee_id?: string;
@@ -192,6 +197,27 @@ export interface ApprovalRecordItem {
   delegate_to_employee_no?: string;
   delegate_reason?: string;
   created_at: string;
+}
+
+export interface ApprovalNotification {
+  id: string;
+  title: string;
+  content: string;
+  notification_type: string;
+  is_read: boolean;
+  request_id?: string;
+  created_at: string;
+}
+
+export interface ApprovalStats {
+  status_counts: Record<string, number>;
+  type_counts: Record<string, number>;
+  pending_by_type: Record<string, number>;
+  today_pending: number;
+  avg_processing_hours: number;
+  total_pending: number;
+  total_approved: number;
+  total_rejected: number;
 }
 
 export interface KnowledgeVersion {
