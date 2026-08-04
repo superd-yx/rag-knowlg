@@ -258,6 +258,17 @@ class ResponseGenerator:
         # [P1] 动态 top_k + 内容去重
         context = self._dedup_context(context)
         top_k = self._dynamic_top_k(context)
+
+        # [P2] 实体感知上下文标注：标记存在实体不匹配的 chunk，LLM 可据此判断相关性
+        entity_mismatch_warning = ""
+        for doc in context[:top_k]:
+            if doc.get("_entity_mismatch"):
+                entity_mismatch_warning = (
+                    "\n⚠️ 注意：部分参考文档可能与您询问的具体设备/工艺不完全匹配，"
+                    "请仅基于明确相关的文档回答，不相关的内容请忽略。\n"
+                )
+                break
+
         context_text = ""
         for i, doc in enumerate(context[:top_k]):
             relevance = doc.get("relevance_score")
@@ -328,6 +339,7 @@ class ResponseGenerator:
             "instruction": instruction,
             "attachment_section": attachment_section,
             "history_section": history_section,
+            "entity_mismatch_warning": entity_mismatch_warning,
         })
 
     def _fallback_response(self, query: str, context: List[Dict]) -> str:

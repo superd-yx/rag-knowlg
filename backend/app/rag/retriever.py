@@ -7,11 +7,13 @@
 3. 分数归一化：Reranker 分支用 sigmoid（绝对相关度），RRF 降级分支用 min-max（相对归一化）
 4. 文档位置行数：基于 chunk_index 估算 start_line/end_line
 5. 链路追踪：last_trace 记录 embedding/vector_search/keyword_search/rerank 4 子步骤耗时与状态
+6. [P2] 实体感知过滤：检索后检查 query 关键实体是否在 chunk 中出现，不相干内容降权
 """
 import asyncio
 import math
 import time
-from typing import List, Dict, Any, Optional
+import re
+from typing import List, Dict, Any, Optional, Set
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -271,6 +273,14 @@ class HybridRetriever:
         # RRF 融合排序
         merged = self._rrf_fusion(results)
 
+        # ===== [P2] 实体感知加权：RRF 融合后，对含 query 实体的 chunk 加权 =====
+        merged = self._entity_aware_boost(query, merged)
+
+        # ===== [P2] 实体感知过滤：检查 query 关键实体是否在 chunk 中出现 =====
+        # 在 Reranker 之前执行，让不相干 chunk 带着低分进入 reranker，
+        # 避免 reranker 因语义相似（如"CNC维护"和"SMT维护"都涉及"设备维护"）而误给高分
+        merged = self._entity_relevance_penalty(query, merged)
+
         # ===== 子步骤 4: Reranker 重排 =====
         if settings.RAG_ENABLE_RERANKER and len(merged) > 0:
             rr_start = time.time()
@@ -310,6 +320,128 @@ class HybridRetriever:
             logger.info(f"相关度阈值过滤：丢弃 {filtered_count} 条低于 {min_score} 的结果")
 
         return merged[:settings.RAG_RERANK_TOP_K]
+
+    # ==================== P2: 实体感知过滤 ====================
+
+    @staticmethod
+    def _extract_query_entities(query: str) -> Set[str]:
+        """从 query 中提取关键实体及其同义词，用于检索后实体相关性检查
+
+        仅提取有区分度的实体（设备名、工艺名、标准名等），
+        过滤掉通用词（维护、步骤、流程等）。
+        """
+        from app.rag.entity_extractor import entity_extractor, ENTITY_SYNONYMS
+
+        entities = entity_extractor.extract(query, max_entities=8)
+        if not entities:
+            return set()
+
+        # 收集实体名 + 所有同义词
+        entity_set: Set[str] = set()
+        for e in entities:
+            entity_set.add(e.name.lower())
+            for syn in (e.synonyms or []):
+                entity_set.add(syn.lower())
+
+        # 也添加 ENTITY_SYNONYMS 中的映射（处理未通过 jieba 分出的缩写）
+        query_lower = query.lower()
+        for abbr, full in ENTITY_SYNONYMS.items():
+            if abbr.lower() in query_lower:
+                entity_set.add(abbr.lower())
+                entity_set.add(full.lower())
+            if full.lower() in query_lower:
+                entity_set.add(full.lower())
+                entity_set.add(abbr.lower())
+
+        # 过滤掉过于通用的词（这些词在大多数 chunk 中都会出现，没有区分度）
+        _GENERIC_TERMS = {"维护", "保养", "检查", "操作", "流程", "步骤", "方法", "要求", "规范", "标准"}
+        entity_set = {e for e in entity_set if e not in _GENERIC_TERMS and len(e) >= 2}
+
+        return entity_set
+
+    def _entity_aware_boost(
+        self, query: str, results: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """[P2] 实体感知加权：对含 query 关键实体的 chunk 给予相关性加分
+
+        RRF 融合后，包含 query 关键实体的 chunk 获得 1.15x 相关性加权，
+        确保同设备/同工艺的文档优先排在前面。
+        """
+        if not results:
+            return results
+
+        query_entities = self._extract_query_entities(query)
+        if not query_entities:
+            return results
+
+        boosted = 0
+        for r in results:
+            content = (r.get("content") or "").lower()
+            title = (r.get("title") or r.get("item_title") or "").lower()
+
+            # 计算 entity 命中率
+            matched = sum(1 for e in query_entities if e in content or e in title)
+            if matched > 0:
+                old_score = r.get("relevance_score", 0.5)
+                # 命中越多实体，boost 越大
+                match_ratio = matched / len(query_entities)
+                boost = 1.0 + 0.15 * match_ratio  # 最多 1.15x
+                r["relevance_score"] = min(old_score * boost, 1.0)
+                boosted += 1
+
+        if boosted > 0:
+            logger.debug(
+                f"[P2] 实体加权: {boosted}/{len(results)} 条结果获得实体加分"
+            )
+
+        return results
+
+    def _entity_relevance_penalty(
+        self, query: str, results: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """[P2] 实体感知相关性惩罚：查询中的关键实体未出现在 chunk 中时降权
+
+        核心逻辑：
+        - 提取 query 中的关键实体（设备名/工艺名/标准名等）
+        - 对每个 chunk 检查是否包含至少一个 query 实体（或其同义词）
+        - 不包含任何 query 实体的 chunk → 相关性分数乘以 0.4（大幅降权）
+        - 例如："SMT贴片机维护" 的实体为 {smt, 贴片机, 表面贴装技术}
+          CNC 维护文档不包含这些实体 → 被降权 → 不会排在前面
+
+        仅当 query 有至少 1 个可区分实体时才执行过滤。
+        """
+        if not results:
+            return results
+
+        query_entities = self._extract_query_entities(query)
+        if not query_entities:
+            return results  # 无区分实体，不过滤
+
+        penalty_applied = 0
+        for r in results:
+            content = (r.get("content") or "").lower()
+            title = (r.get("title") or r.get("item_title") or "").lower()
+
+            # 检查 chunk 内容或标题中是否包含至少一个 query 实体
+            has_entity = any(
+                entity in content or entity in title
+                for entity in query_entities
+            )
+
+            if not has_entity:
+                # 实体不匹配：大幅降权
+                old_score = r.get("relevance_score", 0.5)
+                r["relevance_score"] = old_score * 0.4
+                r["_entity_mismatch"] = True
+                penalty_applied += 1
+
+        if penalty_applied > 0:
+            logger.info(
+                f"[P2] 实体感知过滤: query 实体={query_entities}, "
+                f"惩罚 {penalty_applied}/{len(results)} 条不匹配结果"
+            )
+
+        return results
 
     # ==================== P2: Multi-query 查询扩展 ====================
 

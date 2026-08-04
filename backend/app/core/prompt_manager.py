@@ -37,7 +37,7 @@ PROMPT_DEFINITIONS = {
         "name": "RAG 主回答",
         "description": "RAG 检索后 LLM 生成主回答的 prompt 模板。包含参考文档、附件、历史对话、用户问题。",
         "required_vars": ["query", "context_text", "instruction"],
-        "optional_vars": ["attachment_section", "history_section"],
+        "optional_vars": ["attachment_section", "history_section", "entity_mismatch_warning"],
     },
     "chitchat": {
         "name": "闲聊回复",
@@ -80,6 +80,7 @@ DEFAULT_PROMPTS: Dict[str, str] = {
 {{ attachment_section }}
 参考文档：
 {{ context_text }}
+{{ entity_mismatch_warning }}
 {{ history_section }}
 用户【新问题】：{{ query }}
 
