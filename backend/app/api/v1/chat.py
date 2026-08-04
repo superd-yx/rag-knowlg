@@ -682,7 +682,7 @@ async def rename_session(
 # ==================== 附件上传 ====================
 
 # 对话附件允许的文件类型
-_CHAT_ATTACHMENT_EXTS = {"txt", "csv", "json", "md", "pdf", "docx", "doc", "xlsx", "xls"}
+_CHAT_ATTACHMENT_EXTS = {"txt", "csv", "json", "md", "pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt"}
 # 单附件解析文本上限（字符）
 _CHAT_ATTACHMENT_MAX_TEXT = 50000
 
@@ -2343,25 +2343,45 @@ async def send_message(
 
     # 构建引用来源（供 SSE 推送与助手消息保存）
     # 使用 retriever 归一化后的 relevance_score，并透传 start_line/end_line
+    # 去重：同一文档被多次上传或重新解析会产生 chunk_id 不同但内容相同的 chunk，
+    # RRF 仅按 chunk_id 去重无法消除此类重复，需在构建 sources 时按内容哈希二次去重
+    import hashlib as _hashlib
+    seen_content_keys = set()      # 内容前 150 字符哈希，防止内容完全相同的 chunk
+    seen_title_chunk_keys = set()  # (title, chunk_index) 组合键，防止标题+片段序号相同的 chunk
     sources = []
+    dedup_removed = 0
     for d in retrieved_docs:
         title = d.get("title")
         if not title:
             # 标记异常：retriever 应已通过 _enrich_content 补齐 title
             logger.warning(f"检索结果缺少 title，chunk_id={d.get('chunk_id')}")
             title = "未知文档"
+        content_str = d.get("content", "") or ""
+        chunk_idx = d.get("chunk_index")
+        # 内容哈希去重（前 150 字符，与 generator._dedup_context 一致）
+        content_key = _hashlib.md5(content_str[:150].encode()).hexdigest()
+        # 标题+片段序号去重（同标题同片段视为重复，即使内容略有差异）
+        title_chunk_key = f"{title}|{chunk_idx}"
+        if content_key in seen_content_keys or title_chunk_key in seen_title_chunk_keys:
+            dedup_removed += 1
+            logger.info(f"去重过滤重复来源: title={title}, chunk_index={chunk_idx}, chunk_id={d.get('chunk_id')}")
+            continue
+        seen_content_keys.add(content_key)
+        seen_title_chunk_keys.add(title_chunk_key)
         sources.append(
             {
                 "title": title,
                 "chunk_id": d.get("chunk_id") or d.get("id"),
-                "content": d.get("content", ""),
-                "chunk_index": d.get("chunk_index"),
+                "content": content_str,
+                "chunk_index": chunk_idx,
                 "relevance_score": d.get("relevance_score", d.get("score", 0.0)),
                 "start_line": d.get("start_line"),
                 "end_line": d.get("end_line"),
                 "source": d.get("source", "document"),
             }
         )
+    if dedup_removed > 0:
+        logger.info(f"引用来源去重：移除 {dedup_removed} 条重复来源，剩余 {len(sources)} 条")
 
     # 流式生成回复
     async def generate_stream():

@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { Card, Table, Button, Input, Modal, Form, Select, Tag, Space, message, Upload, Popconfirm } from 'antd';
-import { PlusOutlined, SearchOutlined, ThunderboltOutlined, UploadOutlined, EditOutlined, DeleteOutlined } from '@ant-design/icons';
+import { PlusOutlined, SearchOutlined, ThunderboltOutlined, UploadOutlined, EditOutlined, DeleteOutlined, DownloadOutlined } from '@ant-design/icons';
 import { knowledgeApi } from '@/services/api';
 import type { QAPair, KnowledgeItem, KnowledgeBase } from '@/types';
 import type { ColumnsType } from 'antd/es/table';
@@ -23,33 +23,56 @@ export default function QAPairsTab() {
   const [selectedRowKeys, setSelectedRowKeys] = useState<string[]>([]);
   const [selectedBaseId, setSelectedBaseId] = useState<string | undefined>(undefined);
   const [selectedItemId, setSelectedItemId] = useState<string | undefined>(undefined);
+  const [statusFilter, setStatusFilter] = useState<string | undefined>(undefined);
+  const [qaTypeFilter, setQaTypeFilter] = useState<string | undefined>(undefined);
   const [form] = Form.useForm();
   const [editForm] = Form.useForm();
   const [newItemForm] = Form.useForm();
-  const [importText, setImportText] = useState('');
+  const [generateForm] = Form.useForm();
+  const [importForm] = Form.useForm();
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importing, setImporting] = useState(false);
   const [pageSize, setPageSize] = useState(10);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [generating, setGenerating] = useState(false);
 
   useEffect(() => {
-    loadQAPairs();
     loadItems();
     loadBases();
   }, []);
+
+  // 筛选条件变化时重新加载问答对
+  useEffect(() => {
+    loadQAPairs();
+  }, [selectedBaseId, selectedItemId, statusFilter, qaTypeFilter, currentPage, pageSize]);
 
   const loadQAPairs = async (searchKeyword?: string) => {
     setLoading(true);
     try {
       let res;
       if (searchKeyword && searchKeyword.trim()) {
-        res = await knowledgeApi.searchQAPairs(searchKeyword.trim());
+        const params: any = { page: currentPage, page_size: pageSize };
+        if (statusFilter) params.status = statusFilter;
+        if (qaTypeFilter) params.qa_type = qaTypeFilter;
+        console.log('[QA列表-搜索] 发送请求:', { keyword: searchKeyword.trim(), params });
+        res = await knowledgeApi.searchQAPairs(searchKeyword.trim(), params);
       } else {
-        const params: any = { page_size: 50 };
+        const params: any = { page: currentPage, page_size: pageSize };
         if (selectedBaseId) params.kb_id = selectedBaseId;
         if (selectedItemId) params.knowledge_id = selectedItemId;
+        if (statusFilter) params.status = statusFilter;
+        if (qaTypeFilter) params.qa_type = qaTypeFilter;
+        console.log('[QA列表-列表] 发送请求:', { params, 筛选条件: { selectedBaseId, selectedItemId, statusFilter, qaTypeFilter, currentPage, pageSize } });
         res = await knowledgeApi.listQAPairs(params);
       }
-      setQaPairs(res.data.data.items || []);
+      const items = res.data.data.items || [];
+      const totalCount = res.data.data.total || 0;
+      setQaPairs(items);
+      setTotal(totalCount);
+      console.log('[QA列表] 响应数据:', { 返回条数: items.length, total: totalCount, 状态分布: items.reduce((acc: Record<string, number>, item: any) => { acc[item.status] = (acc[item.status] || 0) + 1; return acc; }, {}) });
     } catch (err) {
-      console.error('Failed to load QA pairs:', err);
+      console.error('[QA列表] 加载失败:', err);
     } finally {
       setLoading(false);
     }
@@ -105,7 +128,21 @@ export default function QAPairsTab() {
   };
 
   const handleSearch = () => {
+    console.log('[QA搜索] 触发搜索:', { keyword, currentPage: 1 });
+    setCurrentPage(1);
     loadQAPairs(keyword);
+  };
+
+  const handleStatusChange = (val: string | undefined) => {
+    console.log('[QA筛选] 状态筛选变更:', { 旧值: statusFilter, 新值: val, 重置到第1页: true });
+    setStatusFilter(val);
+    setCurrentPage(1);
+  };
+
+  const handleQaTypeChange = (val: string | undefined) => {
+    console.log('[QA筛选] 类型筛选变更:', { 旧值: qaTypeFilter, 新值: val, 重置到第1页: true });
+    setQaTypeFilter(val);
+    setCurrentPage(1);
   };
 
   const handleAdd = async () => {
@@ -178,104 +215,129 @@ export default function QAPairsTab() {
   const handleBaseChange = (val: string | undefined) => {
     setSelectedBaseId(val);
     setSelectedItemId(undefined);
+    setCurrentPage(1);
   };
 
   const handleGenerate = async () => {
     try {
-      const values = await form.validateFields();
+      const values = await generateForm.validateFields();
       if (!values.knowledge_id) {
         message.warning('请选择知识条目');
         return;
       }
+      setGenerating(true);
       const res = await knowledgeApi.generateQAPairs(values.knowledge_id);
       message.success(res.data.message || '问答对生成成功');
       setGenerateModalOpen(false);
-      form.resetFields();
+      generateForm.resetFields();
       loadQAPairs();
     } catch (err: any) {
       if (err.response?.data?.detail) {
         message.error(err.response.data.detail);
       }
+    } finally {
+      setGenerating(false);
     }
   };
 
   const handleBatchImport = async () => {
     try {
-      if (!importText.trim()) {
-        message.warning('请输入问答对内容');
-        return;
-      }
-      const pairs: any[] = [];
-      // 始终以表单中选中的知识条目作为默认值，避免 JSON 解析成功但未取到 knowledge_id 时丢失
-      let knowledgeId = form.getFieldValue('knowledge_id') || '';
-
-      // Try to parse as JSON first
-      try {
-        const jsonData = JSON.parse(importText);
-        if (jsonData && typeof jsonData === 'object' && !Array.isArray(jsonData)) {
-          if (jsonData.knowledge_id) {
-            knowledgeId = jsonData.knowledge_id;
-          }
-          if (jsonData.pairs && Array.isArray(jsonData.pairs)) {
-            // 标准格式: {"knowledge_id":"xxx","pairs":[...]}
-            pairs.push(...jsonData.pairs);
-          } else {
-            // 扁平格式: {"问题1":"答案1","问题2":"答案2"}
-            for (const [q, a] of Object.entries(jsonData)) {
-              if (q === 'knowledge_id') continue;
-              if (q && a !== undefined && a !== null) {
-                pairs.push({ question: String(q), answer: String(a) });
-              }
-            }
-          }
-        } else if (Array.isArray(jsonData)) {
-          // 数组格式: [{"question":"...","answer":"..."}, ...]
-          for (const item of jsonData) {
-            if (item && item.question !== undefined && item.answer !== undefined) {
-              pairs.push({ question: String(item.question), answer: String(item.answer) });
-            }
-          }
-        }
-      } catch {
-        // Parse as TSV: question\tanswer per line
-        const lines = importText.trim().split('\n').filter(l => l.trim());
-        for (const line of lines) {
-          const parts = line.split('\t');
-          if (parts.length >= 2) {
-            pairs.push({ question: parts[0].trim(), answer: parts[1].trim() });
-          }
-        }
-      }
-
+      const knowledgeId = importForm.getFieldValue('knowledge_id');
       if (!knowledgeId) {
+        console.warn('[QA Excel导入] 未选择知识条目，取消导入');
         message.warning('请先选择知识条目');
         return;
       }
-      if (pairs.length === 0) {
-        message.warning('未解析到有效的问答对，请使用JSON或每行"问题\\t答案"格式');
+      if (!importFile) {
+        console.warn('[QA Excel导入] 未选择文件，取消导入');
+        message.warning('请上传 Excel 文件');
         return;
       }
-
-      const res = await knowledgeApi.batchImportQAPairs({ knowledge_id: knowledgeId, pairs });
-      message.success(res.data.message || '批量导入成功');
+      console.log('[QA Excel导入] 开始导入:', {
+        knowledge_id: knowledgeId,
+        filename: importFile.name,
+        fileSize: importFile.size,
+        fileSizeKB: (importFile.size / 1024).toFixed(1) + ' KB',
+        fileType: importFile.type,
+      });
+      setImporting(true);
+      const startTime = Date.now();
+      const res = await knowledgeApi.batchUploadQAPairs(knowledgeId, importFile);
+      const elapsed = Date.now() - startTime;
+      console.log('[QA Excel导入] 导入响应:', {
+        耗时ms: elapsed,
+        status: res.status,
+        message: res.data.message,
+        imported_count: res.data.data?.imported_count,
+        approval_request_id: res.data.data?.approval_request_id,
+      });
+      message.success(res.data.message || res.data.data?.message || '批量导入成功');
       setImportModalOpen(false);
-      setImportText('');
-      form.resetFields();
+      setImportFile(null);
+      importForm.resetFields();
       loadQAPairs();
     } catch (err: any) {
+      console.error('[QA Excel导入] 导入失败:', {
+        status: err.response?.status,
+        detail: err.response?.data?.detail,
+        filename: importFile?.name,
+        knowledge_id: importForm.getFieldValue('knowledge_id'),
+      });
       if (err.response?.data?.detail) {
         message.error(err.response.data.detail);
+      } else {
+        message.error('导入失败，请检查文件格式');
       }
+    } finally {
+      setImporting(false);
     }
   };
 
   const handleFileUpload = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      setImportText(e.target?.result as string);
-    };
-    reader.readAsText(file);
+    console.log('[QA Excel导入] 文件选择:', {
+      filename: file.name,
+      fileSize: file.size,
+      fileSizeKB: (file.size / 1024).toFixed(1) + ' KB',
+      fileType: file.type,
+    });
+    if (!file.name.toLowerCase().endsWith('.xlsx')) {
+      console.warn('[QA Excel导入] 文件格式不支持:', file.name);
+      message.warning('仅支持 .xlsx 格式的 Excel 文件');
+      return false;
+    }
+    console.log('[QA Excel导入] 文件校验通过，已保存到待上传状态');
+    setImportFile(file);
     return false;
+  };
+
+  const handleDownloadTemplate = async () => {
+    console.log('[QA模板下载] 开始下载 Excel 导入模板');
+    try {
+      const startTime = Date.now();
+      const res = await knowledgeApi.downloadQATemplate();
+      const elapsed = Date.now() - startTime;
+      console.log('[QA模板下载] 下载响应:', {
+        耗时ms: elapsed,
+        status: res.status,
+        dataSize: res.data?.size || 'N/A',
+        dataType: typeof res.data,
+      });
+      const blob = new Blob([res.data], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'qa_pairs_template.xlsx';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      console.log('[QA模板下载] 下载完成，已触发浏览器保存');
+    } catch (err: any) {
+      console.error('[QA模板下载] 下载失败:', { status: err.response?.status, message: err.message });
+      message.error('模板下载失败');
+    }
   };
 
   const columns: ColumnsType<QAPair> = [
@@ -363,8 +425,35 @@ export default function QAPairsTab() {
             allowClear
             style={{ width: 200 }}
             value={selectedItemId}
-            onChange={(val) => { setSelectedItemId(val); }}
+            onChange={(val) => { setSelectedItemId(val); setCurrentPage(1); }}
             options={filteredItems.map(i => ({ label: i.title, value: i.id }))}
+          />
+          <Select
+            placeholder="状态"
+            allowClear
+            style={{ width: 140 }}
+            value={statusFilter}
+            onChange={handleStatusChange}
+            options={[
+              { label: '待审核', value: 'pending_review' },
+              { label: '已审核', value: 'approved' },
+              { label: '已驳回', value: 'rejected' },
+              { label: '待删除', value: 'pending_deletion' },
+            ]}
+          />
+          <Select
+            placeholder="类型"
+            allowClear
+            style={{ width: 140 }}
+            value={qaTypeFilter}
+            onChange={handleQaTypeChange}
+            options={[
+              { label: '自动生成', value: 'auto' },
+              { label: '手动', value: 'manual' },
+              { label: '事实型', value: 'factual' },
+              { label: '推理型', value: 'reasoning' },
+              { label: '流程型', value: 'procedural' },
+            ]}
           />
         </Space>
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16, flexWrap: 'wrap', gap: 8 }}>
@@ -387,8 +476,8 @@ export default function QAPairsTab() {
               </Popconfirm>
             )}
             <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setAddModalOpen(true); }}>新增问答对</Button>
-            <Button icon={<UploadOutlined />} onClick={() => { form.resetFields(); setImportModalOpen(true); }}>批量导入</Button>
-            <Button icon={<ThunderboltOutlined />} onClick={() => { form.resetFields(); setGenerateModalOpen(true); }}>智能生成</Button>
+            <Button icon={<UploadOutlined />} onClick={() => { importForm.resetFields(); setImportModalOpen(true); }}>批量导入</Button>
+            <Button icon={<ThunderboltOutlined />} onClick={() => { generateForm.resetFields(); setGenerateModalOpen(true); }}>智能生成</Button>
           </Space>
         </div>
 
@@ -402,12 +491,20 @@ export default function QAPairsTab() {
             onChange: (keys) => setSelectedRowKeys(keys as string[]),
           }}
           pagination={{
+            current: currentPage,
             pageSize: pageSize,
+            total: total,
             showSizeChanger: true,
             pageSizeOptions: ['10', '20', '50', '100'],
-            showTotal: (total) => `共 ${total} 条`,
-            onShowSizeChange: (_current, size) => setPageSize(size),
-            onChange: (_page, size) => setPageSize(size),
+            showTotal: (t) => `共 ${t} 条`,
+            onShowSizeChange: (_current, size) => {
+              setPageSize(size);
+              setCurrentPage(1);
+            },
+            onChange: (page, size) => {
+              setCurrentPage(page);
+              setPageSize(size);
+            },
           }}
           scroll={{ x: 1200 }}
         />
@@ -446,8 +543,16 @@ export default function QAPairsTab() {
       </Modal>
 
       {/* 批量导入 Modal */}
-      <Modal title="批量导入问答对" open={importModalOpen} onOk={handleBatchImport} onCancel={() => setImportModalOpen(false)} width={700}>
-        <Form form={form} layout="vertical">
+      <Modal
+        title="批量导入问答对"
+        open={importModalOpen}
+        onOk={handleBatchImport}
+        confirmLoading={importing}
+        onCancel={() => { setImportModalOpen(false); setImportFile(null); }}
+        width={600}
+        okText={importing ? '导入中…' : '确定导入'}
+      >
+        <Form form={importForm} layout="vertical">
           <Form.Item label="关联知识条目" name="knowledge_id" rules={[{ required: true, message: '请选择知识条目' }]}>
             <Select placeholder="选择知识条目" showSearch optionFilterProp="children">
               {items.map((item) => (
@@ -456,23 +561,32 @@ export default function QAPairsTab() {
             </Select>
           </Form.Item>
         </Form>
-        <div style={{ marginBottom: 8 }}>
-          <Upload showUploadList={false} beforeUpload={handleFileUpload} accept=".json,.csv,.txt">
-            <Button icon={<UploadOutlined />}>上传文件</Button>
-          </Upload>
-          <span style={{ marginLeft: 8, color: '#999', fontSize: 12 }}>支持 JSON 或每行"问题\\t答案"格式</span>
+        <div style={{ marginBottom: 12, padding: 12, background: '#fafafa', borderRadius: 6 }}>
+          <div style={{ marginBottom: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span style={{ fontSize: 13, color: '#666' }}>请先下载导入模板，按格式填写后上传</span>
+            <Button type="link" icon={<DownloadOutlined />} onClick={handleDownloadTemplate} size="small">
+              下载导入模板
+            </Button>
+          </div>
         </div>
-        <Input.TextArea
-          rows={10}
-          placeholder={'JSON格式:\n{"knowledge_id":"xxx","pairs":[{"question":"...","answer":"..."}]}\n\n或每行格式:\n问题1\\t答案1\n问题2\\t答案2'}
-          value={importText}
-          onChange={(e) => setImportText(e.target.value)}
-        />
+        <Upload
+          showUploadList
+          maxCount={1}
+          beforeUpload={handleFileUpload}
+          accept=".xlsx"
+          onRemove={() => { setImportFile(null); return true; }}
+          fileList={importFile ? [{ uid: '-1', name: importFile.name, status: 'done' }] : []}
+        >
+          <Button icon={<UploadOutlined />}>选择 Excel 文件</Button>
+        </Upload>
+        <div style={{ marginTop: 8, color: '#999', fontSize: 12 }}>
+          支持 .xlsx 格式，表头需包含 question 和 answer 列（qa_type 列可选）
+        </div>
       </Modal>
 
       {/* 智能生成 Modal */}
-      <Modal title="智能生成问答对" open={generateModalOpen} onOk={handleGenerate} onCancel={() => setGenerateModalOpen(false)} width={600}>
-        <Form form={form} layout="vertical">
+      <Modal title="智能生成问答对" open={generateModalOpen} onOk={handleGenerate} confirmLoading={generating} onCancel={() => setGenerateModalOpen(false)} width={600} okText={generating ? '生成中…' : '确定'}>
+        <Form form={generateForm} layout="vertical">
           <Form.Item label="选择知识条目" name="knowledge_id" rules={[{ required: true, message: '请选择知识条目' }]}>
             <Select placeholder="选择知识条目" showSearch optionFilterProp="children">
               {items.map((item) => (

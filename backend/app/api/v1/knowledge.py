@@ -2,14 +2,16 @@
 知识库管理 API
 """
 import os
+import io
 import uuid
 import hashlib
 import difflib
+import asyncio
 import aiofiles
 from datetime import datetime
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Header
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, update
 from sqlalchemy.orm import aliased
@@ -638,6 +640,8 @@ _MEDIA_TYPE_BY_FILE_TYPE = {
     "csv": "text/csv",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "ppt": "application/vnd.ms-powerpoint",
 }
 
 
@@ -1423,12 +1427,19 @@ async def get_upload_status(
 async def list_qa_pairs(
     knowledge_id: Optional[uuid.UUID] = None,
     kb_id: Optional[uuid.UUID] = None,
+    status: Optional[str] = Query(None, description="按状态筛选: pending_review/approved/rejected/pending_deletion"),
+    qa_type: Optional[str] = Query(None, description="按类型筛选: auto/manual/factual/reasoning/procedural"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """获取问答对列表"""
+    logger.info(
+        f"[QA列表] 收到请求: knowledge_id={knowledge_id}, kb_id={kb_id}, "
+        f"status={status}, qa_type={qa_type}, page={page}, page_size={page_size}, "
+        f"user={current_user.get('user_id')}, role={current_user.get('role')}"
+    )
     query = select(QAPair).join(
         KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
     ).join(
@@ -1445,6 +1456,12 @@ async def list_qa_pairs(
     if kb_id:
         query = query.where(KnowledgeItem.kb_id == kb_id)
         count_base = count_base.where(KnowledgeItem.kb_id == kb_id)
+    if status:
+        query = query.where(QAPair.status == status)
+        count_base = count_base.where(QAPair.status == status)
+    if qa_type:
+        query = query.where(QAPair.qa_type == qa_type)
+        count_base = count_base.where(QAPair.qa_type == qa_type)
 
     # S-5: 非超管仅查看本租户问答对
     user_tenant = _user_tenant_filter(current_user)
@@ -1458,6 +1475,12 @@ async def list_qa_pairs(
     total = (await db.execute(count_base)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(QAPair.created_at.desc()))
     pairs = result.scalars().all()
+
+    logger.info(
+        f"[QA列表] 查询完成: total={total}, 返回条数={len(pairs)}, "
+        f"page={page}, page_size={page_size}, "
+        f"状态分布={ {s: sum(1 for p in pairs if p.status == s) for s in set(p.status for p in pairs)} }"
+    )
 
     return ApiResponse(data={
         "items": [QAPairResponse.model_validate(p).model_dump(mode="json") for p in pairs],
@@ -1488,6 +1511,20 @@ async def generate_qa_pairs(
 
     if not item.content:
         raise HTTPException(status_code=400, detail="知识条目内容为空")
+
+    # 防重复生成：检查该知识条目是否已有自动生成的问答对
+    existing_count_result = await db.execute(
+        select(func.count()).select_from(QAPair).where(
+            QAPair.knowledge_id == item_id,
+            QAPair.qa_type == 'auto',
+        )
+    )
+    existing_count = existing_count_result.scalar()
+    if existing_count > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"该知识条目已生成过 {existing_count} 个问答对，不可重复生成。如需重新生成，请先删除已有的自动生成问答对。"
+        )
 
     # 获取切片
     chunks_result = await db.execute(
@@ -1618,6 +1655,234 @@ async def batch_import_qa_pairs(
 
     await db.flush()
     await _update_qa_count(approval_req, db)
+
+    return ApiResponse(
+        message=f"成功导入 {count} 个问答对，已合并到审批流",
+        data={"imported_count": count, "approval_request_id": str(approval_req.id)},
+    )
+
+
+@router.get("/qa-pairs/import-template")
+async def download_qa_import_template(
+    current_user: dict = Depends(get_current_user),
+):
+    """下载问答对 Excel 导入模板"""
+    logger.info(f"[QA模板下载] 用户={current_user.get('user_id')} 请求下载 Excel 导入模板")
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "问答对导入"
+
+    # 表头
+    headers = ["question", "answer", "qa_type"]
+    header_font = Font(bold=True, color="FFFFFF")
+    header_fill = PatternFill(start_color="1677FF", end_color="1677FF", fill_type="solid")
+    header_align = Alignment(horizontal="center", vertical="center")
+    for col_idx, header in enumerate(headers, 1):
+        cell = ws.cell(row=1, column=col_idx, value=header)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = header_align
+
+    # 示例数据
+    examples = [
+        ["设备的日常保养流程是什么？", "设备日常保养包括开机前检查、运行中监控和停机后清洁三个步骤...", "factual"],
+        ["如何处理设备报警？", "首先查看报警代码，查阅故障手册，按规程进行排查和复位...", "procedural"],
+    ]
+    for row_idx, row_data in enumerate(examples, 2):
+        for col_idx, value in enumerate(row_data, 1):
+            ws.cell(row=row_idx, column=col_idx, value=value)
+
+    # 列宽
+    ws.column_dimensions["A"].width = 40
+    ws.column_dimensions["B"].width = 60
+    ws.column_dimensions["C"].width = 15
+
+    # 说明 sheet
+    ws2 = wb.create_sheet("填写说明")
+    instructions = [
+        ["字段", "说明", "是否必填"],
+        ["question", "问题内容", "是"],
+        ["answer", "答案内容", "是"],
+        ["qa_type", "问答类型：factual(事实型)/reasoning(推理型)/procedural(流程型)/manual(手动)，留空默认 manual", "否"],
+        ["", "", ""],
+        ["注意事项", "", ""],
+        ["1. 第一行为表头，请勿修改或删除", "", ""],
+        ["2. 示例数据（第2-3行）可删除，请替换为实际数据", "", ""],
+        ["3. 空行将被自动跳过", "", ""],
+        ["4. question 和 answer 列不能为空", "", ""],
+    ]
+    for row_idx, row_data in enumerate(instructions, 1):
+        for col_idx, value in enumerate(row_data, 1):
+            ws2.cell(row=row_idx, column=col_idx, value=value)
+    ws2.column_dimensions["A"].width = 80
+    ws2.column_dimensions["B"].width = 40
+    ws2.column_dimensions["C"].width = 12
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    file_bytes = buf.getvalue()
+
+    logger.info(f"[QA模板下载] 生成成功: 文件大小={len(file_bytes)} bytes, 用户={current_user.get('user_id')}")
+
+    return Response(
+        content=file_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=qa_pairs_template.xlsx"},
+    )
+
+
+@router.post("/qa-pairs/batch-upload", response_model=ApiResponse)
+async def batch_upload_qa_pairs(
+    knowledge_id: str = Form(...),
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """通过 Excel 文件批量导入问答对
+
+    支持的 Excel 格式：.xlsx
+    表头：question, answer, qa_type（qa_type 可选，留空默认 manual）
+    """
+    # 校验文件扩展名
+    filename = file.filename or ""
+    logger.info(
+        f"[QA Excel导入] 收到请求: filename='{filename}', knowledge_id={knowledge_id}, "
+        f"user={current_user.get('user_id')}, role={current_user.get('role')}"
+    )
+    if not filename.lower().endswith(".xlsx"):
+        logger.warning(f"[QA Excel导入] 文件格式错误: filename='{filename}', 仅支持 .xlsx")
+        raise HTTPException(status_code=400, detail="仅支持 .xlsx 格式的 Excel 文件")
+
+    # 校验文件大小（限制 10MB）
+    content = await file.read()
+    logger.info(f"[QA Excel导入] 文件读取完成: filename='{filename}', size={len(content)} bytes ({len(content)/1024:.1f} KB)")
+    if len(content) > 10 * 1024 * 1024:
+        logger.warning(f"[QA Excel导入] 文件超限: size={len(content)} bytes, 限制=10MB")
+        raise HTTPException(status_code=400, detail="文件大小不能超过 10MB")
+
+    # 校验知识条目存在 + 租户归属
+    try:
+        kid = uuid.UUID(knowledge_id)
+    except (ValueError, AttributeError):
+        logger.warning(f"[QA Excel导入] knowledge_id 格式错误: {knowledge_id}")
+        raise HTTPException(status_code=400, detail="知识条目 ID 格式错误")
+
+    result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == kid))
+    item = result.scalar_one_or_none()
+    if not item:
+        logger.warning(f"[QA Excel导入] 知识条目不存在: knowledge_id={kid}")
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        logger.warning(f"[QA Excel导入] 知识库不存在: kb_id={item.kb_id}")
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+    logger.info(f"[QA Excel导入] 知识条目校验通过: item_title='{item.title}', kb_name='{kb.name}', knowledge_id={kid}")
+
+    # 解析 Excel
+    from openpyxl import load_workbook
+
+    def _parse_excel(content_bytes: bytes):
+        wb = load_workbook(io.BytesIO(content_bytes), data_only=True)
+        ws = wb.active
+        rows = list(ws.iter_rows(values_only=True))
+        if not rows:
+            logger.warning(f"[QA Excel导入] Excel 文件为空: filename='{filename}'")
+            return [], "Excel 文件为空"
+
+        # 第 1 行为表头，定位列索引
+        header_row = [str(c or "").strip().lower() for c in rows[0]]
+        logger.info(f"[QA Excel导入] 表头解析: header_row={header_row}, 总行数(含表头)={len(rows)}")
+        col_map = {}
+        for idx, h in enumerate(header_row):
+            if h in ("question", "问题") and "question" not in col_map:
+                col_map["question"] = idx
+            elif h in ("answer", "答案") and "answer" not in col_map:
+                col_map["answer"] = idx
+            elif h in ("qa_type", "类型", "type") and "qa_type" not in col_map:
+                col_map["qa_type"] = idx
+
+        logger.info(f"[QA Excel导入] 列映射: col_map={col_map}")
+
+        if "question" not in col_map or "answer" not in col_map:
+            logger.warning(f"[QA Excel导入] 表头缺少必要列: col_map={col_map}, 需要question和answer")
+            return [], "表头缺少 question 或 answer 列，请下载模板按格式填写"
+
+        pairs = []
+        skipped_empty = 0
+        for row in rows[1:]:
+            q_val = row[col_map["question"]] if col_map["question"] < len(row) else None
+            a_val = row[col_map["answer"]] if col_map["answer"] < len(row) else None
+            t_val = row[col_map["qa_type"]] if "qa_type" in col_map and col_map["qa_type"] < len(row) else None
+            # 跳过空行
+            if not q_val or not str(q_val).strip():
+                skipped_empty += 1
+                continue
+            if not a_val or not str(a_val).strip():
+                skipped_empty += 1
+                continue
+            qa_type = str(t_val).strip().lower() if t_val else "manual"
+            if qa_type not in ("factual", "reasoning", "procedural", "manual", "auto"):
+                qa_type = "manual"
+            pairs.append({
+                "question": str(q_val).strip(),
+                "answer": str(a_val).strip(),
+                "qa_type": qa_type,
+            })
+        logger.info(f"[QA Excel导入] 数据行解析完成: 有效={len(pairs)}, 跳过空行={skipped_empty}, 数据行总数={len(rows)-1}")
+        return pairs, None
+
+    pairs, parse_error = await asyncio.to_thread(_parse_excel, content)
+    if parse_error:
+        logger.warning(f"[QA Excel导入] 解析失败: error={parse_error}, filename='{filename}'")
+        raise HTTPException(status_code=400, detail=parse_error)
+    if not pairs:
+        logger.warning(f"[QA Excel导入] 未解析到有效问答对: filename='{filename}'")
+        raise HTTPException(status_code=400, detail="未解析到有效的问答对，请检查文件内容")
+
+    # 打印前3条和后1条作为示例
+    sample_log = " | ".join([f"[{p['qa_type']}] Q:{p['question'][:30]}..." for p in pairs[:3]])
+    logger.info(f"[QA Excel导入] 解析到 {len(pairs)} 条问答对, 前3条示例: {sample_log}")
+    if len(pairs) > 3:
+        last = pairs[-1]
+        logger.info(f"[QA Excel导入] 最后1条: [{last['qa_type']}] Q:{last['question'][:30]}...")
+
+    # 限制单次导入数量
+    if len(pairs) > 5000:
+        logger.warning(f"[QA Excel导入] 超过单次上限: count={len(pairs)}, 限制=5000")
+        raise HTTPException(status_code=400, detail="单次导入不能超过 5000 条问答对")
+
+    # Phase D: 获取或创建 qa_pairs 类型的 ApprovalRequest
+    approval_req = await _get_or_create_qa_approval_request(kid, current_user, db)
+    logger.info(f"[QA Excel导入] 审批请求准备: approval_request_id={approval_req.id}, knowledge_id={kid}")
+
+    count = 0
+    for pair in pairs:
+        qa = QAPair(
+            knowledge_id=kid,
+            question=pair["question"],
+            answer=pair["answer"],
+            qa_type=pair["qa_type"],
+            quality_score=0.8,
+            status="pending_review",
+            approval_request_id=approval_req.id,
+        )
+        db.add(qa)
+        count += 1
+
+    await db.flush()
+    await _update_qa_count(approval_req, db)
+
+    logger.info(
+        f"[QA Excel导入] 导入完成: filename='{filename}', knowledge_id={kid}, "
+        f"imported_count={count}, approval_request_id={approval_req.id}, "
+        f"user={current_user.get('user_id')}"
+    )
 
     return ApiResponse(
         message=f"成功导入 {count} 个问答对，已合并到审批流",
@@ -1871,12 +2136,18 @@ async def batch_delete_qa_pairs(
 @router.get("/qa-pairs/search", response_model=ApiResponse)
 async def search_qa_pairs(
     keyword: str = Query(..., min_length=1),
+    status: Optional[str] = Query(None, description="按状态筛选: pending_review/approved/rejected/pending_deletion"),
+    qa_type: Optional[str] = Query(None, description="按类型筛选: auto/manual/factual/reasoning/procedural"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """搜索问答对"""
+    logger.info(
+        f"[QA搜索] 收到请求: keyword='{keyword}', status={status}, qa_type={qa_type}, "
+        f"page={page}, page_size={page_size}, user={current_user.get('user_id')}"
+    )
     query = select(QAPair).where(
         (QAPair.question.ilike(f"%{keyword}%")) | (QAPair.answer.ilike(f"%{keyword}%"))
     ).join(
@@ -1891,6 +2162,12 @@ async def search_qa_pairs(
     ).join(
         KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
     )
+    if status:
+        query = query.where(QAPair.status == status)
+        count_base = count_base.where(QAPair.status == status)
+    if qa_type:
+        query = query.where(QAPair.qa_type == qa_type)
+        count_base = count_base.where(QAPair.qa_type == qa_type)
 
     # S-5: 非超管仅搜索本租户问答对
     user_tenant = _user_tenant_filter(current_user)
@@ -1904,6 +2181,11 @@ async def search_qa_pairs(
     total = (await db.execute(count_base)).scalar()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(QAPair.ask_count.desc()))
     pairs = result.scalars().all()
+
+    logger.info(
+        f"[QA搜索] 查询完成: keyword='{keyword}', total={total}, 返回条数={len(pairs)}, "
+        f"状态分布={ {s: sum(1 for p in pairs if p.status == s) for s in set(p.status for p in pairs)} }"
+    )
 
     return ApiResponse(data={
         "items": [QAPairResponse.model_validate(p).model_dump(mode="json") for p in pairs],
@@ -1949,6 +2231,8 @@ async def search_knowledge(
         # 避免用户在对话中引用后无法处理（技能路径下静默跳过会导致输出数量不符）
         KnowledgeItem.content.isnot(None),
         KnowledgeItem.content != '',
+        # 仅允许搜索已审批入库的知识条目，未审核的不显示在搜索列表里
+        KnowledgeItem.status == 'approved',
     )
     if kb_id:
         query = query.where(KnowledgeItem.kb_id == kb_id)

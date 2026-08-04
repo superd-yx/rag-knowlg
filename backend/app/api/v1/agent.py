@@ -553,6 +553,12 @@ async def list_templates(
 
 @router.get("/templates/market", response_model=List[AgentTemplateResponse])
 async def list_market_templates(
+    task_type: Optional[str] = Query(None, description="任务类型筛选"),
+    keyword: Optional[str] = Query(None, description="搜索关键词"),
+    order_by: Optional[str] = Query("usage", description="排序字段: usage/rating/created/name"),
+    order_dir: Optional[str] = Query("desc", description="排序方向: asc/desc"),
+    page: int = Query(1, ge=1, description="页码"),
+    page_size: int = Query(20, ge=1, le=100, description="每页数量"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -563,9 +569,38 @@ async def list_market_templates(
     query = select(AgentTemplate).where(
         AgentTemplate.status == "published",
         AgentTemplate.visibility.in_(["marketplace", "shared"]),
-    ).order_by(AgentTemplate.created_at.asc())
+    )
+    if task_type:
+        query = query.where(AgentTemplate.task_type == task_type)
+    if keyword:
+        query = query.where(
+            or_(
+                AgentTemplate.display_name.ilike(f"%{keyword}%"),
+                AgentTemplate.name.ilike(f"%{keyword}%"),
+                AgentTemplate.description.ilike(f"%{keyword}%"),
+            )
+        )
+
+    # 排序
+    order_map = {
+        "usage": AgentTemplate.usage_count,
+        "rating": AgentTemplate.rating_avg,
+        "created": AgentTemplate.created_at,
+        "name": AgentTemplate.display_name,
+    }
+    order_col = order_map.get(order_by, AgentTemplate.usage_count)
+    if order_dir == "asc":
+        query = query.order_by(order_col.asc())
+    else:
+        query = query.order_by(order_col.desc())
+
+    # 分页
+    count_query = select(func.count()).select_from(query.subquery())
+    total = (await db.execute(count_query)).scalar() or 0
+    query = query.offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(query)
-    return result.scalars().all()
+    items = result.scalars().all()
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
 @router.get("/templates/my", response_model=List[AgentTemplateResponse])
@@ -1022,6 +1057,49 @@ async def cancel_session(
     session.error_message = "用户手动取消"
     await db.commit()
     return ApiResponse(message="已取消")
+
+
+@router.post("/sessions/{session_id}/retry", response_model=ApiResponse)
+async def retry_session(
+    session_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """重试失败的 Agent 会话"""
+    session = await db.get(AgentSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if session.user_id != uuid.UUID(current_user["user_id"]) and current_user.get("role") not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权操作他人会话")
+    if session.status != "failed":
+        raise HTTPException(status_code=400, detail="仅失败的会话可以重试")
+
+    # 获取原 Agent 模板
+    template = await db.get(AgentTemplate, session.agent_template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="Agent 模板不存在")
+
+    # 创建新会话
+    new_session = AgentSession(
+        agent_template_id=session.agent_template_id,
+        user_id=session.user_id,
+        input_text=session.input_text,
+        knowledge_item_ids=session.knowledge_item_ids,
+        skill_ids=session.skill_ids,
+        name=template.display_name,
+        task_type=template.task_type,
+        status="running",
+    )
+    db.add(new_session)
+    await db.commit()
+    await db.refresh(new_session)
+
+    # 异步执行
+    from app.rag.agent_engine import execute_agent_session
+    import asyncio
+    asyncio.create_task(execute_agent_session(new_session.id, db))
+
+    return ApiResponse(message="已重新执行", data={"session_id": str(new_session.id)})
 
 
 # ==================== 统计 ====================

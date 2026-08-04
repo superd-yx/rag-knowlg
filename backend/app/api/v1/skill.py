@@ -380,6 +380,10 @@ async def delete_template(
 async def list_market_skills(
     category: Optional[str] = Query(None, description="分类筛选"),
     keyword: Optional[str] = Query(None, description="搜索关键词"),
+    order_by: Optional[str] = Query("usage", description="排序字段: usage/rating/created/name"),
+    order_dir: Optional[str] = Query("desc", description="排序方向: asc/desc"),
+    page: int = Query(1, ge=1, description="页码"),
+    page_size: int = Query(20, ge=1, le=100, description="每页数量"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -398,9 +402,27 @@ async def list_market_skills(
         query = query.where(
             or_(Skill.display_name.ilike(f"%{keyword}%"), Skill.description.ilike(f"%{keyword}%"))
         )
-    query = query.order_by(Skill.usage_count.desc(), Skill.rating_avg.desc())
+
+    # 排序
+    order_map = {
+        "usage": Skill.usage_count,
+        "rating": Skill.rating_avg,
+        "created": Skill.created_at,
+        "name": Skill.display_name,
+    }
+    order_col = order_map.get(order_by, Skill.usage_count)
+    if order_dir == "asc":
+        query = query.order_by(order_col.asc())
+    else:
+        query = query.order_by(order_col.desc())
+
+    # 分页
+    count_query = select(func.count()).select_from(query.subquery())
+    total = (await db.execute(count_query)).scalar() or 0
+    query = query.offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(query)
-    return result.scalars().all()
+    items = result.scalars().all()
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
 @router.get("/my", response_model=List[SkillResponse])

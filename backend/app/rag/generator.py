@@ -314,12 +314,12 @@ class ResponseGenerator:
         # 附件场景下强调基于附件回答；有历史对话时强调回答新问题、禁止复述历史答案
         # 针对 Qwen2.5-1.5B 小模型优化：精简指令 + 强化"必须基于 context 回答"
         # 避免小模型过度执行"如果没有请说明"导致回答"未找到"
+        # 引用来源由前端参考来源功能展示，不在回答文本中添加 [参考文档 N] 标记
         has_attachments = bool(attachments)
         instruction_parts = ["请严格基于以上参考文档回答用户问题"]
         if has_attachments:
             instruction_parts.append("优先从【用户上传附件】中提取与问题相关的内容作答")
         instruction_parts.append("参考文档中包含相关信息时必须引用，不得回答未找到")
-        instruction_parts.append("回答中请标注引用来源，如 [参考文档 1]")
         instruction_parts.append("如果参考文档中确实没有任何相关信息，请明确回答'知识库中未找到相关内容'")
         if has_history:
             instruction_parts.append("【重要】用户现在提出了新问题，请针对新问题作答，不要复述历史对话中的答案")

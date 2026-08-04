@@ -1,7 +1,7 @@
 'use client';
 import React from 'react';
 import { Card, Table, Button, Input, Select, Tag, Space } from 'antd';
-import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined, FolderOpenOutlined } from '@ant-design/icons';
+import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined, FolderOpenOutlined, CheckCircleOutlined } from '@ant-design/icons';
 import { KnowledgeBase, KnowledgeItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
 
 export interface KnowledgeTableProps {
@@ -20,6 +20,7 @@ export interface KnowledgeTableProps {
   onViewVersions: (record: KnowledgeItem) => void;
   onDelete: (id: string) => void;
   onDownload: (record: KnowledgeItem) => void;
+  onResubmit: (record: KnowledgeItem) => void;
 }
 
 /**
@@ -42,6 +43,7 @@ export default function KnowledgeTable({
   onViewVersions,
   onDelete,
   onDownload,
+  onResubmit,
 }: KnowledgeTableProps) {
   const statusColor: Record<string, string> = {
     draft: 'default', pending_review: 'processing', approved: 'success', rejected: 'error', archived: 'warning', parsed: 'cyan', indexed: 'blue', failed: 'error',
@@ -74,12 +76,15 @@ export default function KnowledgeTable({
       render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
     { title: '最后修改时间', dataIndex: 'updated_at', key: 'updated_at', width: 180,
       render: (text: string) => text ? new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(text)) : '-' },
-    { title: '操作', key: 'actions', width: 200,
+    { title: '操作', key: 'actions', width: 240,
       render: (_: any, record: KnowledgeItem) => (
         <Space>
           <Button type="text" size="small" icon={<DownloadOutlined />} aria-label="下载" title={record.file_type ? '下载' : '无原文件可下载'} disabled={!record.file_type} onClick={() => onDownload(record)} />
           <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => onEdit(record)} />
           <Button type="text" size="small" icon={<HistoryOutlined />} aria-label="版本历史" onClick={() => onViewVersions(record)} />
+          {record.status === 'rejected' && (
+            <Button type="text" size="small" icon={<CheckCircleOutlined />} aria-label="重新提交审批" title="重新提交审批" style={{ color: '#52c41a' }} onClick={() => onResubmit(record)} />
+          )}
           <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => onDelete(record.id)} aria-label="删除" />
         </Space>
       ),

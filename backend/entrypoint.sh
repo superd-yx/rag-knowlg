@@ -48,5 +48,6 @@ python -m app.rag.init_indexes || echo "[entrypoint] init_indexes failed, contin
 echo "[entrypoint] 索引初始化步骤完成"
 
 # 启动 uvicorn（替换当前进程，便于接收 SIGTERM 等信号）
+# workers=1 避免多 worker 各自加载 embedding/reranker 模型导致 OOM
 echo "[entrypoint] 启动 uvicorn..."
-exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2
+exec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1

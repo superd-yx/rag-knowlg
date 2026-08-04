@@ -416,14 +416,61 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
   }
 
   if (ft === 'ppt' || ft === 'pptx') {
+    // 将解析后的文本按 ## Slide N 分隔为幻灯片卡片
+    const slides = (content || '').split(/\n## Slide \d+/).filter((s: string) => s.trim());
     return (
-      <div style={{ maxHeight: 600, overflow: 'auto' }}>
-        <Alert
-          type="info"
-          message="PPT 文件预览暂不支持在线渲染，以下为解析后文本"
-          style={{ marginBottom: 12 }}
-        />
-        <Paragraph style={{ whiteSpace: 'pre-wrap' }}>{content}</Paragraph>
+      <div style={{ maxHeight: 600, overflow: 'auto', padding: '8px 4px' }}>
+        {slides.length > 0 ? (
+          slides.map((slideText: string, idx: number) => {
+            const lines = slideText.trim().split('\n').filter((l: string) => l.trim());
+            const titleLine = lines[0] || '';
+            const bodyLines = lines.slice(1);
+            return (
+              <div key={idx} style={{
+                marginBottom: 16,
+                border: '1px solid #e8e8e8',
+                borderRadius: 8,
+                overflow: 'hidden',
+                background: '#fff',
+                boxShadow: '0 1px 4px rgba(0,0,0,0.06)',
+              }}>
+                <div style={{
+                  padding: '8px 16px',
+                  background: 'linear-gradient(135deg, #1677ff 0%, #4096ff 100%)',
+                  color: '#fff',
+                  fontSize: 13,
+                  fontWeight: 600,
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                }}>
+                  <span style={{
+                    display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+                    width: 22, height: 22, borderRadius: '50%',
+                    background: 'rgba(255,255,255,0.25)', fontSize: 11, fontWeight: 700,
+                  }}>{idx + 1}</span>
+                  {titleLine || `幻灯片 ${idx + 1}`}
+                </div>
+                <div style={{ padding: '12px 16px' }}>
+                  {bodyLines.length > 0 ? (
+                    bodyLines.map((line: string, li: number) => {
+                      const isTableStart = line.includes('[表格]');
+                      const isTableEnd = line.includes('[/表格]');
+                      if (isTableStart || isTableEnd) {
+                        return <div key={li} style={{ margin: '4px 0', color: '#999', fontSize: 12, fontStyle: 'italic' }}>{line}</div>;
+                      }
+                      return <div key={li} style={{ fontSize: 13, lineHeight: 1.8, color: '#333', whiteSpace: 'pre-wrap' }}>{line}</div>;
+                    })
+                  ) : (
+                    <div style={{ color: '#999', fontSize: 13 }}>(空白幻灯片)</div>
+                  )}
+                </div>
+              </div>
+            );
+          })
+        ) : (
+          <Alert type="info" message="PPT 内容为空或解析失败" />
+        )}
       </div>
     );
   }

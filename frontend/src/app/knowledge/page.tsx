@@ -2,7 +2,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Card, Table, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer, Switch, Progress, Alert } from 'antd';
 import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined, SettingOutlined, FolderOpenOutlined, InboxOutlined } from '@ant-design/icons';
-import { knowledgeApi, analyticsApi, API_BASE } from '@/services/api';
+import { knowledgeApi, analyticsApi, approvalApi, API_BASE } from '@/services/api';
 import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff, CLASSIFICATION_LABELS } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import KnowledgeTable from '@/components/knowledge/KnowledgeTable';
@@ -323,6 +323,46 @@ export default function KnowledgePage() {
     }
   };
 
+  // 驳回后修改并重新提交审批：先更新内容，再提交审批
+  const handleEditAndResubmit = async () => {
+    if (!editingItem) return;
+    try {
+      const values = await editForm.validateFields();
+      await knowledgeApi.updateItem(editingItem.id, values);
+      await approvalApi.submitForApproval(editingItem.id);
+      message.success('已修改并重新提交审批');
+      setEditModalOpen(false);
+      setEditingItem(null);
+      loadItems();
+    } catch (err: any) {
+      if (err.response?.data?.detail) {
+        message.error(err.response.data.detail);
+      }
+    }
+  };
+
+  // 直接重新提交审批（不修改内容）
+  const handleResubmit = async (record: KnowledgeItem) => {
+    Modal.confirm({
+      title: '重新提交审批',
+      icon: <ExclamationCircleOutlined />,
+      content: `确定将「${record.title}」重新提交审批吗？`,
+      okText: '确定',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await approvalApi.submitForApproval(record.id);
+          message.success('已重新提交审批');
+          loadItems();
+        } catch (err: any) {
+          if (err.response?.data?.detail) {
+            message.error(err.response.data.detail);
+          }
+        }
+      },
+    });
+  };
+
   // Task 13.6: 版本历史
   const handleViewVersions = async (record: KnowledgeItem) => {
     setVersionItem(record);
@@ -415,6 +455,7 @@ export default function KnowledgePage() {
             onViewVersions={handleViewVersions}
             onDelete={handleDeleteItem}
             onDownload={handleDownload}
+            onResubmit={handleResubmit}
           />
         </Tabs.TabPane>
         <Tabs.TabPane tab="知识库管理" key="bases">
@@ -597,7 +638,7 @@ export default function KnowledgePage() {
           </Form.Item>
           <Form.Item label="选择文件" required>
             <Upload.Dragger
-              accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls"
+              accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt"
               multiple
               beforeUpload={(file) => {
                 setBatchUploadFileList((prev) => [...prev, file]);
@@ -645,7 +686,33 @@ export default function KnowledgePage() {
         </Form>
       </Modal>
 
-      <Modal title="编辑知识条目" open={editModalOpen} onOk={handleEditSubmit} onCancel={() => { setEditModalOpen(false); setEditingItem(null); }} width={600}>
+      <Modal
+        title="编辑知识条目"
+        open={editModalOpen}
+        onOk={handleEditSubmit}
+        onCancel={() => { setEditModalOpen(false); setEditingItem(null); }}
+        width={600}
+        footer={
+          <Space>
+            <Button onClick={() => { setEditModalOpen(false); setEditingItem(null); }}>取消</Button>
+            <Button type="primary" onClick={handleEditSubmit}>保存</Button>
+            {editingItem?.status === 'rejected' && (
+              <Button type="primary" style={{ background: '#52c41a', borderColor: '#52c41a' }} onClick={handleEditAndResubmit}>
+                保存并重新提交审批
+              </Button>
+            )}
+          </Space>
+        }
+      >
+        {editingItem?.status === 'rejected' && (
+          <Alert
+            type="warning"
+            showIcon
+            message="该知识条目已被驳回"
+            description="修改内容后可点击「保存并重新提交审批」重新进入审批流程。"
+            style={{ marginBottom: 16 }}
+          />
+        )}
         <Form form={editForm} layout="vertical">
           <Form.Item label="标题" name="title" rules={[{ required: true, message: '请输入标题' }]}>
             <Input placeholder="知识条目标题" />

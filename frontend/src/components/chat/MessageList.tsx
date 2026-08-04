@@ -295,11 +295,21 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
           table-layout: fixed;
           width: 100%;
           word-break: break-word;
+          border: 1px solid #d9d9d9;
+          margin: 8px 0;
         }
         .msg-markdown th, .msg-markdown td {
           word-break: break-word;
           overflow-wrap: break-word;
           padding: 6px 8px;
+          border: 1px solid #d9d9d9;
+        }
+        .msg-markdown th {
+          background: #fafafa;
+          font-weight: 600;
+        }
+        .msg-markdown tr:nth-child(even) td {
+          background: #fafafa;
         }
         .msg-markdown img {
           max-width: 100%;

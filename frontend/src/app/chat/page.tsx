@@ -288,7 +288,7 @@ export default function ChatPage() {
                 updated[updated.length - 1] = {
                   ...last,
                   id: data.message_id || last.id,
-                  sources: data.sources || last.sources,
+                  sources: data.sources ?? (last.sources || []),
                   tokens_used: data.tokens_used ?? last.tokens_used,
                   progress: null,  // 清除进度条
                 };

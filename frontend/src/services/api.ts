@@ -156,6 +156,17 @@ export const knowledgeApi = {
     api.post('/knowledge/qa-pairs', data),
   batchImportQAPairs: (data: { knowledge_id: string; pairs: any[] }) =>
     api.post('/knowledge/qa-pairs/batch', data),
+  batchUploadQAPairs: (knowledgeId: string, file: File) => {
+    const formData = new FormData();
+    formData.append('knowledge_id', knowledgeId);
+    formData.append('file', file);
+    return api.post('/knowledge/qa-pairs/batch-upload', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000,
+    });
+  },
+  downloadQATemplate: () =>
+    api.get('/knowledge/qa-pairs/import-template', { responseType: 'blob' }),
   updateQAPair: (id: string, data: any) =>
     api.put(`/knowledge/qa-pairs/${id}`, data),
   deleteQAPair: (id: string) =>
@@ -440,7 +451,7 @@ export const skillApi = {
   updateTemplate: (id: string, data: any) => api.put(`/skill/templates/${id}`, data),
   deleteTemplate: (id: string) => api.delete(`/skill/templates/${id}`),
   // 技能
-  listMarketSkills: (params?: { category?: string; keyword?: string }) =>
+  listMarketSkills: (params?: { category?: string; keyword?: string; order_by?: string; order_dir?: string; page?: number; page_size?: number }) =>
     api.get('/skill/market', { params }),
   listMySkills: () => api.get('/skill/my'),
   getSkill: (id: string) => api.get(`/skill/${id}`),

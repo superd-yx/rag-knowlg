@@ -1,9 +1,11 @@
 """
 审批系统 API
 """
+import asyncio
 import hashlib
+import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -287,11 +289,15 @@ async def list_pending_approvals(
         ).where(keyword_filter)
 
     # 过滤: start_date / end_date (按 created_at)
+    # 前端发送的是北京时间(UTC+8)日期字符串(YYYY-MM-DD)，数据库存储UTC时间
+    # 需要将日期转换为UTC再进行过滤
     if start_date:
         try:
             start_dt = datetime.fromisoformat(start_date)
         except ValueError:
             raise HTTPException(status_code=400, detail="start_date 格式无效")
+        # 北京时间00:00 = UTC前一天16:00
+        start_dt = start_dt - timedelta(hours=8)
         query = query.where(ApprovalRequest.created_at >= start_dt)
         count_query = count_query.where(ApprovalRequest.created_at >= start_dt)
     if end_date:
@@ -299,8 +305,10 @@ async def list_pending_approvals(
             end_dt = datetime.fromisoformat(end_date)
         except ValueError:
             raise HTTPException(status_code=400, detail="end_date 格式无效")
-        query = query.where(ApprovalRequest.created_at <= end_dt)
-        count_query = count_query.where(ApprovalRequest.created_at <= end_dt)
+        # 北京时间当天结束(次日00:00) = UTC当天16:00，用 < 确保包含整天
+        end_dt = (end_dt + timedelta(days=1)) - timedelta(hours=8)
+        query = query.where(ApprovalRequest.created_at < end_dt)
+        count_query = count_query.where(ApprovalRequest.created_at < end_dt)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
@@ -426,11 +434,15 @@ async def list_approval_history(
         ).where(keyword_filter)
 
     # 过滤: start_date / end_date (按 created_at)
+    # 前端发送的是北京时间(UTC+8)日期字符串(YYYY-MM-DD)，数据库存储UTC时间
+    # 需要将日期转换为UTC再进行过滤
     if start_date:
         try:
             start_dt = datetime.fromisoformat(start_date)
         except ValueError:
             raise HTTPException(status_code=400, detail="start_date 格式无效")
+        # 北京时间00:00 = UTC前一天16:00
+        start_dt = start_dt - timedelta(hours=8)
         query = query.where(ApprovalRequest.created_at >= start_dt)
         count_query = count_query.where(ApprovalRequest.created_at >= start_dt)
     if end_date:
@@ -438,8 +450,10 @@ async def list_approval_history(
             end_dt = datetime.fromisoformat(end_date)
         except ValueError:
             raise HTTPException(status_code=400, detail="end_date 格式无效")
-        query = query.where(ApprovalRequest.created_at <= end_dt)
-        count_query = count_query.where(ApprovalRequest.created_at <= end_dt)
+        # 北京时间当天结束(次日00:00) = UTC当天16:00，用 < 确保包含整天
+        end_dt = (end_dt + timedelta(days=1)) - timedelta(hours=8)
+        query = query.where(ApprovalRequest.created_at < end_dt)
+        count_query = count_query.where(ApprovalRequest.created_at < end_dt)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
@@ -638,10 +652,32 @@ async def get_request_knowledge_item(
         except Exception:
             file_url = f"/api/v1/knowledge/items/{item.id}/file"
 
+    # PPTX 兜底解析：若 content 为空或解析失败（旧文档 worker 无 python-pptx 时上传），
+    # 同步读取原始文件重新解析，确保审批预览可正常渲染幻灯片
+    preview_content = item.content
+    file_type_lower = (item.file_type or "").lower()
+    needs_reparse = (
+        file_type_lower in ("pptx", "ppt")
+        and item.file_path
+        and os.path.exists(item.file_path)
+        and (not preview_content or preview_content.startswith("[解析失败"))
+    )
+    if needs_reparse:
+        def _reparse_pptx():
+            try:
+                from app.api.v1.knowledge import parse_document_content
+                with open(item.file_path, "rb") as f:
+                    content_bytes = f.read()
+                return parse_document_content(content_bytes, file_type_lower, item.title or "document")
+            except Exception as e:
+                logger.warning(f"PPTX 兜底解析失败: {e}")
+                return preview_content
+        preview_content = await asyncio.to_thread(_reparse_pptx)
+
     return ApiResponse(data={
         "id": str(item.id),
         "title": item.title,
-        "content": item.content,
+        "content": preview_content,
         "file_type": item.file_type,
         "file_size": item.file_size,
         "file_url": file_url,

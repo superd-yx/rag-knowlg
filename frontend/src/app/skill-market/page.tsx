@@ -2,7 +2,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message,
-  Tabs, Tooltip, Statistic, Row, Col, Empty, Spin,
+  Tabs, Tooltip, Statistic, Row, Col, Empty, Spin, Pagination,
   Switch, Collapse, Typography, Divider, Alert, Rate,
 } from 'antd';
 import {
@@ -69,6 +69,11 @@ export default function SkillMarketPage() {
   // 筛选
   const [marketCategory, setMarketCategory] = useState<string | undefined>();
   const [marketKeyword, setMarketKeyword] = useState('');
+  const [marketOrderBy, setMarketOrderBy] = useState<string>('usage');
+  const [marketOrderDir, setMarketOrderDir] = useState<string>('desc');
+  const [marketPage, setMarketPage] = useState(1);
+  const [marketPageSize, setMarketPageSize] = useState(12);
+  const [marketTotal, setMarketTotal] = useState(0);
   const [templateCategory, setTemplateCategory] = useState<string | undefined>();
   const [templateKeyword, setTemplateKeyword] = useState('');
   const [myCategory, setMyCategory] = useState<string | undefined>();
@@ -160,8 +165,20 @@ export default function SkillMarketPage() {
       const res = await skillApi.listMarketSkills({
         category: marketCategory,
         keyword: marketKeyword || undefined,
+        order_by: marketOrderBy,
+        order_dir: marketOrderDir,
+        page: marketPage,
+        page_size: marketPageSize,
       });
-      setMarketSkills(res.data || []);
+      const data = res.data;
+      // 兼容新旧响应格式：新格式 {items, total, page, page_size}，旧格式为数组
+      if (Array.isArray(data)) {
+        setMarketSkills(data);
+        setMarketTotal(data.length);
+      } else {
+        setMarketSkills(data.items || []);
+        setMarketTotal(data.total || 0);
+      }
     } catch (err: any) {
       showErrorMessage(err, '加载市场技能失败');
     } finally {
@@ -207,7 +224,7 @@ export default function SkillMarketPage() {
 
   useEffect(() => {
     loadMarketSkills();
-  }, [marketCategory, marketKeyword]);
+  }, [marketCategory, marketKeyword, marketOrderBy, marketOrderDir, marketPage, marketPageSize]);
 
   useEffect(() => {
     loadTemplates();
@@ -748,12 +765,12 @@ export default function SkillMarketPage() {
 
   // ====== 统计 ======
   const stats = useMemo(() => ({
-    marketCount: marketSkills.length,
+    marketCount: marketTotal,
     myCount: mySkills.length,
     templateCount: templates.length,
     execCount: executions.length,
     successCount: executions.filter(e => e.status === 'success').length,
-  }), [marketSkills, mySkills, templates, executions]);
+  }), [marketTotal, mySkills, templates, executions]);
 
   // ====== 我的技能 / 模板 客户端筛选（模糊搜索 + 分类） ======
   const filteredMySkills = useMemo(() => {
@@ -842,7 +859,7 @@ export default function SkillMarketPage() {
                       placeholder="分类筛选"
                       style={{ width: 160 }}
                       value={marketCategory}
-                      onChange={setMarketCategory}
+                      onChange={(v) => { setMarketCategory(v); setMarketPage(1); }}
                       options={categories.map(c => ({ value: c.value, label: c.label }))}
                     />
                     <Input
@@ -851,7 +868,23 @@ export default function SkillMarketPage() {
                       style={{ width: 240 }}
                       prefix={<SearchOutlined />}
                       value={marketKeyword}
-                      onChange={(e) => setMarketKeyword(e.target.value)}
+                      onChange={(e) => { setMarketKeyword(e.target.value); setMarketPage(1); }}
+                    />
+                    <Select
+                      style={{ width: 140 }}
+                      value={`${marketOrderBy}_${marketOrderDir}`}
+                      onChange={(v) => {
+                        const [by, dir] = v.split('_');
+                        setMarketOrderBy(by);
+                        setMarketOrderDir(dir);
+                        setMarketPage(1);
+                      }}
+                      options={[
+                        { value: 'usage_desc', label: '使用最多' },
+                        { value: 'rating_desc', label: '评分最高' },
+                        { value: 'created_desc', label: '最新发布' },
+                        { value: 'name_asc', label: '名称 A-Z' },
+                      ]}
                     />
                   </Space>
                 </div>
@@ -859,11 +892,26 @@ export default function SkillMarketPage() {
                   {marketSkills.length === 0 && !marketLoading ? (
                     <Empty description="暂无市场技能" />
                   ) : (
-                    <Row gutter={[24, 24]}>
-                      {marketSkills.map(skill => renderSkillCard(skill, [
-                        <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(skill)}>执行</Button>,
-                      ]))}
-                    </Row>
+                    <>
+                      <Row gutter={[24, 24]}>
+                        {marketSkills.map(skill => renderSkillCard(skill, [
+                          <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(skill)}>执行</Button>,
+                        ]))}
+                      </Row>
+                      {marketTotal > marketPageSize && (
+                        <div style={{ textAlign: 'center', marginTop: 24 }}>
+                          <Pagination
+                            current={marketPage}
+                            pageSize={marketPageSize}
+                            total={marketTotal}
+                            showSizeChanger
+                            pageSizeOptions={['12', '24', '48']}
+                            onChange={(p, ps) => { setMarketPage(p); setMarketPageSize(ps); }}
+                            showTotal={(t) => `共 ${t} 个技能`}
+                          />
+                        </div>
+                      )}
+                    </>
                   )}
                 </Spin>
               </div>

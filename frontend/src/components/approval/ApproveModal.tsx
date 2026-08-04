@@ -115,6 +115,9 @@ export default function ApproveModal({
   const isDocumentAccess = request?.request_type === 'document_access';
   const [contentExpanded, setContentExpanded] = useState(false);
   const [selectedQaIds, setSelectedQaIds] = useState<string[]>([]);
+  // QA 对列表分页状态（受控）
+  const [qaPage, setQaPage] = useState(1);
+  const [qaPageSize, setQaPageSize] = useState(10);
   // Task 17: 转审相关 state
   const [delegateModalOpen, setDelegateModalOpen] = useState(false);
   const [delegateToId, setDelegateToId] = useState<string>('');
@@ -126,6 +129,7 @@ export default function ApproveModal({
 
   useEffect(() => {
     if (!request?.id || !open) return;
+    setQaPage(1);
     setRecordsLoading(true);
     approvalApi.getRecords(request.id)
       .then(resp => {
@@ -267,7 +271,21 @@ export default function ApproveModal({
               dataSource={qaPairs}
               rowKey="id"
               size="small"
-              pagination={qaPairs.length > 10 ? { pageSize: 10 } : false}
+              pagination={{
+                current: qaPage,
+                pageSize: qaPageSize,
+                showSizeChanger: true,
+                pageSizeOptions: ['10', '20', '50'],
+                showTotal: (total) => `共 ${total} 条`,
+                onChange: (page, size) => {
+                  setQaPage(page);
+                  setQaPageSize(size);
+                },
+                onShowSizeChange: (_current, size) => {
+                  setQaPage(1);
+                  setQaPageSize(size);
+                },
+              }}
               rowSelection={{
                 selectedRowKeys: selectedQaIds,
                 onChange: (keys) => setSelectedQaIds(keys as string[]),
@@ -325,7 +343,21 @@ export default function ApproveModal({
               dataSource={qaDeletionData.qa_pairs}
               rowKey="id"
               size="small"
-              pagination={qaDeletionData.qa_pairs.length > 10 ? { pageSize: 10 } : false}
+              pagination={{
+                current: qaPage,
+                pageSize: qaPageSize,
+                showSizeChanger: true,
+                pageSizeOptions: ['10', '20', '50'],
+                showTotal: (total) => `共 ${total} 条`,
+                onChange: (page, size) => {
+                  setQaPage(page);
+                  setQaPageSize(size);
+                },
+                onShowSizeChange: (_current, size) => {
+                  setQaPage(1);
+                  setQaPageSize(size);
+                },
+              }}
             />
           ) : (
             <div style={{ color: '#999', padding: 16, background: '#fafafa', borderRadius: 4 }}>

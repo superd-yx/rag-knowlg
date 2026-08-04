@@ -266,6 +266,12 @@ class HybridRetriever:
         # 向量检索结果无 content，统一回查 PostgreSQL 补充 content
         results = await self._enrich_content(results)
 
+        # [P2] 实体感知标题回查：当 query 含关键实体时，额外通过 item title 搜索补充结果
+        # 解决 chunk content 中不含设备名（如 "SMT" 仅在标题中）导致检索遗漏的问题
+        title_hits = await self._title_entity_search(query)
+        if title_hits:
+            results.extend(title_hits)
+
         # A4: enrichment 后按 KB 成员资格过滤 confidential/secret（源头已按 tenant_id 过滤）
         if user_context:
             results = self._post_filter_by_permission(results, user_context)
@@ -273,19 +279,35 @@ class HybridRetriever:
         # RRF 融合排序
         merged = self._rrf_fusion(results)
 
-        # ===== [P2] 实体感知加权：RRF 融合后，对含 query 实体的 chunk 加权 =====
-        merged = self._entity_aware_boost(query, merged)
-
-        # ===== [P2] 实体感知过滤：检查 query 关键实体是否在 chunk 中出现 =====
-        # 在 Reranker 之前执行，让不相干 chunk 带着低分进入 reranker，
-        # 避免 reranker 因语义相似（如"CNC维护"和"SMT维护"都涉及"设备维护"）而误给高分
-        merged = self._entity_relevance_penalty(query, merged)
+        # [P2] 记录实体匹配的 chunk_id（Reranker 前），用于后续补回
+        query_entities = self._extract_query_entities(query)
+        entity_matched_ids: Set[str] = set()
+        if query_entities:
+            for r in merged:
+                content = (r.get("content") or "").lower()
+                title = (r.get("title") or r.get("item_title") or "").lower()
+                if any(e in content or e in title for e in query_entities):
+                    entity_matched_ids.add(str(r.get("chunk_id") or r.get("id") or ""))
 
         # ===== 子步骤 4: Reranker 重排 =====
         if settings.RAG_ENABLE_RERANKER and len(merged) > 0:
             rr_start = time.time()
             try:
-                merged = await reranker.rerank(query, merged, top_k=settings.RAG_RERANK_TOP_K)
+                reranked = await reranker.rerank(query, merged, top_k=settings.RAG_RERANK_TOP_K)
+                # [P2] 补回被 Reranker top_k 截断的实体匹配 chunk
+                if entity_matched_ids:
+                    reranked_ids = {str(r.get("chunk_id") or r.get("id") or "") for r in reranked}
+                    dropped_entity_hits = [
+                        r for r in merged
+                        if str(r.get("chunk_id") or r.get("id") or "") in entity_matched_ids
+                        and str(r.get("chunk_id") or r.get("id") or "") not in reranked_ids
+                    ]
+                    if dropped_entity_hits:
+                        reranked.extend(dropped_entity_hits)
+                        logger.info(
+                            f"[P2] Reranker 后补回 {len(dropped_entity_hits)} 条实体匹配 chunk"
+                        )
+                merged = reranked
                 self.last_trace["rerank"] = {
                     "status": "success",
                     "duration_ms": int((time.time() - rr_start) * 1000),
@@ -307,6 +329,11 @@ class HybridRetriever:
 
         # 分数归一化
         merged = self._normalize_scores(merged)
+
+        # ===== [P2] 实体感知过滤（Reranker 后）：对不含 query 实体的 chunk 降权 =====
+        # 放在 Reranker 之后，避免 Reranker 交叉编码器因语义相似（如"CNC维护"和"SMT维护"）
+        # 给不相关文档高分，覆盖实体惩罚效果
+        merged = self._entity_relevance_penalty(query, merged)
 
         # 补齐文档位置行数
         merged = self._attach_line_numbers(merged)
@@ -408,6 +435,9 @@ class HybridRetriever:
         - 例如："SMT贴片机维护" 的实体为 {smt, 贴片机, 表面贴装技术}
           CNC 维护文档不包含这些实体 → 被降权 → 不会排在前面
 
+        安全机制：如果 ALL 结果都不匹配实体（说明检索本身可能偏差或实体提取不足），
+        则不执行惩罚，保留原始检索结果供 LLM 参考，避免返回空结果。
+
         仅当 query 有至少 1 个可区分实体时才执行过滤。
         """
         if not results:
@@ -417,31 +447,117 @@ class HybridRetriever:
         if not query_entities:
             return results  # 无区分实体，不过滤
 
-        penalty_applied = 0
-        for r in results:
+        # 先统计有多少结果包含至少一个 query 实体
+        matched_indices = set()
+        for i, r in enumerate(results):
             content = (r.get("content") or "").lower()
             title = (r.get("title") or r.get("item_title") or "").lower()
-
-            # 检查 chunk 内容或标题中是否包含至少一个 query 实体
             has_entity = any(
                 entity in content or entity in title
                 for entity in query_entities
             )
+            if has_entity:
+                matched_indices.add(i)
 
-            if not has_entity:
-                # 实体不匹配：大幅降权
+        # 安全机制：如果没有任何结果匹配实体，不执行惩罚
+        # 避免检索偏差或实体提取不全导致所有结果被过滤为空
+        if not matched_indices:
+            logger.info(
+                f"[P2] 实体感知过滤: query 实体={query_entities}, "
+                f"0/{len(results)} 条匹配，跳过惩罚（避免空结果）"
+            )
+            return results
+
+        # 对匹配实体的结果加分（最低0.75确保通过阈值），对不匹配的结果降权（0.4倍）
+        penalty_applied = 0
+        boost_applied = 0
+        for i, r in enumerate(results):
+            if i in matched_indices:
+                # 实体匹配加分：最高1.15倍，且最低0.75（确保通过0.65阈值）
+                old_score = r.get("relevance_score", 0.5)
+                r["relevance_score"] = max(min(old_score * 1.15, 1.0), 0.75)
+                r["_entity_matched"] = True
+                boost_applied += 1
+            else:
                 old_score = r.get("relevance_score", 0.5)
                 r["relevance_score"] = old_score * 0.4
                 r["_entity_mismatch"] = True
                 penalty_applied += 1
 
-        if penalty_applied > 0:
+        if penalty_applied > 0 or boost_applied > 0:
             logger.info(
                 f"[P2] 实体感知过滤: query 实体={query_entities}, "
-                f"惩罚 {penalty_applied}/{len(results)} 条不匹配结果"
+                f"加分 {boost_applied} 条匹配结果, "
+                f"惩罚 {penalty_applied}/{len(results)} 条不匹配结果, "
+                f"保留 {len(matched_indices)} 条匹配结果"
             )
 
         return results
+
+    async def _title_entity_search(self, query: str) -> List[Dict[str, Any]]:
+        """[P2] 实体感知标题回查：通过 item title 匹配 query 实体，补充检索结果
+
+        解决 chunk content 中不含设备名（如 "SMT" 仅出现在文档标题 "SMT贴片机操作规范" 中）
+        导致向量/关键词检索遗漏的问题。
+
+        从 query 中提取关键实体后，在 PostgreSQL 中搜索 title 包含这些实体的 KnowledgeItem，
+        取其首个 chunk 作为补充结果。
+        """
+        query_entities = self._extract_query_entities(query)
+        if not query_entities:
+            return []
+
+        try:
+            from sqlalchemy import select, or_
+            from app.core.database import async_session_factory
+            from app.models.knowledge import DocumentChunk, KnowledgeItem
+
+            # 构建 OR 条件：title ILIKE '%entity%' for each entity
+            conditions = []
+            for entity in query_entities:
+                conditions.append(KnowledgeItem.title.ilike(f"%{entity}%"))
+
+            if not conditions:
+                return []
+
+            async with async_session_factory() as session:
+                # 找到 title 包含 query 实体的 KnowledgeItem，取其第一个 chunk
+                rows = await session.execute(
+                    select(DocumentChunk, KnowledgeItem)
+                    .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
+                    .where(or_(*conditions))
+                    .order_by(DocumentChunk.chunk_index.asc())
+                    .limit(5)
+                )
+                hits: List[Dict[str, Any]] = []
+                seen_item_ids = set()
+                for chunk, item in rows.all():
+                    # 每个 KnowledgeItem 只取第一个 chunk，避免重复
+                    if str(item.id) in seen_item_ids:
+                        continue
+                    seen_item_ids.add(str(item.id))
+                    hits.append({
+                        "chunk_id": str(chunk.id),
+                        "id": str(chunk.id),
+                        "content": chunk.content,
+                        "title": item.title,
+                        "chunk_index": chunk.chunk_index,
+                        "token_count": chunk.token_count,
+                        "chunk_meta": chunk.chunk_meta,
+                        "classification": item.classification,
+                        "knowledge_base_id": str(item.kb_id),
+                        "relevance_score": 0.75,  # 标题精确匹配实体，给予较高初始分数（高于0.65阈值）
+                        "source": "title_match",
+                    })
+                if hits:
+                    logger.info(
+                        f"[P2] 标题回查: query 实体={query_entities}, "
+                        f"补充 {len(hits)} 条标题匹配结果"
+                    )
+                return hits
+        except Exception as e:
+            logger.warning(f"[P2] 标题回查失败: {e}")
+            return []
 
     # ==================== P2: Multi-query 查询扩展 ====================
 
