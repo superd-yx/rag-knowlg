@@ -22,6 +22,7 @@ from typing import Dict, Any, Optional, AsyncGenerator, List, Union, Tuple
 from sqlalchemy import select, func
 
 from app.core.logging import logger
+from app.core.config import settings
 from app.core.database import async_session_factory
 from app.models.agent import AgentTemplate, AgentSession, AgentStep
 from app.models.skill import Skill
@@ -310,6 +311,11 @@ class ToolOrchestrator:
             retrieved = await retriever.retrieve(
                 input_text,
                 top_k=5,
+                use_vector=True,
+                use_keyword=True,
+                user_context=user_context_for_retriever,
+            ) if not settings.RAG_ENABLE_MULTI_QUERY else await retriever.retrieve_multi_query(
+                input_text,
                 use_vector=True,
                 use_keyword=True,
                 user_context=user_context_for_retriever,

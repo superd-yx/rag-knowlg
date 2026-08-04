@@ -5,8 +5,12 @@
 1. 单例 LLM：__init__ 中创建 ChatOpenAI 实例并复用，避免每条消息重建客户端
 2. 真流式：generate_stream() 用 astream() 逐 chunk yield，支持首 token 快速返回
 3. 一致性：temperature=0 + seed=42 保证同一问题回答一致
-4. 顶层 import：避免局部 import 重复开销
+4. 顶层 import：避免每条消息重复 import 开销
+5. [P1] 动态 top_k + 内容去重：高相关度少取、低相关度多取，相似 chunk 去重
+6. [P1] 幻觉检测：答案关键信息是否在 context 中有支撑
 """
+import hashlib
+import re
 from typing import List, Dict, Any, AsyncGenerator, Optional
 
 from app.core.config import settings
@@ -47,15 +51,84 @@ class ResponseGenerator:
             logger.warning(f"LLM 客户端初始化失败: {e}")
             self._llm = None
 
+    def _dynamic_top_k(self, results: List[Dict[str, Any]]) -> int:
+        """[P1] 动态 top_k：高相关度少取，低相关度多取（扩大召回）"""
+        if not results:
+            return 3
+        top_score = results[0].get("relevance_score", 0)
+        try:
+            top_score = float(top_score)
+        except (TypeError, ValueError):
+            top_score = 0
+        if top_score > 0.85:
+            return 3
+        elif top_score > 0.7:
+            return 5
+        else:
+            return 7
+
+    def _dedup_context(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """[P1] 基于内容相似度去重（前 150 字符 hash）"""
+        seen_hashes = set()
+        unique = []
+        for r in results:
+            content = r.get("content", "")
+            h = hashlib.md5(content[:150].encode()).hexdigest()
+            if h not in seen_hashes:
+                seen_hashes.add(h)
+                unique.append(r)
+        return unique
+
+    @staticmethod
+    def detect_hallucination(answer: str, context: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """[P1] 检测答案中的关键信息是否在 context 中有支撑
+
+        Returns:
+            {
+                "hallucination_risk": float,  # 0-1，越高越可能幻觉
+                "unsupported_facts": [str],   # 未被原文支撑的关键事实
+                "supported_facts": [str],     # 被原文支撑的关键事实
+            }
+        """
+        if not answer or not context:
+            return {"hallucination_risk": 0.0, "unsupported_facts": [], "supported_facts": []}
+
+        full_context = "\n".join(doc.get("content", "") for doc in context)
+
+        number_pattern = re.compile(
+            r'\d+\.?\d*\s*(?:mm|cm|m|kg|g|℃|°C|MPa|kPa|V|A|W|kW|Hz|%|±|度|倍|次|小时|分钟|秒|天|周|月|年|±\d+)?'
+        )
+        numbers_in_answer = set(number_pattern.findall(answer))
+
+        supported = []
+        unsupported = []
+        for num in numbers_in_answer:
+            if num in full_context:
+                supported.append(num)
+            else:
+                unsupported.append(num)
+
+        total_facts = len(numbers_in_answer)
+        if total_facts == 0:
+            return {"hallucination_risk": 0.0, "unsupported_facts": [], "supported_facts": []}
+
+        hallucination_risk = len(unsupported) / total_facts
+        return {
+            "hallucination_risk": round(hallucination_risk, 3),
+            "unsupported_facts": unsupported,
+            "supported_facts": supported,
+        }
+
     async def generate(
         self,
         query: str,
         context: List[Dict[str, Any]],
         history: List[Dict[str, Any]] = None,
         stream: bool = False,
+        intent: str = "knowledge_qa",
     ) -> str:
         """基于检索上下文生成完整回复（非流式，用于离线 QA 对生成等场景）"""
-        prompt = await self._build_prompt(query, context, history)
+        prompt = await self._build_prompt(query, context, history, intent=intent)
 
         if self.api_key and self._llm is not None:
             try:
@@ -72,6 +145,7 @@ class ResponseGenerator:
         context: List[Dict[str, Any]],
         history: List[Dict[str, Any]] = None,
         attachments: List[str] = None,
+        intent: str = "knowledge_qa",
     ) -> AsyncGenerator[str, None]:
         """流式生成回复：逐 chunk yield，支持首 token 快速返回
 
@@ -81,8 +155,9 @@ class ResponseGenerator:
 
         attachments: 用户上传附件的解析文本列表，作为独立"用户上传附件"上下文段
         （与 RAG 参考文档段分开），让 LLM 基于附件内容回答。
+        intent: 意图分类结果，用于定制指令（data_query/calculation 等）
         """
-        prompt = await self._build_prompt(query, context, history, attachments)
+        prompt = await self._build_prompt(query, context, history, attachments, intent=intent)
 
         if not self.api_key or self._llm is None:
             # 降级：一次性返回 fallback 文本
@@ -170,16 +245,19 @@ class ResponseGenerator:
         context: List[Dict[str, Any]],
         history: List[Dict[str, Any]] = None,
         attachments: List[str] = None,
+        intent: str = "knowledge_qa",
     ) -> str:
         """构建提示词
 
-        - 限制参考文档数量为 RAG_FINAL_TOP_K（默认 3）
+        - [P1] 动态 top_k + 内容去重：高相关度少取，低相关度多取，相似 chunk 去重
         - 在每个文档引用块标注相关度百分比
         - 附件内容作为独立"用户上传附件"段，优先级高于 RAG 参考文档
-        - 有历史对话时明确强调"回答新问题，不要复述历史答案"，
-          防止小模型复述历史答案
+        - 有历史对话时明确强调"回答新问题，不要复述历史答案"
+        - [P3] intent 定制指令：data_query 强调结构化数据呈现，calculation 强调计算步骤
         """
-        top_k = settings.RAG_FINAL_TOP_K
+        # [P1] 动态 top_k + 内容去重
+        context = self._dedup_context(context)
+        top_k = self._dynamic_top_k(context)
         context_text = ""
         for i, doc in enumerate(context[:top_k]):
             relevance = doc.get("relevance_score")
@@ -230,9 +308,17 @@ class ResponseGenerator:
         if has_attachments:
             instruction_parts.append("优先从【用户上传附件】中提取与问题相关的内容作答")
         instruction_parts.append("参考文档中包含相关信息时必须引用，不得回答未找到")
-        instruction_parts.append("回答中请标注引用来源")
+        instruction_parts.append("回答中请标注引用来源，如 [参考文档 1]")
+        instruction_parts.append("如果参考文档中确实没有任何相关信息，请明确回答'知识库中未找到相关内容'")
         if has_history:
             instruction_parts.append("【重要】用户现在提出了新问题，请针对新问题作答，不要复述历史对话中的答案")
+
+        # [P3] intent 定制指令
+        if intent == "data_query":
+            instruction_parts.append("【数据查询】请以结构化方式呈现数据（表格或列表），标注统计口径和数据来源")
+        elif intent == "calculation":
+            instruction_parts.append("【计算推理】请展示计算步骤和公式，明确标注每个数值的来源和计算过程")
+
         instruction = "，".join(instruction_parts) + "。"
 
         from app.core.prompt_manager import prompt_manager

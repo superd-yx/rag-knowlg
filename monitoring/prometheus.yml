@@ -9,6 +9,7 @@ alerting:
   alertmanagers:
     - static_configs:
         - targets: ['alertmanager:9093']
+      path_prefix: /alertmanager
 
 scrape_configs:
   - job_name: 'backend'

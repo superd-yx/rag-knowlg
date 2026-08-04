@@ -598,7 +598,7 @@ export default function ChatInputBar({
             <Upload
               showUploadList={false}
               beforeUpload={onUploadAttachment}
-              accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls"
+              accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt"
               multiple
               disabled={uploadingAttachment}
             >

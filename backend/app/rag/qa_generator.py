@@ -1,13 +1,14 @@
 """
-问答对自动生成器 — 基于文档内容结构分析 + jieba 句法分析 + 本地 LLM 兜底
+问答对自动生成器 — LLM 优先 + 规则辅助 + 语义去重 + 多维打分
 
-三阶段 QA 生成管线：
-- 阶段 A：jieba 词性标注增强的 7 个规则 extractor（主路径，快速、可控）
-- 阶段 B：本地 Qwen2.5-1.5B 兜底生成（规则提取不足时补充，不走外部 API）
-- 阶段 C：统一去重 + 多维度打分
+三阶段 QA 生成管线（v2 重构）：
+- 阶段 A：LLM 主路径生成（few-shot prompt + 类型引导）
+- 阶段 B：规则辅助补充（仅提取 LLM 可能遗漏的数值型 QA）
+- 阶段 C：语义去重 + 多维质量打分（含 faithfulness 检查）
 """
 import json
 import re
+import difflib
 from typing import List, Dict, Any
 
 from app.core.config import settings
@@ -25,10 +26,9 @@ except ImportError:
 
 
 class QAGenerator:
-    """基于文档片段内容结构自动生成问答对（规则 + 句法分析 + LLM 兜底）"""
+    """基于文档片段内容自动生成问答对（LLM 优先 + 规则辅助 + 语义去重 + 多维打分）"""
 
     def __init__(self):
-        # 预加载 jieba 词典（约 0.5s，启动时完成避免首次请求慢）
         if _JIEBA_AVAILABLE:
             try:
                 jieba.initialize()
@@ -37,12 +37,10 @@ class QAGenerator:
                 logger.warning(f"jieba 词典加载失败: {e}")
 
     def async_generate_qa_pairs(self, chunk: str, metadata: dict = None) -> List[Dict[str, Any]]:
-        """同步入口，生成问答对"""
         import asyncio
         return asyncio.run(self.generate_qa_pairs(chunk, metadata))
 
     async def generate_qa_pairs(self, chunk: str, metadata: dict = None) -> List[Dict[str, Any]]:
-        """异步入口，生成问答对"""
         return await self._generate(chunk, metadata or {})
 
     async def _generate(self, chunk: str, metadata: dict) -> List[Dict[str, Any]]:
@@ -50,235 +48,99 @@ class QAGenerator:
             return []
 
         title = metadata.get("title", "")
+        section = metadata.get("section", "")
         qa_pairs: List[Dict[str, Any]] = []
 
-        # ===== 阶段 A：jieba 句法分析增强规则提取 =====
-        sentences = self._split_sentences(chunk)
-        for sent in sentences:
-            # jieba 词性标注（若可用）
-            words = list(pseg.cut(sent)) if _JIEBA_AVAILABLE else []
-
-            qa_pairs.extend(self._extract_parameter_qa(sent, title, words))
-            qa_pairs.extend(self._extract_definition_qa(sent, title, words))
-            qa_pairs.extend(self._extract_procedural_qa(sent, title, words))
-            qa_pairs.extend(self._extract_list_qa(sent, title, words))
-            qa_pairs.extend(self._extract_causal_qa(sent, title, words))
-            qa_pairs.extend(self._extract_comparison_qa(sent, title, words))
-            qa_pairs.extend(self._extract_conditional_qa(sent, title, words))
-
-        # ===== 阶段 B：本地 LLM 兜底生成 =====
-        if (settings.QA_LLM_FALLBACK_ENABLED
-                and len(chunk) > 200
-                and len(qa_pairs) < settings.QA_LLM_FALLBACK_MIN_RULE_QA):
+        # ===== 阶段 A（重构）：LLM 主路径生成 =====
+        if settings.QA_LLM_FALLBACK_ENABLED and len(chunk) > 80:
             try:
-                llm_pairs = await self._llm_fallback_generate(chunk, qa_pairs, title)
+                llm_pairs = await self._llm_generate_enhanced(chunk, title, section)
                 qa_pairs.extend(llm_pairs)
             except Exception as e:
-                logger.warning(f"QA LLM 兜底生成失败: {e}")
+                logger.warning(f"QA LLM 主路径生成失败: {e}")
 
-        # ===== 阶段 C：统一去重 + 打分 =====
-        unique = self._dedup(qa_pairs, max_per_chunk=8)
+        # ===== 阶段 B（重构）：规则辅助补充（仅提取 LLM 可能遗漏的数值型 QA）=====
+        if len(qa_pairs) < 4:
+            sentences = self._split_sentences(chunk)
+            for sent in sentences:
+                words = list(pseg.cut(sent)) if _JIEBA_AVAILABLE else []
+                qa_pairs.extend(self._extract_parameter_qa(sent, title, words))
+                if len(qa_pairs) >= 6:
+                    break
+
+        # ===== 阶段 C（重构）：语义去重 + 多维打分 =====
+        unique = self._semantic_dedup(qa_pairs, max_per_chunk=8)
         for qa in unique:
-            qa["quality_score"] = self._score(qa, chunk)
+            qa["quality_score"] = self._score_enhanced(qa, chunk)
 
         return unique
 
     def _split_sentences(self, text: str) -> list:
-        """将文本拆分为句子"""
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         parts = re.split(r'(?<=[。；！？\n])', text)
         return [p.strip() for p in parts if p.strip() and len(p.strip()) > 5]
 
-    def _dedup(self, qa_pairs: List[Dict], max_per_chunk: int = 8) -> List[Dict]:
-        """去重：以 question 前 30 字符为 key，限制每 chunk 最多 max_per_chunk 个"""
-        seen = set()
-        unique = []
+    # ==================== 语义去重 ====================
+
+    def _semantic_dedup(self, qa_pairs: List[Dict], max_per_chunk: int = 8) -> List[Dict]:
+        """基于问题相似度的语义去重（替代 question[:30] 前缀匹配）"""
+        if not qa_pairs:
+            return []
+
+        unique: List[Dict] = []
         for qa in qa_pairs:
-            key = qa["question"][:30]
-            if key not in seen:
-                seen.add(key)
+            q = qa["question"]
+            is_dup = False
+            for existing in unique:
+                if self._question_similarity(q, existing["question"]) > 0.85:
+                    is_dup = True
+                    break
+            if not is_dup:
                 unique.append(qa)
                 if len(unique) >= max_per_chunk:
                     break
         return unique
 
-    # ==================== 7 个 Extractor ====================
+    def _question_similarity(self, a: str, b: str) -> float:
+        """轻量问题相似度（字符重叠率 + 编辑距离）"""
+        return difflib.SequenceMatcher(None, a, b).ratio()
+
+    # ==================== 规则 Extractor（仅保留数值型） ====================
 
     def _extract_parameter_qa(self, sent: str, title: str, words: list) -> List[Dict]:
-        """提取数值/参数型问答（增强：允差/公差/精度/误差/偏差）"""
+        """提取数值/参数型问答（LLM 可能遗漏的精确数值型）"""
         results = []
-        patterns = [
-            r'([^\n，。；]{2,30})\s*(?:为|是|不超过|不低于|不超过|应保持|控制在?|允差|公差|精度|误差|偏差)\s*(\d+\.?\d*\s*[^\n，。；]*)',
-            r'(\d+\.?\d*\s*[a-zA-Z%℃°]+)\s*(?:[是为]|范围|值|允差|公差)',
-        ]
-
         nums = re.findall(
             r'\d+\.?\d*\s*(?:mm|cm|m|kg|g|℃|°C|MPa|kPa|V|A|W|kW|Hz|r/min|rpm|%|±|度|倍|次|小时|分钟|秒|天|周|月|年)',
             sent,
         )
-        if nums and len(sent) > 15:
-            param_context = title or "该文档"
-            if "：" in sent or ":" in sent:
-                param_name = sent.split("：")[0].split(":")[0].strip()[:20]
-            else:
-                param_name = sent[:20].strip()
+        if not nums or len(sent) < 15:
+            return results
 
-            # jieba 增强：识别数词(m)+量词(q)组合，提取更准确的参数名
-            if words:
-                nq_terms = [w.word for w in words if w.flag in ('m', 'q', 'mq')]
-                if nq_terms:
-                    param_name = param_name or nq_terms[0]
+        param_context = title or "该文档"
+        if "：" in sent or ":" in sent:
+            param_name = sent.split("：")[0].split(":")[0].strip()[:20]
+        else:
+            param_name = sent[:20].strip()
 
-            question = f"{param_context}中提到的{param_name}相关参数要求是什么？"
-            results.append({
-                "question": question,
-                "answer": sent,
-                "qa_type": "factual",
-                "source": "rule",
-            })
+        if words:
+            nq_terms = [w.word for w in words if w.flag in ('m', 'q', 'mq')]
+            if nq_terms:
+                param_name = param_name or nq_terms[0]
+
+        question = f"{param_context}中提到的{param_name}相关参数要求是什么？"
+        results.append({
+            "question": question,
+            "answer": sent,
+            "qa_type": "factual",
+            "source": "rule",
+        })
         return results
 
-    def _extract_definition_qa(self, sent: str, title: str, words: list) -> List[Dict]:
-        """提取定义型问答（增强：系/为/即/乃是）"""
-        results = []
-        match = re.search(r'(.{2,30})\s*(?:是指|是|定义为|叫做|称为|指的是|系|为|即|乃是)', sent)
-        if match:
-            term = match.group(1).strip()
-            if 2 <= len(term) <= 20:
-                # jieba 增强：识别名词(n)+动词(v)+名词(n)结构
-                if words:
-                    n_terms = [w.word for w in words if w.flag.startswith('n')]
-                    if n_terms:
-                        term = n_terms[0]
+    # ==================== LLM 增强生成（few-shot + 类型引导） ====================
 
-                question = f"什么是{term}？"
-                results.append({
-                    "question": question,
-                    "answer": sent,
-                    "qa_type": "factual",
-                    "source": "rule",
-                })
-        return results
-
-    def _extract_procedural_qa(self, sent: str, title: str, words: list) -> List[Dict]:
-        """提取步骤/流程型问答（增强：第一步/第二步/步骤1/STEP 1）"""
-        results = []
-        step_keywords = [
-            "步骤", "流程", "操作", "方法", "首先", "然后", "最后",
-            "第一步", "第二步", "第三步", "第1步", "第2步", "第3步",
-            "步骤1", "步骤2", "步骤3", "STEP 1", "STEP 2",
-            "1.", "2.", "3.", "①", "②", "③",
-        ]
-        has_steps = any(kw in sent for kw in step_keywords)
-        if has_steps and len(sent) > 15:
-            context = title or "该操作"
-            question = f"{context}的具体操作步骤是什么？"
-            results.append({
-                "question": question,
-                "answer": sent,
-                "qa_type": "procedural",
-                "source": "rule",
-            })
-        return results
-
-    def _extract_list_qa(self, sent: str, title: str, words: list) -> List[Dict]:
-        """提取列表/要点型问答（增强：①②③④⑤/第一/第二/首先/其次/最后）"""
-        results = []
-        list_patterns = [
-            r'^[-•*]\s+',
-            r'^\d+[.、]\s+',
-            r'^[①②③④⑤⑥]\s*',
-            r'^(?:第一|第二|第三|首先|其次|最后)[，,]?\s*',
-        ]
-        is_list_item = any(re.match(p, sent) for p in list_patterns)
-        if is_list_item and len(sent) > 10:
-            context = title or "该文档"
-            topic = self._guess_topic(sent, sent)
-            question = f"{context}中的主要{topic}有哪些？"
-            results.append({
-                "question": question,
-                "answer": sent,
-                "qa_type": "factual",
-                "source": "rule",
-            })
-        return results
-
-    def _guess_topic(self, context: str, first_item: str) -> str:
-        """猜测列表主题"""
-        if any(kw in context for kw in ["维护", "保养"]):
-            return "维护项目"
-        if any(kw in context for kw in ["故障", "问题"]):
-            return "常见故障"
-        if any(kw in context for kw in ["安全", "注意"]):
-            return "安全注意事项"
-        if any(kw in context for kw in ["参数", "设置"]):
-            return "关键参数"
-        return "要点"
-
-    def _extract_causal_qa(self, sent: str, title: str, words: list) -> List[Dict]:
-        """提取原因/目的型问答（增强：以防/以免/从而/进而/因此/导致/致使）"""
-        results = []
-        causal_keywords = ["为了", "目的是", "原因是", "因为", "由于", "以防", "以免", "从而", "进而", "因此", "导致", "致使"]
-        if any(kw in sent for kw in causal_keywords) and len(sent) > 15:
-            match = re.search(
-                r'(?:为了|目的是|原因是|因为|由于|以防|以免|从而|进而|因此|导致|致使)\s*(.{5,60})',
-                sent,
-            )
-            if match:
-                reason = match.group(1).strip()
-                question = f"为什么需要{reason[:30]}？"
-                results.append({
-                    "question": question,
-                    "answer": sent,
-                    "qa_type": "reasoning",
-                    "source": "rule",
-                })
-        return results
-
-    def _extract_comparison_qa(self, sent: str, title: str, words: list) -> List[Dict]:
-        """提取对比型问答（新增：相比/区别/差异/不同/优于/低于/高于）"""
-        results = []
-        comparison_keywords = ["相比", "区别", "差异", "不同", "优于", "低于", "高于", "区别于"]
-        if any(kw in sent for kw in comparison_keywords) and len(sent) > 15:
-            context = title or "该文档"
-            question = f"{context}中提到的对比关系是什么？"
-            results.append({
-                "question": question,
-                "answer": sent,
-                "qa_type": "reasoning",
-                "source": "rule",
-            })
-        return results
-
-    def _extract_conditional_qa(self, sent: str, title: str, words: list) -> List[Dict]:
-        """提取条件型问答（新增：如果/当/若/假设/一旦/在...情况下）"""
-        results = []
-        conditional_keywords = ["如果", "当", "若", "假设", "一旦", "情况下", "条件下"]
-        if any(kw in sent for kw in conditional_keywords) and len(sent) > 15:
-            match = re.search(
-                r'(?:如果|当|若|假设|一旦|在.{2,20}情况[下]|在.{2,20}条件[下])\s*(.{5,60})',
-                sent,
-            )
-            if match:
-                condition = match.group(1).strip()
-                context = title or "该文档"
-                question = f"{context}中，什么情况下{condition[:30]}？"
-                results.append({
-                    "question": question,
-                    "answer": sent,
-                    "qa_type": "reasoning",
-                    "source": "rule",
-                })
-        return results
-
-    # ==================== LLM 兜底生成 ====================
-
-    async def _llm_fallback_generate(self, chunk_text: str, existing_qa: list, title: str) -> List[Dict]:
-        """本地 LLM 兜底 QA 生成（仅在规则提取不足时触发）
-
-        复用 LangChain ChatOpenAI 客户端（OpenAI 兼容协议），通过 LLM_ROUTING 路由配置切换后端。
-        不走外部 API，符合本地优先架构。
-        """
+    async def _llm_generate_enhanced(self, chunk_text: str, title: str, section: str) -> List[Dict]:
+        """LLM 增强 QA 生成：few-shot 示例 + 类型引导 + 文档上下文"""
         try:
             from langchain_core.messages import HumanMessage
         except ImportError:
@@ -290,22 +152,37 @@ class QAGenerator:
         if llm is None:
             return []
 
+        # 智能截断：保留头尾 + 高信息密度中段
+        chunk_for_llm = self._smart_truncate(chunk_text, max_chars=1200)
+
         max_qa = settings.QA_LLM_FALLBACK_MAX_PER_CHUNK
-        existing_summary = json.dumps(
-            [{"q": p["question"][:30]} for p in existing_qa],
-            ensure_ascii=False,
-        )
-        prompt = f"""基于以下文档片段，生成 {max_qa} 个问答对。要求：
-1. 问题必须是完整的疑问句
-2. 答案必须基于文档内容，不能编造
-3. 输出 JSON 数组格式：[{{"question":"...","answer":"..."}}]
 
-文档标题：{title or "未知"}
-文档片段：
-{chunk_text[:800]}
+        prompt = f"""你是制造业知识库的问答对生成助手。请基于以下文档片段生成 {max_qa}-{max_qa + 1} 个高质量问答对。
 
-已生成的 QA（避免重复）：
-{existing_summary}
+## 生成要求
+1. **问题多样性**：必须包含以下类型各至少 1 个：
+   - 事实型：什么是XXX / XXX的参数是多少
+   - 步骤型：如何操作XXX / XXX的具体步骤
+   - 原因型：为什么需要XXX / XXX的目的是什么
+2. **答案要求**：基于文档内容，简洁完整，不能编造；答案需包含足够上下文，可独立理解
+3. **问题自然**：避免模板化句式，使用自然疑问句，用词贴近制造业从业者
+4. 如果文档片段内容不足，可以少生成，但至少保证质量
+
+## 文档信息
+- 标题：{title or "未标注"}
+- 章节：{section or "未标注"}
+
+## 文档片段
+{chunk_for_llm}
+
+## 输出示例
+```json
+[
+  {{"question": "热处理工艺的淬火温度是多少度？", "answer": "根据文档，淬火温度为 850±10℃，保温时间不少于 30 分钟。", "qa_type": "factual"}},
+  {{"question": "如何进行设备的日常维护？", "answer": "日常维护包括：1) 检查润滑系统油位；2) 确认各紧固件无松动；3) 清理过滤网。", "qa_type": "procedural"}},
+  {{"question": "为什么需要定期更换液压油？", "answer": "定期更换液压油可以防止油液氧化变质导致系统堵塞和磨损，保证液压系统稳定运行。", "qa_type": "reasoning"}}
+]
+```
 
 请直接输出 JSON 数组，不要包含其他文字："""
 
@@ -314,11 +191,26 @@ class QAGenerator:
             parsed = parse_json_llm_output(response.content)
             return self._parse_llm_qa_response(parsed)
         except Exception as e:
-            logger.warning(f"LLM 兜底 QA 生成调用失败: {e}")
+            logger.warning(f"LLM QA 生成调用失败: {e}")
             return []
 
+    def _smart_truncate(self, text: str, max_chars: int = 1200) -> str:
+        """智能截断：保留头尾 + 信息密度最高的中间段"""
+        if len(text) <= max_chars:
+            return text
+
+        head = text[:400]
+        tail = text[-200:]
+        middle = text[400:-200]
+        if len(middle) > max_chars - 600:
+            sentences = self._split_sentences(middle)
+            scored = [(s, len(re.findall(r'\d+\.?\d*', s)) / max(len(s), 1)) for s in sentences]
+            scored.sort(key=lambda x: x[1], reverse=True)
+            middle = "\n".join([s for s, _ in scored[:5]])
+        return f"{head}\n...\n{middle}\n...\n{tail}"
+
     def _parse_llm_qa_response(self, parsed: Any) -> List[Dict]:
-        """解析 LLM 返回的 QA JSON（parse_json_llm_output 已做代码块剥离与重试）"""
+        """解析 LLM 返回的 QA JSON"""
         if not isinstance(parsed, list):
             return []
         results = []
@@ -327,58 +219,137 @@ class QAGenerator:
                 q = str(p["question"]).strip()
                 a = str(p["answer"]).strip()
                 if q and a and len(q) > 5 and len(a) > 5:
+                    qa_type = str(p.get("qa_type", "factual")).strip()
                     results.append({
                         "question": q,
                         "answer": a,
-                        "qa_type": "factual",
+                        "qa_type": qa_type if qa_type in ("factual", "procedural", "reasoning") else "factual",
                         "source": "llm",
                     })
         return results[:settings.QA_LLM_FALLBACK_MAX_PER_CHUNK]
 
-    # ==================== 打分 ====================
+    # ==================== 增强打分（含 faithfulness 检查） ====================
 
-    def _score(self, qa: Dict, original_chunk: str) -> float:
-        """多维度质量评分"""
-        # LLM 生成的 QA 基础分略低（模型生成质量略低于规则精确提取）
+    def _score_enhanced(self, qa: Dict, original_chunk: str) -> float:
+        """多维质量评分：基础分 + 答案支撑度 + 问题质量 + 信息密度 + 来源加权"""
         source = qa.get("source", "rule")
-        score = 0.7 if source == "llm" else 0.6
-
         q = qa["question"]
         a = qa["answer"]
+        score = 0.5  # 基础分
 
-        # 答案完整性
-        if len(a) > 50:
+        # 1. 答案可溯源性（faithfulness）：答案中的数字是否在原文中出现
+        numbers_in_answer = set(re.findall(r'\d+\.?\d*', a))
+        numbers_in_chunk = set(re.findall(r'\d+\.?\d*', original_chunk))
+        if numbers_in_answer:
+            coverage = len(numbers_in_answer & numbers_in_chunk) / len(numbers_in_answer)
+            score += coverage * 0.2  # 数值覆盖率，最高 0.2
+        else:
+            score += 0.05  # 无数值的答案给基础分
+
+        # 2. 问题质量
+        has_question_word = any(kw in q for kw in ["什么", "如何", "为什么", "哪些", "哪个", "多少", "怎样", "是否"])
+        if has_question_word:
+            score += 0.1
+        if "?" in q or "？" in q:
+            score += 0.05
+        if 10 <= len(q) <= 50:
+            score += 0.05
+
+        # 3. 答案完整性
+        if 30 <= len(a) <= 300:
             score += 0.1
         if len(a) > 100:
             score += 0.05
 
-        # 问题清晰度
-        if "?" in q or "？" in q:
+        # 4. 信息密度（数值/术语密度）
+        term_density = len(re.findall(r'\d+\.?\d*[a-zA-Z%℃°]*', a)) / max(len(a), 1)
+        if 0.02 < term_density < 0.15:
             score += 0.05
 
-        # 问题长度适中
-        if 10 <= len(q) <= 40:
-            score += 0.05
+        # 5. 来源加权：LLM 生成的天然质量更高
+        if source == "llm":
+            score += 0.1
 
-        # 答案包含数值（具体数据）
-        if re.search(r'\d+\.?\d*', a):
-            score += 0.05
-
-        # 问题含疑问代词（新增维度）
-        if any(kw in q for kw in ["什么", "如何", "为什么", "哪些", "哪个", "多少", "怎样"]):
-            score += 0.05
-
-        # 答案含枚举（新增维度）
-        if re.search(r'[①②③④⑤]|^\d+[.、]', a, re.MULTILINE):
-            score += 0.05
-
-        # 类型奖励
-        if qa.get("qa_type") == "procedural":
-            score += 0.05
-        elif qa.get("qa_type") == "reasoning":
-            score += 0.03
+        # 6. 类型奖励
+        type_bonus = {"procedural": 0.05, "reasoning": 0.05, "factual": 0.03}
+        score += type_bonus.get(qa.get("qa_type"), 0)
 
         return min(score, 1.0)
+
+    # ==================== P2: 跨 chunk 全局 QA 生成 ====================
+
+    async def generate_global_qa(self, chunks: List[str], metadata: dict = None) -> List[Dict[str, Any]]:
+        """[P2] 跨 chunk 全局 QA：基于文档级摘要生成宏观问答对
+
+        取每个 chunk 首句拼接为文档摘要，LLM 生成 2-3 个全局性问答对，
+        覆盖文档核心要点、主要安全注意事项等文档级知识。
+        """
+        if not chunks or len(chunks) < 2:
+            return []
+
+        meta = metadata or {}
+        title = meta.get("title", "")
+
+        # 构造文档摘要：每个 chunk 首句
+        summary_parts = []
+        for i, chunk in enumerate(chunks[:20]):  # 最多 20 个 chunk
+            first_sent = re.split(r'[。；\n]', chunk)[0].strip()
+            if first_sent and len(first_sent) > 10:
+                summary_parts.append(f"[{i+1}] {first_sent[:200]}")
+        if not summary_parts:
+            return []
+
+        doc_summary = "\n".join(summary_parts)
+
+        try:
+            from langchain_core.messages import HumanMessage
+            from app.rag.llm_router import get_llm_for, TASK_QA_GENERATE
+            from app.rag.llm_output import parse_json_llm_output
+
+            llm = get_llm_for(TASK_QA_GENERATE)
+            if llm is None:
+                return []
+
+            prompt = f"""你是制造业知识库的问答对生成助手。请基于以下文档摘要生成 2-3 个全局性问答对。
+
+## 文档信息
+- 标题：{title or "未标注"}
+
+## 文档摘要（各章节要点）
+{doc_summary}
+
+## 生成要求
+1. 问题应覆盖文档核心主题（如"本文档的核心要点是什么""主要安全注意事项有哪些"）
+2. 答案需基于摘要内容，简洁完整，可独立理解
+3. 不要生成已经出现在各章节细节中的问题
+
+## 输出示例
+```json
+[
+  {{"question": "本文档的核心要点是什么？", "answer": "本文档主要涵盖...", "qa_type": "factual"}},
+  {{"question": "文档中提到的主要安全注意事项有哪些？", "answer": "主要安全注意事项包括：1)...", "qa_type": "reasoning"}}
+]
+```
+
+请直接输出 JSON 数组，不要包含其他文字："""
+
+            response = await llm.ainvoke([HumanMessage(content=prompt)])
+            parsed = parse_json_llm_output(response.content)
+            if isinstance(parsed, list):
+                results = []
+                for p in parsed:
+                    if isinstance(p, dict) and "question" in p and "answer" in p:
+                        results.append({
+                            "question": str(p["question"]).strip(),
+                            "answer": str(p["answer"]).strip(),
+                            "qa_type": str(p.get("qa_type", "factual")).strip(),
+                            "source": "llm_global",
+                        })
+                return results[:3]
+            return []
+        except Exception as e:
+            logger.warning(f"全局 QA 生成失败: {e}")
+            return []
 
 
 qa_generator = QAGenerator()

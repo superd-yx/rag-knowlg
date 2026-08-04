@@ -3,6 +3,7 @@
 """
 import os
 import uuid
+import hashlib
 import difflib
 import aiofiles
 from datetime import datetime
@@ -473,6 +474,9 @@ async def create_knowledge_item(
 
     # 更新知识库文档计数
     kb.doc_count = (kb.doc_count or 0) + 1
+
+    # [P3] 清除负缓存：新知识条目可能包含之前"未找到"的查询答案
+    await invalidate_negative_cache_for_tenant(data.kb_id, db)
 
     return ApiResponse(message="知识条目创建成功", data={"id": str(item.id)})
 
@@ -960,6 +964,26 @@ async def upload_document(
     if len(content_bytes) > settings.MAX_UPLOAD_SIZE:
         raise HTTPException(status_code=400, detail="文件大小超过限制(50MB)")
 
+    # [P3] 文档去重：检查内容哈希是否已存在
+    content_hash = hashlib.sha256(content_bytes).hexdigest()
+    dup_result = await db.execute(
+        select(KnowledgeItem).where(
+            KnowledgeItem.kb_id == kb_id,
+            KnowledgeItem.content_hash == content_hash,
+            KnowledgeItem.status == "completed",
+        )
+    )
+    dup_item = dup_result.scalar_one_or_none()
+    if dup_item:
+        return ApiResponse(
+            message=f"文档内容已存在（标题: {dup_item.title}），已跳过重复上传",
+            data={
+                "knowledge_item_id": str(dup_item.id),
+                "skipped": True,
+                "existing_title": dup_item.title,
+            }
+        )
+
     # 检测同名条目：若存在则覆盖+创建新版本快照，否则创建新条目
     existing_result = await db.execute(
         select(KnowledgeItem).where(
@@ -1116,6 +1140,9 @@ async def upload_document(
     # 触发 Celery 异步任务链：parse_document_task -> (任务内部触发) embed_chunks_task
     from app.workers.document_parser import parse_document_task
     task = parse_document_task.delay(str(item.id), file_path, ext)
+
+    # [P3] 清除负缓存：新上传的文档可能包含之前"未找到"的查询答案
+    await invalidate_negative_cache_for_tenant(kb_id, db)
 
     return ApiResponse(
         message="文档已上传，正在异步解析",
@@ -1352,6 +1379,9 @@ async def upload_documents_batch(
         )
 
     await db.commit()
+
+    # [P3] 清除负缓存：批量上传的新文档可能包含之前"未找到"的查询答案
+    await invalidate_negative_cache_for_tenant(kb_id, db)
 
     success_count = sum(1 for r in results if r.get("status") == "pending")
     error_count = len(results) - success_count
@@ -2235,27 +2265,83 @@ async def get_document_access_status(
 # ==================== 辅助函数 ====================
 
 async def parse_document_content(content_bytes: bytes, ext: str, filename: str) -> str:
-    """解析文档内容为文本"""
+    """解析文档内容为文本（增强版：表格提取 + 结构保留）"""
     import io
     try:
         if ext == "pdf":
             import fitz
             doc = fitz.open(stream=content_bytes, filetype="pdf")
-            text = "\n".join([page.get_text() for page in doc])
+            texts = []
+            for page in doc:
+                # 纯文本提取
+                page_text = page.get_text("text")
+                texts.append(page_text)
+                # 表格提取（fitz 内置 table detection）
+                try:
+                    tables = page.find_tables()
+                    for tbl in tables:
+                        texts.append("\n[表格]")
+                        for row in tbl.extract():
+                            texts.append(" | ".join([str(c) if c else "" for c in row]))
+                        texts.append("[/表格]\n")
+                except Exception:
+                    pass  # 表格提取失败不影响文本提取
+                # 扫描件 OCR 检测（页面无文字时标记）
+                if not page_text.strip():
+                    texts.append("[扫描件页面，需 OCR 识别]")
             doc.close()
-            return text
+            return "\n".join(texts)
         elif ext in ("docx", "doc"):
             from docx import Document
+            from docx.table import Table as DocxTable
             doc = Document(io.BytesIO(content_bytes))
-            return "\n".join([p.text for p in doc.paragraphs])
+            texts = []
+            for element in doc.element.body:
+                if element.tag.endswith('p'):
+                    # 段落
+                    from docx.text.paragraph import Paragraph
+                    para = Paragraph(element, doc)
+                    if para.text.strip():
+                        texts.append(para.text.strip())
+                elif element.tag.endswith('tbl'):
+                    # 表格
+                    table = DocxTable(element, doc)
+                    texts.append("\n[表格]")
+                    for row in table.rows:
+                        texts.append(" | ".join(cell.text.strip() for cell in row.cells))
+                    texts.append("[/表格]\n")
+            return "\n".join(texts)
         elif ext in ("xlsx", "xls"):
             from openpyxl import load_workbook
             wb = load_workbook(io.BytesIO(content_bytes), data_only=True)
             texts = []
             for sheet in wb.worksheets:
-                texts.append(f"## Sheet: {sheet.title}")
+                texts.append(f"\n## Sheet: {sheet.title}")
+                # 合并单元格信息
+                if sheet.merged_cells.ranges:
+                    texts.append(f"[合并单元格区域: {len(sheet.merged_cells.ranges)} 处]")
                 for row in sheet.iter_rows(values_only=True):
                     texts.append(" | ".join([str(c) if c is not None else "" for c in row]))
+            return "\n".join(texts)
+        elif ext in ("pptx", "ppt"):
+            from pptx import Presentation
+            from pptx.table import Table as PptxTable
+            prs = Presentation(io.BytesIO(content_bytes))
+            texts = []
+            for slide_idx, slide in enumerate(prs.slides, 1):
+                texts.append(f"\n## Slide {slide_idx}")
+                for shape in slide.shapes:
+                    if shape.has_text_frame:
+                        for para in shape.text_frame.paragraphs:
+                            para_text = para.text.strip()
+                            if para_text:
+                                texts.append(para_text)
+                    if shape.has_table:
+                        table = shape.table
+                        texts.append("\n[表格]")
+                        for row in table.rows:
+                            texts.append(" | ".join(cell.text.strip() for cell in row.cells))
+                        texts.append("[/表格]\n")
             return "\n".join(texts)
         elif ext in ("txt", "csv", "json", "md"):
             return content_bytes.decode("utf-8", errors="ignore")
@@ -2266,13 +2352,12 @@ async def parse_document_content(content_bytes: bytes, ext: str, filename: str) 
 
 
 def chunk_document(text: str, strategy: str = "default") -> list:
-    """文档切片（带语义边界对齐）
+    """文档切片（结构感知 + 语义边界对齐）
 
-    在字符数切片基础上，在 chunk_size 附近搜索最近的句子边界（。；！？\n 或 markdown ##），
-    在边界处切断，避免在句中或步骤中间断开。
+    在 markdown 标题层级（## ###）分节基础上，在 chunk_size 附近搜索最近的句子边界切断，
+    每个 chunk 预置章节标题作为上下文，避免表格和标题与内容分离。
     """
     import re as _re
-    # 句子边界正则：句号/分号/感叹号/问号/换行/markdown标题
     _SENTENCE_BOUNDARY = _re.compile(r'[。；！？\n]|(?=##\s)')
 
     CHUNK_STRATEGIES = {
@@ -2285,21 +2370,132 @@ def chunk_document(text: str, strategy: str = "default") -> list:
     chunk_size = config["chunk_size"]
     overlap = config["chunk_overlap"]
 
-    chunks = []
-    start = 0
-    while start < len(text):
-        end = min(start + chunk_size, len(text))
-        if end < len(text):
-            # 语义边界对齐：在 [end-100, end+100] 范围内找最近的句子边界
-            search_start = max(start + 1, end - 100)
-            search_end = min(len(text), end + 100)
-            boundary_matches = list(_SENTENCE_BOUNDARY.finditer(text, search_start, search_end))
-            if boundary_matches:
-                # 取离 end 最近的位置
-                best = min(boundary_matches, key=lambda m: abs(m.end() - end))
-                end = best.end()
-        chunks.append(text[start:end])
-        if end >= len(text):
-            break
-        start = max(start + 1, end - overlap)
-    return chunks
+    # 预处理：为表格标记添加保护，避免表格中间被切断
+    _TABLE_START = _re.compile(r'\[表格\]')
+    _TABLE_END = _re.compile(r'\[/表格\]')
+    table_ranges = []
+    for m_start in _TABLE_START.finditer(text):
+        m_end = _TABLE_END.search(text, m_start.end())
+        if m_end:
+            table_ranges.append((m_start.start(), m_end.end()))
+
+    def _inside_table(pos: int) -> bool:
+        return any(s <= pos < e for s, e in table_ranges)
+
+    # 按 markdown 标题（## ###）分节，保留节标题
+    sections = _re.split(r'(\n(?=#{1,3}\s))', text)
+    # 合并回完整节（标题 + 内容）
+    merged_sections = []
+    current_section = ""
+    for part in sections:
+        if _re.match(r'\n#{1,3}\s', part):
+            if current_section:
+                merged_sections.append(current_section)
+            current_section = part.lstrip('\n')
+        else:
+            current_section += part
+    if current_section:
+        merged_sections.append(current_section)
+
+    all_chunks = []
+    for section in merged_sections:
+        section = section.strip()
+        if not section:
+            continue
+        # 提取章节标题
+        title_match = _re.match(r'^(#{1,3}\s+.+)', section)
+        section_title = title_match.group(1) if title_match else ""
+
+        if len(section) <= chunk_size + 100:
+            # 小节不拆分，整体作为一个 chunk
+            all_chunks.append(section)
+        else:
+            # 长节按字符数切片，在语义边界处切断
+            start = 0
+            while start < len(section):
+                end = min(start + chunk_size, len(section))
+                if end < len(section):
+                    # 语义边界对齐：在 [end-100, end+100] 范围内找最近的句子边界
+                    search_start = max(start + 1, end - 100)
+                    search_end = min(len(section), end + 100)
+                    boundary_matches = list(_SENTENCE_BOUNDARY.finditer(section, search_start, search_end))
+                    if boundary_matches:
+                        best = min(boundary_matches, key=lambda m: abs(m.end() - end))
+                        end = best.end()
+                    # 避免在表格内部切断
+                    if _inside_table(end):
+                        # 向前或向后调整到表格边界
+                        for ts, te in table_ranges:
+                            if ts <= end < te:
+                                if end - ts < te - end:
+                                    end = ts  # 向前调整到表格开头
+                                else:
+                                    end = te  # 向后调整到表格结尾
+                                break
+                chunk = section[start:end]
+                # 预置章节标题作为上下文
+                if section_title and not chunk.startswith(section_title):
+                    chunk = f"{section_title}\n{chunk}"
+                all_chunks.append(chunk)
+                if end >= len(section):
+                    break
+                start = max(start + 1, end - overlap)
+
+    return all_chunks
+
+
+def extract_chunk_meta(chunk_text: str, chunk_index: int, text: str) -> dict:
+    """[P2] 提取 chunk 元数据：source_type、section_path、table_headers
+
+    用于增强检索时的 chunk 上下文信息，支持表格类查询精准匹配。
+    """
+    import re as _re
+    meta = {"chunk_index": chunk_index}
+
+    # 1. 检测 source_type
+    if _re.search(r'\[表格\]', chunk_text):
+        meta["source_type"] = "table"
+        # 提取表头（表格第一行非空内容）
+        table_match = _re.search(r'\[表格\]\s*\n(.*?)(?:\n|\[/表格\])', chunk_text)
+        if table_match:
+            meta["table_headers"] = [h.strip() for h in table_match.group(1).split("|") if h.strip()]
+    elif _re.match(r'^#{1,3}\s', chunk_text.strip()):
+        meta["source_type"] = "heading"
+    else:
+        meta["source_type"] = "text"
+
+    # 2. 提取 section_path（章节路径）
+    headings = _re.findall(r'^#{1,3}\s+(.+)$', chunk_text, _re.MULTILINE)
+    if headings:
+        meta["section_path"] = " > ".join(headings[:3])  # 最多 3 级
+
+    return meta
+
+
+async def invalidate_negative_cache_for_tenant(kb_id: uuid.UUID, db: AsyncSession) -> None:
+    """[P3] 知识库文档变更时，主动清除该租户的负缓存
+
+    当知识库有新的文档上传或知识条目创建时，之前缓存的"未找到"结果
+    可能已过时，需要清除对应的负缓存键，确保新文档即时可见。
+    """
+    try:
+        # 获取知识库的 tenant_id
+        result = await db.execute(
+            select(KnowledgeBase.tenant_id).where(KnowledgeBase.id == kb_id)
+        )
+        row = result.first()
+        if not row:
+            return
+        tenant_id = row[0]
+
+        from app.core.security import get_redis
+        redis = await get_redis()
+
+        # 清除该租户的所有负缓存键
+        pattern = f"chat:neg:{tenant_id}:*"
+        keys = await redis.keys(pattern)
+        if keys:
+            deleted = await redis.delete(*keys)
+            logger.info(f"[P3] 清除负缓存: tenant={tenant_id}, deleted={deleted} keys")
+    except Exception as e:
+        logger.warning(f"[P3] 清除负缓存失败: {e}")

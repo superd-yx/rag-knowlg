@@ -282,6 +282,11 @@ class SkillEngine:
                 use_vector=True,
                 use_keyword=True,
                 user_context=user_context_for_retriever,
+            ) if not settings.RAG_ENABLE_MULTI_QUERY else await retriever.retrieve_multi_query(
+                input_text,
+                use_vector=True,
+                use_keyword=True,
+                user_context=user_context_for_retriever,
             )
 
             # 过滤仅保留绑定的 KB

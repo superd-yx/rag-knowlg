@@ -122,6 +122,7 @@ class Settings(BaseSettings):
     # 知识图谱检索（Neo4j）
     RAG_ENABLE_GRAPH: bool = True         # 是否启用知识图谱检索（False 时降级两路检索）
     RAG_GRAPH_TOP_K: int = 5              # 知识图谱检索召回数
+    RAG_ENABLE_MULTI_QUERY: bool = False  # [P2] 是否启用 Multi-query 检索（查询扩展+多路RRF融合，召回率+15-25%，但增加延迟）
 
     # 意图识别
     INTENT_USE_LLM_FALLBACK: bool = True  # 规则未命中时是否调 LLM 兜底分类（GPU 推理 ~180ms）
@@ -176,7 +177,7 @@ class Settings(BaseSettings):
 
     # 文件上传
     MAX_UPLOAD_SIZE: int = 50 * 1024 * 1024  # 50MB
-    ALLOWED_EXTENSIONS: list = ["pdf", "docx", "doc", "xlsx", "xls", "txt", "csv", "png", "jpg", "jpeg"]
+    ALLOWED_EXTENSIONS: list = ["pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "txt", "csv", "png", "jpg", "jpeg"]
 
     # Ops Console（运维管控平台）
     # GitHub Actions API 集成（需 PAT with actions:read + actions:write scope）

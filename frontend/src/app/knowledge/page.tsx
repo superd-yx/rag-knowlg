@@ -544,7 +544,7 @@ export default function KnowledgePage() {
             />
           </Form.Item>
           <Upload.Dragger
-            accept=".pdf,.docx,.doc,.xlsx,.xls,.txt,.csv,.png,.jpg,.jpeg"
+            accept=".pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.txt,.csv,.png,.jpg,.jpeg"
             beforeUpload={(file) => { handleUpload(file); return false; }}
             showUploadList={false}
           >

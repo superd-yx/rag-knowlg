@@ -4,6 +4,7 @@ import { Button, Space, Tag, Typography, Spin, message, Modal, Input } from 'ant
 import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined, PaperClipOutlined, CloudUploadOutlined, MessageOutlined } from '@ant-design/icons';
 import { ChatMessage } from '@/types';
 import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import PromoteModal, { PromoteAttachmentMeta } from './PromoteModal';
 import ProgressCard from './ProgressCard';
 
@@ -125,7 +126,7 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                 <ProgressCard progress={msg.progress} />
               )}
               <div className="msg-markdown" style={{ overflowX: 'hidden', maxWidth: '100%' }}>
-                <ReactMarkdown>{msg.content}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
               </div>
               {msg.role === 'user' && msg.attachments && msg.attachments.length > 0 && (
                 <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>

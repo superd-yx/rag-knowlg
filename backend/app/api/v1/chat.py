@@ -2441,7 +2441,7 @@ async def send_message(
 
         try:
             async for token_chunk in generator.generate_stream(
-                query, sources, history_dicts, attachments=attachment_texts
+                query, sources, history_dicts, attachments=attachment_texts, intent=intent_label
             ):
                 if first_token_time is None:
                     first_token_time = time.time()

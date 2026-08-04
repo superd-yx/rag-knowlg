@@ -8,7 +8,7 @@ from app.workers.db import sync_session_scope
 from app.core.logging import logger
 from app.core.item_status_machine import transition_status, InvalidTransitionError
 from app.models.knowledge import KnowledgeItem, DocumentChunk, QAPair, KnowledgeBase
-from app.api.v1.knowledge import parse_document_content, chunk_document
+from app.api.v1.knowledge import parse_document_content, chunk_document, extract_chunk_meta
 from app.rag.qa_generator import qa_generator
 
 
@@ -58,12 +58,16 @@ def parse_document_task(document_id: str, file_path: str, file_type: str):
             ).delete()
 
             for idx, ct in enumerate(chunks_text):
+                chunk_meta = extract_chunk_meta(ct, idx, text)
+                # 合并来源信息
+                chunk_meta["source"] = "parse_document_task"
+                chunk_meta["file_type"] = ext
                 db.add(DocumentChunk(
                     knowledge_id=item_id,
                     chunk_index=idx,
                     content=ct,
                     token_count=len(ct),  # 简易 token 估算
-                    chunk_meta={"source": "parse_document_task", "file_type": ext},
+                    chunk_meta=chunk_meta,
                 ))
 
             item.content = text
@@ -134,6 +138,26 @@ def generate_qa_pairs_task(knowledge_id: str):
             return results
 
         qa_rows = asyncio.run(_gen_all())
+
+        # 2.5 [P2] 跨 chunk 全局 QA 生成
+        try:
+            chunk_texts = [ct for _, ct in chunk_data]
+            global_qas = asyncio.run(qa_generator.generate_global_qa(
+                chunk_texts,
+                metadata={"title": item.title} if item else {},
+            ))
+            for gq in global_qas:
+                qa_rows.append({
+                    "chunk_id": None,  # 全局 QA 不属于特定 chunk
+                    "question": gq.get("question", ""),
+                    "answer": gq.get("answer", ""),
+                    "qa_type": gq.get("qa_type"),
+                    "quality_score": gq.get("quality_score"),
+                })
+            if global_qas:
+                logger.info(f"全局 QA 生成完成: {knowledge_id}, 数量: {len(global_qas)}")
+        except Exception as e:
+            logger.warning(f"全局 QA 生成失败: {knowledge_id}, {e}")
 
         # 3. 写入 qa_pairs 表
         with sync_session_scope() as db:
