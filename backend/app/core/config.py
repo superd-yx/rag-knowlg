@@ -157,6 +157,9 @@ class Settings(BaseSettings):
     # RAG 召回为空或 LLM 异常时，将 query 标记为"近期 miss"，TTL 内相同 query 直接返回降级响应
     CHAT_NEGATIVE_CACHE_ENABLED: bool = True
     CHAT_NEGATIVE_CACHE_TTL: int = 30  # 负缓存 TTL（秒），短 TTL 避免脏数据
+    # [P2] RAG 缓存版本号：检索逻辑变更时递增此值，自动失效所有旧缓存
+    # 避免实体感知过滤等检索优化后，旧缓存的错误答案仍被命中
+    RAG_CACHE_VERSION: str = "2"
 
     # Embedding
     EMBEDDING_MODEL: str = "BAAI/bge-m3"

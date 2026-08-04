@@ -136,9 +136,10 @@ def _check_session_owner(session, current_user):
 
 
 async def _knowledge_fingerprint(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> str:
-    """计算租户知识库版本指纹：MAX(updated_at) + 总 chunk 数
+    """计算租户知识库版本指纹：MAX(updated_at) + 总 chunk 数 + RAG 缓存版本
 
     知识库变更时指纹变化，自动失效缓存。
+    RAG_CACHE_VERSION 变更时也自动失效所有旧缓存，避免检索逻辑优化后仍命中旧缓存答案。
     super_admin（tenant_id 为 None）查全库。
     KnowledgeItem 无 tenant_id 字段，通过 JOIN KnowledgeBase 过滤租户。
 
@@ -165,7 +166,9 @@ async def _knowledge_fingerprint(db: AsyncSession, tenant_id: Optional[uuid.UUID
     item_row = (await db.execute(item_q)).one()
     chunk_count = (await db.execute(chunk_q)).scalar() or 0
     max_updated = item_row[0].isoformat() if item_row[0] else "none"
-    fp = f"{max_updated}_{chunk_count}"
+    # [P2] 加入 RAG_CACHE_VERSION：检索逻辑变更时递增版本号，自动失效所有旧缓存
+    cache_version = settings.RAG_CACHE_VERSION
+    fp = f"{max_updated}_{chunk_count}_v{cache_version}"
 
     # A1: 写回 Redis 缓存（30s TTL，知识库变更后最长 30s 失效）
     try:
