@@ -1,7 +1,7 @@
 'use client';
 import React from 'react';
 import { Card, Table, Button, Input, Select, Tag, Space } from 'antd';
-import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined, FolderOpenOutlined, CheckCircleOutlined } from '@ant-design/icons';
+import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined, FolderOpenOutlined, CheckCircleOutlined, RedoOutlined } from '@ant-design/icons';
 import { KnowledgeBase, KnowledgeItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
 
 export interface KnowledgeTableProps {
@@ -21,6 +21,7 @@ export interface KnowledgeTableProps {
   onDelete: (id: string) => void;
   onDownload: (record: KnowledgeItem) => void;
   onResubmit: (record: KnowledgeItem) => void;
+  onReupload: (record: KnowledgeItem) => void;
 }
 
 /**
@@ -44,6 +45,7 @@ export default function KnowledgeTable({
   onDelete,
   onDownload,
   onResubmit,
+  onReupload,
 }: KnowledgeTableProps) {
   const statusColor: Record<string, string> = {
     draft: 'default', pending_review: 'processing', approved: 'success', rejected: 'error', archived: 'warning', parsed: 'cyan', indexed: 'blue', failed: 'error',
@@ -84,6 +86,9 @@ export default function KnowledgeTable({
           <Button type="text" size="small" icon={<HistoryOutlined />} aria-label="版本历史" onClick={() => onViewVersions(record)} />
           {record.status === 'rejected' && (
             <Button type="text" size="small" icon={<CheckCircleOutlined />} aria-label="重新提交审批" title="重新提交审批" style={{ color: '#52c41a' }} onClick={() => onResubmit(record)} />
+          )}
+          {record.status === 'rejected' && (
+            <Button type="text" size="small" icon={<RedoOutlined />} aria-label="重新上传" title="重新上传文件替换原文档" style={{ color: '#1677ff' }} onClick={() => onReupload(record)} />
           )}
           <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => onDelete(record.id)} aria-label="删除" />
         </Space>

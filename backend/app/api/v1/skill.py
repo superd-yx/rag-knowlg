@@ -376,7 +376,7 @@ async def delete_template(
 
 # ==================== 技能实例 ====================
 
-@router.get("/market", response_model=List[SkillResponse])
+@router.get("/market", response_model=ApiResponse)
 async def list_market_skills(
     category: Optional[str] = Query(None, description="分类筛选"),
     keyword: Optional[str] = Query(None, description="搜索关键词"),
@@ -422,7 +422,8 @@ async def list_market_skills(
     query = query.offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(query)
     items = result.scalars().all()
-    return {"items": items, "total": total, "page": page, "page_size": page_size}
+    items_out = [SkillResponse.model_validate(s).model_dump(mode="json") for s in items]
+    return ApiResponse(data={"items": items_out, "total": total, "page": page, "page_size": page_size})
 
 
 @router.get("/my", response_model=List[SkillResponse])

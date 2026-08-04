@@ -194,7 +194,15 @@ export default function AgentMarketPage() {
     setMarketLoading(true);
     try {
       const res = await agentApi.listMarketTemplates();
-      setMarketTemplates(res.data || []);
+      const resData = res.data;
+      // 兼容新旧响应格式：ApiResponse 包裹格式 {success, data: {items, total}} 或直接数组
+      if (Array.isArray(resData)) {
+        setMarketTemplates(resData);
+      } else if (resData.data && resData.data.items) {
+        setMarketTemplates(resData.data.items || []);
+      } else {
+        setMarketTemplates(resData || []);
+      }
     } catch (err: any) {
       showErrorMessage(err, '加载市场 Agent 失败');
     } finally {
@@ -241,7 +249,14 @@ export default function AgentMarketPage() {
   const loadMarketSkills = useCallback(async () => {
     try {
       const res = await skillApi.listMarketSkills();
-      setMarketSkills(res.data || []);
+      const resData = res.data;
+      if (Array.isArray(resData)) {
+        setMarketSkills(resData);
+      } else if (resData.data && resData.data.items) {
+        setMarketSkills(resData.data.items || []);
+      } else {
+        setMarketSkills(resData || []);
+      }
     } catch {
       // 静默失败，技能选择器非关键
     }

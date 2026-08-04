@@ -45,6 +45,12 @@ export default function KnowledgePage() {
   const [batchUploading, setBatchUploading] = useState(false);
   const [batchUploadFileList, setBatchUploadFileList] = useState<File[]>([]);
   const [batchUploadProgress, setBatchUploadProgress] = useState<{ done: number; total: number; success: number; failed: number; errors: string[] }>({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
+  // B12: 驳回重新上传弹窗
+  const [reuploadModalOpen, setReuploadModalOpen] = useState(false);
+  const [reuploadItem, setReuploadItem] = useState<KnowledgeItem | null>(null);
+  const [reuploadFile, setReuploadFile] = useState<File | null>(null);
+  const [reuploadClassification, setReuploadClassification] = useState<string>('internal');
+  const [reuploading, setReuploading] = useState(false);
 
   useEffect(() => {
     loadBases();
@@ -363,6 +369,34 @@ export default function KnowledgePage() {
     });
   };
 
+  // B12: 驳回重新上传
+  const openReuploadModal = (record: KnowledgeItem) => {
+    setReuploadItem(record);
+    setReuploadFile(null);
+    setReuploadClassification(record.classification || 'internal');
+    setReuploadModalOpen(true);
+  };
+
+  const handleReupload = async () => {
+    if (!reuploadItem || !reuploadFile) {
+      message.warning('请先选择要上传的文件');
+      return;
+    }
+    setReuploading(true);
+    try {
+      const res = await knowledgeApi.reuploadItem(reuploadItem.id, reuploadFile, reuploadClassification);
+      message.success(res.data?.message || '文档已重新上传，正在异步解析并重新进入审批流程');
+      setReuploadModalOpen(false);
+      setReuploadItem(null);
+      setReuploadFile(null);
+      loadItems();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '重新上传失败');
+    } finally {
+      setReuploading(false);
+    }
+  };
+
   // Task 13.6: 版本历史
   const handleViewVersions = async (record: KnowledgeItem) => {
     setVersionItem(record);
@@ -456,6 +490,7 @@ export default function KnowledgePage() {
             onDelete={handleDeleteItem}
             onDownload={handleDownload}
             onResubmit={handleResubmit}
+            onReupload={openReuploadModal}
           />
         </Tabs.TabPane>
         <Tabs.TabPane tab="知识库管理" key="bases">
@@ -719,6 +754,62 @@ export default function KnowledgePage() {
           </Form.Item>
           <Form.Item label="内容" name="content">
             <Input.TextArea rows={8} placeholder="知识条目内容" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* B12: 驳回重新上传 Modal */}
+      <Modal
+        title="重新上传文档"
+        open={reuploadModalOpen}
+        onCancel={() => { if (!reuploading) { setReuploadModalOpen(false); setReuploadItem(null); setReuploadFile(null); } }}
+        footer={
+          <Space>
+            <Button onClick={() => { setReuploadModalOpen(false); setReuploadItem(null); setReuploadFile(null); }} disabled={reuploading}>取消</Button>
+            <Button type="primary" onClick={handleReupload} loading={reuploading} disabled={!reuploadFile}>
+              上传并重新提交审批
+            </Button>
+          </Space>
+        }
+        width={520}
+        styles={{ body: { overscrollBehavior: 'contain' } }}
+      >
+        {reuploadItem?.status === 'rejected' && (
+          <Alert
+            type="warning"
+            showIcon
+            message="该知识条目已被驳回"
+            description="上传新文件将替换原文档，创建新版本并重新进入审批流程。原文件将保存为历史版本快照。"
+            style={{ marginBottom: 16 }}
+          />
+        )}
+        <Form layout="vertical">
+          <Form.Item label="当前知识条目" required>
+            <Input value={reuploadItem?.title || ''} disabled />
+          </Form.Item>
+          <Form.Item label="当前版本" required>
+            <Input value={`v${reuploadItem?.version || 0}`} disabled />
+          </Form.Item>
+          <Form.Item label="密级" required tooltip="机密/绝密文档需走访问审批或 stricter 审批流程">
+            <Select
+              value={reuploadClassification}
+              onChange={setReuploadClassification}
+              options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))}
+            />
+          </Form.Item>
+          <Form.Item label="选择新文件" required>
+            <Upload.Dragger
+              accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls"
+              beforeUpload={(file) => { setReuploadFile(file); return false; }}
+              onRemove={() => setReuploadFile(null)}
+              fileList={reuploadFile ? [{ uid: '0', name: reuploadFile.name, size: reuploadFile.size }] : []}
+            >
+              <p><UploadOutlined style={{ fontSize: 48, color: '#1677ff' }} /></p>
+              <p>点击或拖拽文件到此区域</p>
+              <p style={{ color: '#999', fontSize: 12 }}>
+                支持 TXT/CSV/JSON/MD/PDF/DOCX/DOC/XLSX/XLS，单文件最大 10MB
+              </p>
+            </Upload.Dragger>
           </Form.Item>
         </Form>
       </Modal>

@@ -551,7 +551,7 @@ async def list_templates(
     return result.scalars().all()
 
 
-@router.get("/templates/market", response_model=List[AgentTemplateResponse])
+@router.get("/templates/market", response_model=ApiResponse)
 async def list_market_templates(
     task_type: Optional[str] = Query(None, description="任务类型筛选"),
     keyword: Optional[str] = Query(None, description="搜索关键词"),
@@ -600,7 +600,8 @@ async def list_market_templates(
     query = query.offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(query)
     items = result.scalars().all()
-    return {"items": items, "total": total, "page": page, "page_size": page_size}
+    items_out = [AgentTemplateResponse.model_validate(t).model_dump(mode="json") for t in items]
+    return ApiResponse(data={"items": items_out, "total": total, "page": page, "page_size": page_size})
 
 
 @router.get("/templates/my", response_model=List[AgentTemplateResponse])

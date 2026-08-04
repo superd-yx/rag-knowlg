@@ -13,7 +13,7 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Header
 from fastapi.responses import FileResponse, Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_, update
+from sqlalchemy import select, func, or_, update, delete
 from sqlalchemy.orm import aliased
 from app.core.database import get_db
 from app.core.logging import logger
@@ -616,10 +616,60 @@ async def delete_knowledge_item(
             data={"approval_request_id": str(deletion_req.id), "needs_approval": True},
         )
 
-    # 非已审批状态直接删除
+    # 非已审批状态直接删除（需先清理关联数据，避免外键约束冲突）
     item_id_str = str(item.id)
+    item_id_uuid = item.id
+
+    # 1) 删除关联的 QA 对（QAPair 关联 document_chunks，必须先删）
+    qa_result = await db.execute(
+        select(QAPair.id).where(QAPair.knowledge_id == item_id_uuid)
+    )
+    qa_ids = [row[0] for row in qa_result.all()]
+    if qa_ids:
+        await db.execute(delete(QAPair).where(QAPair.knowledge_id == item_id_uuid))
+
+    # 2) 删除关联的 DocumentChunk 并清理 Milvus/ES 向量
+    chunk_result = await db.execute(
+        select(DocumentChunk.id).where(DocumentChunk.knowledge_id == item_id_uuid)
+    )
+    chunk_ids = [str(row[0]) for row in chunk_result.all()]
+    if chunk_ids:
+        await db.execute(delete(DocumentChunk).where(DocumentChunk.knowledge_id == item_id_uuid))
+        # 异步清理 Milvus/ES 向量（失败不阻塞）
+        try:
+            from app.rag.milvus_client import delete_chunks_from_milvus
+            from app.rag.es_client import delete_chunks_from_es
+            delete_chunks_from_milvus(chunk_ids)
+            delete_chunks_from_es(chunk_ids)
+        except Exception as e:
+            logger.warning(f"清理 Milvus/ES 向量失败（不阻塞）: {e}")
+
+    # 3) 取消关联的审批请求（需先清理子表记录避免外键冲突）
+    req_result = await db.execute(
+        select(ApprovalRequest.id).where(ApprovalRequest.knowledge_id == item_id_uuid)
+    )
+    req_ids = [row[0] for row in req_result.all()]
+    if req_ids:
+        # 3a) 清理 ApprovalRecord（FK -> approval_requests.id）
+        from app.models.approval import ApprovalRecord, ApprovalAssignee, ApprovalNotification
+        await db.execute(
+            delete(ApprovalRecord).where(ApprovalRecord.request_id.in_(req_ids))
+        )
+        # 3b) 清理 ApprovalAssignee（FK -> approval_requests.id）
+        await db.execute(
+            delete(ApprovalAssignee).where(ApprovalAssignee.request_id.in_(req_ids))
+        )
+        # 3c) 清理 ApprovalNotification（FK -> approval_requests.id）
+        await db.execute(
+            delete(ApprovalNotification).where(ApprovalNotification.request_id.in_(req_ids))
+        )
+        # 3d) 删除 ApprovalRequest 自身
+        await db.execute(delete(ApprovalRequest).where(ApprovalRequest.knowledge_id == item_id_uuid))
+
+    # 4) 删除知识条目（KnowledgeVersion 有 cascade，SQLAlchemy 自动处理）
     await db.delete(item)
-    # 异步清理 Neo4j 知识图谱节点（失败不阻塞删除）
+
+    # 5) 异步清理 Neo4j 知识图谱节点（失败不阻塞删除）
     try:
         from app.workers.graph_builder import delete_graph_task
         delete_graph_task.delay(item_id_str)
@@ -1154,6 +1204,127 @@ async def upload_document(
             "knowledge_item_id": str(item.id),
             "task_id": task.id,
             "status": "pending",
+        }
+    )
+
+
+@router.post("/items/{item_id}/reupload", response_model=ApiResponse)
+async def reupload_document(
+    item_id: uuid.UUID,
+    file: UploadFile = File(...),
+    classification: Optional[str] = Form(None, description="密级，为空时保持原有密级"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """重新上传文档（用于审批被驳回后替换原文件）
+
+    大厂对齐方案：
+    - 保留原有知识条目 ID，创建新版本快照保存旧内容
+    - 更新文件路径（复用 item_id，覆盖原文件）
+    - 自动重置状态为 pending_review 并创建新审批请求
+    - 复用同名覆盖逻辑：保存旧版本 → 覆盖文件 → 异步重新解析 → 创建审批
+    """
+    # 验证知识条目存在
+    result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == item_id))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+
+    # S-5: 租户归属校验
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识库不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # 权限校验：需要知识库编辑者或管理员权限
+    member = await _check_kb_member(db, item.kb_id, current_user)
+    if member is None or member.role not in ("kb_admin", "kb_editor"):
+        raise HTTPException(status_code=403, detail="需要知识库编辑者或管理员权限才能重新上传")
+
+    # 验证文件扩展名
+    from app.core.config import settings
+    ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
+    if ext not in settings.ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"不支持的文件类型: {ext}")
+
+    # 读取文件内容 + 大小校验
+    content_bytes = await file.read()
+    if len(content_bytes) > settings.MAX_UPLOAD_SIZE:
+        raise HTTPException(status_code=400, detail="文件大小超过限制(10MB)")
+
+    # 第一步：保存当前版本为历史版本快照
+    old_version = KnowledgeVersion(
+        item_id=item.id,
+        version=item.version,
+        title=item.title,
+        content=item.content,
+        tags=list(item.tags) if item.tags else [],
+        changed_by=uuid.UUID(current_user["user_id"]),
+        change_reason=f"审批驳回后重新上传文档（v{item.version} → v{item.version + 1}）",
+    )
+    db.add(old_version)
+
+    # 第二步：覆盖文件落盘（沿用 item_id 保持路径稳定）
+    file_path = _build_upload_path(item.kb_id, item.id, ext)
+    async with aiofiles.open(file_path, "wb") as f:
+        await f.write(content_bytes)
+
+    # 第三步：归一化 classification（保持原有密级或使用新指定）
+    _classification = classification or item.classification or kb.default_classification or "internal"
+    if _classification not in ("public", "internal", "confidential", "secret"):
+        raise HTTPException(status_code=400, detail="无效的密级取值")
+
+    # 第四步：计算内容哈希并更新知识条目字段
+    content_hash = hashlib.sha256(content_bytes).hexdigest()
+    item.content = None  # 重置内容，等待异步解析
+    item.file_type = ext
+    item.file_path = file_path
+    item.file_size = len(content_bytes)
+    item.content_hash = content_hash
+    item.vector_hash = None  # 需要重新向量化
+    item.version += 1
+    item.status = "pending_review"  # 重新进入审批流程
+    item.classification = _classification
+    item.updated_by = uuid.UUID(current_user["user_id"])
+    item.updated_at = datetime.utcnow()
+    await db.flush()
+
+    # 第五步：创建新的审批请求（大厂实践：每次重新提交都是新的审批工单，便于追溯）
+    # 模块 A：机密/绝密文档 stricter 审批：标记 requires_security_review
+    _security_flag = _classification in ("confidential", "secret")
+    wf_result = await db.execute(select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1))
+    workflow = wf_result.scalar_one_or_none()
+    if workflow:
+        _auto_check = {"passed": True, "issues": []}
+        if _security_flag:
+            _auto_check["requires_security_review"] = True
+            _auto_check["classification"] = _classification
+        approval_req = ApprovalRequest(
+            workflow_id=workflow.id,
+            knowledge_id=item.id,
+            submitter_id=uuid.UUID(current_user["user_id"]),
+            status="pending",
+            current_step=0,
+            request_type="knowledge_item",
+            auto_check_result=_auto_check,
+        )
+        db.add(approval_req)
+
+    # 第六步：触发 Celery 异步解析任务
+    from app.workers.document_parser import parse_document_task
+    task = parse_document_task.delay(str(item.id), file_path, ext)
+
+    # [P3] 清除负缓存：新上传的文档可能包含之前"未找到"的查询答案
+    await invalidate_negative_cache_for_tenant(item.kb_id, db)
+
+    return ApiResponse(
+        message=f"文档已重新上传，创建新版本 v{item.version}，正在异步解析并重新进入审批流程",
+        data={
+            "knowledge_item_id": str(item.id),
+            "new_version": item.version,
+            "task_id": task.id,
+            "status": "pending_review",
         }
     )
 

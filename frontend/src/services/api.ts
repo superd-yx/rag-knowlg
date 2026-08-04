@@ -140,6 +140,16 @@ export const knowledgeApi = {
   getItem: (id: string) => api.get(`/knowledge/items/${id}`),
   updateItem: (id: string, data: any) => api.put(`/knowledge/items/${id}`, data),
   deleteItem: (id: string) => api.delete(`/knowledge/items/${id}`),
+  // B12: 驳回后重新上传文档
+  reuploadItem: (itemId: string, file: File, classification?: string) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (classification) formData.append('classification', classification);
+    return api.post(`/knowledge/items/${itemId}/reupload`, formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000,
+    });
+  },
   // Task 13 / 14: 版本管理
   listVersions: (itemId: string) => api.get(`/knowledge/items/${itemId}/versions`),
   rollback: (itemId: string, version: number, changeReason?: string) =>
@@ -488,7 +498,8 @@ export const skillApi = {
 export const agentApi = {
   // 模板
   listTemplates: () => api.get('/agent/templates'),
-  listMarketTemplates: () => api.get('/agent/templates/market'),
+  listMarketTemplates: (params?: { task_type?: string; keyword?: string; order_by?: string; order_dir?: string; page?: number; page_size?: number }) =>
+    api.get('/agent/templates/market', { params }),
   listMyTemplates: () => api.get('/agent/templates/my'),
   listAllTemplates: () => api.get('/agent/templates/all'),
   getTemplate: (id: string) => api.get(`/agent/templates/${id}`),

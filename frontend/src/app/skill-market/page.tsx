@@ -170,14 +170,17 @@ export default function SkillMarketPage() {
         page: marketPage,
         page_size: marketPageSize,
       });
-      const data = res.data;
-      // 兼容新旧响应格式：新格式 {items, total, page, page_size}，旧格式为数组
-      if (Array.isArray(data)) {
-        setMarketSkills(data);
-        setMarketTotal(data.length);
+      const resData = res.data;
+      // 兼容新旧响应格式：ApiResponse 包裹格式 {success, data: {items, total}} 或直接数组
+      if (Array.isArray(resData)) {
+        setMarketSkills(resData);
+        setMarketTotal(resData.length);
+      } else if (resData.data && resData.data.items) {
+        setMarketSkills(resData.data.items || []);
+        setMarketTotal(resData.data.total || 0);
       } else {
-        setMarketSkills(data.items || []);
-        setMarketTotal(data.total || 0);
+        setMarketSkills(resData.items || []);
+        setMarketTotal(resData.total || 0);
       }
     } catch (err: any) {
       showErrorMessage(err, '加载市场技能失败');
