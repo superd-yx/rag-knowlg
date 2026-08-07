@@ -20,6 +20,7 @@ celery_app = Celery(
         "app.workers.graph_builder",
         "app.workers.agent_scheduler",
         "app.workers.approval_timeout",
+        "app.workers.backup_task",
     ],
 )
 
@@ -51,6 +52,7 @@ celery_app.conf.update(
         # 知识图谱构建/删除（与文档审批联动，放 document 队列）
         "build_graph_task": {"queue": "document"},
         "delete_graph_task": {"queue": "document"},
+        "backup.scheduled": {"queue": "analytics"},
         # 数据分析 + 审计 + 运维 + 通用任务统一进 analytics 队列
         "daily_report": {"queue": "analytics"},
         "cleanup_old_events": {"queue": "analytics"},
@@ -134,6 +136,12 @@ celery_app.conf.update(
         "approval-timeout-check": {
             "task": "approval_timeout_check",
             "schedule": crontab(minute="*/30"),
+            "options": {"queue": "analytics"},
+        },
+        # === 数据库定时备份（每日凌晨 2:00） ===
+        "backup-daily": {
+            "task": "backup.scheduled",
+            "schedule": crontab(hour=2, minute=0),
             "options": {"queue": "analytics"},
         },
     },

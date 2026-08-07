@@ -43,5 +43,7 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     # 工号字段：用于审批流程中展示审批人姓名+工号，历史数据由迁移 0005 回填为 username
     employee_no: Mapped[Optional[str]] = mapped_column(String(50), unique=True, nullable=True)
+    # 部门字段：用于数据看板部门活跃度统计（P0 任务）
+    department: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
 
     tenant: Mapped["Tenant"] = relationship(back_populates="users")

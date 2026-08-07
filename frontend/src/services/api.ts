@@ -289,6 +289,15 @@ export const analyticsApi = {
   getTtftTop: (limit?: number) => api.get('/analytics/quality/ttft_top', { params: { limit } }),
   // 点踩反馈意见列表（质量分析）
   getNegativeFeedback: (limit?: number) => api.get('/analytics/feedback/negative', { params: { limit } }),
+  // 数据导出（Excel）
+  exportData: (params?: AnalyticsTimeParams & { tabs?: string }) =>
+    api.get('/analytics/export', { params, responseType: 'blob' }),
+  // 指标下钻
+  drilldown: (metric: string, params?: AnalyticsTimeParams & { limit?: number }) =>
+    api.get('/analytics/drilldown', { params: { metric, ...params } }),
+  // 时段对比
+  getCompare: (params: { start_a: string; end_a: string; start_b: string; end_b: string }) =>
+    api.get('/analytics/compare', { params }),
 };
 
 // ========== 管理 ==========
@@ -297,12 +306,29 @@ export const adminApi = {
   createUser: (data: any) => api.post('/admin/users', data),
   updateUser: (id: string, data: any) => api.put(`/admin/users/${id}`, data),
   deleteUser: (id: string) => api.delete(`/admin/users/${id}`),
+  // 批量导入/导出
+  exportUsers: (params?: any) => api.get('/admin/users/export', { params, responseType: 'blob' }),
+  importUsers: (file: File) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    return api.post('/admin/users/import', formData, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    });
+  },
   listRoles: () => api.get('/admin/roles'),
+  listAllPermissions: () => api.get('/admin/roles/permissions'),
+  updateRolePermissions: (role: string, permissions: string[]) => api.put(`/admin/roles/${role}`, { permissions }),
   getSettings: () => api.get('/admin/settings'),
   updateSettings: (data: any) => api.put('/admin/settings', data),
   listAuditLogs: (params?: any) => api.get('/admin/audit-logs', { params }),
   getSimpleUsers: (params?: { keyword?: string; role?: string; limit?: number }) =>
     api.get('/admin/users/simple', { params }),
+  // P2-34: 用户活动日志
+  getUserActivity: (userId: string, params?: { page?: number; page_size?: number }) =>
+    api.get(`/admin/users/${userId}/activity`, { params }),
+  // P2-35: 系统配置
+  getSystemConfig: () => api.get('/admin/config'),
+  updateSystemConfig: (data: any) => api.put('/admin/config', data),
   // ========== 对话配置：热门问题 ==========
   getHotQuestionsConfig: () => api.get('/admin/chat-config/hot-questions'),
   updateHotQuestionsConfig: (data: { strategy?: 'manual' | 'auto'; manual_questions?: Array<{ question: string; category?: string; role_scope?: string[] }> }) =>
@@ -317,14 +343,41 @@ export const opsApi = {
   getSystemMetrics: (params?: { hours?: number }) =>
     api.get('/ops/monitoring/system', { params }),
   getAlerts: () => api.get('/ops/monitoring/alerts'),
+  getResourceMetrics: (params?: { hours?: number }) =>
+    api.get('/ops/monitoring/resources', { params }),
   getServices: () => api.get('/ops/monitoring/services'),
   getGrafanaDashboards: () => api.get('/ops/monitoring/grafana-dashboards'),
   testAlert: () => api.post('/ops/monitoring/test-alert'),
+  // 统一告警中心
+  getAlertCenter: (params?: any) => api.get('/ops/alerts/center', { params }),
+  resolveAlert: (alertId: string, data: { action: string; comment?: string; labels?: Record<string, string> }) =>
+    api.put(`/ops/alerts/${alertId}/resolve`, data),
+  getAlertHistory: (alertId: string) =>
+    api.get(`/ops/alerts/${alertId}/history`),
   // 运维监控增强：服务实例日志下载 + AI 诊断
   getServiceLogsUrl: (serviceName: string, tail: number = 1000) =>
     `${API_BASE}/api/v1/ops/monitoring/services/${encodeURIComponent(serviceName)}/logs?tail=${tail}`,
   diagnoseServiceStreamUrl: (serviceName: string, tail: number = 500) =>
     `${API_BASE}/api/v1/ops/monitoring/services/${encodeURIComponent(serviceName)}/diagnose?tail=${tail}`,
+  // 拓扑图 + 诊断报告
+  getTopology: () => api.get('/ops/monitoring/topology'),
+  generateDiagnoseReport: () => api.post('/ops/monitoring/diagnose-report'),
+  // P2-36: 备份管理
+  getBackups: () => api.get('/ops/backup'),
+  triggerBackup: () => api.post('/ops/backup/trigger'),
+  // P2-37: 事件管理
+  getIncidents: (params?: any) => api.get('/ops/incidents', { params }),
+  getIncident: (id: string) => api.get(`/ops/incidents/${id}`),
+  createIncident: (data: any) => api.post('/ops/incidents', data),
+  updateIncident: (id: string, data: any) => api.put(`/ops/incidents/${id}`, data),
+  deleteIncident: (id: string) => api.delete(`/ops/incidents/${id}`),
+  addIncidentTimeline: (id: string, data: any) => api.post(`/ops/incidents/${id}/timeline`, data),
+  getIncidentStats: () => api.get('/ops/incidents/stats'),
+  // P2-38: 自定义监控面板
+  getMonitorPanels: () => api.get('/ops/monitor-panels'),
+  createMonitorPanel: (data: any) => api.post('/ops/monitor-panels', data),
+  updateMonitorPanel: (id: string, data: any) => api.put(`/ops/monitor-panels/${id}`, data),
+  deleteMonitorPanel: (id: string) => api.delete(`/ops/monitor-panels/${id}`),
   // 流水线
   getPipelineRuns: (params?: any) => api.get('/ops/pipeline/runs', { params }),
   getPipelineRun: (runId: number) => api.get(`/ops/pipeline/runs/${runId}`),
@@ -492,6 +545,15 @@ export const skillApi = {
     api.put(`/skill/${skillId}/members/${userId}`, data),
   removeMember: (skillId: string, userId: string) =>
     api.delete(`/skill/${skillId}/members/${userId}`),
+  // 收藏
+  toggleFavorite: (skillId: string) => api.post(`/skill/${skillId}/favorite`),
+  listFavorites: () => api.get('/skill/favorites'),
+  // 批量操作
+  batchOperation: (data: { skill_ids: string[]; action: string }) => api.post('/skill/batch', data),
+  // 版本历史
+  listVersions: (skillId: string) => api.get(`/skill/${skillId}/versions`),
+  rollbackVersion: (skillId: string, data: { target_version_id: string }) =>
+    api.post(`/skill/${skillId}/versions/rollback`, data),
 };
 
 // ========== Agent ==========
@@ -538,6 +600,16 @@ export const agentApi = {
   getSession: (id: string) => api.get(`/agent/sessions/${id}`),
   getSessionSteps: (id: string) => api.get(`/agent/sessions/${id}/steps`),
   cancelSession: (id: string) => api.post(`/agent/sessions/${id}/cancel`),
+  retrySession: (id: string) => api.post(`/agent/sessions/${id}/retry`),
+  // 定时调度管理
+  listSchedules: () => api.get('/agent/schedules'),
+  // 编排模板市场
+  listOrchestrationTemplates: (params?: { task_type?: string; keyword?: string; page?: number; page_size?: number }) =>
+    api.get('/agent/templates/orchestration', { params }),
+  copyTemplate: (templateId: string) => api.post(`/agent/templates/${templateId}/copy`),
+  // 执行历史对比
+  compareSessions: (data: { session_id_1: string; session_id_2: string }) =>
+    api.post('/agent/sessions/compare', data),
 };
 
 export default api;

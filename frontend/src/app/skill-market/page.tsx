@@ -2,8 +2,8 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message,
-  Tabs, Tooltip, Statistic, Row, Col, Empty, Spin, Pagination,
-  Switch, Collapse, Typography, Divider, Alert, Rate,
+  Tabs, Tooltip, Statistic, Row, Col, Empty, Spin, Pagination, Skeleton,
+  Switch, Collapse, Typography, Divider, Alert, Rate, Checkbox,
 } from 'antd';
 import {
   PlusOutlined, SearchOutlined, DeleteOutlined, EditOutlined,
@@ -11,7 +11,8 @@ import {
   HistoryOutlined, PlayCircleOutlined, StarOutlined, StarFilled,
   ExclamationCircleOutlined, CheckCircleOutlined, StopOutlined,
   FileTextOutlined, BarChartOutlined, ExperimentOutlined,
-  TranslationOutlined, ToolOutlined, RocketOutlined,
+  TranslationOutlined, ToolOutlined, RocketOutlined, ReloadOutlined,
+  HeartOutlined, HeartFilled,
 } from '@ant-design/icons';
 import { skillApi, knowledgeApi } from '@/services/api';
 import {
@@ -23,6 +24,7 @@ import SkillPromptEditor from '@/components/skill/SkillPromptEditor';
 import SkillPromptEditorField from '@/components/skill/SkillPromptEditorField';
 import CategorySelect from '@/components/skill/CategorySelect';
 import { showErrorMessage } from '@/utils/errorMessage';
+import EmptyGuide from '@/components/common/EmptyGuide';
 import MemberPermissionModal, { MemberItem } from '@/components/common/MemberPermissionModal';
 import dayjs from 'dayjs';
 
@@ -64,6 +66,9 @@ export default function SkillMarketPage() {
   const [myLoading, setMyLoading] = useState(false);
   const [templateLoading, setTemplateLoading] = useState(false);
   const [execLoading, setExecLoading] = useState(false);
+  // 执行历史筛选
+  const [execStatus, setExecStatus] = useState<string | undefined>();
+  const [execSkillName, setExecSkillName] = useState('');
   // 首次加载：所有数据并行加载完成前显示全屏 Spin，避免渲染空壳闪烁
   const [initialLoading, setInitialLoading] = useState(true);
   // 筛选
@@ -105,6 +110,18 @@ export default function SkillMarketPage() {
   const [memberModalOpen, setMemberModalOpen] = useState(false);
   const [memberSkill, setMemberSkill] = useState<Skill | null>(null);
   const [skillMembers, setSkillMembers] = useState<MemberItem[]>([]);
+  // 收藏
+  const [favorites, setFavorites] = useState<Skill[]>([]);
+  const [favLoading, setFavLoading] = useState(false);
+  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(new Set());
+  // 批量操作
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  // 版本历史
+  const [versionModalOpen, setVersionModalOpen] = useState(false);
+  const [versionSkill, setVersionSkill] = useState<Skill | null>(null);
+  const [versions, setVersions] = useState<any[]>([]);
+  const [versionLoading, setVersionLoading] = useState(false);
+  const [currentVersion, setCurrentVersion] = useState<number>(0);
 
   const loadSkillMembers = useCallback(async (skillId: string) => {
     try {
@@ -138,6 +155,7 @@ export default function SkillMarketPage() {
     Promise.allSettled([
       loadCategories(),
       loadKnowledgeBases(),
+      loadFavorites(),
       loadMarketSkills(),
       loadMySkills(),
       loadTemplates(),
@@ -216,13 +234,128 @@ export default function SkillMarketPage() {
   const loadExecutions = async () => {
     setExecLoading(true);
     try {
-      const res = await skillApi.listMyExecutions({ limit: 100, offset: 0 });
-      setExecutions(res.data || []);
+      const params: any = { limit: 100, offset: 0 };
+      if (execStatus) params.status = execStatus;
+      const res = await skillApi.listMyExecutions(params);
+      let data = res.data || [];
+      // 客户端按技能名称筛选
+      if (execSkillName) {
+        const kw = execSkillName.toLowerCase();
+        data = data.filter((e: SkillExecution) => {
+          // 尝试从技能名称匹配（如果后端返回了 skill_name）
+          const sn = (e as any).skill_name || '';
+          return sn.toLowerCase().includes(kw);
+        });
+      }
+      setExecutions(data);
     } catch (err: any) {
       showErrorMessage(err, '加载执行历史失败');
     } finally {
       setExecLoading(false);
     }
+  };
+
+  const loadFavorites = async () => {
+    setFavLoading(true);
+    try {
+      const res = await skillApi.listFavorites();
+      const items = res.data.data?.items || [];
+      setFavorites(items);
+      setFavoriteIds(new Set(items.map((s: Skill) => s.id)));
+    } catch {} finally {
+      setFavLoading(false);
+    }
+  };
+
+  const handleToggleFavorite = async (skillId: string) => {
+    try {
+      const res = await skillApi.toggleFavorite(skillId);
+      const favorited = res.data.data?.favorited;
+      setFavoriteIds(prev => {
+        const next = new Set(prev);
+        if (favorited) next.add(skillId);
+        else next.delete(skillId);
+        return next;
+      });
+      message.success(favorited ? '已收藏' : '已取消收藏');
+      if (activeTab === 'favorites') loadFavorites();
+    } catch {}
+  };
+
+  const handleBatchAction = async (action: string) => {
+    if (selectedIds.size === 0) {
+      message.warning('请先选择技能');
+      return;
+    }
+    const actionLabel = action === 'publish' ? '上架' : action === 'unpublish' ? '下架' : '删除';
+    Modal.confirm({
+      title: `确认${actionLabel}`,
+      content: `确定要${actionLabel}选中的 ${selectedIds.size} 个技能吗？`,
+      okText: '确认',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await skillApi.batchOperation({ skill_ids: Array.from(selectedIds), action });
+          message.success(`已${actionLabel} ${selectedIds.size} 个技能`);
+          setSelectedIds(new Set());
+          loadMySkills();
+        } catch {}
+      },
+    });
+  };
+
+  const handleSelectAll = (checked: boolean) => {
+    if (checked) {
+      setSelectedIds(new Set(filteredMySkills.map(s => s.id)));
+    } else {
+      setSelectedIds(new Set());
+    }
+  };
+
+  const handleSelectOne = (id: string, checked: boolean) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  // ====== 版本历史 ======
+  const handleOpenVersions = async (skill: Skill) => {
+    setVersionSkill(skill);
+    setVersionModalOpen(true);
+    setVersionLoading(true);
+    try {
+      const res = await skillApi.listVersions(skill.id);
+      const data = res.data?.data || res.data || {};
+      setVersions(data.items || []);
+      setCurrentVersion(data.current_version || 0);
+    } catch (err: any) {
+      showErrorMessage(err, '加载版本历史失败');
+    } finally {
+      setVersionLoading(false);
+    }
+  };
+
+  const handleRollbackVersion = async (versionId: string) => {
+    if (!versionSkill) return;
+    Modal.confirm({
+      title: '确认回滚',
+      content: '回滚将创建当前版本快照，并将技能配置恢复到所选版本。确定继续？',
+      okText: '确认回滚',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await skillApi.rollbackVersion(versionSkill.id, { target_version_id: versionId });
+          message.success('版本回滚成功');
+          handleOpenVersions(versionSkill);
+          loadMySkills();
+        } catch (err: any) {
+          showErrorMessage(err, '版本回滚失败');
+        }
+      },
+    });
   };
 
   useEffect(() => {
@@ -232,6 +365,10 @@ export default function SkillMarketPage() {
   useEffect(() => {
     loadTemplates();
   }, [templateCategory]);
+
+  useEffect(() => {
+    loadExecutions();
+  }, [execStatus]);
 
   // ====== 创建/编辑技能 ======
   const handleOpenCreateSkill = () => {
@@ -573,7 +710,7 @@ export default function SkillMarketPage() {
   };
 
   // ====== 渲染辅助 ======
-  const renderSkillCard = (skill: Skill, actions: React.ReactNode[]) => (
+  const renderSkillCard = (skill: Skill, actions: React.ReactNode[], checkbox?: React.ReactNode) => (
     <Col key={skill.id} xs={24} sm={12} lg={12} xl={8}>
       <Card
         size="small"
@@ -584,12 +721,23 @@ export default function SkillMarketPage() {
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 }}>
           <Space>
+            {checkbox && <span style={{ marginRight: 4 }}>{checkbox}</span>}
             <span className="skill-card-icon">{getIcon(skill.icon)}</span>
             <Text strong style={{ fontSize: 15 }}>{skill.display_name}</Text>
           </Space>
-          <Tag color={SKILL_CATEGORY_COLORS[skill.category] || 'default'} style={{ borderRadius: 10, marginRight: 0 }}>
-            {SKILL_CATEGORY_LABELS[skill.category] || skill.category}
-          </Tag>
+          <Space size="small">
+            <Tooltip title={favoriteIds.has(skill.id) ? '取消收藏' : '收藏'}>
+              <Button
+                type="text"
+                size="small"
+                icon={favoriteIds.has(skill.id) ? <HeartFilled style={{ color: '#ff4d4f' }} /> : <HeartOutlined />}
+                onClick={() => handleToggleFavorite(skill.id)}
+              />
+            </Tooltip>
+            <Tag color={SKILL_CATEGORY_COLORS[skill.category] || 'default'} style={{ borderRadius: 10, marginRight: 0 }}>
+              {SKILL_CATEGORY_LABELS[skill.category] || skill.category}
+            </Tag>
+          </Space>
         </div>
         <div style={{ marginBottom: 10 }}>
           <Text code style={{ fontSize: 12 }}>/{skill.skill_name}</Text>
@@ -804,12 +952,32 @@ export default function SkillMarketPage() {
     return list;
   }, [templates, templateCategory, templateKeyword]);
 
-  // 首次加载：全屏 Spin 过渡，避免渲染空壳页面造成闪烁
+  // 首次加载：Skeleton 卡片占位，避免渲染空壳页面造成闪烁
   if (initialLoading) {
     return (
-      <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', height: '60vh', gap: 16 }}>
-        <Spin size="large" />
-        <Text type="secondary">加载技能市场…</Text>
+      <div style={{ padding: 24 }}>
+        <div style={{ marginBottom: 16 }}>
+          <Skeleton.Input active style={{ width: 200, height: 28 }} />
+          <div style={{ marginTop: 8 }}>
+            <Skeleton.Input active style={{ width: 400, height: 20 }} />
+          </div>
+        </div>
+        <Row gutter={[16, 16]} style={{ marginBottom: 16 }}>
+          {Array.from({ length: 6 }).map((_, i) => (
+            <Col key={i} span={4}>
+              <Card size="small"><Skeleton active paragraph={{ rows: 1 }} /></Card>
+            </Col>
+          ))}
+        </Row>
+        <Row gutter={[24, 24]}>
+          {Array.from({ length: 6 }).map((_, i) => (
+            <Col key={i} xs={24} sm={12} lg={12} xl={8}>
+              <Card style={{ borderRadius: 14 }}>
+                <Skeleton active paragraph={{ rows: 3 }} />
+              </Card>
+            </Col>
+          ))}
+        </Row>
       </div>
     );
   }
@@ -893,7 +1061,7 @@ export default function SkillMarketPage() {
                 </div>
                 <Spin spinning={marketLoading}>
                   {marketSkills.length === 0 && !marketLoading ? (
-                    <Empty description="暂无市场技能" />
+                    <EmptyGuide type="skill" />
                   ) : (
                     <>
                       <Row gutter={[24, 24]}>
@@ -943,22 +1111,75 @@ export default function SkillMarketPage() {
                       value={myKeyword}
                       onChange={(e) => setMyKeyword(e.target.value)}
                     />
+                    <Checkbox
+                      checked={filteredMySkills.length > 0 && selectedIds.size === filteredMySkills.length}
+                      indeterminate={selectedIds.size > 0 && selectedIds.size < filteredMySkills.length}
+                      onChange={(e) => handleSelectAll(e.target.checked)}
+                    >
+                      全选
+                    </Checkbox>
                   </Space>
                   <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenCreateSkill}>创建技能</Button>
                 </div>
+                {selectedIds.size > 0 && (
+                  <div style={{
+                    marginBottom: 16, padding: '10px 16px',
+                    background: '#e6f4ff', borderRadius: 10,
+                    display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                    border: '1px solid #91caff',
+                  }}>
+                    <span style={{ color: '#1677ff', fontWeight: 500 }}>
+                      已选择 {selectedIds.size} 个技能
+                      <Button type="link" size="small" onClick={() => setSelectedIds(new Set())}>取消选择</Button>
+                    </span>
+                    <Space>
+                      <Button size="small" icon={<RocketOutlined />} onClick={() => handleBatchAction('publish')}>上架</Button>
+                      <Button size="small" icon={<StopOutlined />} onClick={() => handleBatchAction('unpublish')}>下架</Button>
+                      <Button size="small" danger icon={<DeleteOutlined />} onClick={() => handleBatchAction('delete')}>删除</Button>
+                    </Space>
+                  </div>
+                )}
                 <Spin spinning={myLoading}>
                   {filteredMySkills.length === 0 && !myLoading ? (
-                    <Empty description={mySkills.length === 0 ? "还没有技能，点击右上角创建" : "没有匹配的技能"} />
+                    mySkills.length === 0 ? (
+                      <EmptyGuide type="skill" />
+                    ) : (
+                      <Card style={{ textAlign: 'center', padding: '40px 0', borderRadius: 14 }}>
+                        <Empty description="没有匹配的技能，尝试调整筛选条件" />
+                      </Card>
+                    )
                   ) : (
                     <Row gutter={[24, 24]}>
                       {filteredMySkills.map(skill => renderSkillCard(skill, [
                         <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(skill)}>执行</Button>,
                         <Button key="edit" size="small" icon={<EditOutlined />} onClick={() => handleOpenEditSkill(skill)}>编辑</Button>,
+                        <Button key="version" size="small" icon={<HistoryOutlined />} onClick={() => handleOpenVersions(skill)}>版本</Button>,
                         <Button key="member" size="small" icon={<UserOutlined />} onClick={() => { setMemberSkill(skill); loadSkillMembers(skill.id); setMemberModalOpen(true); }}>成员</Button>,
                         skill.status === 'published'
                           ? <Button key="unpub" size="small" icon={<StopOutlined />} onClick={() => handleUnpublishSkill(skill)}>下架</Button>
                           : <Button key="pub" size="small" icon={<RocketOutlined />} onClick={() => handlePublishSkill(skill)}>上架</Button>,
                         <Button key="del" size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteSkill(skill)}>删除</Button>,
+                      ], <Checkbox checked={selectedIds.has(skill.id)} onChange={(e) => handleSelectOne(skill.id, e.target.checked)} />))}
+                    </Row>
+                  )}
+                </Spin>
+              </div>
+            ),
+          },
+          {
+            key: 'favorites',
+            label: <span><StarOutlined /> 我的收藏</span>,
+            children: (
+              <div>
+                <Spin spinning={favLoading}>
+                  {favorites.length === 0 && !favLoading ? (
+                    <Card style={{ textAlign: 'center', padding: '40px 0', borderRadius: 14 }}>
+                      <Empty description="暂无收藏，在技能市场或我的技能中点击心形图标收藏" />
+                    </Card>
+                  ) : (
+                    <Row gutter={[24, 24]}>
+                      {favorites.map(skill => renderSkillCard(skill, [
+                        <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(skill)}>执行</Button>,
                       ]))}
                     </Row>
                   )}
@@ -994,7 +1215,13 @@ export default function SkillMarketPage() {
                 </div>
                 <Spin spinning={templateLoading}>
                   {filteredTemplates.length === 0 && !templateLoading ? (
-                    <Empty description={templates.length === 0 ? "暂无模板" : "没有匹配的模板"} />
+                    templates.length === 0 ? (
+                      <EmptyGuide type="skill" description="创建技能模板，让团队成员快速复用标准化技能配置" />
+                    ) : (
+                      <Card style={{ textAlign: 'center', padding: '40px 0', borderRadius: 14 }}>
+                        <Empty description="没有匹配的模板，尝试调整筛选条件" />
+                      </Card>
+                    )
                   ) : (
                     <Row gutter={[24, 24]}>
                       {filteredTemplates.map(t => renderTemplateCard(t))}
@@ -1009,9 +1236,33 @@ export default function SkillMarketPage() {
             label: <span><HistoryOutlined /> 执行历史</span>,
             children: (
               <div>
-                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between' }}>
+                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <Space>
+                    <Input
+                      allowClear
+                      placeholder="搜索技能名称"
+                      style={{ width: 200 }}
+                      prefix={<SearchOutlined />}
+                      value={execSkillName}
+                      onChange={(e) => setExecSkillName(e.target.value)}
+                      onPressEnter={loadExecutions}
+                    />
+                    <Select
+                      allowClear
+                      placeholder="状态筛选"
+                      style={{ width: 120 }}
+                      value={execStatus}
+                      onChange={(v) => { setExecStatus(v); }}
+                      options={[
+                        { label: '成功', value: 'success' },
+                        { label: '失败', value: 'failed' },
+                        { label: '运行中', value: 'running' },
+                      ]}
+                    />
+                    <Button onClick={loadExecutions}>搜索</Button>
+                  </Space>
                   <Text type="secondary">最近 100 条技能执行记录</Text>
-                  <Button onClick={loadExecutions}>刷新</Button>
+                  <Button onClick={loadExecutions} icon={<ReloadOutlined />}>刷新</Button>
                 </div>
                 <Table
                   columns={executionColumns}
@@ -1371,6 +1622,82 @@ export default function SkillMarketPage() {
             />
           </div>
         </div>
+      </Modal>
+
+      {/* 版本历史 Modal */}
+      <Modal
+        title={versionSkill ? `版本历史：${versionSkill.display_name}` : '版本历史'}
+        open={versionModalOpen}
+        onCancel={() => { setVersionModalOpen(false); setVersionSkill(null); }}
+        footer={null}
+        width={700}
+        destroyOnClose
+      >
+        <Spin spinning={versionLoading}>
+          {versions.length === 0 && !versionLoading ? (
+            <Empty description="暂无版本历史记录，编辑技能后会自动创建版本快照" />
+          ) : (
+            <Table
+              dataSource={versions}
+              rowKey="id"
+              size="small"
+              pagination={false}
+              scroll={{ y: 400 }}
+              columns={[
+                {
+                  title: '版本',
+                  dataIndex: 'version',
+                  key: 'version',
+                  width: 60,
+                  render: (v: number) => (
+                    <Tag color={v === currentVersion ? 'blue' : 'default'}>
+                      v{v}{v === currentVersion ? ' (当前)' : ''}
+                    </Tag>
+                  ),
+                },
+                {
+                  title: '修改人',
+                  dataIndex: 'changed_by_name',
+                  key: 'changed_by_name',
+                  width: 100,
+                  render: (v: string) => v || '-',
+                },
+                {
+                  title: '变更原因',
+                  dataIndex: 'change_reason',
+                  key: 'change_reason',
+                  ellipsis: true,
+                  render: (v: string) => v || '-',
+                },
+                {
+                  title: '时间',
+                  dataIndex: 'created_at',
+                  key: 'created_at',
+                  width: 170,
+                  render: (v: string) => v ? dayjs(v).format('YYYY-MM-DD HH:mm:ss') : '-',
+                },
+                {
+                  title: '操作',
+                  key: 'actions',
+                  width: 80,
+                  render: (_: any, record: any) => (
+                    record.version !== currentVersion ? (
+                      <Button
+                        type="link"
+                        size="small"
+                        onClick={() => handleRollbackVersion(record.id)}
+                      >
+                        回滚
+                      </Button>
+                    ) : (
+                      <Text type="secondary" style={{ fontSize: 12 }}>当前</Text>
+                    )
+                  ),
+                },
+              ]}
+            />
+          )}
+        </Spin>
       </Modal>
 
       {/* 技能卡片精致样式：hover 上浮 + 图标圆形背景 */}

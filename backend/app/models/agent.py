@@ -56,6 +56,8 @@ class AgentTemplate(Base):
     usage_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     rating_avg: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     rating_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # 编排模板市场：标记为编排模板，可在模板市场被其他用户浏览和复制
+    is_template: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())

@@ -839,10 +839,12 @@ async def approve_request(
     db.add(record)
 
     # 通知提交人审批进展
+    ticket_id = _generate_ticket_id(str(approval_req.id), approval_req.created_at)
+    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除"}.get(approval_req.request_type, approval_req.request_type)
     await _create_notification(
         db, approval_req.submitter_id,
         "审批已通过" if is_final else "审批步骤已通过",
-        f"您的审批请求（{approval_req.request_type}）已{'通过' if is_final else '通过当前步骤'}",
+        f"审批 {ticket_id}（类型：{type_label}，知识条目：{approval_req.knowledge_id}）已{'通过' if is_final else '通过当前步骤'}",
         "approval_approved" if is_final else "info",
         approval_req.id,
     )
@@ -941,10 +943,12 @@ async def reject_request(
             raise HTTPException(status_code=409, detail=f"知识条目状态不允许驳回: {e}")
 
     # 通知提交人审批被驳回
+    ticket_id = _generate_ticket_id(str(approval_req.id), approval_req.created_at)
+    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除"}.get(approval_req.request_type, approval_req.request_type)
     await _create_notification(
         db, approval_req.submitter_id,
         "审批已驳回",
-        f"您的审批请求（{approval_req.request_type}）已被驳回",
+        f"审批 {ticket_id}（类型：{type_label}，知识条目：{approval_req.knowledge_id}）已被驳回",
         "approval_rejected",
         approval_req.id,
     )
@@ -1041,10 +1045,11 @@ async def partial_qa_action(
         _trigger_qa_vectorization(approval_req.knowledge_id, affected_ids)
 
     # Notify submitter
+    ticket_id = _generate_ticket_id(str(approval_req.id), approval_req.created_at)
     await _create_notification(
         db, approval_req.submitter_id,
         f"QA 对已部分{'通过' if data.action == 'approve' else '驳回'}",
-        f"审批请求中有 {len(affected_ids)} 条 QA 对已被{'通过' if data.action == 'approve' else '驳回'}",
+        f"审批 {ticket_id}：{len(affected_ids)} 条 QA 对已被{'通过' if data.action == 'approve' else '驳回'}（知识条目：{approval_req.knowledge_id}）",
         "info",
         approval_req.id,
     )
@@ -1135,10 +1140,12 @@ async def delegate_approval(
     db.add(record)
 
     # 通知新审批人收到转审任务
+    ticket_id = _generate_ticket_id(str(approval_req.id), approval_req.created_at)
+    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除"}.get(approval_req.request_type, approval_req.request_type)
     await _create_notification(
         db, delegate_to_id,
         "收到转审任务",
-        f"有一条审批请求已转给您处理",
+        f"审批 {ticket_id}（类型：{type_label}，知识条目：{approval_req.knowledge_id}）已转给您处理",
         "approval_delegated",
         approval_req.id,
     )
@@ -1695,10 +1702,12 @@ async def batch_approval_action(
         db.add(record)
 
         # Notify
+        ticket_id = _generate_ticket_id(str(req.id), req.created_at)
+        type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除"}.get(req.request_type, req.request_type)
         await _create_notification(
             db, req.submitter_id,
             f"审批已{'通过' if data.action == 'approve' else '驳回'}",
-            f"您的审批请求已{'通过' if data.action == 'approve' else '驳回'}",
+            f"审批 {ticket_id}（类型：{type_label}，知识条目：{req.knowledge_id}）已{'通过' if data.action == 'approve' else '驳回'}",
             "approval_approved" if data.action == "approve" else "approval_rejected",
             req.id,
         )

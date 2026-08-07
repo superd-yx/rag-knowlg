@@ -27,6 +27,7 @@ from app.schemas import (
     AgentRatingRequest, AgentRatingResponse, AgentUserRatingResponse,
     AgentMemberCreate, AgentMemberResponse,
     AgentTaskTypeCreate, AgentTaskTypeUpdate, AgentTaskTypeResponse,
+    AgentSessionCompareRequest,
 )
 from app.core.logging import logger
 
@@ -984,13 +985,20 @@ async def execute_agent(
 async def list_sessions(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    template_id: Optional[uuid.UUID] = Query(None, description="按 Agent 模板 ID 筛选"),
+    status: Optional[str] = Query(None, description="按状态筛选：pending|running|success|failed"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """获取当前用户的 Agent 会话列表"""
-    query = select(AgentSession).where(
-        AgentSession.user_id == uuid.UUID(current_user["user_id"])
-    ).order_by(AgentSession.created_at.desc()).limit(limit).offset(offset)
+    conditions = [AgentSession.user_id == uuid.UUID(current_user["user_id"])]
+    if template_id:
+        conditions.append(AgentSession.template_id == template_id)
+    if status:
+        conditions.append(AgentSession.status == status)
+    query = select(AgentSession).where(*conditions).order_by(
+        AgentSession.created_at.desc()
+    ).limit(limit).offset(offset)
     result = await db.execute(query)
     return result.scalars().all()
 
@@ -1153,4 +1161,248 @@ async def get_agent_stats(
         "exec_count": exec_count,
         "success_count": success_count,
         "success_rate": success_rate,
+    })
+
+
+# ==================== 定时调度管理 ====================
+
+@router.get("/schedules", response_model=ApiResponse)
+async def list_schedules(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取所有 Agent 的定时调度配置（统一管理面板）
+
+    返回当前用户可见的所有 Agent 模板及其调度配置。
+    包含：
+    - 模板基本信息（id, name, display_name, icon, task_type, status）
+    - 调度配置（schedule JSON）
+    - 最近执行时间
+    """
+    user_id = uuid.UUID(current_user["user_id"])
+    tenant_id = current_user.get("tenant_id")
+    role = current_user.get("role")
+
+    # 租户过滤：super_admin 看全部，普通用户看自己租户的
+    conditions = [AgentTemplate.status == "published"]
+    if role not in ("super_admin", "admin"):
+        if tenant_id:
+            conditions.append(
+                or_(
+                    AgentTemplate.tenant_id == uuid.UUID(tenant_id),
+                    AgentTemplate.tenant_id.is_(None),
+                )
+            )
+        else:
+            conditions.append(AgentTemplate.tenant_id.is_(None))
+
+    query = select(AgentTemplate).where(*conditions).order_by(AgentTemplate.updated_at.desc())
+    result = await db.execute(query)
+    templates = result.scalars().all()
+
+    schedules = []
+    for t in templates:
+        schedule = t.schedule or {}
+        # 获取该模板最近一次执行的会话时间
+        last_exec_q = await db.execute(
+            select(func.max(AgentSession.created_at)).where(
+                AgentSession.agent_template_id == t.id,
+                AgentSession.status.in_(["completed", "failed"]),
+            )
+        )
+        last_exec = last_exec_q.scalar()
+
+        schedules.append({
+            "template_id": str(t.id),
+            "name": t.name,
+            "display_name": t.display_name,
+            "icon": t.icon,
+            "task_type": t.task_type,
+            "schedule": schedule,
+            "schedule_enabled": schedule.get("enabled", False) if schedule else False,
+            "last_execution": last_exec.isoformat() if last_exec else None,
+            "owner_id": str(t.owner_id) if t.owner_id else None,
+            "is_system": t.is_system,
+        })
+
+    return ApiResponse(data={"schedules": schedules, "total": len(schedules)})
+
+
+# ==================== P2-30: Agent 编排模板市场 ====================
+
+@router.get("/templates/orchestration", response_model=ApiResponse)
+async def list_orchestration_templates(
+    task_type: Optional[str] = Query(None, description="按任务类型筛选"),
+    keyword: Optional[str] = Query(None, description="搜索关键词"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Agent 编排模板市场：浏览和复制其他用户的编排模板
+
+    返回 is_template=True 的已发布模板，可按任务类型和关键词筛选。
+    前端展示编排步骤预览，支持一键复制创建。
+    """
+    tenant_id = current_user.get("tenant_id")
+    conditions = [
+        AgentTemplate.status == "published",
+        AgentTemplate.is_template == True,
+    ]
+    if tenant_id is not None:
+        conditions.append(
+            or_(
+                AgentTemplate.tenant_id == uuid.UUID(tenant_id),
+                AgentTemplate.tenant_id.is_(None),
+            )
+        )
+    if task_type:
+        conditions.append(AgentTemplate.task_type == task_type)
+    if keyword:
+        conditions.append(
+            or_(
+                AgentTemplate.display_name.ilike(f"%{keyword}%"),
+                AgentTemplate.description.ilike(f"%{keyword}%"),
+            )
+        )
+
+    count_q = select(func.count()).select_from(AgentTemplate).where(*conditions)
+    total = (await db.execute(count_q)).scalar() or 0
+
+    query = (
+        select(AgentTemplate)
+        .where(*conditions)
+        .order_by(AgentTemplate.usage_count.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    result = await db.execute(query)
+    templates = result.scalars().all()
+
+    items = [AgentTemplateResponse.model_validate(t).model_dump(mode="json") for t in templates]
+    return ApiResponse(data={"items": items, "total": total, "page": page, "page_size": page_size})
+
+
+@router.post("/templates/{template_id}/copy", response_model=AgentTemplateResponse)
+async def copy_orchestration_template(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """复制编排模板：基于现有模板创建新的 Agent 模板"""
+    source = await db.get(AgentTemplate, template_id)
+    if not source or source.status != "published":
+        raise HTTPException(status_code=404, detail="模板不存在")
+    if not source.is_template:
+        raise HTTPException(status_code=400, detail="该模板未标记为编排模板")
+
+    new_template = AgentTemplate(
+        name=f"{source.name}_copy_{uuid.uuid4().hex[:6]}",
+        display_name=f"{source.display_name} (副本)",
+        description=source.description,
+        icon=source.icon,
+        allowed_skill_ids=source.allowed_skill_ids,
+        allowed_tool_types=source.allowed_tool_types,
+        enable_rag=source.enable_rag,
+        enable_memory=source.enable_memory,
+        task_type=source.task_type,
+        plan_template=source.plan_template,
+        max_steps=source.max_steps,
+        max_duration_ms=source.max_duration_ms,
+        llm_config=source.llm_config,
+        system_prompt=source.system_prompt,
+        is_system=False,
+        owner_id=uuid.UUID(current_user["user_id"]),
+        tenant_id=current_user.get("tenant_id"),
+        visibility="private",
+        status="draft",
+        is_template=False,
+    )
+    db.add(new_template)
+    await db.commit()
+    await db.refresh(new_template)
+    return new_template
+
+
+# ==================== P2-31: Agent 执行历史对比 ====================
+
+@router.post("/sessions/compare", response_model=ApiResponse)
+async def compare_sessions(
+    data: "AgentSessionCompareRequest",
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """对比两次 Agent 执行的步骤、耗时和输出差异"""
+    from app.schemas import AgentSessionCompareRequest, AgentSessionCompareResponse, AgentStepCompareItem
+
+    session1 = await db.get(AgentSession, data.session_id_1)
+    session2 = await db.get(AgentSession, data.session_id_2)
+    if not session1 or not session2:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    user_id = uuid.UUID(current_user["user_id"])
+    if (session1.user_id != user_id or session2.user_id != user_id) and current_user.get("role") not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权查看他人会话")
+
+    # 获取步骤
+    steps1_q = await db.execute(
+        select(AgentStep).where(AgentStep.agent_session_id == data.session_id_1).order_by(AgentStep.step_index)
+    )
+    steps2_q = await db.execute(
+        select(AgentStep).where(AgentStep.agent_session_id == data.session_id_2).order_by(AgentStep.step_index)
+    )
+    steps1 = {s.step_index: s for s in steps1_q.scalars().all()}
+    steps2 = {s.step_index: s for s in steps2_q.scalars().all()}
+
+    all_indices = sorted(set(list(steps1.keys()) + list(steps2.keys())))
+
+    steps_diff = []
+    for idx in all_indices:
+        s1 = steps1.get(idx)
+        s2 = steps2.get(idx)
+        steps_diff.append({
+            "step_index": idx,
+            "step_name": (s1.step_name or s2.step_name) if (s1 or s2) else None,
+            "tool_type": (s1.tool_type or s2.tool_type) if (s1 or s2) else None,
+            "status_1": s1.status if s1 else None,
+            "status_2": s2.status if s2 else None,
+            "duration_ms_1": s1.duration_ms if s1 else None,
+            "duration_ms_2": s2.duration_ms if s2 else None,
+            "tokens_1": s1.tokens_used if s1 else 0,
+            "tokens_2": s2.tokens_used if s2 else 0,
+            "output_1": s1.output_text[:500] if s1 and s1.output_text else None,
+            "output_2": s2.output_text[:500] if s2 and s2.output_text else None,
+        })
+
+    summary = {
+        "total_duration_1": session1.total_duration_ms,
+        "total_duration_2": session2.total_duration_ms,
+        "total_tokens_1": session1.total_tokens,
+        "total_tokens_2": session2.total_tokens,
+        "tool_call_count_1": session1.tool_call_count,
+        "tool_call_count_2": session2.tool_call_count,
+        "status_1": session1.status,
+        "status_2": session2.status,
+    }
+
+    return ApiResponse(data={
+        "session_1": {
+            "id": str(session1.id),
+            "name": session1.name,
+            "status": session1.status,
+            "total_duration_ms": session1.total_duration_ms,
+            "total_tokens": session1.total_tokens,
+            "tool_call_count": session1.tool_call_count,
+            "created_at": session1.created_at.isoformat() if session1.created_at else None,
+        },
+        "session_2": {
+            "id": str(session2.id),
+            "name": session2.name,
+            "status": session2.status,
+            "total_duration_ms": session2.total_duration_ms,
+            "total_tokens": session2.total_tokens,
+            "tool_call_count": session2.tool_call_count,
+            "created_at": session2.created_at.isoformat() if session2.created_at else None,
+        },
+        "steps_diff": steps_diff,
+        "summary": summary,
     })

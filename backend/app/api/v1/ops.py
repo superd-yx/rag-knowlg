@@ -20,9 +20,9 @@ from app.core.database import get_db
 from app.core.security import PermissionChecker
 from app.models.analytics import AuditLog
 from app.models.audit import AuditRule, AuditAlert, AuditReport, AuditRetentionHold
-from app.models.ops import DeployHistory, TestRun, OpsConfig, TestCase
+from app.models.ops import DeployHistory, TestRun, OpsConfig, TestCase, Incident, MonitorPanel
 from app.models.user import User
-from app.schemas import ApiResponse, to_utc_iso
+from app.schemas import ApiResponse, to_utc_iso, IncidentCreateRequest, IncidentUpdateRequest, IncidentAddTimelineRequest, IncidentResponse, MonitorPanelCreateRequest, MonitorPanelUpdateRequest, MonitorPanelResponse
 
 router = APIRouter()
 
@@ -178,10 +178,15 @@ async def monitoring_overview(
         approval_result = await _prometheus_query("sum(approval_pending_count)")
         approval_pending = int(float(approval_result[0]["value"][1])) if approval_result else 0
 
-        # 活跃告警
+        # 活跃告警：排除 info 级别（信息类告警不计入统计）和已静默（suppressed，视为已处理）
         alerts, alerts_err = await _alertmanager_alerts()
-        active_alerts = len(alerts)
-        critical_alerts = sum(1 for a in alerts if a.get("labels", {}).get("severity") == "critical")
+        active_alerts_list = [
+            a for a in alerts
+            if a.get("status", {}).get("state") != "suppressed"
+            and a.get("labels", {}).get("severity") != "info"
+        ]
+        active_alerts = len(active_alerts_list)
+        critical_alerts = sum(1 for a in active_alerts_list if a.get("labels", {}).get("severity") == "critical")
 
         return ApiResponse(data={
             "services": {"up": services_up, "total": services_total},
@@ -298,6 +303,96 @@ async def monitoring_system(
         "storage_usage_bytes": storage_usage_bytes,
         "storage_usage_rate": storage_usage_rate,
         "api_call_trend": api_call_trend,
+        "query_time_range_hours": hours,
+    })
+
+
+@router.get("/monitoring/resources", response_model=ApiResponse)
+async def monitoring_resources(
+    hours: int = Query(6, ge=1, le=168, description="资源趋势的时间窗口（小时）"),
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+):
+    """资源使用趋势：CPU / 内存 / 磁盘 / 网络
+
+    使用 Prometheus range query 获取时序数据，展示过去 N 小时的资源趋势。
+    数据源：Prometheus container_* / node_* 指标。
+    """
+    from app.core.logging import logger
+
+    now_dt = datetime.now(timezone.utc)
+    start_ts = now_dt.timestamp() - hours * 3600
+    end_ts = now_dt.timestamp()
+    # step 自适应
+    if hours <= 6:
+        step = "5m"
+    elif hours <= 24:
+        step = "15m"
+    elif hours <= 72:
+        step = "1h"
+    else:
+        step = "3h"
+
+    def _parse_range_result(result: list) -> list:
+        """将 Prometheus range query 结果转为 [{timestamp, value}]"""
+        if not result:
+            return []
+        values = result[0].get("values", [])
+        return [
+            {"timestamp": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(), "value": float(val_str)}
+            for ts, val_str in values
+            if val_str.lower() not in ("nan", "+inf", "-inf")
+        ]
+
+    cpu_trend = []
+    memory_trend = []
+    disk_trend = []
+    network_trend = []
+
+    try:
+        # CPU 使用率（所有容器汇总，rate 5m）
+        cpu_result = await _prometheus_query_range(
+            'sum(rate(container_cpu_usage_seconds_total{name=~".+"}[5m]))',
+            start_ts, end_ts, step,
+        )
+        cpu_trend = _parse_range_result(cpu_result)
+    except Exception as e:
+        logger.warning(f"[monitoring.resources] CPU 查询失败: {e}")
+
+    try:
+        # 内存使用量（所有容器汇总，字节）
+        mem_result = await _prometheus_query_range(
+            'sum(container_memory_usage_bytes{name=~".+"})',
+            start_ts, end_ts, step,
+        )
+        memory_trend = _parse_range_result(mem_result)
+    except Exception as e:
+        logger.warning(f"[monitoring.resources] 内存查询失败: {e}")
+
+    try:
+        # 磁盘使用率（节点级别）
+        disk_result = await _prometheus_query_range(
+            'max((node_filesystem_size_bytes{fstype="ext4"} - node_filesystem_avail_bytes{fstype="ext4"}) / node_filesystem_size_bytes{fstype="ext4"})',
+            start_ts, end_ts, step,
+        )
+        disk_trend = _parse_range_result(disk_result)
+    except Exception as e:
+        logger.warning(f"[monitoring.resources] 磁盘查询失败: {e}")
+
+    try:
+        # 网络 IO（接收字节速率，所有容器汇总）
+        net_result = await _prometheus_query_range(
+            'sum(rate(container_network_receive_bytes_total{name=~".+"}[5m]))',
+            start_ts, end_ts, step,
+        )
+        network_trend = _parse_range_result(net_result)
+    except Exception as e:
+        logger.warning(f"[monitoring.resources] 网络查询失败: {e}")
+
+    return ApiResponse(data={
+        "cpu_trend": cpu_trend,
+        "memory_trend": memory_trend,
+        "disk_trend": disk_trend,
+        "network_trend": network_trend,
         "query_time_range_hours": hours,
     })
 
@@ -625,6 +720,246 @@ async def test_alert(
     except Exception as e:
         logger.warning(f"[test-alert] 推送测试告警失败: {e}")
         raise HTTPException(status_code=500, detail=f"推送测试告警失败: {e}")
+
+
+# ==================== 3.1.1a 统一告警中心 ====================
+
+
+@router.get("/alerts/center", response_model=ApiResponse)
+async def alerts_center(
+    severity: Optional[str] = Query(None, description="按严重级别筛选：critical|warning|info"),
+    status: Optional[str] = Query(None, description="按状态筛选：open|acknowledged|resolved"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """统一告警中心：聚合 Alertmanager 告警 + 审计异常 + 系统健康状态
+
+    返回三部分：
+    - prometheus_alerts: Alertmanager 活跃告警
+    - audit_anomalies: 审计异常告警（来自 audit_alerts 表）
+    - system_health: 系统健康摘要（Docker 容器状态）
+    """
+    from app.core.logging import logger
+
+    # 1. Alertmanager 告警（含已静默 suppressed，列表完整展示；消除后的告警状态显示为"已抑制"）
+    am_alerts, am_error = await _alertmanager_alerts()
+    prometheus_items = []
+    for a in am_alerts:
+        labels = a.get("labels", {})
+        annotations = a.get("annotations", {})
+        sev = labels.get("severity", "warning")
+        if severity and sev != severity:
+            continue
+        prometheus_items.append({
+            "id": a.get("fingerprint", ""),  # Alertmanager fingerprint 作为唯一标识，用于消除（静默）
+            "source": "prometheus",
+            "name": labels.get("alertname", ""),
+            "severity": sev,
+            "state": a.get("status", {}).get("state", "active"),
+            "summary": annotations.get("summary", ""),
+            "description": annotations.get("description", ""),
+            "starts_at": a.get("startsAt", ""),
+            "labels": labels,
+        })
+
+    # 2. 审计异常告警
+    audit_query = select(AuditAlert)
+    if severity:
+        audit_query = audit_query.where(AuditAlert.severity == severity)
+    if status:
+        audit_query = audit_query.where(AuditAlert.status == status)
+    audit_query = audit_query.order_by(AuditAlert.created_at.desc())
+    audit_rows = (await db.execute(audit_query)).scalars().all()
+
+    audit_items = []
+    for a in audit_rows:
+        audit_items.append({
+            "source": "audit",
+            "id": str(a.id),
+            "rule_name": a.rule_name,
+            "severity": a.severity,
+            "title": a.title,
+            "description": a.description,
+            "status": a.status,
+            "starts_at": to_utc_iso(a.created_at) if a.created_at else None,
+            "acknowledged_at": to_utc_iso(a.acknowledged_at) if a.acknowledged_at else None,
+            "context": a.context if isinstance(a.context, dict) else {},
+        })
+
+    # 3. 系统健康摘要
+    system_health = {"total": 0, "healthy": 0, "unhealthy": 0, "failed": 0}
+    try:
+        from app.core.docker_client import list_containers
+        containers = await list_containers(include_all=True)
+        system_health["total"] = len(containers)
+        for c in containers:
+            hl = c.get("health_label", "")
+            if hl == "running":
+                system_health["healthy"] += 1
+            elif hl in ("unhealthy", "restarting"):
+                system_health["unhealthy"] += 1
+            elif hl == "failed":
+                system_health["failed"] += 1
+    except Exception as e:
+        logger.warning(f"[alerts.center] Docker 查询失败: {e}")
+
+    # 合并所有告警，按严重程度和时间排序
+    all_items = prometheus_items + audit_items
+    # 分页
+    total = len(all_items)
+    start = (page - 1) * page_size
+    end = start + page_size
+    paged_items = all_items[start:end]
+
+    # 统计口径：info 级别不计入活跃统计（列表仍展示，可手动消除/确认）
+    prometheus_active = sum(1 for it in prometheus_items if it.get("severity") != "info")
+    audit_active = sum(1 for it in audit_items if it.get("severity") != "info" and it.get("status") == "open")
+    active_total = prometheus_active + audit_active
+
+    return ApiResponse(data={
+        "items": paged_items,
+        "total": total,
+        "active_total": active_total,
+        "page": page,
+        "page_size": page_size,
+        "prometheus_alerts_count": prometheus_active,
+        "audit_anomalies_count": audit_active,
+        "prometheus_error": am_error,
+        "system_health": system_health,
+    })
+
+
+# ========== 告警消除与历史记录 ==========
+async def _create_alertmanager_silence(labels: dict, comment: str = "", duration_minutes: int = 60) -> str:
+    """创建 Alertmanager 静默规则（用于消除 Prometheus 来源告警），返回 silence ID"""
+    matchers = [
+        {"name": str(k), "value": str(v), "isRegex": False, "isEqual": True}
+        for k, v in (labels or {}).items()
+    ]
+    if not matchers:
+        raise HTTPException(status_code=400, detail="缺少告警标签，无法创建静默规则")
+    now = datetime.utcnow()
+    payload = {
+        "matchers": matchers,
+        "startsAt": now.isoformat() + "Z",
+        "endsAt": (now + timedelta(minutes=duration_minutes)).isoformat() + "Z",
+        "createdBy": "ops-console",
+        "comment": comment or "由运维控制台消除告警",
+        "status": {"state": "active"},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.post(
+                f"{settings.ALERTMANAGER_URL}/api/v2/silences",
+                json=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            resp.raise_for_status()
+            return resp.json().get("silenceID", "")
+    except HTTPException:
+        raise
+    except Exception as e:
+        from app.core.logging import logger
+        logger.warning(f"[resolve-alert] 创建 Alertmanager 静默失败: {e}")
+        raise HTTPException(status_code=500, detail=f"创建 Alertmanager 静默失败: {e}")
+
+
+@router.put("/alerts/{alert_id}/resolve", response_model=ApiResponse)
+async def resolve_alert(
+    alert_id: str,
+    data: dict,
+    current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """手动消除/确认告警
+
+    - audit 来源：alert_id 为 AuditAlert 表 UUID，更新数据库状态
+    - prometheus 来源：alert_id 为 Alertmanager fingerprint，创建静默规则（默认 60 分钟）
+    """
+    user_id = uuid.UUID(current_user["user_id"])
+    action = data.get("action", "resolve")
+    comment = data.get("comment", "")
+    if action not in ("resolve", "acknowledge"):
+        raise HTTPException(status_code=400, detail="无效操作，支持 resolve 或 acknowledge")
+
+    # 判断是否为 audit 来源（UUID）
+    try:
+        alert_uuid = uuid.UUID(alert_id)
+    except (ValueError, AttributeError):
+        alert_uuid = None
+
+    if alert_uuid is None:
+        # Prometheus 来源：创建 Alertmanager 静默
+        silence_id = await _create_alertmanager_silence(data.get("labels") or {}, comment)
+        audit_log = AuditLog(
+            user_id=user_id,
+            action=f"alert_{action}",
+            resource_type="alert",
+            resource_id=None,
+            detail={"source": "prometheus", "fingerprint": alert_id, "silence_id": silence_id, "comment": comment},
+            ip_address=current_user.get("ip_address"),
+        )
+        db.add(audit_log)
+        await db.commit()
+        return ApiResponse(message=f"告警已{'消除' if action == 'resolve' else '确认'}（已静默 60 分钟）")
+
+    # audit 来源：数据库状态更新
+    alert = await db.get(AuditAlert, alert_uuid)
+    if not alert:
+        raise HTTPException(status_code=404, detail="告警不存在")
+
+    previous_status = alert.status
+
+    if action == "resolve":
+        alert.status = "resolved"
+    elif action == "acknowledge":
+        alert.status = "acknowledged"
+    alert.acknowledged_by = user_id
+    alert.acknowledged_at = datetime.utcnow()
+
+    # 记录操作到 AuditLog
+    audit_log = AuditLog(
+        user_id=user_id,
+        action=f"alert_{action}",
+        resource_type="alert",
+        resource_id=alert_uuid,
+        detail={"comment": comment, "previous_status": previous_status},
+        ip_address=current_user.get("ip_address"),
+    )
+    db.add(audit_log)
+    await db.commit()
+
+    return ApiResponse(message=f"告警已{'消除' if action == 'resolve' else '确认'}")
+
+
+@router.get("/alerts/{alert_id}/history", response_model=ApiResponse)
+async def get_alert_history(
+    alert_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取告警处理历史记录"""
+    result = await db.execute(
+        select(AuditLog)
+        .where(AuditLog.resource_type == "alert", AuditLog.resource_id == alert_id)
+        .order_by(AuditLog.created_at.desc())
+    )
+    logs = result.scalars().all()
+
+    items = [
+        {
+            "id": str(log.id),
+            "action": log.action,
+            "detail": log.detail,
+            "user_id": str(log.user_id) if log.user_id else None,
+            "created_at": to_utc_iso(log.created_at) if log.created_at else None,
+        }
+        for log in logs
+    ]
+
+    return ApiResponse(data={"items": items, "total": len(items)})
 
 
 # ==================== 3.1.2 CI/CD 流水线接口 ====================
@@ -2465,7 +2800,7 @@ async def ack_audit_alert(
         raise HTTPException(status_code=404, detail="告警不存在")
     alert.status = "acknowledged"
     alert.acknowledged_by = uuid.UUID(current_user["user_id"])
-    alert.acknowledged_at = datetime.now(timezone.utc)
+    alert.acknowledged_at = datetime.utcnow()
     await db.commit()
     await db.refresh(alert)
     return ApiResponse(data=_alert_to_dict(alert), message="告警已确认")
@@ -4202,3 +4537,808 @@ async def diagnose_trace_node(
             "X-Accel-Buffering": "no",  # nginx 不缓冲
         },
     )
+
+
+# ==================== P1-23: 日志聚合搜索 ====================
+
+
+@router.get("/logs/search", response_model=ApiResponse)
+async def search_logs(
+    keyword: str = Query("", description="搜索关键词"),
+    container: str = Query("", description="容器名称过滤（支持部分匹配）"),
+    level: str = Query("", description="日志级别过滤 ERROR/WARNING/INFO/DEBUG"),
+    tail: int = Query(500, ge=50, le=5000, description="每个容器取最近 N 行"),
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+):
+    """跨容器日志聚合搜索
+
+    支持：
+    - 关键词搜索（支持正则表达式）
+    - 容器名称过滤
+    - 日志级别过滤（ERROR/WARNING/INFO/DEBUG）
+    - 控制每个容器拉取行数
+
+    返回按时间倒序排列的日志条目列表。
+    """
+    import re
+    from app.core.docker_client import list_containers, get_container_logs
+
+    try:
+        containers = await list_containers(include_all=True)
+    except Exception as e:
+        return ApiResponse(data={"items": [], "total": 0, "error": f"Docker 查询失败: {str(e)}"})
+
+    # 过滤容器
+    if container:
+        containers = [c for c in containers if container.lower() in c["name"].lower()]
+
+    # 排除无关容器（如 exporter、grafana、prometheus 等辅助服务）
+    skip_patterns = ["exporter", "grafana", "prometheus", "alertmanager", "node_exporter"]
+    containers = [
+        c for c in containers
+        if not any(p in c["name"].lower() for p in skip_patterns)
+    ]
+
+    # 日志级别正则
+    level_pattern = re.compile(
+        r"(ERROR|WARNING|WARN|INFO|DEBUG|CRITICAL|FATAL|TRACE)",
+        re.IGNORECASE,
+    )
+
+    all_entries = []
+    for c in containers:
+        try:
+            logs = await get_container_logs(c["name"], tail=tail)
+        except Exception:
+            continue
+
+        for line in logs.split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+
+            # 关键词过滤
+            if keyword and keyword.lower() not in line.lower():
+                continue
+
+            # 日志级别过滤
+            line_level = ""
+            level_match = level_pattern.search(line)
+            if level_match:
+                line_level = level_match.group(1).upper()
+                if line_level == "WARN":
+                    line_level = "WARNING"
+
+            if level and line_level.upper() != level.upper():
+                continue
+
+            all_entries.append({
+                "container": c["name"],
+                "service": c.get("service", ""),
+                "level": line_level or "INFO",
+                "message": line[:500],
+                "timestamp": "",
+            })
+
+    # 限制返回数量
+    all_entries = all_entries[:200]
+
+    return ApiResponse(data={
+        "items": all_entries,
+        "total": len(all_entries),
+        "containers_searched": len(containers),
+    })
+
+
+# ==================== P1-24: 服务依赖拓扑图 ====================
+
+
+@router.get("/monitoring/topology", response_model=ApiResponse)
+async def get_topology(
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+):
+    """服务依赖拓扑图：返回节点和边的 JSON 描述
+
+    节点：各 Docker 容器服务
+    边：基于服务间依赖关系推断（nginx → backend → postgres/redis/milvus/elasticsearch 等）
+    """
+    from app.core.docker_client import list_containers
+
+    try:
+        containers = await list_containers(include_all=True)
+    except Exception as e:
+        return ApiResponse(data={"nodes": [], "edges": [], "error": f"Docker 查询失败: {str(e)}"})
+
+    # 构建节点
+    nodes = []
+    for c in containers:
+        health = c.get("health", "unknown")
+        status = c.get("status", "unknown")
+        # 节点颜色
+        if health == "healthy" or status == "running":
+            color = "#52c41a"
+        elif health == "unhealthy" or status == "exited":
+            color = "#ff4d4f"
+        elif status == "restarting":
+            color = "#faad14"
+        else:
+            color = "#d9d9d9"
+
+        nodes.append({
+            "id": c["name"],
+            "label": c.get("service", c["name"]),
+            "image": c.get("image", ""),
+            "status": c.get("status", ""),
+            "health": health,
+            "color": color,
+            "group": _get_topology_group(c["name"]),
+        })
+
+    # 定义已知的服务依赖关系
+    edges = _build_topology_edges(containers)
+
+    return ApiResponse(data={"nodes": nodes, "edges": edges})
+
+
+def _get_topology_group(name: str) -> str:
+    """根据容器名称归类到拓扑分组"""
+    name_lower = name.lower()
+    if "nginx" in name_lower:
+        return "gateway"
+    if "backend" in name_lower:
+        return "application"
+    if "frontend" in name_lower:
+        return "frontend"
+    if "celery" in name_lower or "worker" in name_lower:
+        return "worker"
+    if "postgres" in name_lower:
+        return "database"
+    if "redis" in name_lower:
+        return "cache"
+    if "milvus" in name_lower:
+        return "vector"
+    if "elasticsearch" in name_lower:
+        return "search"
+    if "neo4j" in name_lower:
+        return "graph"
+    if "minio" in name_lower:
+        return "storage"
+    if "ollama" in name_lower:
+        return "llm"
+    if "prometheus" in name_lower:
+        return "monitoring"
+    if "grafana" in name_lower:
+        return "monitoring"
+    if "alertmanager" in name_lower:
+        return "monitoring"
+    if "etcd" in name_lower:
+        return "infrastructure"
+    return "other"
+
+
+def _build_topology_edges(containers: list) -> list:
+    """基于容器名称推断服务依赖边"""
+    edges = []
+    names = {c["name"] for c in containers}
+
+    # 定义已知依赖关系：源 → 目标
+    known_deps = [
+        ("nginx", "backend"),
+        ("nginx", "frontend"),
+        ("backend", "postgres"),
+        ("backend", "redis"),
+        ("backend", "milvus"),
+        ("backend", "elasticsearch"),
+        ("backend", "neo4j"),
+        ("backend", "minio"),
+        ("backend", "ollama"),
+        ("celery", "postgres"),
+        ("celery", "redis"),
+        ("celery", "milvus"),
+        ("celery", "elasticsearch"),
+        ("prometheus", "postgres"),
+        ("prometheus", "redis"),
+        ("prometheus", "backend"),
+        ("grafana", "prometheus"),
+        ("alertmanager", "prometheus"),
+        ("milvus", "etcd"),
+        ("milvus", "minio"),
+    ]
+
+    for src_key, dst_key in known_deps:
+        src_names = [n for n in names if src_key in n.lower()]
+        dst_names = [n for n in names if dst_key in n.lower()]
+        for s in src_names:
+            for d in dst_names:
+                if s != d:
+                    edges.append({"source": s, "target": d})
+
+    return edges
+
+
+# ==================== P1-25: 一键诊断报告 ====================
+
+
+@router.post("/monitoring/diagnose-report", response_model=ApiResponse)
+async def generate_diagnose_report(
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """一键诊断报告：汇总健康/告警/日志/资源/审计生成综合诊断报告
+
+    返回结构：
+    - health: 服务健康状态汇总
+    - alerts: 活跃告警
+    - resources: 资源使用
+    - audit: 审计异常
+    - summary: 综合评分和建议
+    - generated_at: 生成时间
+    """
+    from app.core.docker_client import list_containers
+
+    report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "health": {},
+        "alerts": {},
+        "resources": {},
+        "audit": {},
+        "summary": {"score": 100, "issues": [], "suggestions": []},
+    }
+
+    # 1. 健康状态
+    try:
+        containers = await list_containers(include_all=True)
+        healthy = sum(1 for c in containers if c.get("health") == "healthy" or c.get("status") == "running")
+        unhealthy = sum(1 for c in containers if c.get("health") == "unhealthy" or c.get("status") == "exited")
+        warning = len(containers) - healthy - unhealthy
+
+        report["health"] = {
+            "total": len(containers),
+            "healthy": healthy,
+            "unhealthy": unhealthy,
+            "warning": warning,
+            "status": "critical" if unhealthy > 0 else ("warning" if warning > 0 else "good"),
+            "details": [
+                {
+                    "name": c["name"],
+                    "status": c.get("status", ""),
+                    "health": c.get("health", "unknown"),
+                }
+                for c in containers
+            ],
+        }
+        if unhealthy > 0:
+            report["summary"]["score"] -= 30
+            report["summary"]["issues"].append(f"{unhealthy} 个服务不健康")
+            report["summary"]["suggestions"].append("检查不健康服务的日志，必要时重启服务")
+    except Exception as e:
+        report["health"] = {"error": str(e)}
+        report["summary"]["score"] -= 10
+
+    # 2. 活跃告警（Alertmanager v2 state 为 active/suppressed，按 severity 评估综合分数）
+    try:
+        alerts, alerts_err = await _alertmanager_alerts()
+        active = [a for a in alerts if a.get("status", {}).get("state") in ("active", "unprocessed", "firing")]
+        critical = sum(1 for a in active if a.get("labels", {}).get("severity") == "critical")
+        warning = sum(1 for a in active if a.get("labels", {}).get("severity") == "warning")
+        info = sum(1 for a in active if a.get("labels", {}).get("severity") == "info")
+        report["alerts"] = {
+            "total": len(alerts),
+            "active": len(active),
+            "critical": critical,
+            "warning": warning,
+            "info": info,
+            "error": alerts_err,
+            "status": "critical" if critical > 0 else ("warning" if warning > 0 else ("info" if info > 0 else "good")),
+        }
+        if critical > 0:
+            report["summary"]["score"] -= 25
+            report["summary"]["issues"].append(f"{critical} 个严重告警")
+            report["summary"]["suggestions"].append("立即处理严重告警，查看 Alertmanager 详情")
+        elif warning > 0:
+            report["summary"]["score"] -= 10
+            report["summary"]["issues"].append(f"{warning} 个警告级告警")
+            report["summary"]["suggestions"].append("关注警告级告警，及时排查潜在风险")
+        elif info > 0:
+            report["summary"]["score"] -= 3
+            report["summary"]["issues"].append(f"{info} 个信息级告警")
+    except Exception as e:
+        report["alerts"] = {"error": str(e)}
+        report["summary"]["score"] -= 5
+
+    # 3. 资源使用
+    try:
+        cpu_query = '100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100)'
+        mem_query = '(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100'
+        disk_query = '(1 - (node_filesystem_avail_bytes{fstype!=""} / node_filesystem_size_bytes{fstype!=""})) * 100'
+
+        cpu_results = await _prometheus_query(cpu_query)
+        mem_results = await _prometheus_query(mem_query)
+        disk_results = await _prometheus_query(disk_query)
+
+        cpu_val = round(float(cpu_results[0]["value"][1]) if cpu_results else 0, 2)
+        mem_val = round(float(mem_results[0]["value"][1]) if mem_results else 0, 2)
+        disk_val = round(float(disk_results[0]["value"][1]) if disk_results else 0, 2)
+
+        report["resources"] = {
+            "cpu_percent": cpu_val,
+            "memory_percent": mem_val,
+            "disk_percent": disk_val,
+            "status": "critical" if cpu_val > 90 or mem_val > 90 else ("warning" if cpu_val > 70 or mem_val > 70 else "good"),
+        }
+
+        if cpu_val > 90:
+            report["summary"]["score"] -= 20
+            report["summary"]["issues"].append(f"CPU 使用率 {cpu_val}%（超过90%）")
+            report["summary"]["suggestions"].append("检查高 CPU 使用率进程，考虑扩容")
+        elif cpu_val > 70:
+            report["summary"]["score"] -= 5
+            report["summary"]["issues"].append(f"CPU 使用率 {cpu_val}%（超过70%）")
+
+        if mem_val > 90:
+            report["summary"]["score"] -= 20
+            report["summary"]["issues"].append(f"内存使用率 {mem_val}%（超过90%）")
+            report["summary"]["suggestions"].append("检查内存泄漏，考虑增加内存或扩容")
+        elif mem_val > 70:
+            report["summary"]["score"] -= 5
+            report["summary"]["issues"].append(f"内存使用率 {mem_val}%（超过70%）")
+    except Exception as e:
+        report["resources"] = {"error": str(e)}
+        report["summary"]["score"] -= 5
+
+    # 4. 审计异常
+    try:
+        one_hour_ago = datetime.utcnow() - timedelta(hours=1)
+        anomaly_q = select(func.count(AuditLog.id)).where(
+            AuditLog.created_at >= one_hour_ago,
+            AuditLog.action_type.in_(["login_failed", "permission_denied", "delete", "config_change"]),
+        )
+        anomaly_count = (await db.execute(anomaly_q)).scalar() or 0
+
+        report["audit"] = {
+            "anomaly_count_1h": anomaly_count,
+            "status": "warning" if anomaly_count > 10 else "good",
+        }
+
+        if anomaly_count > 10:
+            report["summary"]["score"] -= 10
+            report["summary"]["issues"].append(f"近1小时 {anomaly_count} 条异常审计记录")
+            report["summary"]["suggestions"].append("审查审计日志，排查异常操作")
+    except Exception as e:
+        report["audit"] = {"error": str(e)}
+
+    # 5. 综合评分
+    report["summary"]["score"] = max(0, min(100, report["summary"]["score"]))
+    if report["summary"]["score"] >= 90:
+        report["summary"]["level"] = "good"
+    elif report["summary"]["score"] >= 60:
+        report["summary"]["level"] = "warning"
+    else:
+        report["summary"]["level"] = "critical"
+
+    if not report["summary"]["issues"]:
+        report["summary"]["issues"].append("系统运行正常，未发现明显问题")
+        report["summary"]["suggestions"].append("继续保持监控，建议定期巡检")
+
+    return ApiResponse(data=report)
+
+
+# ========== P2-36: 备份管理 ==========
+@router.get("/backup", response_model=ApiResponse)
+async def list_backups(
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+):
+    """获取备份列表"""
+    from pathlib import Path
+    from datetime import datetime
+
+    backup_dir = Path("/app/backups")
+    backups = []
+    if backup_dir.exists():
+        for f in sorted(backup_dir.glob("*.sql"), key=lambda x: x.stat().st_mtime, reverse=True):
+            stat = f.stat()
+            backups.append({
+                "name": f.name,
+                "size": stat.st_size,
+                "size_display": f"{stat.st_size / 1024 / 1024:.2f} MB" if stat.st_size > 1024 * 1024 else f"{stat.st_size / 1024:.2f} KB",
+                "created_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+            })
+    return ApiResponse(data={"items": backups, "total": len(backups)})
+
+
+@router.post("/backup/trigger", response_model=ApiResponse)
+async def trigger_backup(
+    current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+):
+    """触发数据库备份"""
+    from pathlib import Path
+    import subprocess
+    from datetime import datetime, timezone
+
+    backup_dir = Path("/app/backups")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    filename = f"backup_{timestamp}.sql"
+    filepath = backup_dir / filename
+
+    try:
+        result = subprocess.run(
+            [
+                "pg_dump",
+                "-h", os.getenv("POSTGRES_HOST", "postgres"),
+                "-U", os.getenv("POSTGRES_USER", "ragknowlg"),
+                "-d", os.getenv("POSTGRES_DB", "ragknowlg"),
+                "-f", str(filepath),
+                "-F", "p",
+            ],
+            env={**os.environ, "PGPASSWORD": os.getenv("POSTGRES_PASSWORD", "ragknowlg123")},
+            capture_output=True, text=True, timeout=300,
+        )
+        if result.returncode != 0:
+            # 记录失败日志
+            audit_log = AuditLog(
+                user_id=uuid.UUID(current_user["user_id"]),
+                action="backup_failed",
+                resource_type="backup",
+                detail={"filename": filename, "error": result.stderr[:500]},
+                ip_address=current_user.get("ip_address"),
+            )
+            db.add(audit_log)
+            await db.commit()
+            return ApiResponse(code=500, message=f"备份失败: {result.stderr[:500]}")
+
+        file_size = filepath.stat().st_size
+        # 记录备份成功日志
+        audit_log = AuditLog(
+            user_id=uuid.UUID(current_user["user_id"]),
+            action="backup_create",
+            resource_type="backup",
+            detail={"filename": filename, "size": file_size, "size_display": f"{file_size / 1024 / 1024:.2f} MB" if file_size > 1024 * 1024 else f"{file_size / 1024:.2f} KB"},
+            ip_address=current_user.get("ip_address"),
+        )
+        db.add(audit_log)
+        await db.commit()
+
+        return ApiResponse(message="备份成功", data={
+            "name": filename,
+            "path": str(filepath),
+            "size": file_size,
+        })
+    except subprocess.TimeoutExpired:
+        return ApiResponse(code=500, message="备份超时")
+    except Exception as e:
+        return ApiResponse(code=500, message=f"备份异常: {str(e)}")
+
+
+# ========== P2-37: 事件管理 ==========
+
+@router.get("/incidents", response_model=ApiResponse)
+async def list_incidents(
+    status: Optional[str] = Query(None, description="按状态筛选"),
+    severity: Optional[str] = Query(None, description="按严重程度筛选"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取事件列表"""
+    conditions = []
+    if status:
+        conditions.append(Incident.status == status)
+    if severity:
+        conditions.append(Incident.severity == severity)
+
+    count_q = select(func.count()).select_from(Incident).where(*conditions)
+    total = (await db.execute(count_q)).scalar() or 0
+
+    query = (
+        select(Incident)
+        .where(*conditions)
+        .order_by(Incident.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    result = await db.execute(query)
+    incidents = result.scalars().all()
+
+    user_ids = set()
+    for inc in incidents:
+        if inc.reported_by:
+            user_ids.add(inc.reported_by)
+        if inc.assigned_to:
+            user_ids.add(inc.assigned_to)
+    user_map = {}
+    if user_ids:
+        users_result = await db.execute(select(User).where(User.id.in_(list(user_ids))))
+        user_map = {u.id: u for u in users_result.scalars().all()}
+
+    items = []
+    for inc in incidents:
+        item = IncidentResponse.model_validate(inc).model_dump(mode="json")
+        if inc.reported_by and inc.reported_by in user_map:
+            item["reported_by_name"] = user_map[inc.reported_by].display_name or user_map[inc.reported_by].username
+        if inc.assigned_to and inc.assigned_to in user_map:
+            item["assigned_to_name"] = user_map[inc.assigned_to].display_name or user_map[inc.assigned_to].username
+        items.append(item)
+
+    return ApiResponse(data={"items": items, "total": total, "page": page, "page_size": page_size})
+
+
+@router.post("/incidents", response_model=ApiResponse)
+async def create_incident(
+    data: IncidentCreateRequest,
+    current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """创建事件"""
+    incident = Incident(
+        title=data.title,
+        description=data.description,
+        severity=data.severity,
+        source=data.source or "manual",
+        affected_services=data.affected_services,
+        reported_by=uuid.UUID(current_user["user_id"]),
+        assigned_to=data.assigned_to,
+        timeline=[{
+            "time": datetime.now(timezone.utc).isoformat(),
+            "action": "事件创建",
+            "operator": current_user.get("display_name") or current_user.get("username", ""),
+        }],
+    )
+    db.add(incident)
+    await db.commit()
+    await db.refresh(incident)
+    return ApiResponse(data=IncidentResponse.model_validate(incident).model_dump(mode="json"), message="事件创建成功")
+
+
+@router.get("/incidents/stats", response_model=ApiResponse)
+async def get_incident_stats(
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取事件统计"""
+    # 按状态统计
+    status_q = await db.execute(
+        select(Incident.status, func.count()).group_by(Incident.status)
+    )
+    status_stats = {row[0]: row[1] for row in status_q.all()}
+
+    # 按严重程度统计
+    severity_q = await db.execute(
+        select(Incident.severity, func.count()).group_by(Incident.severity)
+    )
+    severity_stats = {row[0]: row[1] for row in severity_q.all()}
+
+    # 近30天事件趋势（数据库列为 TIMESTAMP WITHOUT TIME ZONE，使用 naive datetime 避免时区冲突）
+    thirty_days_ago = datetime.utcnow() - timedelta(days=30)
+    trend_q = await db.execute(
+        select(func.date(Incident.created_at), func.count())
+        .where(Incident.created_at >= thirty_days_ago)
+        .group_by(func.date(Incident.created_at))
+        .order_by(func.date(Incident.created_at))
+    )
+    trend = [{"date": str(row[0]), "count": row[1]} for row in trend_q.all()]
+
+    return ApiResponse(data={
+        "by_status": status_stats,
+        "by_severity": severity_stats,
+        "trend": trend,
+        "total": sum(status_stats.values()),
+    })
+
+
+@router.get("/incidents/{incident_id}", response_model=ApiResponse)
+async def get_incident(
+    incident_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取事件详情"""
+    incident = await db.get(Incident, incident_id)
+    if not incident:
+        raise HTTPException(status_code=404, detail="事件不存在")
+    return ApiResponse(data=IncidentResponse.model_validate(incident).model_dump(mode="json"))
+
+
+@router.put("/incidents/{incident_id}", response_model=ApiResponse)
+async def update_incident(
+    incident_id: uuid.UUID,
+    data: IncidentUpdateRequest,
+    current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新事件"""
+    incident = await db.get(Incident, incident_id)
+    if not incident:
+        raise HTTPException(status_code=404, detail="事件不存在")
+
+    changed = False
+    if data.title is not None:
+        incident.title = data.title
+        changed = True
+    if data.description is not None:
+        incident.description = data.description
+        changed = True
+    if data.severity is not None:
+        incident.severity = data.severity
+        changed = True
+    if data.status is not None:
+        old_status = incident.status
+        incident.status = data.status
+        changed = True
+        if data.status == "resolved" and old_status != "resolved":
+            incident.resolved_at = datetime.utcnow()
+    if data.affected_services is not None:
+        incident.affected_services = data.affected_services
+        changed = True
+    if data.assigned_to is not None:
+        incident.assigned_to = data.assigned_to
+        changed = True
+    if data.root_cause is not None:
+        incident.root_cause = data.root_cause
+        changed = True
+    if data.resolution is not None:
+        incident.resolution = data.resolution
+        changed = True
+    if data.postmortem is not None:
+        incident.postmortem = data.postmortem
+        changed = True
+
+    if changed:
+        timeline = list(incident.timeline) if incident.timeline else []
+        timeline.append({
+            "time": datetime.now(timezone.utc).isoformat(),
+            "action": f"事件更新 (状态: {incident.status})",
+            "operator": current_user.get("display_name") or current_user.get("username", ""),
+        })
+        incident.timeline = timeline
+
+    await db.commit()
+    await db.refresh(incident)
+    return ApiResponse(data=IncidentResponse.model_validate(incident).model_dump(mode="json"), message="事件更新成功")
+
+
+@router.post("/incidents/{incident_id}/timeline", response_model=ApiResponse)
+async def add_incident_timeline(
+    incident_id: uuid.UUID,
+    data: IncidentAddTimelineRequest,
+    current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """添加事件处理时间线条目"""
+    incident = await db.get(Incident, incident_id)
+    if not incident:
+        raise HTTPException(status_code=404, detail="事件不存在")
+
+    timeline = list(incident.timeline) if incident.timeline else []
+    timeline.append({
+        "time": datetime.now(timezone.utc).isoformat(),
+        "action": data.action,
+        "operator": current_user.get("display_name") or current_user.get("username", ""),
+    })
+    incident.timeline = timeline
+    await db.commit()
+    await db.refresh(incident)
+    return ApiResponse(data=IncidentResponse.model_validate(incident).model_dump(mode="json"), message="时间线已添加")
+
+
+@router.delete("/incidents/{incident_id}", response_model=ApiResponse)
+async def delete_incident(
+    incident_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除事件"""
+    incident = await db.get(Incident, incident_id)
+    if not incident:
+        raise HTTPException(status_code=404, detail="事件不存在")
+    await db.delete(incident)
+    await db.commit()
+    return ApiResponse(message="事件已删除")
+
+
+# ========== P2-38: 自定义监控面板 ==========
+
+@router.get("/monitor-panels", response_model=ApiResponse)
+async def list_monitor_panels(
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取自定义监控面板列表"""
+    user_id = uuid.UUID(current_user["user_id"])
+    result = await db.execute(
+        select(MonitorPanel)
+        .where(MonitorPanel.owner_id == user_id)
+        .order_by(MonitorPanel.updated_at.desc())
+    )
+    panels = result.scalars().all()
+    items = [MonitorPanelResponse.model_validate(p).model_dump(mode="json") for p in panels]
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
+@router.post("/monitor-panels", response_model=ApiResponse)
+async def create_monitor_panel(
+    data: MonitorPanelCreateRequest,
+    current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """创建自定义监控面板"""
+    if data.is_default:
+        # 清除其他默认面板
+        user_id = uuid.UUID(current_user["user_id"])
+        existing = await db.execute(
+            select(MonitorPanel).where(
+                MonitorPanel.owner_id == user_id,
+                MonitorPanel.is_default == True,
+            )
+        )
+        for p in existing.scalars().all():
+            p.is_default = False
+
+    panel = MonitorPanel(
+        name=data.name,
+        owner_id=uuid.UUID(current_user["user_id"]),
+        layout=data.layout,
+        widgets=data.widgets,
+        is_default=data.is_default,
+    )
+    db.add(panel)
+    await db.commit()
+    await db.refresh(panel)
+    return ApiResponse(data=MonitorPanelResponse.model_validate(panel).model_dump(mode="json"), message="面板创建成功")
+
+
+@router.put("/monitor-panels/{panel_id}", response_model=ApiResponse)
+async def update_monitor_panel(
+    panel_id: uuid.UUID,
+    data: MonitorPanelUpdateRequest,
+    current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新自定义监控面板"""
+    panel = await db.get(MonitorPanel, panel_id)
+    if not panel:
+        raise HTTPException(status_code=404, detail="面板不存在")
+    if panel.owner_id != uuid.UUID(current_user["user_id"]) and current_user.get("role") not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权修改他人面板")
+
+    if data.name is not None:
+        panel.name = data.name
+    if data.layout is not None:
+        panel.layout = data.layout
+    if data.widgets is not None:
+        panel.widgets = data.widgets
+    if data.is_default is not None and data.is_default:
+        user_id = uuid.UUID(current_user["user_id"])
+        existing = await db.execute(
+            select(MonitorPanel).where(
+                MonitorPanel.owner_id == user_id,
+                MonitorPanel.is_default == True,
+                MonitorPanel.id != panel_id,
+            )
+        )
+        for p in existing.scalars().all():
+            p.is_default = False
+        panel.is_default = True
+
+    await db.commit()
+    await db.refresh(panel)
+    return ApiResponse(data=MonitorPanelResponse.model_validate(panel).model_dump(mode="json"), message="面板更新成功")
+
+
+@router.delete("/monitor-panels/{panel_id}", response_model=ApiResponse)
+async def delete_monitor_panel(
+    panel_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除自定义监控面板"""
+    panel = await db.get(MonitorPanel, panel_id)
+    if not panel:
+        raise HTTPException(status_code=404, detail="面板不存在")
+    if panel.owner_id != uuid.UUID(current_user["user_id"]) and current_user.get("role") not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权删除他人面板")
+    await db.delete(panel)
+    await db.commit()
+    return ApiResponse(message="面板已删除")

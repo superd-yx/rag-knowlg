@@ -11,11 +11,12 @@ import re
 import uuid
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_, and_
 from app.core.database import get_db
 from app.core.security import get_current_user, PermissionChecker
-from app.models.skill import SkillTemplate, Skill, SkillExecution, SkillRating, SkillMember
+from app.models.skill import SkillTemplate, Skill, SkillExecution, SkillRating, SkillMember, SkillFavorite, SkillVersion
 from app.models.user import User
 from app.schemas import (
     SkillTemplateCreate, SkillTemplateResponse,
@@ -23,6 +24,7 @@ from app.schemas import (
     SkillExecuteRequest, SkillExecutionResponse,
     SkillRatingRequest, SkillRatingResponse, SkillUserRatingResponse,
     SkillMemberCreate, SkillMemberResponse,
+    SkillVersionResponse, SkillVersionRollbackRequest,
     ApiResponse,
 )
 from app.core.logging import logger
@@ -438,6 +440,98 @@ async def list_my_skills(
     return result.scalars().all()
 
 
+# ==================== 收藏 ====================
+
+@router.post("/{skill_id}/favorite", response_model=ApiResponse)
+async def toggle_favorite(
+    skill_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """切换收藏状态：已收藏则取消，未收藏则添加"""
+    user_id = uuid.UUID(current_user["user_id"])
+    # 检查技能是否存在
+    skill = await db.execute(select(Skill).where(Skill.id == skill_id))
+    if not skill.scalar_one_or_none():
+        raise HTTPException(status_code=404, detail="技能不存在")
+
+    existing = await db.execute(
+        select(SkillFavorite).where(
+            SkillFavorite.skill_id == skill_id,
+            SkillFavorite.user_id == user_id,
+        )
+    )
+    fav = existing.scalar_one_or_none()
+    if fav:
+        await db.delete(fav)
+        await db.flush()
+        return ApiResponse(message="已取消收藏", data={"favorited": False})
+    else:
+        fav = SkillFavorite(skill_id=skill_id, user_id=user_id)
+        db.add(fav)
+        await db.flush()
+        return ApiResponse(message="已收藏", data={"favorited": True})
+
+
+@router.get("/favorites", response_model=ApiResponse)
+async def list_favorites(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取我的收藏列表"""
+    user_id = uuid.UUID(current_user["user_id"])
+    result = await db.execute(
+        select(Skill)
+        .join(SkillFavorite, SkillFavorite.skill_id == Skill.id)
+        .where(SkillFavorite.user_id == user_id)
+        .order_by(SkillFavorite.created_at.desc())
+    )
+    skills = result.scalars().all()
+    items = [SkillResponse.model_validate(s).model_dump(mode="json") for s in skills]
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
+# ==================== 批量操作 ====================
+
+class BatchSkillRequest(BaseModel):
+    skill_ids: list[uuid.UUID]
+    action: str  # publish | unpublish | delete
+
+
+@router.post("/batch", response_model=ApiResponse)
+async def batch_skill_operation(
+    body: BatchSkillRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """批量操作技能：上架/下架/删除"""
+    if not body.skill_ids:
+        raise HTTPException(status_code=400, detail="技能 ID 列表不能为空")
+    if body.action not in ("publish", "unpublish", "delete"):
+        raise HTTPException(status_code=400, detail="action 必须为 publish / unpublish / delete")
+
+    user_id = uuid.UUID(current_user["user_id"])
+    result = await db.execute(
+        select(Skill).where(Skill.id.in_(body.skill_ids), Skill.owner_id == user_id)
+    )
+    skills = result.scalars().all()
+    if not skills:
+        raise HTTPException(status_code=404, detail="未找到可操作的技能")
+
+    if body.action == "delete":
+        for s in skills:
+            await db.delete(s)
+        await db.flush()
+        return ApiResponse(message=f"已删除 {len(skills)} 个技能", data={"count": len(skills)})
+    else:
+        new_status = "published" if body.action == "publish" else "unpublished"
+        for s in skills:
+            s.status = new_status
+        await db.flush()
+        action_label = "上架" if body.action == "publish" else "下架"
+        return ApiResponse(message=f"已{action_label} {len(skills)} 个技能", data={"count": len(skills)})
+
+
 # ==================== 分类 ====================
 # 注意：静态路径必须声明在动态路径 /{skill_id} 之前，否则会被拦截返回 422
 
@@ -455,13 +549,20 @@ async def list_categories(
 async def list_my_executions(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    skill_id: Optional[uuid.UUID] = Query(None, description="按技能 ID 筛选"),
+    status: Optional[str] = Query(None, description="按状态筛选：success|failed|running"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """我的技能执行历史"""
-    query = select(SkillExecution).where(
-        SkillExecution.user_id == uuid.UUID(current_user["user_id"])
-    ).order_by(SkillExecution.created_at.desc()).limit(limit).offset(offset)
+    conditions = [SkillExecution.user_id == uuid.UUID(current_user["user_id"])]
+    if skill_id:
+        conditions.append(SkillExecution.skill_id == skill_id)
+    if status:
+        conditions.append(SkillExecution.status == status)
+    query = select(SkillExecution).where(*conditions).order_by(
+        SkillExecution.created_at.desc()
+    ).limit(limit).offset(offset)
     result = await db.execute(query)
     return result.scalars().all()
 
@@ -612,6 +713,23 @@ async def update_skill(
     if skill.owner_id != user_id and role not in ("super_admin", "admin"):
         raise HTTPException(status_code=403, detail="无权修改他人技能")
 
+    # 创建版本快照（更新前保存当前状态）
+    new_version = (skill.version or 0) + 1
+    snapshot = SkillVersion(
+        skill_id=skill.id,
+        version=new_version,
+        display_name=skill.display_name,
+        description=skill.description,
+        prompt_template=skill.prompt_template,
+        prompt_config=skill.prompt_config,
+        parameter_schema=skill.parameter_schema,
+        llm_config=skill.llm_config,
+        output_format=skill.output_format,
+        changed_by=user_id,
+        change_reason=getattr(data, "change_reason", None),
+    )
+    db.add(snapshot)
+
     # 按字段更新（仅非 None 值）
     update_fields = ["display_name", "description", "icon", "prompt_template",
                      "prompt_config", "parameter_schema", "kb_ids", "enable_rag",
@@ -620,6 +738,7 @@ async def update_skill(
         value = getattr(data, field)
         if value is not None:
             setattr(skill, field, value)
+    skill.version = new_version
     await db.commit()
     await db.refresh(skill)
     return skill
@@ -843,3 +962,96 @@ async def get_skill_rating(
         rating_avg=skill.rating_avg,
         rating_count=skill.rating_count,
     )
+
+
+# ==================== 技能版本历史 ====================
+
+@router.get("/{skill_id}/versions", response_model=ApiResponse)
+async def list_skill_versions(
+    skill_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取技能版本历史列表"""
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    user_id = uuid.UUID(current_user["user_id"])
+    role = current_user.get("role")
+    if skill.owner_id != user_id and role not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权查看他人技能版本历史")
+
+    result = await db.execute(
+        select(SkillVersion)
+        .where(SkillVersion.skill_id == skill_id)
+        .order_by(SkillVersion.version.desc())
+    )
+    versions = result.scalars().all()
+
+    # 关联 User 表获取用户名
+    user_ids = [v.changed_by for v in versions if v.changed_by]
+    user_map = {}
+    if user_ids:
+        users_result = await db.execute(select(User).where(User.id.in_(user_ids)))
+        user_map = {u.id: u for u in users_result.scalars().all()}
+
+    items = []
+    for v in versions:
+        item = SkillVersionResponse.model_validate(v).model_dump(mode="json")
+        if v.changed_by and v.changed_by in user_map:
+            item["changed_by_name"] = user_map[v.changed_by].display_name or user_map[v.changed_by].username
+        items.append(item)
+
+    return ApiResponse(data={"items": items, "total": len(items), "current_version": skill.version})
+
+
+@router.post("/{skill_id}/versions/rollback", response_model=SkillResponse)
+async def rollback_skill_version(
+    skill_id: uuid.UUID,
+    data: SkillVersionRollbackRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """回滚技能到指定版本"""
+    skill = await db.get(Skill, skill_id)
+    if not skill:
+        raise HTTPException(status_code=404, detail="技能不存在")
+    user_id = uuid.UUID(current_user["user_id"])
+    role = current_user.get("role")
+    if skill.owner_id != user_id and role not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权回滚他人技能")
+
+    target = await db.get(SkillVersion, data.target_version_id)
+    if not target or str(target.skill_id) != str(skill_id):
+        raise HTTPException(status_code=404, detail="目标版本不存在")
+
+    # 回滚前创建当前版本快照
+    new_version = (skill.version or 0) + 1
+    current_snapshot = SkillVersion(
+        skill_id=skill.id,
+        version=new_version,
+        display_name=skill.display_name,
+        description=skill.description,
+        prompt_template=skill.prompt_template,
+        prompt_config=skill.prompt_config,
+        parameter_schema=skill.parameter_schema,
+        llm_config=skill.llm_config,
+        output_format=skill.output_format,
+        changed_by=user_id,
+        change_reason=f"回滚前快照（回滚到版本 {target.version}）",
+    )
+    db.add(current_snapshot)
+
+    # 回滚到目标版本
+    skill.display_name = target.display_name
+    skill.description = target.description
+    skill.prompt_template = target.prompt_template
+    skill.prompt_config = target.prompt_config
+    skill.parameter_schema = target.parameter_schema
+    skill.llm_config = target.llm_config
+    skill.output_format = target.output_format
+    skill.version = new_version
+
+    await db.commit()
+    await db.refresh(skill)
+    return skill

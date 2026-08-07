@@ -72,6 +72,7 @@ export default function ApprovalPage() {
   useEffect(() => {
     loadPending();
     loadHistory();
+    loadMySubmissions();
     loadNotifications();
   }, []);
 
@@ -380,14 +381,6 @@ export default function ApprovalPage() {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 16 }}>
-        <Popover content={notifContent} trigger="click" placement="bottomRight" onOpenChange={(open) => open && loadNotifications()}>
-          <Badge count={unreadCount} size="small">
-            <Button shape="circle" icon={<BellOutlined />} />
-          </Badge>
-        </Popover>
-      </div>
-
       <Tabs activeKey={activeTab} onChange={setActiveTab}>
         <Tabs.TabPane tab={`待审批 (${pending.length})`} key="pending">
           <Card>

@@ -537,6 +537,30 @@ class SkillUserRatingResponse(BaseModel):
     rating_count: int
 
 
+# ========== 技能版本历史 ==========
+class SkillVersionResponse(UTCSchema):
+    """技能版本快照响应"""
+    id: UUID
+    skill_id: UUID
+    version: int
+    display_name: str
+    description: Optional[str]
+    prompt_template: Optional[str]
+    prompt_config: dict
+    parameter_schema: dict
+    llm_config: dict
+    output_format: str
+    changed_by: Optional[UUID]
+    changed_by_name: Optional[str] = None
+    change_reason: Optional[str]
+    created_at: datetime
+
+
+class SkillVersionRollbackRequest(BaseModel):
+    """回滚到指定版本"""
+    target_version_id: UUID
+
+
 # ========== Agent ==========
 class AgentTemplateCreate(BaseModel):
     name: str = Field(..., max_length=100, description="Agent 模板唯一标识名")
@@ -575,6 +599,7 @@ class AgentTemplateUpdate(BaseModel):
     visibility: Optional[str] = Field(default=None, max_length=20)
     status: Optional[str] = Field(default=None, max_length=20)
     schedule: Optional[dict] = None
+    is_template: Optional[bool] = None
 
 
 class AgentTemplateResponse(UTCSchema):
@@ -603,6 +628,7 @@ class AgentTemplateResponse(UTCSchema):
     usage_count: int
     rating_avg: float = 0.0
     rating_count: int = 0
+    is_template: bool = False
     created_at: datetime
     updated_at: datetime
 
@@ -754,3 +780,112 @@ class AutoPlanResponse(BaseModel):
     steps: list
     system_prompt: str
     task_type: str
+
+
+# ========== Agent 执行历史对比 ==========
+class AgentSessionCompareRequest(BaseModel):
+    """Agent 执行历史对比请求"""
+    session_id_1: UUID
+    session_id_2: UUID
+
+
+class AgentStepCompareItem(BaseModel):
+    """步骤对比项"""
+    step_index: int
+    step_name: Optional[str] = None
+    tool_type: Optional[str] = None
+    status_1: Optional[str] = None
+    status_2: Optional[str] = None
+    duration_ms_1: Optional[int] = None
+    duration_ms_2: Optional[int] = None
+    tokens_1: int = 0
+    tokens_2: int = 0
+    output_1: Optional[str] = None
+    output_2: Optional[str] = None
+
+
+class AgentSessionCompareResponse(BaseModel):
+    """Agent 执行历史对比响应"""
+    session_1: dict
+    session_2: dict
+    steps_diff: List[AgentStepCompareItem]
+    summary: dict
+
+
+# ========== P2-37: 事件管理 ==========
+
+class IncidentCreateRequest(BaseModel):
+    title: str = Field(..., max_length=200)
+    description: Optional[str] = None
+    severity: str = Field(default="minor", pattern="^(critical|major|minor|warning)$")
+    source: Optional[str] = None
+    affected_services: List[str] = Field(default_factory=list)
+    assigned_to: Optional[UUID] = None
+
+
+class IncidentUpdateRequest(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=200)
+    description: Optional[str] = None
+    severity: Optional[str] = Field(default=None, pattern="^(critical|major|minor|warning)$")
+    status: Optional[str] = Field(default=None, pattern="^(open|investigating|resolved|closed)$")
+    affected_services: Optional[List[str]] = None
+    assigned_to: Optional[UUID] = None
+    root_cause: Optional[str] = None
+    resolution: Optional[str] = None
+    postmortem: Optional[str] = None
+
+
+class IncidentTimelineEntry(BaseModel):
+    time: str
+    action: str
+    operator: Optional[str] = None
+
+
+class IncidentAddTimelineRequest(BaseModel):
+    action: str = Field(..., max_length=500)
+
+
+class IncidentResponse(UTCSchema):
+    id: UUID
+    title: str
+    description: Optional[str]
+    severity: str
+    status: str
+    source: Optional[str]
+    affected_services: list
+    timeline: list
+    root_cause: Optional[str]
+    resolution: Optional[str]
+    postmortem: Optional[str]
+    reported_by: Optional[UUID]
+    assigned_to: Optional[UUID]
+    resolved_at: Optional[datetime]
+    created_at: datetime
+    updated_at: datetime
+
+
+# ========== P2-38: 自定义监控面板 ==========
+
+class MonitorPanelCreateRequest(BaseModel):
+    name: str = Field(..., max_length=100)
+    layout: dict = Field(default_factory=dict)
+    widgets: list = Field(default_factory=list)
+    is_default: bool = False
+
+
+class MonitorPanelUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=100)
+    layout: Optional[dict] = None
+    widgets: Optional[list] = None
+    is_default: Optional[bool] = None
+
+
+class MonitorPanelResponse(UTCSchema):
+    id: UUID
+    name: str
+    owner_id: UUID
+    layout: dict
+    widgets: list
+    is_default: bool
+    created_at: datetime
+    updated_at: datetime

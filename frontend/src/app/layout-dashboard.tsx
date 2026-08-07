@@ -11,6 +11,8 @@ import { useRouter, usePathname } from 'next/navigation';
 import { useAuthStore } from '@/stores';
 import { clearToken, authApi } from '@/services/api';
 import { showErrorMessage } from '@/utils/errorMessage';
+import GlobalSearch from '@/components/common/GlobalSearch';
+import NotificationCenter from '@/components/common/NotificationCenter';
 
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
@@ -132,7 +134,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             onClick={() => setCollapsed(!collapsed)}
             aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
           />
-          <Dropdown menu={{ items: userMenuItems }} placement="bottomRight">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <GlobalSearch />
+            <NotificationCenter />
+            <Dropdown menu={{ items: userMenuItems }} placement="bottomRight">
             <button
               aria-label="用户菜单"
               style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 8, background: 'none', border: 'none', padding: 0 }}
@@ -141,6 +146,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               <Text>{user?.display_name || user?.username || '用户'}</Text>
             </button>
           </Dropdown>
+          </div>
         </Header>
         <Content style={{ margin: 24, padding: 24, background: themeToken.colorBgContainer, borderRadius: 8, overflow: 'auto' }}>
           <h1 style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0,0,0,0)' }}>知识库管理系统</h1>

@@ -158,3 +158,39 @@ class SkillRating(Base):
     comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+
+
+class SkillFavorite(Base):
+    """技能收藏：用户收藏技能（同一用户对同一技能仅一条记录）"""
+    __tablename__ = "skill_favorites"
+    __table_args__ = (
+        UniqueConstraint("skill_id", "user_id", name="uq_skill_user_favorite"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    skill_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("skills.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class SkillVersion(Base):
+    """技能版本快照：记录技能配置变更历史，支持版本回滚"""
+    __tablename__ = "skill_versions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    skill_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("skills.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    # 快照字段
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=True)
+    prompt_template: Mapped[str] = mapped_column(Text, nullable=True)
+    prompt_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    parameter_schema: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    llm_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    output_format: Mapped[str] = mapped_column(String(20), default="markdown", nullable=False)
+    # 变更信息
+    changed_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    change_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

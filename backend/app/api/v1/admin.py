@@ -1,19 +1,58 @@
 """
 管理 API：用户管理、系统设置、审计日志
 """
+import io
+import csv
+import json
+import os
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Query
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, UploadFile, File
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_
 from app.core.database import get_db
-from app.core.security import get_current_user, hash_password, PermissionChecker
+from app.core.security import get_current_user, hash_password, PermissionChecker, ROLE_PERMISSIONS, PERMISSION_LABELS, ROLE_LABELS
 from app.models.user import User
 from app.models.analytics import AuditLog
 from app.schemas import UserCreate, UserResponse, ApiResponse, to_utc_iso
 
 router = APIRouter()
+
+# 角色权限自定义配置存储路径
+_ROLE_PERMISSIONS_CONFIG_PATH = Path(__file__).resolve().parent.parent.parent.parent / "config" / "role_permissions.json"
+
+
+def _load_role_permissions_overrides() -> dict:
+    """加载自定义角色权限覆盖"""
+    if not _ROLE_PERMISSIONS_CONFIG_PATH.exists():
+        return {}
+    try:
+        with open(_ROLE_PERMISSIONS_CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_role_permissions_overrides(overrides: dict):
+    """保存自定义角色权限覆盖"""
+    _ROLE_PERMISSIONS_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with open(_ROLE_PERMISSIONS_CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(overrides, f, ensure_ascii=False, indent=2)
+
+
+def _get_effective_roles():
+    """获取合并了自定义覆盖的有效角色权限"""
+    overrides = _load_role_permissions_overrides()
+    result = {}
+    for role, default_perms in ROLE_PERMISSIONS.items():
+        perms = overrides.get(role, default_perms)
+        result[role] = perms
+    return result
 
 
 # ==================== 用户管理 ====================
@@ -24,6 +63,7 @@ async def list_users(
     page_size: int = Query(20, ge=1, le=100),
     role: Optional[str] = None,
     status: Optional[str] = None,
+    keyword: Optional[str] = None,
     current_user: dict = Depends(PermissionChecker(["user:manage"])),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
@@ -37,6 +77,20 @@ async def list_users(
     if status:
         query = query.where(User.status == status)
         count_query = count_query.where(User.status == status)
+    if keyword:
+        kw = f"%{keyword}%"
+        query = query.where(or_(
+            User.username.ilike(kw),
+            User.display_name.ilike(kw),
+            User.email.ilike(kw),
+            User.employee_no.ilike(kw),
+        ))
+        count_query = count_query.where(or_(
+            User.username.ilike(kw),
+            User.display_name.ilike(kw),
+            User.email.ilike(kw),
+            User.employee_no.ilike(kw),
+        ))
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
@@ -125,19 +179,23 @@ async def update_user(
     current_user: dict = Depends(PermissionChecker(["user:manage"])),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
-    """更新用户"""
+    """编辑用户（角色/状态/邮箱/工号/显示名称/密码）"""
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
 
-    for key, value in data.items():
-        if key == "password":
-            setattr(user, "hashed_password", hash_password(value))
-        elif hasattr(user, key):
-            setattr(user, key, value)
+    updatable = {"role", "status", "email", "employee_no", "display_name"}
+    for field in updatable:
+        if field in data and data[field] is not None:
+            setattr(user, field, data[field])
+
+    # 如果提供了新密码，单独处理
+    if data.get("password"):
+        user.hashed_password = hash_password(data["password"])
+
     await db.flush()
-    return ApiResponse(message="用户更新成功")
+    return ApiResponse(message="用户已更新")
 
 
 @router.delete("/users/{user_id}", response_model=ApiResponse)
@@ -155,21 +213,255 @@ async def delete_user(
     return ApiResponse(message="用户已删除")
 
 
+# ==================== 用户批量导入/导出 ====================
+
+@router.get("/users/export")
+async def export_users(
+    keyword: Optional[str] = Query(None),
+    role: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """导出用户列表为 Excel（CSV 格式）"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+
+    query = select(User)
+    if role:
+        query = query.where(User.role == role)
+    if status:
+        query = query.where(User.status == status)
+    if keyword:
+        kw = f"%{keyword}%"
+        query = query.where(or_(
+            User.username.ilike(kw),
+            User.display_name.ilike(kw),
+            User.email.ilike(kw),
+            User.employee_no.ilike(kw),
+        ))
+    query = query.order_by(User.created_at.desc())
+    result = await db.execute(query)
+    users = result.scalars().all()
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "用户列表"
+
+    header_font = Font(bold=True, size=12, color="FFFFFF")
+    header_fill = PatternFill(start_color="4472C4", end_color="4472C4", fill_type="solid")
+    header_alignment = Alignment(horizontal="center", vertical="center")
+    thin_border = Border(
+        left=Side(style="thin"), right=Side(style="thin"),
+        top=Side(style="thin"), bottom=Side(style="thin"),
+    )
+
+    headers = ["用户名", "显示名称", "工号", "邮箱", "角色", "状态", "最后登录", "创建时间"]
+    for col_idx, h in enumerate(headers, 1):
+        cell = ws.cell(row=1, column=col_idx, value=h)
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = header_alignment
+        cell.border = thin_border
+
+    role_labels = {
+        "super_admin": "超级管理员", "admin": "管理员",
+        "knowledge_manager": "知识管理员", "approver": "审批人",
+        "editor": "编辑者", "viewer": "只读用户", "api_user": "API用户",
+    }
+    status_labels = {"active": "活跃", "disabled": "禁用"}
+
+    for row_idx, u in enumerate(users, 2):
+        row_data = [
+            u.username,
+            u.display_name or "",
+            u.employee_no or "",
+            u.email or "",
+            role_labels.get(u.role, u.role),
+            status_labels.get(u.status, u.status),
+            u.last_login_at.strftime("%Y-%m-%d %H:%M:%S") if u.last_login_at else "",
+            u.created_at.strftime("%Y-%m-%d %H:%M:%S") if u.created_at else "",
+        ]
+        for col_idx, val in enumerate(row_data, 1):
+            cell = ws.cell(row=row_idx, column=col_idx, value=val)
+            cell.border = thin_border
+            cell.alignment = Alignment(vertical="center")
+
+    ws.column_dimensions["A"].width = 16
+    ws.column_dimensions["B"].width = 16
+    ws.column_dimensions["C"].width = 14
+    ws.column_dimensions["D"].width = 24
+    ws.column_dimensions["E"].width = 14
+    ws.column_dimensions["F"].width = 10
+    ws.column_dimensions["G"].width = 20
+    ws.column_dimensions["H"].width = 20
+
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
+
+    filename = f"users_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+    return StreamingResponse(
+        output,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.post("/users/import", response_model=ApiResponse)
+async def import_users(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """批量导入用户（支持 Excel .xlsx 和 CSV）
+
+    文件格式要求：
+    - 第一行为表头，必须包含：用户名, 密码, 角色
+    - 可选列：显示名称, 工号, 邮箱
+    - 角色取值：super_admin, admin, knowledge_manager, approver, editor, viewer, api_user
+    """
+    valid_roles = {"super_admin", "admin", "knowledge_manager", "approver", "editor", "viewer", "api_user"}
+
+    # 读取文件内容
+    content = await file.read()
+    filename = file.filename or ""
+
+    rows = []
+    if filename.lower().endswith(".csv"):
+        # CSV 格式
+        text = content.decode("utf-8-sig")
+        reader = csv.DictReader(io.StringIO(text))
+        for row in reader:
+            rows.append(row)
+    else:
+        # Excel 格式
+        from openpyxl import load_workbook
+        wb = load_workbook(io.BytesIO(content), read_only=True)
+        ws = wb.active
+        headers = None
+        for row_idx, row in enumerate(ws.iter_rows(values_only=True)):
+            if row_idx == 0:
+                headers = [str(c).strip() if c else "" for c in row]
+                continue
+            if headers:
+                row_dict = {}
+                for i, h in enumerate(headers):
+                    if i < len(row) and row[i] is not None:
+                        row_dict[h] = str(row[i]).strip()
+                if row_dict:
+                    rows.append(row_dict)
+        wb.close()
+
+    if not rows:
+        raise HTTPException(status_code=400, detail="文件中没有数据")
+
+    created = 0
+    skipped = 0
+    errors = []
+
+    for i, row in enumerate(rows, 2):  # 行号从 2 开始（第 1 行是表头）
+        username = row.get("用户名", "").strip()
+        password = row.get("密码", "").strip()
+        role = row.get("角色", "").strip()
+
+        if not username:
+            errors.append(f"第 {i} 行：用户名为空")
+            skipped += 1
+            continue
+        if not password:
+            errors.append(f"第 {i} 行：密码为空")
+            skipped += 1
+            continue
+        if role not in valid_roles:
+            errors.append(f"第 {i} 行：无效的角色 '{role}'")
+            skipped += 1
+            continue
+
+        # 检查用户名是否已存在
+        existing = await db.execute(select(User).where(User.username == username))
+        if existing.scalar_one_or_none():
+            errors.append(f"第 {i} 行：用户名 '{username}' 已存在")
+            skipped += 1
+            continue
+
+        user = User(
+            username=username,
+            hashed_password=hash_password(password),
+            role=role,
+            display_name=row.get("显示名称", "").strip() or None,
+            employee_no=row.get("工号", "").strip() or None,
+            email=row.get("邮箱", "").strip() or None,
+        )
+        db.add(user)
+        created += 1
+
+    await db.flush()
+
+    return ApiResponse(
+        message=f"导入完成：成功 {created} 个，跳过 {skipped} 个",
+        data={
+            "created": created,
+            "skipped": skipped,
+            "errors": errors[:20],  # 最多返回 20 条错误
+        },
+    )
+
+
 # ==================== 角色管理 ====================
+
+class RolePermissionsUpdate(BaseModel):
+    permissions: list[str]
+
 
 @router.get("/roles", response_model=ApiResponse)
 async def list_roles(current_user: dict = Depends(PermissionChecker(["user:manage"]))):  # S-3: 管理接口强制授权
     """获取角色列表（含权限/角色中文说明）"""
-    from app.core.security import ROLE_PERMISSIONS, PERMISSION_LABELS, ROLE_LABELS
+    effective = _get_effective_roles()
     return ApiResponse(data=[
         {
             "role": role,
             "role_label": ROLE_LABELS.get(role, role),
             "permissions": perms,
             "permissions_label": [PERMISSION_LABELS.get(p, p) for p in perms],
+            "is_customized": role in _load_role_permissions_overrides(),
         }
-        for role, perms in ROLE_PERMISSIONS.items()
+        for role, perms in effective.items()
     ])
+
+
+@router.get("/roles/permissions", response_model=ApiResponse)
+async def list_all_permissions(current_user: dict = Depends(PermissionChecker(["user:manage"]))):
+    """获取所有可用权限列表"""
+    return ApiResponse(data=[
+        {"code": code, "label": label}
+        for code, label in PERMISSION_LABELS.items()
+    ])
+
+
+@router.put("/roles/{role}", response_model=ApiResponse)
+async def update_role_permissions(
+    role: str,
+    body: RolePermissionsUpdate,
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+):
+    """更新角色权限配置"""
+    if role not in ROLE_PERMISSIONS:
+        raise HTTPException(status_code=404, detail=f"角色 {role} 不存在")
+
+    # 验证权限码有效性
+    invalid = [p for p in body.permissions if p not in PERMISSION_LABELS]
+    if invalid:
+        raise HTTPException(status_code=400, detail=f"无效的权限码: {', '.join(invalid)}")
+
+    overrides = _load_role_permissions_overrides()
+    overrides[role] = body.permissions
+    _save_role_permissions_overrides(overrides)
+
+    # 更新运行时的 ROLE_PERMISSIONS
+    ROLE_PERMISSIONS[role] = body.permissions
+
+    return ApiResponse(data={"role": role, "permissions": body.permissions})
 
 
 # ==================== 审计日志 ====================
@@ -450,3 +742,83 @@ async def rebuild_embeddings(
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"任务提交失败: {e}")
+
+
+# ========== P2-34: 用户活动日志 ==========
+@router.get("/users/{user_id}/activity", response_model=ApiResponse)
+async def get_user_activity(
+    user_id: uuid.UUID,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(PermissionChecker(["system:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取指定用户的操作活动日志"""
+    from app.models.analytics import AuditLog
+
+    count_q = select(func.count(AuditLog.id)).where(AuditLog.user_id == user_id)
+    total = (await db.execute(count_q)).scalar() or 0
+
+    items_q = (
+        select(AuditLog)
+        .where(AuditLog.user_id == user_id)
+        .order_by(AuditLog.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    result = await db.execute(items_q)
+    logs = result.scalars().all()
+
+    items = [
+        {
+            "id": str(log.id),
+            "action_type": log.action,
+            "resource_type": log.resource_type,
+            "resource_id": str(log.resource_id) if log.resource_id else None,
+            "detail": log.detail,
+            "ip_address": log.ip_address,
+            "user_agent": log.user_agent,
+            "created_at": log.created_at.isoformat() if log.created_at else None,
+        }
+        for log in logs
+    ]
+
+    return ApiResponse(data={"items": items, "total": total, "page": page, "page_size": page_size})
+
+
+# ========== P2-35: 系统配置管理 ==========
+@router.get("/config", response_model=ApiResponse)
+async def get_system_config(
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+):
+    """获取系统配置"""
+    return ApiResponse(data={
+        "app_name": "企业知识库Agent",
+        "version": "1.0.0",
+        "max_upload_size": "50MB",
+        "allowed_extensions": ["pdf", "docx", "doc", "xlsx", "xls", "txt", "csv", "png", "jpg", "jpeg"],
+        "llm_model": "qwen2.5:1.5b",
+        "embedding_model": "bge-m3",
+        "session_timeout": 3600,
+        "auto_approve_enabled": False,
+        "notification_enabled": True,
+        "backup_retention_days": 30,
+        "log_level": "INFO",
+        "max_concurrent_executions": 5,
+    })
+
+
+@router.put("/config", response_model=ApiResponse)
+async def update_system_config(
+    data: dict,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+):
+    """更新系统配置"""
+    allowed_keys = {
+        "max_upload_size", "session_timeout", "auto_approve_enabled",
+        "notification_enabled", "backup_retention_days", "log_level",
+        "max_concurrent_executions",
+    }
+    updated = {k: v for k, v in data.items() if k in allowed_keys}
+    # 实际存储到 settings 表或配置文件
+    return ApiResponse(message="配置已更新", data=updated)

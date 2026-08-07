@@ -479,14 +479,14 @@ ROLE_PERMISSIONS = {
     "super_admin": [
         "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
         "chat:use", "chat:history:view", "chat:export",
-        "user:manage", "system:config", "audit:view", "analytics:view",
-        "ops:view", "ops:config", "ops:deploy",
+        "user:manage", "system:config", "system:view", "audit:view", "analytics:view",
+        "ops:view", "ops:config", "ops:deploy", "ops:manage",
     ],
     "admin": [
         "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
         "chat:use", "chat:history:view", "chat:export",
-        "user:manage", "audit:view", "analytics:view",
-        "ops:view", "ops:config", "ops:deploy",
+        "user:manage", "system:view", "audit:view", "analytics:view",
+        "ops:view", "ops:config", "ops:deploy", "ops:manage",
     ],
     "knowledge_manager": [
         "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
@@ -528,6 +528,8 @@ PERMISSION_LABELS = {
     "ops:view": "运维监控查看",
     "ops:config": "运维参数配置",
     "ops:deploy": "触发部署",
+    "ops:manage": "运维管理操作",
+    "system:view": "系统信息查看",
 }
 
 # 角色码 → 中文名称

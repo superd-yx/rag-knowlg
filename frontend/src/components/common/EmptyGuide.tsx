@@ -1,0 +1,125 @@
+'use client';
+import React from 'react';
+import { Button, Empty, Space, Typography, Card } from 'antd';
+import {
+  PlusOutlined, AppstoreAddOutlined, RobotOutlined,
+  BookOutlined, FileTextOutlined, DashboardOutlined,
+} from '@ant-design/icons';
+import { useRouter } from 'next/navigation';
+
+const { Text, Title } = Typography;
+
+interface EmptyGuideProps {
+  /** 场景类型 */
+  type: 'skill' | 'agent' | 'knowledge' | 'analytics' | 'approval' | 'chat';
+  /** 自定义描述 */
+  description?: string;
+  /** 自定义操作按钮 */
+  actions?: React.ReactNode;
+}
+
+const GUIDE_CONFIG: Record<string, {
+  icon: React.ReactNode;
+  title: string;
+  description: string;
+  defaultAction?: { label: string; href: string; icon: React.ReactNode };
+}> = {
+  skill: {
+    icon: <AppstoreAddOutlined style={{ fontSize: 48, color: '#1677ff' }} />,
+    title: '还没有技能',
+    description: '创建您的第一个技能，让 AI 自动执行重复性任务',
+    defaultAction: { label: '创建技能', href: '/skill-market', icon: <PlusOutlined /> },
+  },
+  agent: {
+    icon: <RobotOutlined style={{ fontSize: 48, color: '#722ed1' }} />,
+    title: '还没有 Agent',
+    description: '创建您的第一个智能体，通过编排多个技能完成复杂任务',
+    defaultAction: { label: '创建 Agent', href: '/agent-market', icon: <PlusOutlined /> },
+  },
+  knowledge: {
+    icon: <BookOutlined style={{ fontSize: 48, color: '#52c41a' }} />,
+    title: '还没有知识库',
+    description: '创建知识库，上传文档构建企业知识体系',
+    defaultAction: { label: '创建知识库', href: '/knowledge', icon: <PlusOutlined /> },
+  },
+  analytics: {
+    icon: <DashboardOutlined style={{ fontSize: 48, color: '#fa8c16' }} />,
+    title: '暂无数据',
+    description: '使用系统后，这里将展示数据分析看板',
+    defaultAction: { label: '开始使用', href: '/chat', icon: <FileTextOutlined /> },
+  },
+  approval: {
+    icon: <FileTextOutlined style={{ fontSize: 48, color: '#13c2c2' }} />,
+    title: '暂无审批',
+    description: '当知识条目提交审批后，这里将展示待审批列表',
+    defaultAction: undefined,
+  },
+  chat: {
+    icon: <FileTextOutlined style={{ fontSize: 48, color: '#1677ff' }} />,
+    title: '开始对话',
+    description: '与 AI 进行智能对话，获取知识库中的答案',
+    defaultAction: { label: '开始对话', href: '/chat', icon: <PlusOutlined /> },
+  },
+};
+
+export default function EmptyGuide({ type, description, actions }: EmptyGuideProps) {
+  const router = useRouter();
+  const config = GUIDE_CONFIG[type] || GUIDE_CONFIG.skill;
+
+  return (
+    <Card
+      style={{
+        textAlign: 'center',
+        padding: '48px 24px',
+        borderRadius: 12,
+        background: 'linear-gradient(135deg, #f5f7fa 0%, #e8ecf1 100%)',
+        border: '1px dashed #d9d9d9',
+      }}
+    >
+      <div style={{ marginBottom: 16 }}>
+        {config.icon}
+      </div>
+      <Title level={4} style={{ marginBottom: 8, color: '#333' }}>
+        {config.title}
+      </Title>
+      <Text type="secondary" style={{ display: 'block', marginBottom: 24, fontSize: 14 }}>
+        {description || config.description}
+      </Text>
+      <Space size="middle">
+        {actions || (
+          config.defaultAction ? (
+            <Button
+              type="primary"
+              size="large"
+              icon={config.defaultAction.icon}
+              onClick={() => router.push(config.defaultAction!.href)}
+              style={{ borderRadius: 8 }}
+            >
+              {config.defaultAction.label}
+            </Button>
+          ) : null
+        )}
+        {type === 'skill' && (
+          <Button
+            size="large"
+            icon={<AppstoreAddOutlined />}
+            onClick={() => router.push('/skill-market')}
+            style={{ borderRadius: 8 }}
+          >
+            浏览技能模板
+          </Button>
+        )}
+        {type === 'agent' && (
+          <Button
+            size="large"
+            icon={<RobotOutlined />}
+            onClick={() => router.push('/agent-market')}
+            style={{ borderRadius: 8 }}
+          >
+            浏览 Agent 模板
+          </Button>
+        )}
+      </Space>
+    </Card>
+  );
+}

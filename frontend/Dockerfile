@@ -14,6 +14,8 @@ FROM base AS builder
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
+# 修复 Windows CRLF 行尾和 BOM：SWC 解析器无法处理 \r\n，会导致 JSX 语法错误
+RUN find /app/src -type f \( -name '*.tsx' -o -name '*.ts' \) -print0 | xargs -0 sed -i 's/\r$//; 1s/^\xEF\xBB\xBF//'
 # 用 deps 阶段生成的 Linux 兼容 lockfile 覆盖 Windows 版本，避免 Next.js patch-incorrect-lockfile 失败
 COPY --from=deps /app/package-lock.json ./package-lock.json
 ENV NEXT_TELEMETRY_DISABLED=1

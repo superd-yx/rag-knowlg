@@ -118,3 +118,45 @@ class OpsConfig(Base):
     __table_args__ = (
         UniqueConstraint("category", "key", name="uq_ops_config_category_key"),
     )
+
+
+class Incident(Base):
+    """事件管理：故障记录、处理流程、复盘
+
+    severity: critical(严重) | major(重要) | minor(一般) | warning(警告)
+    status: open(待处理) | investigating(调查中) | resolved(已解决) | closed(已关闭)
+    """
+
+    __tablename__ = "ops_incidents"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=True)
+    severity: Mapped[str] = mapped_column(String(20), nullable=False, default="minor")  # critical|major|minor|warning
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="open")  # open|investigating|resolved|closed
+    source: Mapped[str] = mapped_column(String(50), nullable=True)  # 事件来源：alert|manual|pipeline
+    affected_services: Mapped[list] = mapped_column(JSON, default=list)  # 受影响服务列表
+    timeline: Mapped[list] = mapped_column(JSON, default=list)  # 处理时间线 [{time, action, operator}]
+    root_cause: Mapped[str] = mapped_column(Text, nullable=True)  # 根因分析
+    resolution: Mapped[str] = mapped_column(Text, nullable=True)  # 解决方案
+    postmortem: Mapped[str] = mapped_column(Text, nullable=True)  # 复盘总结
+    reported_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    assigned_to: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    resolved_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class MonitorPanel(Base):
+    """自定义监控面板配置"""
+
+    __tablename__ = "ops_monitor_panels"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    owner_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
+    layout: Mapped[dict] = mapped_column(JSON, default=dict)  # 面板布局配置
+    widgets: Mapped[list] = mapped_column(JSON, default=list)  # 面板组件列表
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
