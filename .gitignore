@@ -75,3 +75,4 @@ docker-compose.override.yml
 docs/
 PLAN_*.md
 RETROSPECTIVE_*.md
+项目技术讲解文档.md

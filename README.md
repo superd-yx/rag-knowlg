@@ -1,6 +1,6 @@
-# 企业智能知识库对话系统
+# 企业智能助手
 
-基于 RAG（Retrieval-Augmented Generation）架构的企业智能知识库对话系统，融合向量/关键词/知识图谱三路混合检索与本地 LLM 推理，提供低延迟、可追溯的知识问答服务。支持文档解析、智能对话、内容审批、运维管控全链路能力，部署于 Linux 服务器，单机生产运行。
+基于 RAG（Retrieval-Augmented Generation）架构的企业智能知识库对话系统，融合向量/关键词/知识图谱三路混合检索与本地 LLM 推理，提供低延迟、可追溯的知识问答服务。支持文档解析、智能对话、内容审批、Agent 编排、运维管控全链路能力，部署于 Linux 服务器，单机生产运行。
 
 ## 功能特性
 
@@ -14,7 +14,9 @@
 - **反馈机制**：点赞/点踩 + 意见收集
 - **热门问题**：Redis 缓存 6 个热门问题，管理员可手动修改（manual）或自动排序（auto）两种策略，运维配置中心可视化管理
 - **引用历史对话**：支持引用历史 user/assistant 消息作为上下文继续提问
+- **会话管理**：会话历史按时间分组（今天/昨天/7 天内/更早）、置顶/重命名/批量管理，新建会话按钮置顶展示
 - **技能调用**：对话搜索框输入 `/` 触发技能选择器，选择后输入框显示紫色技能块；支持 `/技能名 任务内容` 文本命令；有技能+知识条目或附件时允许空输入直接执行
+- **Agent 调用**：对话中可直接调用 Agent 市场模板执行多步骤任务（流式 SSE）
 
 ### RAG 检索引擎
 - **三路混合检索**：Milvus 向量检索 + Elasticsearch BM25 关键词检索 + Neo4j 知识图谱检索，并行执行
@@ -41,6 +43,14 @@
 - **对话集成**：智能对话搜索框输入 `/` 触发技能选择器；输入 `#` 引用知识条目；技能+知识条目+附件可组合使用
 - **参数化调用**：技能 prompt 模板支持参数化，UI 表单动态生成输入项
 
+### Agent 市场
+- **Agent 模板**：模板 CRUD、市场发布/下架、复制、评分与收藏
+- **任务类型**：可配置任务类型（含编排），用于 Agent 自动规划
+- **成员管理**：模板成员角色（owner/admin > read/modify/execute），支持全局管理员
+- **自动规划**：输入任务自动拆解为多步骤执行计划（auto-plan）
+- **执行引擎**：流式 SSE 执行、步骤级进度与取消/重试、会话对比（多方案并行）
+- **定时调度**：Agent 定时任务（schedules）与运行统计
+
 ### 审批工作流
 - **多级审批**：初审 → 复审 → 发布，支持自定义工作流
 - **转审 / 撤回**：审批人转交他人处理，提交人主动撤回
@@ -54,13 +64,22 @@
 - **附件/引用查询跳过缓存**：带附件或引用历史消息的查询完全跳过缓存（精确/语义/负缓存），直接走 RAG 检索
 - **权限隔离**：缓存键含权限维度，不同权限用户查询同一问题隔离缓存
 
+### 全局搜索与通知
+- **全局搜索**：统一检索知识库/技能/Agent/审批等模块，聚合结果展示
+- **通知中心**：未读数徽标、已读/全部已读、审批类通知实时推送（含审批 ID/类型/知识条目 ID）
+
 ### 运维管控
-- **13 节点链路追踪**：会话校验/意图识别/缓存查询/查询改写/embedding/三路检索/重排/RAG汇总/LLM生成/持久化，流程图可视化 + 失败节点 AI 诊断
-- **Prometheus + Grafana 监控**：6 个仪表盘（API 概览/缓存性能/TTFT 分析/PostgreSQL/Redis/资源使用）
-- **13 条告警规则**：TTFT/错误率/服务可用性/资源/Celery 积压等，邮件分级路由
+- **监控总览**：系统监控（overview/system/resources）、服务状态与服务日志、拓扑图、Grafana 仪表盘入口、AI 诊断报告
+- **监控面板**：自定义监控面板（monitor-panels CRUD），图表可视化
+- **事件管理**：事件（incidents）创建/更新/关闭、时间线、统计
+- **告警中心**：告警列表/详情/手动消除、告警历史、测试告警
+- **日志搜索**：服务日志检索（logs/search）
 - **CI/CD 流水线**：构建记录查看/重跑、部署触发、部署历史
 - **自动化测试**：触发 pytest/vitest、通过率趋势、测试用例管理（CRUD + 批量执行 + 导入导出）
-- **审计日志**：双写 DB + Redis pubsub 实时推送，4 类异常检测（失败率突增/IP集中/频率突增/非工作时间），操作回放，合规报表
+- **审计日志**：双写 DB + Redis pubsub 实时推送，4 类异常检测（失败率突增/IP集中/频率突增/非工作时间），操作回放，合规报表，日志留存与归档（retention/archive）
+- **链路追踪**：13 节点链路（会话校验/意图识别/缓存查询/查询改写/embedding/三路检索/重排/RAG汇总/LLM生成/持久化），流程图可视化 + 失败节点 AI 诊断
+- **配置中心**：监控配置、流水线配置、Prompt 配置（编辑/预览/重置）
+- **备份管理**：PostgreSQL 全量备份（plain SQL 或压缩快照 `-F c`）、MinIO 对象存储备份（tar.gz）、手动/定时备份（可配置时间与周期）、备份进度与耗时、备份保留策略；支持一键恢复（pg_restore/psql、MinIO 回传），恢复后可重建 Milvus/ES 向量与 Neo4j 知识图谱
 
 ### 安全合规
 - **JWT + RBAC**：7 角色（super_admin/admin/knowledge_manager/approver/editor/viewer/api_user）× 15 权限码
@@ -85,7 +104,7 @@
 | 关系数据库 | PostgreSQL 16 + pgvector |
 | 缓存 | Redis 7 |
 | 对象存储 | MinIO |
-| 异步任务 | Celery + Redis（document/embedding/analytics 三队列）|
+| 异步任务 | Celery + Redis（document/embedding/analytics 队列，含定时任务）|
 | 监控 | Prometheus + Grafana + Alertmanager |
 | 部署 | Docker Compose（15+ 服务，Nginx 反向代理）|
 | 认证 | JWT + RBAC + MFA + SSO/SAML + LDAP |
@@ -176,45 +195,58 @@ rag-knowlg/
 │   │   │   ├── knowledge.py    # 知识库接口（密级/版本/成员/批量上传/搜索）
 │   │   │   ├── approval.py     # 审批接口（多级/转审/撤回）
 │   │   │   ├── skill.py        # 技能市场接口（模板/技能/执行历史）
+│   │   │   ├── agent.py        # Agent 接口（模板/市场/执行/调度/会话对比）
 │   │   │   ├── analytics.py    # 数据看板接口
 │   │   │   ├── admin.py        # 管理接口
-│   │   │   └── ops.py          # 运维管控接口（监控/CI/CD/审计/追踪）
+│   │   │   ├── ops.py          # 运维管控接口（监控/告警/事件/备份/CI-CD/审计/追踪）
+│   │   │   ├── search.py       # 全局搜索接口
+│   │   │   └── notification.py # 通知中心接口
 │   │   ├── core/               # 核心模块
 │   │   │   ├── config.py       # 配置管理
 │   │   │   ├── database.py     # 数据库连接
 │   │   │   ├── security.py     # 安全认证（JWT/RBAC/MFA/SSO/LDAP）
 │   │   │   └── data_security.py # 数据安全（加密/脱敏/审计）
-│   │   ├── models/             # 数据模型
-│   │   │   └── skill.py        # 技能市场数据模型
+│   │   ├── models/             # 数据模型（user/knowledge/chat/approval/audit/ops/agent/skill）
 │   │   ├── schemas/            # Pydantic 校验
 │   │   ├── middleware/         # 中间件（审计/认证/限流）
 │   │   ├── rag/                # RAG 引擎
 │   │   │   ├── retriever.py    # 混合检索器（向量+关键词+图谱+权限过滤）
 │   │   │   ├── generator.py    # LLM 生成器（流式/闲聊/附件）
 │   │   │   ├── skill_engine.py # 技能执行引擎（Jinja2 模板 + 上下文注入）
+│   │   │   ├── agent_engine.py # Agent 执行引擎（步骤编排/流式）
 │   │   │   ├── intent.py       # 意图识别（规则+LLM）
 │   │   │   ├── embedding.py    # BGE-M3 嵌入
 │   │   │   ├── reranker.py     # BGE-Reranker 重排
 │   │   │   ├── query_rewrite.py # 查询改写
 │   │   │   └── qa_generator.py # QA 对生成（7 Extractor + LLM）
-│   │   └── workers/            # Celery 异步任务
-│   ├── migrations/             # Alembic 数据库迁移（21 个版本）
-│   └── tests/                  # 测试（unit/integration/benchmark）
+│   │   └── workers/            # Celery 异步任务（document/embedding/analytics + 定时任务）
+│   │       ├── backup_task.py  # 备份/恢复任务（PG + MinIO + 派生数据重建）
+│   │       ├── graph_builder.py # 知识图谱构建/全量重建
+│   │       ├── agent_scheduler.py # Agent 定时调度
+│   │       └── ...             # 审批超时/审计/热门问题/指标采集等
+│   ├── migrations/             # Alembic 数据库迁移（35 个版本）
+│   ├── scripts/                # 运维脚本（ES IK 重建/向量化/审计种子数据）
+│   └── tests/                  # 测试（unit/integration/benchmark/api）
 ├── frontend/                   # 前端服务
 │   └── src/
 │       ├── app/                # 页面路由
 │       │   ├── chat/           # 智能对话
 │       │   ├── knowledge/      # 知识管理
 │       │   ├── skill-market/   # 技能市场（市场/我的技能/模板/执行历史）
+│       │   ├── agent-market/   # Agent 市场（模板/执行/调度/任务类型）
 │       │   ├── approval/       # 审批工作台
 │       │   ├── analytics/      # 数据看板
 │       │   ├── admin/          # 系统管理
-│       │   └── ops/            # 运维管控（监控/流水线/测试/审计/追踪/配置）
+│       │   ├── security/       # 安全中心
+│       │   ├── settings/       # 个人设置
+│       │   ├── profile/        # 个人中心
+│       │   └── ops/            # 运维管控（监控/告警/事件/备份/流水线/测试/审计/追踪/配置/日志）
 │       ├── components/         # 组件
-│       │   ├── chat/           # 对话组件（ChatInputBar/MessageList/SessionList/SourceDrawer）
-│       │   ├── knowledge/      # 知识管理组件（含批量上传）
+│       │   ├── chat/           # 对话组件（ChatInputBar/MessageList/SessionList/SourceDrawer/HotQuestions）
+│       │   ├── knowledge/      # 知识管理组件（含批量上传/版本对比）
 │       │   ├── approval/       # 审批组件
 │       │   ├── ops/            # 运维组件（追踪流程图/诊断）
+│       │   ├── common/         # 通用组件（全局搜索/通知中心/成员权限）
 │       │   └── charts/         # 图表组件
 │       ├── services/           # API 服务层 + SSE 客户端
 │       ├── stores/             # Zustand 状态管理
@@ -237,4 +269,3 @@ rag-knowlg/
 3. 注塑成型工艺参数标准
 4. 设备故障诊断与维修流程
 5. 企业安全生产规范
-
