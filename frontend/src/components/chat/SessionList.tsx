@@ -108,14 +108,8 @@ export default function SessionList({
         overflow: 'hidden',
       }}
     >
-      {/* 面板头 */}
-      <div style={{ padding: '16px 16px 0', display: 'flex', alignItems: 'baseline', gap: 8 }}>
-        <span style={{ fontSize: 16, fontWeight: 600, color: CHAT_THEME.textPrimary }}>会话历史</span>
-        <span style={{ fontSize: 12, color: CHAT_THEME.textTertiary }}>共 {sessions.length} 条</span>
-      </div>
-
-      {/* 新建会话 */}
-      <div style={{ padding: '12px 16px 8px' }}>
+      {/* 新建会话（侧栏顶部） */}
+      <div style={{ padding: '16px 16px 12px' }}>
         <Button
           className="chat-new-session-btn"
           block
@@ -125,6 +119,12 @@ export default function SessionList({
         >
           新建会话
         </Button>
+      </div>
+
+      {/* 会话历史统计（新建按钮下方） */}
+      <div style={{ padding: '0 16px 10px', display: 'flex', alignItems: 'baseline', gap: 8 }}>
+        <span style={{ fontSize: 16, fontWeight: 600, color: CHAT_THEME.textPrimary }}>会话历史</span>
+        <span style={{ fontSize: 12, color: CHAT_THEME.textTertiary }}>共 {sessions.length} 条</span>
       </div>
 
       {/* 搜索框 */}

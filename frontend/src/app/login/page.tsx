@@ -146,7 +146,7 @@ export default function LoginPage() {
     }}>
       <Card style={{ width: 420, boxShadow: '0 8px 24px rgba(0,0,0,0.15)' }}>
         <div style={{ textAlign: 'center', marginBottom: 32 }}>
-          <h1 style={{ fontSize: 24, fontWeight: 600, marginBottom: 4 }}>企业知识库</h1>
+          <h1 style={{ fontSize: 24, fontWeight: 600, marginBottom: 4 }}>企业智能助手</h1>
           <Text type="secondary">智能知识管理 Agent 系统</Text>
         </div>
         <Form name="login" onFinish={onFinish} size="large" initialValues={{}}>

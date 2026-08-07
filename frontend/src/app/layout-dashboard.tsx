@@ -111,7 +111,7 @@ export default function DashboardLayout({ children, themeWrapper }: {
       <Sider trigger={null} collapsible collapsed={collapsed} breakpoint="lg" theme="dark">
         <div style={{ height: 64, display: 'flex', alignItems: 'center', justifyContent: 'center', borderBottom: '1px solid rgba(255,255,255,0.1)' }}>
           <Text strong style={{ color: '#fff', fontSize: collapsed ? 14 : 18, whiteSpace: 'nowrap' }}>
-            {collapsed ? 'RAG' : '企业知识库'}
+            {collapsed ? 'RAG' : '企业智能助手'}
           </Text>
         </div>
         <Menu

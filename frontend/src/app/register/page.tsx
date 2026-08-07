@@ -42,7 +42,7 @@ export default function RegisterPage() {
       <Card style={{ width: 420, boxShadow: '0 8px 24px rgba(0,0,0,0.15)' }}>
         <div style={{ textAlign: 'center', marginBottom: 32 }}>
           <h1 style={{ fontSize: 24, fontWeight: 600, marginBottom: 4 }}>注册账号</h1>
-          <Text type="secondary">企业知识库 Agent 系统</Text>
+          <Text type="secondary">企业智能助手 Agent 系统</Text>
         </div>
         <Form name="register" onFinish={onFinish} size="large">
           <Form.Item

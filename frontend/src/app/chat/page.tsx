@@ -500,10 +500,10 @@ export default function ChatPage() {
                 <RobotOutlined style={{ fontSize: 28, color: CHAT_THEME.primary }} />
               </div>
               <div style={{ fontSize: 22, fontWeight: 600, color: CHAT_THEME.textPrimary, marginBottom: 8 }}>
-                制造业知识智能助手
+                企业智能助手
               </div>
               <Text style={{ fontSize: 14, color: CHAT_THEME.textSecondary }}>
-                基于 RAG 技术，为您提供专业的制造业知识问答服务
+                基于 RAG 技术，为您提供专业的企业知识问答服务
               </Text>
             </div>
             <HotQuestions questions={hotQuestions} onSelect={handleHotQuestion} />
