@@ -29,6 +29,12 @@ RUN groupadd --system --gid 1001 appgroup \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# 安装 postgresql-client（提供 pg_dump，用于数据库备份）
+# 独立 RUN 层：避免改动上层 apt 层导致 pip 大依赖缓存失效
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    postgresql-client \
+    && rm -rf /var/lib/apt/lists/*
+
 # 可选：安装开发依赖（pytest 等），供 celery-worker 运行测试用例使用
 # 用法：docker compose build --build-arg INSTALL_DEV=true celery-worker
 ARG INSTALL_DEV=false

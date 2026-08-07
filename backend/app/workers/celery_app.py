@@ -52,7 +52,10 @@ celery_app.conf.update(
         # 知识图谱构建/删除（与文档审批联动，放 document 队列）
         "build_graph_task": {"queue": "document"},
         "delete_graph_task": {"queue": "document"},
+        "rebuild_all_graphs": {"queue": "document"},
         "backup.scheduled": {"queue": "analytics"},
+        "backup.manual": {"queue": "analytics"},
+        "backup.restore": {"queue": "analytics"},
         # 数据分析 + 审计 + 运维 + 通用任务统一进 analytics 队列
         "daily_report": {"queue": "analytics"},
         "cleanup_old_events": {"queue": "analytics"},
@@ -138,10 +141,10 @@ celery_app.conf.update(
             "schedule": crontab(minute="*/30"),
             "options": {"queue": "analytics"},
         },
-        # === 数据库定时备份（每日凌晨 2:00） ===
-        "backup-daily": {
+        # === 数据库备份（每分钟检查，由 backup.scheduled 读取页面配置决定是否执行） ===
+        "backup-schedule-check": {
             "task": "backup.scheduled",
-            "schedule": crontab(hour=2, minute=0),
+            "schedule": crontab(minute="*"),
             "options": {"queue": "analytics"},
         },
     },

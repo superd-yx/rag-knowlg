@@ -9,12 +9,12 @@
 """
 import uuid
 from typing import Optional
-from celery import shared_task
 
 from app.core.logging import logger
+from app.workers.celery_app import celery_app
 
 
-@shared_task(name="build_graph_task")
+@celery_app.task(name="build_graph_task")
 def build_graph_task(knowledge_id: str, title: str, tags: Optional[list] = None):
     """异步构建知识项的实体关系到 Neo4j
 
@@ -63,7 +63,7 @@ def build_graph_task(knowledge_id: str, title: str, tags: Optional[list] = None)
             loop.run_until_complete(_run())
 
 
-@shared_task(name="delete_graph_task")
+@celery_app.task(name="delete_graph_task")
 def delete_graph_task(knowledge_id: str):
     """异步删除知识项的实体关系（知识项删除时触发）"""
     import asyncio
@@ -85,6 +85,49 @@ def delete_graph_task(knowledge_id: str):
             loop.create_task(_run())
         else:
             loop.run_until_complete(_run())
+
+
+@celery_app.task(name="rebuild_all_graphs")
+def rebuild_all_graphs_task():
+    """全量重建知识图谱：遍历 PG 中已入库的知识条目，批量派发 build_graph_task
+
+    场景：Neo4j 数据丢失/清空后一键重建（与 rebuild_all_embeddings 对齐）。
+    异步执行：本任务只负责派发，实际建图由各 build_graph_task 完成。
+    """
+    from app.workers.db import sync_session_scope
+    from app.models.knowledge import KnowledgeItem
+
+    logger.info("[graph_builder] 开始全量重建知识图谱")
+    try:
+        with sync_session_scope() as db:
+            items = db.query(KnowledgeItem).filter(
+                KnowledgeItem.status.in_(["indexed", "approved", "parsed"])
+            ).all()
+            item_list = [(str(i.id), i.title, i.tags or []) for i in items]
+
+        triggered = 0
+        failed = 0
+        for kid, title, tags in item_list:
+            try:
+                build_graph_task.delay(kid, title, tags)
+                triggered += 1
+            except Exception as e:
+                logger.warning(f"[graph_builder] 触发重建失败: {kid}, {e}")
+                failed += 1
+
+        logger.info(
+            f"[graph_builder] 全量重建已提交: 触发 {triggered}/{len(item_list)} 个知识条目"
+            f"（失败 {failed}）"
+        )
+        return {
+            "status": "success",
+            "triggered": triggered,
+            "failed": failed,
+            "total": len(item_list),
+        }
+    except Exception as e:
+        logger.error(f"[graph_builder] 全量重建异常: {e}", exc_info=True)
+        return {"status": "error", "error": str(e)}
 
 
 def trigger_graph_build(knowledge_id, title: str, tags: Optional[list] = None):

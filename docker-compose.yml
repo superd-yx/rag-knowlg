@@ -230,6 +230,8 @@ services:
     volumes:
       - hf_cache:/data/hf_cache
       - ./backend/data/uploads:/app/data/uploads
+      # 数据库备份目录（与 celery-worker-analytics 共享，后端展示/worker 写入）
+      - ./backend/backups:/app/backups
       # 运维监控：挂载 docker.sock（只读）供 backend 查询容器健康状态与日志
       - /var/run/docker.sock:/var/run/docker.sock:ro
     # 运维监控：appuser 附加到 root 组（gid 0），获得 docker.sock 组读权限
@@ -355,6 +357,7 @@ services:
         condition: service_healthy
     volumes:
       - hf_cache:/data/hf_cache
+      - ./backend/backups:/app/backups
     mem_limit: 1g
     restart: unless-stopped
     healthcheck:

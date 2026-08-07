@@ -744,6 +744,31 @@ async def rebuild_embeddings(
         raise HTTPException(status_code=500, detail=f"任务提交失败: {e}")
 
 
+@router.post("/rebuild-graphs", response_model=ApiResponse)
+async def rebuild_graphs(
+    current_user: dict = Depends(PermissionChecker(["system:config"])),  # 仅 super_admin / admin
+):
+    """全量重建知识图谱（Neo4j 数据丢失/清空后一键重建）
+
+    遍历所有已入库（indexed/approved/parsed）知识条目，批量重建实体关系到 Neo4j。
+    异步执行，立即返回任务信息；实际建图由各 build_graph_task 完成。
+
+    权限：仅 super_admin / admin 可触发。
+    """
+    from app.workers.graph_builder import rebuild_all_graphs_task
+    try:
+        result = rebuild_all_graphs_task.delay()
+        return ApiResponse(
+            message="全量重建知识图谱任务已提交",
+            data={
+                "task_id": result.id,
+                "note": "任务异步执行，将遍历所有已入库知识条目重建实体关系。可在对话时通过图谱检索验证效果。",
+            },
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"任务提交失败: {e}")
+
+
 # ========== P2-34: 用户活动日志 ==========
 @router.get("/users/{user_id}/activity", response_model=ApiResponse)
 async def get_user_activity(

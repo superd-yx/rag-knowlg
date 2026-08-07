@@ -334,6 +334,8 @@ export const adminApi = {
   updateHotQuestionsConfig: (data: { strategy?: 'manual' | 'auto'; manual_questions?: Array<{ question: string; category?: string; role_scope?: string[] }> }) =>
     api.put('/admin/chat-config/hot-questions', data),
   refreshAutoHotQuestions: () => api.post('/admin/chat-config/hot-questions/refresh'),
+  // 数据维护：全量重建知识图谱（Neo4j 丢失后一键重建）
+  rebuildGraphs: () => api.post('/admin/rebuild-graphs'),
 };
 
 // ========== 运维管控（Ops Console）==========
@@ -364,7 +366,11 @@ export const opsApi = {
   generateDiagnoseReport: () => api.post('/ops/monitoring/diagnose-report'),
   // P2-36: 备份管理
   getBackups: () => api.get('/ops/backup'),
-  triggerBackup: () => api.post('/ops/backup/trigger'),
+  triggerBackup: (data?: any) => api.post('/ops/backup/trigger', data || {}),
+  restoreBackup: (recordId: string, data: any) => api.post(`/ops/backup/${recordId}/restore`, data),
+  getBackupConfig: () => api.get('/ops/backup/config'),
+  updateBackupConfig: (data: any) => api.put('/ops/backup/config', data),
+  getBackupTables: () => api.get('/ops/backup/tables'),
   // P2-37: 事件管理
   getIncidents: (params?: any) => api.get('/ops/incidents', { params }),
   getIncident: (id: string) => api.get(`/ops/incidents/${id}`),

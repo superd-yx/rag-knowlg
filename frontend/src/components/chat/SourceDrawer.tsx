@@ -56,7 +56,13 @@ export default function SourceDrawer({ open, source, onClose }: SourceDrawerProp
               <Tag color="orange">文档片段 #{source.chunk_index + 1}</Tag>
             )}
             {relevancePct != null && (
-              <Tag color={relevancePct >= 70 ? 'green' : relevancePct >= 40 ? 'blue' : 'default'}>
+              <Tag
+                style={{
+                  color: relevancePct >= 70 ? '#1677ff' : '#66707A',
+                  background: relevancePct >= 70 ? '#E6F4FF' : '#F2F4F7',
+                  border: `1px solid ${relevancePct >= 70 ? '#91CAFF' : '#E6EBF1'}`,
+                }}
+              >
                 文档相关度: {relevancePct}%
               </Tag>
             )}
@@ -74,10 +80,10 @@ export default function SourceDrawer({ open, source, onClose }: SourceDrawerProp
           {/* 内容区 */}
           <div style={{
             padding: 16,
-            background: '#fffbe6',
-            border: '1px solid #ffe58f',
+            background: '#E6F4FF',
+            border: '1px solid #91CAFF',
             borderRadius: 8,
-            borderLeft: '4px solid #ff4d4f',
+            borderLeft: '4px solid #1677ff',
           }}>
             <Text style={{ fontSize: 13, color: '#333', whiteSpace: 'pre-wrap' }}>
               {source.content || '暂无内容'}
@@ -87,7 +93,7 @@ export default function SourceDrawer({ open, source, onClose }: SourceDrawerProp
           {/* 说明区 */}
           <div style={{ marginTop: 16, padding: 12, background: '#f6f8fa', borderRadius: 8 }}>
             <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
-              该片段来自知识库文档，红色左边框标注表示此内容为 AI 回答的引用来源。
+              该片段来自知识库文档，蓝色左边框标注表示此内容为 AI 回答的引用来源。
               {hasLineRange && <>片段位于原文档第 <Text strong>{source.start_line}</Text>-<Text strong>{source.end_line}</Text> 行。</>}
               {relevancePct != null && <>经检索重排计算，该片段与用户问题的相关度为 <Text strong>{relevancePct}%</Text>。</>}
             </Paragraph>

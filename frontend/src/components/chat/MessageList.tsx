@@ -1,12 +1,14 @@
 'use client';
-import React, { useState } from 'react';
-import { Button, Space, Tag, Typography, Spin, message, Modal, Input } from 'antd';
-import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined, PaperClipOutlined, CloudUploadOutlined, MessageOutlined } from '@ant-design/icons';
+import React, { Fragment, useState } from 'react';
+import { Button, Space, Tag, Typography, Modal, Input, message } from 'antd';
+import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined, PaperClipOutlined, CloudUploadOutlined, MessageOutlined, RobotOutlined } from '@ant-design/icons';
 import { ChatMessage } from '@/types';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import PromoteModal, { PromoteAttachmentMeta } from './PromoteModal';
 import ProgressCard from './ProgressCard';
+import { CHAT_THEME } from './theme';
+import { fmtTime, toBeijingDayjs, nowBeijing } from '@/lib/time';
 
 const { Text: TextTypography } = Typography;
 
@@ -20,17 +22,28 @@ export interface MessageListProps {
   messagesEndRef: React.RefObject<HTMLDivElement>;
 }
 
+/** 跨天时插入日期分隔条（今天 HH:mm / 昨天 HH:mm / YYYY-MM-DD，北京时间） */
+function getDateDividerLabel(createdAt: string): string {
+  const d = toBeijingDayjs(createdAt);
+  if (!d) return fmtTime(createdAt, 'YYYY-MM-DD');
+  const now = nowBeijing();
+  if (d.isSame(now, 'day')) return `今天 ${d.format('HH:mm')}`;
+  if (d.isSame(now.subtract(1, 'day'), 'day')) return `昨天 ${d.format('HH:mm')}`;
+  return d.format('YYYY-MM-DD');
+}
+
 /**
  * 消息列表组件
  *
- * Phase B 改动：
- * - 复制按钮新增 onClick（navigator.clipboard）
- * - 点赞点踩按钮图标根据 feedback 状态切换实心（LikeFilled/DislikeFilled）
- * - 参考来源 Tag 显示相关度百分比
- *
- * 轮次八改动：
- * - 点踩按钮改为弹出 Modal（含 TextArea）让用户填写反馈意见，意见随 is_helpful=false 一起提交
- * - 点赞按钮维持原行为（直接调用 onFeedback）
+ * 美化重构：
+ * - 用户气泡亮蓝 #1677ff；助手气泡白底 + 细描边（左侧小圆角制造方向感）
+ * - 助手消息新增 meta 行（圆形机器人头像 + 名称 + HH:mm 时间）
+ * - 跨天消息插入日期分隔条（今天 / 昨天 / 日期）
+ * - 操作按钮（赞/踩/复制/引用/上传）hover 显隐（opacity + pointer-events，保持可访问性）
+ * - 赞/踩激活态语义分离：赞=品牌蓝实心，踩=危险红实心
+ * - 参考来源 chip 化（浅蓝底 + 主色字），相关度徽标
+ * - ProgressCard 移出气泡（放气泡上方，语义=处理过程）
+ * - 流式加载改为三段跳动点动画
  */
 export default function MessageList({ messages, loading, onFeedback, onSourceClick, onQuote, quotedMessageId, messagesEndRef }: MessageListProps) {
   // 点踩反馈 Modal 状态
@@ -63,7 +76,6 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
         () => message.error('复制失败'),
       );
     } else {
-      // 降级方案
       const textarea = document.createElement('textarea');
       textarea.value = content;
       textarea.style.position = 'fixed';
@@ -80,14 +92,12 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
     }
   };
 
-  // 点踩按钮：打开 Modal 让用户填写意见
   const openDislikeModal = (messageId: string) => {
     setDislikeMessageId(messageId);
     setDislikeComment('');
     setDislikeModalOpen(true);
   };
 
-  // Modal 确认：提交点踩 + 反馈意见
   const handleDislikeSubmit = () => {
     if (dislikeMessageId) {
       onFeedback(dislikeMessageId, false, dislikeComment.trim() || undefined);
@@ -97,7 +107,6 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
     }
   };
 
-  // Modal 跳过：仅提交点踩不带意见
   const handleDislikeSkip = () => {
     if (dislikeMessageId) {
       onFeedback(dislikeMessageId, false, undefined);
@@ -108,130 +117,183 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
   };
 
   return (
-    <div style={{ flex: 1, overflow: 'auto', padding: 16 }}>
-      {messages.map((msg, idx) => (
-        <div key={msg.id} style={{ marginBottom: 16, display: 'flex', justifyContent: msg.role === 'user' ? 'flex-end' : 'flex-start' }}>
-          <div style={{ maxWidth: '80%', minWidth: 0 }}>
-            <div style={{
-              padding: '10px 16px',
-              borderRadius: 12,
-              background: msg.role === 'user' ? '#1677ff' : '#f5f5f5',
-              color: msg.role === 'user' ? '#fff' : '#000',
-              overflowWrap: 'break-word',
-              wordBreak: 'break-word',
-              maxWidth: '100%',
-              overflow: 'hidden',
-            }}>
-              {msg.role === 'assistant' && msg.progress && msg.progress.status !== 'all_done' && (
-                <ProgressCard progress={msg.progress} />
-              )}
-              <div className="msg-markdown" style={{ overflowX: 'hidden', maxWidth: '100%' }}>
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+    <div style={{ flex: 1, overflow: 'auto', padding: 16, overscrollBehavior: 'contain' }}>
+      {messages.map((msg, idx) => {
+        const prev = messages[idx - 1];
+        const prevDay = prev ? toBeijingDayjs(prev.created_at) : null;
+        const currDay = toBeijingDayjs(msg.created_at);
+        const showDateDivider = idx === 0 || !(prevDay && currDay && prevDay.isSame(currDay, 'day'));
+
+        return (
+          <Fragment key={msg.id}>
+            {showDateDivider && (
+              <div className="msg-date-divider">
+                <span>{getDateDividerLabel(msg.created_at)}</span>
               </div>
-              {msg.role === 'user' && msg.attachments && msg.attachments.length > 0 && (
-                <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                  {msg.attachments.map((att, i) => (
-                    <Tag key={i} style={{ fontSize: 11, background: 'rgba(255,255,255,0.2)', border: 'none', color: '#fff' }}>
-                      <PaperClipOutlined /> {att.file_name}
-                    </Tag>
-                  ))}
+            )}
+            <div className="msg-row" style={{ marginBottom: 20, display: 'flex', justifyContent: msg.role === 'user' ? 'flex-end' : 'flex-start' }}>
+              <div style={{ maxWidth: '80%', minWidth: 0 }}>
+                {msg.role === 'assistant' && (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                    <div
+                      style={{
+                        width: 24,
+                        height: 24,
+                        borderRadius: '50%',
+                        background: CHAT_THEME.primary,
+                        color: '#fff',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        flexShrink: 0,
+                      }}
+                    >
+                      <RobotOutlined style={{ fontSize: 13 }} />
+                    </div>
+                    <span style={{ fontSize: 13, fontWeight: 500, color: CHAT_THEME.textPrimary }}>知识助手</span>
+                    <span style={{ fontSize: 12, color: CHAT_THEME.textTertiary }}>
+                      {fmtTime(msg.created_at, 'HH:mm')}
+                    </span>
+                  </div>
+                )}
+                {/* 处理进度卡：置于气泡上方，语义=处理过程而非回答内容 */}
+                {msg.role === 'assistant' && msg.progress && msg.progress.status !== 'all_done' && (
+                  <ProgressCard progress={msg.progress} />
+                )}
+                <div style={{
+                  padding: '10px 16px',
+                  borderRadius: msg.role === 'user' ? '12px 12px 6px 12px' : '12px 12px 12px 6px',
+                  background: msg.role === 'user' ? CHAT_THEME.bubbleUserBg : CHAT_THEME.bubbleAssistantBg,
+                  color: msg.role === 'user' ? '#fff' : CHAT_THEME.textPrimary,
+                  border: msg.role === 'user' ? 'none' : `1px solid ${CHAT_THEME.bubbleBorder}`,
+                  overflowWrap: 'break-word',
+                  wordBreak: 'break-word',
+                  maxWidth: '100%',
+                  overflow: 'hidden',
+                  boxShadow: msg.role === 'user' ? '0 2px 8px rgba(22,119,255,0.18)' : 'none',
+                }}>
+                  <div className="msg-markdown" style={{ overflowX: 'hidden', maxWidth: '100%' }}>
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                  </div>
+                  {msg.role === 'user' && msg.attachments && msg.attachments.length > 0 && (
+                    <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                      {msg.attachments.map((att, i) => (
+                        <Tag key={i} style={{ fontSize: 11, background: 'rgba(255,255,255,0.2)', border: 'none', color: '#fff' }}>
+                          <PaperClipOutlined /> {att.file_name}
+                        </Tag>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-            {msg.sources && msg.sources.length > 0 && (
-              <div style={{ marginTop: 8 }}>
-                <TextTypography type="secondary" style={{ fontSize: 12 }}>参考来源：</TextTypography>
-                {msg.sources.map((s: any, i: number) => {
-                  const relevancePct = s.relevance_score != null
-                    ? Math.round((s.relevance_score || 0) * 100)
-                    : null;
-                  return (
-                    <Tag
-                      key={i}
-                      style={{ fontSize: 11, cursor: 'pointer' }}
-                      color="blue"
-                      onClick={() => onSourceClick(s)}
-                    >
-                      {s.title}{s.chunk_index != null ? ` (片段${s.chunk_index + 1})` : ''}{relevancePct != null ? ` · ${relevancePct}%` : ''}
-                    </Tag>
-                  );
-                })}
-              </div>
-            )}
-            {msg.role === 'assistant' && (
-              <Space style={{ marginTop: 4 }}>
-                <Button
-                  type={msg.feedback === 'like' ? 'primary' : 'text'}
-                  size="small"
-                  icon={msg.feedback === 'like' ? <LikeFilled /> : <LikeOutlined />}
-                  aria-label="有用"
-                  onClick={() => onFeedback(msg.id, true)}
-                />
-                <Button
-                  type={msg.feedback === 'dislike' ? 'primary' : 'text'}
-                  size="small"
-                  icon={msg.feedback === 'dislike' ? <DislikeFilled /> : <DislikeOutlined />}
-                  aria-label="无用"
-                  onClick={() => openDislikeModal(msg.id)}
-                />
-                <Button
-                  type="text"
-                  size="small"
-                  icon={<CopyOutlined />}
-                  aria-label="复制"
-                  onClick={() => handleCopy(msg.content)}
-                />
-                <Button
-                  type={quotedMessageId === msg.id ? 'primary' : 'text'}
-                  size="small"
-                  icon={<MessageOutlined />}
-                  aria-label="引用此对话"
-                  onClick={() => onQuote(msg)}
-                >
-                  {quotedMessageId === msg.id ? '已引用' : '引用'}
-                </Button>
-                {(() => {
-                  // 仅当上一条 user 消息含附件时显示"上传到知识库"按钮
-                  if (msg.role !== 'assistant' || idx <= 0) return null;
-                  const prev = messages[idx - 1];
-                  if (prev.role !== 'user' || !prev.attachments || prev.attachments.length === 0) return null;
-                  const atts: PromoteAttachmentMeta[] = prev.attachments.map((a) => ({
-                    attachment_id: a.attachment_id,
-                    file_name: a.file_name,
-                    file_type: a.file_type,
-                  }));
-                  const allPromoted = atts.every((a) => promotedIds.has(a.attachment_id));
-                  return (
+                {msg.sources && msg.sources.length > 0 && (
+                  <div className="msg-source-block" style={{ marginTop: 8 }}>
+                    <TextTypography style={{ fontSize: 12, color: CHAT_THEME.textSecondary, marginRight: 6 }}>参考来源：</TextTypography>
+                    {msg.sources.map((s: any, i: number) => {
+                      const relevancePct = s.relevance_score != null
+                        ? Math.round((s.relevance_score || 0) * 100)
+                        : null;
+                      return (
+                        <Tag
+                          key={i}
+                          style={{ fontSize: 11, cursor: 'pointer', background: CHAT_THEME.sourceChipBg, border: `1px solid ${CHAT_THEME.primaryBorder}`, color: CHAT_THEME.primary, borderRadius: 4, padding: '1px 8px' }}
+                          onClick={() => onSourceClick(s)}
+                        >
+                          {s.title}{s.chunk_index != null ? ` (片段${s.chunk_index + 1})` : ''}
+                          {relevancePct != null && (
+                            <span style={{ marginLeft: 4, fontWeight: 600, color: relevancePct >= 70 ? CHAT_THEME.primary : CHAT_THEME.textSecondary }}>
+                              · {relevancePct}%
+                            </span>
+                          )}
+                        </Tag>
+                      );
+                    })}
+                  </div>
+                )}
+                {msg.role === 'assistant' && (
+                  <Space className="msg-actions" style={{ marginTop: 4, display: 'flex' }}>
                     <Button
+                      type={msg.feedback === 'like' ? 'primary' : 'text'}
                       size="small"
+                      icon={msg.feedback === 'like' ? <LikeFilled /> : <LikeOutlined />}
+                      aria-label="有用"
+                      onClick={() => onFeedback(msg.id, true)}
+                    />
+                    <Button
+                      type={msg.feedback === 'dislike' ? 'primary' : 'text'}
+                      danger={msg.feedback === 'dislike'}
+                      size="small"
+                      icon={msg.feedback === 'dislike' ? <DislikeFilled /> : <DislikeOutlined />}
+                      aria-label="无用"
+                      onClick={() => openDislikeModal(msg.id)}
+                    />
+                    <Button
                       type="text"
-                      icon={<CloudUploadOutlined />}
-                      disabled={allPromoted}
-                      onClick={() => openPromote(atts)}
+                      size="small"
+                      icon={<CopyOutlined />}
+                      aria-label="复制"
+                      onClick={() => handleCopy(msg.content)}
+                    />
+                    <Button
+                      type={quotedMessageId === msg.id ? 'primary' : 'text'}
+                      size="small"
+                      icon={<MessageOutlined />}
+                      aria-label="引用此对话"
+                      onClick={() => onQuote(msg)}
                     >
-                      {allPromoted ? '已上传' : '上传到知识库'}
+                      {quotedMessageId === msg.id ? '已引用' : '引用'}
                     </Button>
-                  );
-                })()}
-              </Space>
-            )}
-            {msg.role === 'user' && (
-              <div style={{ marginTop: 4, display: 'flex', justifyContent: 'flex-end' }}>
-                <Button
-                  type={quotedMessageId === msg.id ? 'primary' : 'text'}
-                  size="small"
-                  icon={<MessageOutlined />}
-                  aria-label="引用此对话"
-                  onClick={() => onQuote(msg)}
-                >
-                  {quotedMessageId === msg.id ? '已引用' : '引用'}
-                </Button>
+                    {(() => {
+                      if (msg.role !== 'assistant' || idx <= 0) return null;
+                      const prevMsg = messages[idx - 1];
+                      if (prevMsg.role !== 'user' || !prevMsg.attachments || prevMsg.attachments.length === 0) return null;
+                      const atts: PromoteAttachmentMeta[] = prevMsg.attachments.map((a) => ({
+                        attachment_id: a.attachment_id,
+                        file_name: a.file_name,
+                        file_type: a.file_type,
+                      }));
+                      const allPromoted = atts.every((a) => promotedIds.has(a.attachment_id));
+                      return (
+                        <Button
+                          size="small"
+                          type="text"
+                          icon={<CloudUploadOutlined />}
+                          disabled={allPromoted}
+                          onClick={() => openPromote(atts)}
+                        >
+                          {allPromoted ? '已上传' : '上传到知识库'}
+                        </Button>
+                      );
+                    })()}
+                  </Space>
+                )}
+                {msg.role === 'user' && (
+                  <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8 }}>
+                    <span style={{ fontSize: 12, color: CHAT_THEME.textTertiary }}>
+                      {fmtTime(msg.created_at, 'HH:mm')}
+                    </span>
+                    <Button
+                      type={quotedMessageId === msg.id ? 'primary' : 'text'}
+                      size="small"
+                      icon={<MessageOutlined />}
+                      aria-label="引用此对话"
+                      onClick={() => onQuote(msg)}
+                    >
+                      {quotedMessageId === msg.id ? '已引用' : '引用'}
+                    </Button>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            </div>
+          </Fragment>
+        );
+      })}
+      {loading && (
+        <div className="msg-thinking" aria-label="思考中">
+          <span className="dot" />
+          <span className="dot" />
+          <span className="dot" />
         </div>
-      ))}
-      {loading && <Spin tip="思考中…" style={{ display: 'block', margin: '16px auto' }} />}
+      )}
       <div ref={messagesEndRef} />
 
       {/* 点踩反馈意见 Modal */}
@@ -267,8 +329,59 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
         onSuccess={onPromoteSuccess}
       />
 
-      {/* markdown 内容溢出约束：强制换行，不使用横向滚动条 */}
+      {/* 样式：操作栏 hover 显隐、日期分隔条、思考动画、markdown 细节 */}
       <style>{`
+        .msg-row .msg-actions {
+          opacity: 0;
+          transition: opacity 0.15s ease;
+          pointer-events: none;
+        }
+        .msg-row:hover .msg-actions {
+          opacity: 1;
+          pointer-events: auto;
+        }
+        .msg-date-divider {
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          margin: 12px 0;
+        }
+        .msg-date-divider::before,
+        .msg-date-divider::after {
+          content: '';
+          flex: 1;
+          height: 1px;
+          background: ${CHAT_THEME.divider};
+        }
+        .msg-date-divider span {
+          font-size: 12px;
+          color: ${CHAT_THEME.textTertiary};
+          flex-shrink: 0;
+        }
+        .msg-thinking {
+          display: flex;
+          gap: 5px;
+          align-items: center;
+          justify-content: center;
+          padding: 16px 0;
+        }
+        .msg-thinking .dot {
+          width: 7px;
+          height: 7px;
+          border-radius: 50%;
+          background: ${CHAT_THEME.primary};
+          opacity: 0.35;
+          animation: msg-dot-bounce 1.2s ease-in-out infinite;
+        }
+        .msg-thinking .dot:nth-child(2) { animation-delay: 0.2s; }
+        .msg-thinking .dot:nth-child(3) { animation-delay: 0.4s; }
+        @keyframes msg-dot-bounce {
+          0%, 80%, 100% { transform: translateY(0); opacity: 0.35; }
+          40% { transform: translateY(-5px); opacity: 1; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+          .msg-thinking .dot { animation: none; }
+        }
         .msg-markdown > * {
           max-width: 100%;
         }
@@ -277,8 +390,9 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
           max-width: 100%;
           margin: 8px 0;
           padding: 12px;
-          background: rgba(0,0,0,0.04);
-          border-radius: 6px;
+          background: #F7F9FB;
+          border: 1px solid ${CHAT_THEME.divider};
+          border-radius: 8px;
           font-size: 13px;
           white-space: pre-wrap;
           word-break: break-word;
@@ -295,21 +409,21 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
           table-layout: fixed;
           width: 100%;
           word-break: break-word;
-          border: 1px solid #d9d9d9;
+          border: 1px solid ${CHAT_THEME.bubbleBorder};
           margin: 8px 0;
         }
         .msg-markdown th, .msg-markdown td {
           word-break: break-word;
           overflow-wrap: break-word;
           padding: 6px 8px;
-          border: 1px solid #d9d9d9;
+          border: 1px solid ${CHAT_THEME.bubbleBorder};
         }
         .msg-markdown th {
-          background: #fafafa;
+          background: #F7F9FB;
           font-weight: 600;
         }
         .msg-markdown tr:nth-child(even) td {
-          background: #fafafa;
+          background: #FBFCFE;
         }
         .msg-markdown img {
           max-width: 100%;

@@ -28,7 +28,10 @@ const menuItems = [
   { key: '/ops', icon: <ControlOutlined />, label: '运维管控' },
 ];
 
-export default function DashboardLayout({ children }: { children: React.ReactNode }) {
+export default function DashboardLayout({ children, themeWrapper }: {
+  children: React.ReactNode;
+  themeWrapper?: (node: React.ReactNode) => React.ReactNode;
+}) {
   const [collapsed, setCollapsed] = useState(false);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
@@ -150,7 +153,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         </Header>
         <Content style={{ margin: 24, padding: 24, background: themeToken.colorBgContainer, borderRadius: 8, overflow: 'auto' }}>
           <h1 style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0,0,0,0)' }}>知识库管理系统</h1>
-          {children}
+          {themeWrapper ? themeWrapper(children) : children}
         </Content>
       </Layout>
       {/* 个人信息 Modal */}

@@ -18,6 +18,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     UniqueConstraint,
+    Index,
     func,
     Uuid,
     JSON,
@@ -160,3 +161,38 @@ class MonitorPanel(Base):
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class BackupRecord(Base):
+    """数据库备份记录（手动/定时）
+
+    scope: 备份范围，"full" 表示全库，或 ["table1", "table2"] 指定表列表
+    status: pending|running|success|failed
+    backup_type: sql(plain SQL，psql 恢复) | custom(pg_dump -F c 压缩快照，pg_restore 恢复)
+    storage: 本次备份包含的存储，如 ["postgres"] 或 ["postgres", "minio"]
+    """
+
+    __tablename__ = "ops_backup_records"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    task_type: Mapped[str] = mapped_column(String(20), nullable=False, default="manual")  # manual|scheduled
+    scope: Mapped[list] = mapped_column(JSON, default=list)  # "full" 或表名列表
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="pending")  # pending|running|success|failed
+    progress: Mapped[int] = mapped_column(Integer, default=0)  # 0-100
+    message: Mapped[str] = mapped_column(Text, nullable=True)  # 失败原因/备注
+    backup_type: Mapped[str] = mapped_column(String(20), nullable=False, default="sql")  # sql|custom
+    storage: Mapped[list] = mapped_column(JSON, default=list)  # ["postgres"] | ["postgres","minio"]
+    file_name: Mapped[str] = mapped_column(String(200), nullable=True)  # 备份文件名
+    file_size: Mapped[int] = mapped_column(Integer, default=0)  # 字节
+    minio_file_name: Mapped[str] = mapped_column(String(200), nullable=True)  # MinIO 备份文件名
+    minio_file_size: Mapped[int] = mapped_column(Integer, default=0)
+    triggered_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)  # 完成耗时
+    started_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    finished_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_backup_records_status", "status"),
+        Index("ix_backup_records_created_at", "created_at"),
+    )

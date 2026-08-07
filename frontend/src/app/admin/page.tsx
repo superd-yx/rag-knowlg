@@ -186,6 +186,23 @@ export default function AdminPage() {
     }
   };
 
+  // 数据维护：全量重建知识图谱
+  const [rebuildModalOpen, setRebuildModalOpen] = useState(false);
+  const [rebuilding, setRebuilding] = useState(false);
+
+  const handleRebuildGraphs = async () => {
+    setRebuilding(true);
+    try {
+      await adminApi.rebuildGraphs();
+      message.success('全量重建知识图谱任务已提交');
+      setRebuildModalOpen(false);
+    } catch (err: any) {
+      message.error(err?.response?.data?.detail || '任务提交失败');
+    } finally {
+      setRebuilding(false);
+    }
+  };
+
   // P2-34: 加载用户活动日志
   const loadActivity = async (userId: string, page = 1) => {
     setActivityUserId(userId);
@@ -451,6 +468,19 @@ export default function AdminPage() {
               <Button style={{ marginLeft: 8 }} onClick={loadConfig}>重新加载</Button>
             </div>
           </Card>
+          <Card style={{ marginTop: 16 }} title="数据维护">
+            <p style={{ color: '#666', marginBottom: 12, fontSize: 13 }}>
+              全量重建知识图谱：遍历所有已入库的知识条目，重新抽取实体关系写入 Neo4j。
+              适用于 Neo4j 数据丢失或清空后的一键恢复（数据源为 PostgreSQL，重建不会丢失业务数据）。
+            </p>
+            <Button
+              type="primary"
+              icon={<CloudServerOutlined />}
+              onClick={() => setRebuildModalOpen(true)}
+            >
+              全量重建知识图谱
+            </Button>
+          </Card>
         </Tabs.TabPane>
         <Tabs.TabPane tab={<span><HistoryOutlined /> 用户活动</span>} key="activity">
           <Card>
@@ -633,6 +663,27 @@ export default function AdminPage() {
             )}
           </Row>
         </Checkbox.Group>
+      </Modal>
+
+      {/* 全量重建知识图谱确认 Modal */}
+      <Modal
+        title="全量重建知识图谱"
+        open={rebuildModalOpen}
+        onOk={handleRebuildGraphs}
+        onCancel={() => setRebuildModalOpen(false)}
+        confirmLoading={rebuilding}
+        okText="开始重建"
+        okButtonProps={{ danger: true }}
+        width={520}
+      >
+        <p style={{ marginTop: 0 }}>
+          此操作将遍历所有已入库知识条目，重新抽取实体关系写入 Neo4j。
+        </p>
+        <ul style={{ color: '#666', paddingLeft: 18, marginBottom: 8, fontSize: 13 }}>
+          <li>任务异步执行，可随时关闭页面，不影响后台运行</li>
+          <li>重建基于 PostgreSQL 中的知识数据，不会造成业务数据丢失</li>
+          <li>数据量较大时，实体抽取可能需要一些时间</li>
+        </ul>
       </Modal>
     </div>
   );

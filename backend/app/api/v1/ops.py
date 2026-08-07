@@ -20,7 +20,7 @@ from app.core.database import get_db
 from app.core.security import PermissionChecker
 from app.models.analytics import AuditLog
 from app.models.audit import AuditRule, AuditAlert, AuditReport, AuditRetentionHold
-from app.models.ops import DeployHistory, TestRun, OpsConfig, TestCase, Incident, MonitorPanel
+from app.models.ops import DeployHistory, TestRun, OpsConfig, TestCase, Incident, MonitorPanel, BackupRecord
 from app.models.user import User
 from app.schemas import ApiResponse, to_utc_iso, IncidentCreateRequest, IncidentUpdateRequest, IncidentAddTimelineRequest, IncidentResponse, MonitorPanelCreateRequest, MonitorPanelUpdateRequest, MonitorPanelResponse
 
@@ -4924,91 +4924,307 @@ async def generate_diagnose_report(
 
 
 # ========== P2-36: 备份管理 ==========
+
+DEFAULT_BACKUP_CONFIG = {
+    "enabled": False,
+    "frequency": "daily",   # daily|weekly|monthly
+    "hour": 2,
+    "minute": 0,
+    "weekday": 0,           # 0-6，frequency=weekly 时生效
+    "day_of_month": 1,      # 1-31，frequency=monthly 时生效
+    "scope": "full",        # "full" 或表名列表
+    "backup_type": "sql",   # sql(plain SQL) | custom(压缩快照，pg_restore 恢复)
+    "include_minio": False, # 是否同时备份 MinIO 对象存储
+    "auto_cleanup": True,   # 是否自动删除过期备份
+    "retention": 10,        # 保留最近份数（最多 10 份）
+}
+
+
+def _backup_size_display(size: int) -> str:
+    if size > 1024 * 1024:
+        return f"{size / 1024 / 1024:.2f} MB"
+    if size > 1024:
+        return f"{size / 1024:.2f} KB"
+    return f"{size} B"
+
+
+def _backup_record_to_dict(rec) -> dict:
+    return {
+        "id": str(rec.id),
+        "task_type": rec.task_type,
+        "name": rec.file_name,
+        "scope": rec.scope or "full",
+        "status": rec.status,
+        "progress": rec.progress,
+        "message": rec.message,
+        "backup_type": rec.backup_type or "sql",
+        "storage": list(rec.storage or ["postgres"]),
+        "file_name": rec.file_name,
+        "file_size": rec.file_size or 0,
+        "size_display": _backup_size_display(rec.file_size or 0),
+        "minio_file_name": rec.minio_file_name,
+        "minio_file_size": rec.minio_file_size or 0,
+        "minio_size_display": _backup_size_display(rec.minio_file_size or 0),
+        "duration_ms": rec.duration_ms or 0,
+        "created_at": rec.created_at.isoformat() if rec.created_at else None,
+        "started_at": rec.started_at.isoformat() if rec.started_at else None,
+        "finished_at": rec.finished_at.isoformat() if rec.finished_at else None,
+    }
+
+
+async def _get_backup_config(db: AsyncSession) -> dict:
+    row = (
+        await db.execute(
+            select(OpsConfig).where(OpsConfig.category == "backup", OpsConfig.key == "schedule")
+        )
+    ).scalars().first()
+    cfg = DEFAULT_BACKUP_CONFIG.copy()
+    if row and row.value:
+        cfg.update({k: v for k, v in row.value.items() if k != "last_run_key"})
+    return cfg
+
+
+class BackupTriggerRequest(BaseModel):
+    scope: Any = "full"  # "full" 或表名列表
+    backup_type: str = "sql"  # sql | custom(压缩快照)
+    include_minio: bool = False  # 是否同时备份 MinIO 对象存储
+
+
+class BackupConfigRequest(BaseModel):
+    enabled: bool = False
+    frequency: str = "daily"
+    hour: int = 2
+    minute: int = 0
+    weekday: int = 0
+    day_of_month: int = 1
+    scope: Any = "full"
+    backup_type: str = "sql"  # sql | custom(压缩快照)
+    include_minio: bool = False  # 是否同时备份 MinIO
+    auto_cleanup: bool = True
+    retention: int = 10
+
+
+class BackupRestoreRequest(BaseModel):
+    targets: List[str] = ["postgres"]  # 恢复目标：["postgres"] / ["minio"] / ["postgres","minio"]
+    rebuild: List[str] = []  # 恢复后重建派生数据：["embeddings"]（Milvus/ES）/ ["graph"]（Neo4j）
+
+
 @router.get("/backup", response_model=ApiResponse)
 async def list_backups(
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
 ):
-    """获取备份列表"""
+    """获取备份配置与备份记录（含历史 .sql 文件）"""
     from pathlib import Path
     from datetime import datetime
 
+    config = await _get_backup_config(db)
+
+    rows = (
+        await db.execute(
+            select(BackupRecord).order_by(BackupRecord.created_at.desc()).limit(100)
+        )
+    ).scalars().all()
+    records = [_backup_record_to_dict(r) for r in rows]
+
+    # 合并目录中尚未入库的历史备份文件
+    known = {r["name"] for r in records if r.get("name")}
     backup_dir = Path("/app/backups")
-    backups = []
+    legacy = []
     if backup_dir.exists():
-        for f in sorted(backup_dir.glob("*.sql"), key=lambda x: x.stat().st_mtime, reverse=True):
+        legacy_files = (
+            sorted(backup_dir.glob("*.sql"), key=lambda x: x.stat().st_mtime, reverse=True)
+            + sorted(backup_dir.glob("*.dump"), key=lambda x: x.stat().st_mtime, reverse=True)
+            + sorted(backup_dir.glob("*.tar.gz"), key=lambda x: x.stat().st_mtime, reverse=True)
+        )
+        for f in legacy_files:
+            if f.name in known:
+                continue
             stat = f.stat()
-            backups.append({
+            legacy.append({
+                "id": f"legacy_{f.name}",
+                "task_type": "legacy",
                 "name": f.name,
-                "size": stat.st_size,
-                "size_display": f"{stat.st_size / 1024 / 1024:.2f} MB" if stat.st_size > 1024 * 1024 else f"{stat.st_size / 1024:.2f} KB",
+                "scope": "full",
+                "status": "success",
+                "progress": 100,
+                "message": None,
+                "backup_type": "custom" if f.name.endswith(".dump") else "sql",
+                "storage": ["postgres"],
+                "file_name": f.name,
+                "file_size": stat.st_size,
+                "size_display": _backup_size_display(stat.st_size),
+                "minio_file_name": None,
+                "minio_file_size": 0,
+                "minio_size_display": "-",
+                "duration_ms": 0,
                 "created_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                "started_at": None,
+                "finished_at": None,
             })
-    return ApiResponse(data={"items": backups, "total": len(backups)})
+
+    items = legacy + records
+    return ApiResponse(data={"items": items, "total": len(items), "config": config})
 
 
 @router.post("/backup/trigger", response_model=ApiResponse)
 async def trigger_backup(
+    req: Optional[BackupTriggerRequest] = None,
     current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+    db: AsyncSession = Depends(get_db),
 ):
-    """触发数据库备份"""
-    from pathlib import Path
-    import subprocess
-    from datetime import datetime, timezone
+    """触发手动备份：创建记录并派发异步备份任务（支持指定备份范围/类型/MinIO）"""
+    scope = req.scope if req and req.scope else "full"
+    backup_type = (req.backup_type if req and req.backup_type else "sql").lower()
+    if backup_type not in ("sql", "custom"):
+        raise HTTPException(status_code=400, detail="backup_type 必须为 sql 或 custom")
+    include_minio = bool(req.include_minio) if req else False
+    storage = ["postgres"] + (["minio"] if include_minio else [])
 
-    backup_dir = Path("/app/backups")
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    record = BackupRecord(
+        task_type="manual",
+        scope=scope,
+        status="pending",
+        progress=0,
+        backup_type=backup_type,
+        storage=storage,
+        triggered_by=uuid.UUID(current_user["user_id"]),
+    )
+    db.add(record)
+    await db.commit()
+    await db.refresh(record)
 
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    filename = f"backup_{timestamp}.sql"
-    filepath = backup_dir / filename
+    # 派发异步备份任务
+    from app.workers.backup_task import manual_backup_task
+    manual_backup_task.delay(str(record.id))
 
+    # 审计日志
+    db.add(AuditLog(
+        user_id=uuid.UUID(current_user["user_id"]),
+        action="backup_trigger",
+        resource_type="backup",
+        detail={"record_id": str(record.id), "scope": scope, "backup_type": backup_type, "storage": storage},
+        ip_address=current_user.get("ip_address"),
+    ))
+    await db.commit()
+
+    return ApiResponse(message="备份任务已触发", data=_backup_record_to_dict(record))
+
+
+@router.post("/backup/{record_id}/restore", response_model=ApiResponse)
+async def restore_backup(
+    record_id: str,
+    req: BackupRestoreRequest,
+    current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """从备份记录恢复数据（PostgreSQL / MinIO），可选重建 Milvus/ES 向量与 Neo4j 图谱
+
+    targets: ["postgres"] / ["minio"] / ["postgres","minio"]
+    rebuild: ["embeddings"]（Milvus/ES 向量重建）/ ["graph"]（Neo4j 图谱全量重建）
+    """
     try:
-        result = subprocess.run(
-            [
-                "pg_dump",
-                "-h", os.getenv("POSTGRES_HOST", "postgres"),
-                "-U", os.getenv("POSTGRES_USER", "ragknowlg"),
-                "-d", os.getenv("POSTGRES_DB", "ragknowlg"),
-                "-f", str(filepath),
-                "-F", "p",
-            ],
-            env={**os.environ, "PGPASSWORD": os.getenv("POSTGRES_PASSWORD", "ragknowlg123")},
-            capture_output=True, text=True, timeout=300,
-        )
-        if result.returncode != 0:
-            # 记录失败日志
-            audit_log = AuditLog(
-                user_id=uuid.UUID(current_user["user_id"]),
-                action="backup_failed",
-                resource_type="backup",
-                detail={"filename": filename, "error": result.stderr[:500]},
-                ip_address=current_user.get("ip_address"),
-            )
-            db.add(audit_log)
-            await db.commit()
-            return ApiResponse(code=500, message=f"备份失败: {result.stderr[:500]}")
+        rid = uuid.UUID(record_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的 record_id")
+    rec = (await db.execute(select(BackupRecord).where(BackupRecord.id == rid))).scalar_one_or_none()
+    if not rec:
+        raise HTTPException(status_code=404, detail="备份记录不存在")
+    if rec.status != "success":
+        raise HTTPException(status_code=400, detail="仅成功的备份记录可恢复")
 
-        file_size = filepath.stat().st_size
-        # 记录备份成功日志
-        audit_log = AuditLog(
-            user_id=uuid.UUID(current_user["user_id"]),
-            action="backup_create",
-            resource_type="backup",
-            detail={"filename": filename, "size": file_size, "size_display": f"{file_size / 1024 / 1024:.2f} MB" if file_size > 1024 * 1024 else f"{file_size / 1024:.2f} KB"},
-            ip_address=current_user.get("ip_address"),
-        )
-        db.add(audit_log)
-        await db.commit()
+    targets = [t for t in (req.targets or ["postgres"]) if t in ("postgres", "minio")]
+    if not targets:
+        raise HTTPException(status_code=400, detail="targets 必须包含 postgres 或 minio")
+    rebuild = [r for r in (req.rebuild or []) if r in ("embeddings", "graph")]
 
-        return ApiResponse(message="备份成功", data={
-            "name": filename,
-            "path": str(filepath),
-            "size": file_size,
-        })
-    except subprocess.TimeoutExpired:
-        return ApiResponse(code=500, message="备份超时")
-    except Exception as e:
-        return ApiResponse(code=500, message=f"备份异常: {str(e)}")
+    # 校验备份文件存在
+    from pathlib import Path
+    backup_dir = Path("/app/backups")
+    if "postgres" in targets and (not rec.file_name or not (backup_dir / rec.file_name).exists()):
+        raise HTTPException(status_code=400, detail="数据库备份文件不存在，无法恢复")
+    if "minio" in targets and (not rec.minio_file_name or not (backup_dir / rec.minio_file_name).exists()):
+        raise HTTPException(status_code=400, detail="MinIO 备份文件不存在，无法恢复")
+
+    from app.workers.backup_task import restore_backup_task
+    result = restore_backup_task.delay(str(rec.id), targets=targets, rebuild=rebuild)
+
+    db.add(AuditLog(
+        user_id=uuid.UUID(current_user["user_id"]),
+        action="backup_restore",
+        resource_type="backup",
+        detail={"record_id": str(rec.id), "targets": targets, "rebuild": rebuild, "task_id": result.id},
+        ip_address=current_user.get("ip_address"),
+    ))
+    await db.commit()
+
+    return ApiResponse(
+        message="恢复任务已派发，恢复完成后建议刷新页面查看结果",
+        data={"task_id": result.id, "record_id": str(rec.id), "targets": targets, "rebuild": rebuild},
+    )
+
+
+@router.get("/backup/config", response_model=ApiResponse)
+async def get_backup_config(
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取定时备份配置"""
+    config = await _get_backup_config(db)
+    return ApiResponse(data=config)
+
+
+@router.put("/backup/config", response_model=ApiResponse)
+async def update_backup_config(
+    payload: BackupConfigRequest,
+    current_user: dict = Depends(PermissionChecker(["ops:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """保存定时备份配置（时间/周期频率/备份范围/保留份数）"""
+    uid = uuid.UUID(current_user["user_id"])
+    row = (
+        await db.execute(
+            select(OpsConfig).where(OpsConfig.category == "backup", OpsConfig.key == "schedule")
+        )
+    ).scalars().first()
+    value = payload.model_dump()
+    if not row:
+        row = OpsConfig(category="backup", key="schedule", value=value, updated_by=uid)
+        db.add(row)
+    else:
+        prev = dict(row.value or {})
+        prev.update(value)
+        prev.pop("last_run_key", None)  # 修改配置后重置已运行标记
+        row.value = prev
+        row.updated_by = uid
+    await db.commit()
+
+    db.add(AuditLog(
+        user_id=uid,
+        action="backup_config_update",
+        resource_type="backup",
+        detail={"config": value},
+        ip_address=current_user.get("ip_address"),
+    ))
+    await db.commit()
+    return ApiResponse(message="备份配置已保存", data=value)
+
+
+@router.get("/backup/tables", response_model=ApiResponse)
+async def list_backup_tables(
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取可备份的数据表列表（用于选择备份范围）"""
+    try:
+        result = await db.execute(text(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
+        ))
+        tables = [row[0] for row in result.all()]
+    except Exception:
+        tables = []
+    return ApiResponse(data={"tables": tables})
+
 
 
 # ========== P2-37: 事件管理 ==========

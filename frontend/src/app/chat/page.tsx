@@ -1,7 +1,7 @@
 'use client';
 import React, { useState, useEffect, useRef } from 'react';
-import { Button, Card, message, Typography } from 'antd';
-import { FireOutlined, CloseOutlined, MessageOutlined } from '@ant-design/icons';
+import { Button, message, Typography } from 'antd';
+import { CloseOutlined, MessageOutlined, RobotOutlined } from '@ant-design/icons';
 import { chatApi, analyticsApi } from '@/services/api';
 import { ChatSession, ChatMessage, HotQuestion } from '@/types';
 import { useChatStore } from '@/stores';
@@ -11,8 +11,12 @@ import MessageList from '@/components/chat/MessageList';
 import HotQuestions from '@/components/chat/HotQuestions';
 import SourceDrawer, { SourceItem } from '@/components/chat/SourceDrawer';
 import ChatInputBar from '@/components/chat/ChatInputBar';
+import { CHAT_THEME } from '@/components/chat/theme';
 
-const { Text, Title } = Typography;
+const { Text } = Typography;
+
+// DashboardLayout Content 可用高度推导：视口 100vh - Header 64 - Content margin 24×2 - padding 24×2 = calc(100vh - 160px)
+const CHAT_CONTENT_HEIGHT = 'calc(100vh - 160px)';
 
 export default function ChatPage() {
   // 输入区状态（inputValue/attachments/selectedSkill/selectedKnowledgeItems/quotedMessage）放入全局 store，
@@ -34,6 +38,16 @@ export default function ChatPage() {
   const [hotQuestions, setHotQuestions] = useState<HotQuestion[]>([]);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
   const [activeSource, setActiveSource] = useState<SourceItem | null>(null);
+  // 置顶会话（localStorage 持久化，前端功能，无需后端字段）
+  const [pinnedSessionIds, setPinnedSessionIds] = useState<string[]>(() => {
+    if (typeof window === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem('chat_pinned_sessions');
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
   const messagesEndRef = useRef<HTMLDivElement>(null);
   // B2: 流式优化 — AbortController（切换/删除会话时中断旧流）+ token RAF 节流
   const abortRef = useRef<AbortController | null>(null);
@@ -103,6 +117,19 @@ export default function ChatPage() {
   const handleRename = (session: ChatSession) => {
     setRenamingId(session.id);
     setRenameValue(session.title || '新对话');
+  };
+
+  // 置顶/取消置顶（localStorage 持久化）
+  const handleTogglePin = (sessionId: string) => {
+    setPinnedSessionIds((prev) => {
+      const next = prev.includes(sessionId)
+        ? prev.filter((id) => id !== sessionId)
+        : [...prev, sessionId];
+      try {
+        localStorage.setItem('chat_pinned_sessions', JSON.stringify(next));
+      } catch {}
+      return next;
+    });
   };
 
   const handleRenameSubmit = async (sessionId: string) => {
@@ -438,12 +465,14 @@ export default function ChatPage() {
   };
 
   return (
-    <div style={{ display: 'flex', height: 'calc(100vh - 112px)', gap: 16 }}>
+    <div style={{ display: 'flex', height: CHAT_CONTENT_HEIGHT, minWidth: 0 }}>
       <SessionList
         sessions={sessions}
         activeSessionId={activeSessionId}
         renamingId={renamingId}
         renameValue={renameValue}
+        pinnedSessionIds={pinnedSessionIds}
+        onTogglePin={handleTogglePin}
         onSelect={handleSelectSession}
         onDelete={handleDelete}
         onRename={handleRename}
@@ -452,15 +481,30 @@ export default function ChatPage() {
         onRenameSubmit={handleRenameSubmit}
       />
 
-      <Card style={{ flex: 1, minWidth: 0 }} bodyStyle={{ padding: 0, display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden' }}>
         {!activeSessionId ? (
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 24, minWidth: 0 }}>
             <div style={{ textAlign: 'center', marginBottom: 32 }}>
-              <Title level={3} style={{ marginBottom: 8 }}>
-                <FireOutlined style={{ color: '#ff4d4f', marginRight: 8 }} />
+              <div
+                style={{
+                  width: 56,
+                  height: 56,
+                  borderRadius: 16,
+                  background: CHAT_THEME.primaryWeak,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  margin: '0 auto 16px',
+                }}
+              >
+                <RobotOutlined style={{ fontSize: 28, color: CHAT_THEME.primary }} />
+              </div>
+              <div style={{ fontSize: 22, fontWeight: 600, color: CHAT_THEME.textPrimary, marginBottom: 8 }}>
                 制造业知识智能助手
-              </Title>
-              <Text type="secondary">基于 RAG 技术，为您提供专业的制造业知识问答服务</Text>
+              </div>
+              <Text style={{ fontSize: 14, color: CHAT_THEME.textSecondary }}>
+                基于 RAG 技术，为您提供专业的制造业知识问答服务
+              </Text>
             </div>
             <HotQuestions questions={hotQuestions} onSelect={handleHotQuestion} />
             <div style={{ width: '100%', maxWidth: 720, marginTop: 24 }}>
@@ -497,20 +541,20 @@ export default function ChatPage() {
             />
             {/* 引用对话条：显示当前引用的历史消息，可点击 X 取消 */}
             {quotedMessage && (
-              <div style={{ padding: '6px 16px', borderBottom: '1px solid #f0f0f0', display: 'flex', alignItems: 'center', gap: 8, background: '#fafafa' }}>
-                <MessageOutlined style={{ color: '#999', flexShrink: 0 }} />
+              <div style={{ padding: '8px 16px', borderBottom: `1px solid ${CHAT_THEME.divider}`, borderLeft: `3px solid ${CHAT_THEME.primary}`, display: 'flex', alignItems: 'center', gap: 8, background: CHAT_THEME.sourceChipBg }}>
+                <MessageOutlined style={{ color: CHAT_THEME.primary, flexShrink: 0 }} />
                 <div style={{ flex: 1, overflow: 'hidden' }}>
-                  <div style={{ fontSize: 11, color: '#999' }}>
+                  <div style={{ fontSize: 11, color: CHAT_THEME.textSecondary }}>
                     引用{quotedMessage.role === 'user' ? '用户' : '助手'}消息{quotedMessage.attachments && quotedMessage.attachments.length > 0 ? `（含附件：${quotedMessage.attachments.map(a => a.file_name).join('、')}）` : ''}
                   </div>
-                  <div style={{ fontSize: 13, color: '#333', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <div style={{ fontSize: 13, color: CHAT_THEME.textPrimary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {quotedMessage.content.split('\n\n📎 附件:')[0].slice(0, 100)}
                   </div>
                 </div>
                 <Button type="text" size="small" icon={<CloseOutlined />} onClick={() => setQuotedMessage(null)} aria-label="取消引用" />
               </div>
             )}
-            <div style={{ padding: '12px 16px', borderTop: '1px solid #f0f0f0' }}>
+            <div style={{ padding: '12px 16px', borderTop: `1px solid ${CHAT_THEME.divider}` }}>
               <ChatInputBar
                 inputValue={inputValue}
                 onInputChange={setInputValue}
@@ -532,11 +576,11 @@ export default function ChatPage() {
             </div>
           </>
         )}
-      </Card>
+      </div>
 
       {/* 溯源 Drawer */}
       <SourceDrawer open={sourceDrawerOpen} source={activeSource} onClose={() => setSourceDrawerOpen(false)} />
 
-      </div>
+    </div>
   );
 }

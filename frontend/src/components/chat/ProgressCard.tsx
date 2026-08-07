@@ -16,9 +16,9 @@ export interface ProgressCardProps {
 /**
  * 多文档处理进度卡片 — 「Clean Glass」白色玻璃拟态设计
  *
- * 设计语言：白底玻璃拟态 + 极光渐变进度条 + 流光动画
+ * 设计语言：白底玻璃拟态 + 亮蓝渐变进度条 + 流光动画
  * - 白色半透明容器 + backdrop-blur 营造轻盈悬浮质感
- * - 青蓝→紫→粉渐变进度条，表面流光循环
+ * - 亮蓝（#1677ff → #4096ff）渐变进度条，表面流光循环
  * - 呼吸光点指示当前处理文档
  * - SVG 环形旋转图标 + 等宽数字计数
  * - 与浅色主题页面风格一致
@@ -52,9 +52,9 @@ export default function ProgressCard({ progress }: ProgressCardProps) {
               />
               <defs>
                 <linearGradient id="aurora-grad-light" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stopColor="#06b6d4" />
-                  <stop offset="50%" stopColor="#8b5cf6" />
-                  <stop offset="100%" stopColor="#ec4899" />
+                  <stop offset="0%" stopColor="#1677ff" />
+                  <stop offset="50%" stopColor="#4096ff" />
+                  <stop offset="100%" stopColor="#69B1FF" />
                 </linearGradient>
               </defs>
             </svg>
@@ -100,7 +100,7 @@ export default function ProgressCard({ progress }: ProgressCardProps) {
           padding: 13px 15px 12px;
           /* 白色玻璃拟态：半透明白 + backdrop-blur */
           background: linear-gradient(135deg, rgba(255, 255, 255, 0.92), rgba(248, 250, 252, 0.92));
-          border: 1px solid rgba(139, 92, 246, 0.15);
+          border: 1px solid rgba(22, 119, 255, 0.18);
           border-radius: 12px;
           box-shadow:
             0 4px 16px rgba(15, 23, 42, 0.06),
@@ -120,9 +120,9 @@ export default function ProgressCard({ progress }: ProgressCardProps) {
           height: 1px;
           background: linear-gradient(90deg,
             transparent 0%,
-            rgba(6, 182, 212, 0.5) 25%,
-            rgba(139, 92, 246, 0.6) 50%,
-            rgba(236, 72, 153, 0.5) 75%,
+            rgba(22, 119, 255, 0.5) 25%,
+            rgba(64, 150, 255, 0.6) 50%,
+            rgba(105, 177, 255, 0.5) 75%,
             transparent 100%);
           opacity: 0.8;
         }
@@ -179,8 +179,8 @@ export default function ProgressCard({ progress }: ProgressCardProps) {
         }
 
         .aurora-num-done {
-          color: #7c3aed;
-          text-shadow: 0 0 12px rgba(139, 92, 246, 0.35);
+          color: #1677ff;
+          text-shadow: 0 0 12px rgba(22, 119, 255, 0.35);
         }
 
         .aurora-num-sep {
@@ -205,19 +205,18 @@ export default function ProgressCard({ progress }: ProgressCardProps) {
           box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.06);
         }
 
-        /* 进度条填充 — 极光渐变 */
+        /* 进度条填充 — 亮蓝渐变 */
         .aurora-fill {
           position: relative;
           height: 100%;
           background: linear-gradient(90deg,
-            #06b6d4 0%,
-            #3b82f6 30%,
-            #8b5cf6 60%,
-            #ec4899 100%);
+            #1677ff 0%,
+            #4096ff 50%,
+            #69B1FF 100%);
           border-radius: 999px;
           box-shadow:
-            0 0 10px rgba(139, 92, 246, 0.4),
-            0 0 3px rgba(6, 182, 212, 0.3);
+            0 0 10px rgba(22, 119, 255, 0.4),
+            0 0 3px rgba(64, 150, 255, 0.3);
           transition: width 0.5s cubic-bezier(0.4, 0, 0.2, 1);
           overflow: hidden;
         }
@@ -258,18 +257,18 @@ export default function ProgressCard({ progress }: ProgressCardProps) {
         }
 
         .aurora-pulse-dot.active {
-          background: #8b5cf6;
-          box-shadow: 0 0 0 0 rgba(139, 92, 246, 0.6);
+          background: #1677ff;
+          box-shadow: 0 0 0 0 rgba(22, 119, 255, 0.6);
           animation: aurora-pulse 1.6s ease-in-out infinite;
         }
 
         @keyframes aurora-pulse {
           0%, 100% {
-            box-shadow: 0 0 0 0 rgba(139, 92, 246, 0.5);
+            box-shadow: 0 0 0 0 rgba(22, 119, 255, 0.5);
             transform: scale(1);
           }
           50% {
-            box-shadow: 0 0 0 5px rgba(139, 92, 246, 0);
+            box-shadow: 0 0 0 5px rgba(22, 119, 255, 0);
             transform: scale(1.15);
           }
         }
@@ -288,7 +287,7 @@ export default function ProgressCard({ progress }: ProgressCardProps) {
         .aurora-percent {
           font-size: 11px;
           font-weight: 600;
-          color: #7c3aed;
+          color: #1677ff;
           font-variant-numeric: tabular-nums;
           letter-spacing: 0.3px;
         }
