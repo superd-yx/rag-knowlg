@@ -480,13 +480,13 @@ ROLE_PERMISSIONS = {
         "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
         "chat:use", "chat:history:view", "chat:export",
         "user:manage", "system:config", "system:view", "audit:view", "analytics:view",
-        "ops:view", "ops:config", "ops:deploy", "ops:manage",
+        "ops:view", "ops:config", "ops:deploy", "ops:manage", "tenant:manage",
     ],
     "admin": [
         "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
         "chat:use", "chat:history:view", "chat:export",
         "user:manage", "system:view", "audit:view", "analytics:view",
-        "ops:view", "ops:config", "ops:deploy", "ops:manage",
+        "ops:view", "ops:config", "ops:deploy", "ops:manage", "tenant:manage",
     ],
     "knowledge_manager": [
         "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
@@ -530,6 +530,7 @@ PERMISSION_LABELS = {
     "ops:deploy": "触发部署",
     "ops:manage": "运维管理操作",
     "system:view": "系统信息查看",
+    "tenant:manage": "租户管理",
 }
 
 # 角色码 → 中文名称

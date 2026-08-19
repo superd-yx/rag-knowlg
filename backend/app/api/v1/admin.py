@@ -107,6 +107,7 @@ async def list_users(
             "status": u.status,
             "display_name": u.display_name,
             "employee_no": u.employee_no,
+            "tenant_id": str(u.tenant_id) if u.tenant_id else None,
             "last_login_at": to_utc_iso(u.last_login_at),
             "created_at": to_utc_iso(u.created_at),
         } for u in users],
@@ -135,6 +136,13 @@ async def create_user(
         role=data.role,
         employee_no=data.employee_no,
     )
+    # 创建用户时可指定所属租户（可选）
+    if getattr(data, "tenant_id", None):
+        from app.models.user import Tenant
+        tenant = (await db.execute(select(Tenant).where(Tenant.id == data.tenant_id))).scalar_one_or_none()
+        if not tenant:
+            raise HTTPException(status_code=404, detail="租户不存在")
+        user.tenant_id = data.tenant_id
     db.add(user)
     await db.flush()
     return ApiResponse(message="用户创建成功", data={"user_id": str(user.id)})
@@ -179,7 +187,7 @@ async def update_user(
     current_user: dict = Depends(PermissionChecker(["user:manage"])),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
-    """编辑用户（角色/状态/邮箱/工号/显示名称/密码）"""
+    """编辑用户（角色/状态/邮箱/工号/显示名称/密码/所属租户）"""
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
     if not user:
@@ -189,6 +197,20 @@ async def update_user(
     for field in updatable:
         if field in data and data[field] is not None:
             setattr(user, field, data[field])
+
+    # 所属租户：支持显式设置（含清空）
+    if "tenant_id" in data:
+        tid = data["tenant_id"]
+        if tid:
+            from app.models.user import Tenant
+            tenant = (await db.execute(select(Tenant).where(Tenant.id == tid))).scalar_one_or_none()
+            if not tenant:
+                raise HTTPException(status_code=404, detail="租户不存在")
+            if tenant.status != "active":
+                raise HTTPException(status_code=400, detail="租户已停用，无法分配用户")
+            user.tenant_id = tid
+        else:
+            user.tenant_id = None
 
     # 如果提供了新密码，单独处理
     if data.get("password"):
@@ -531,34 +553,152 @@ async def update_settings(
 
 @router.get("/tenants", response_model=ApiResponse)
 async def list_tenants(
-    current_user: dict = Depends(PermissionChecker(["system:config"])),  # S-3: 管理接口强制授权
+    keyword: Optional[str] = Query(None, description="按名称/编码模糊搜索"),
+    status: Optional[str] = Query(None, description="active/disabled"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(PermissionChecker(["tenant:manage"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取租户列表（含语义缓存阈值配置）"""
+    """获取租户列表（含成员数/知识库数统计）"""
     from app.models.user import Tenant
-    result = await db.execute(select(Tenant).order_by(Tenant.created_at.desc()))
+    from app.models.knowledge import KnowledgeBase
+
+    count_query = select(func.count()).select_from(Tenant)
+    query = select(Tenant)
+    if keyword:
+        kw = f"%{keyword}%"
+        query = query.where(or_(Tenant.name.ilike(kw), Tenant.code.ilike(kw)))
+        count_query = count_query.where(or_(Tenant.name.ilike(kw), Tenant.code.ilike(kw)))
+    if status:
+        query = query.where(Tenant.status == status)
+        count_query = count_query.where(Tenant.status == status)
+
+    total = (await db.execute(count_query)).scalar() or 0
+    result = await db.execute(
+        query.offset((page - 1) * page_size).limit(page_size).order_by(Tenant.created_at.desc())
+    )
     tenants = result.scalars().all()
-    return ApiResponse(data=[{
+
+    # 批量统计用户数 / 知识库数
+    user_counts: dict = {}
+    kb_counts: dict = {}
+    if tenants:
+        tids = [t.id for t in tenants]
+        uc = (await db.execute(
+            select(User.tenant_id, func.count(User.id)).where(User.tenant_id.in_(tids)).group_by(User.tenant_id)
+        )).all()
+        user_counts = {str(tid): c for tid, c in uc}
+        kc = (await db.execute(
+            select(KnowledgeBase.tenant_id, func.count(KnowledgeBase.id)).where(KnowledgeBase.tenant_id.in_(tids)).group_by(KnowledgeBase.tenant_id)
+        )).all()
+        kb_counts = {str(tid): c for tid, c in kc}
+
+    return ApiResponse(data={
+        "items": [{
+            "id": str(t.id),
+            "name": t.name,
+            "code": t.code,
+            "status": t.status,
+            "config": t.config or {},
+            "semantic_cache_threshold": t.semantic_cache_threshold,  # A3: NULL 表示用全局默认
+            "user_count": user_counts.get(str(t.id), 0),
+            "knowledge_base_count": kb_counts.get(str(t.id), 0),
+            "created_at": to_utc_iso(t.created_at),
+        } for t in tenants],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+    })
+
+
+@router.post("/tenants", response_model=ApiResponse)
+async def create_tenant(
+    data: dict,
+    current_user: dict = Depends(PermissionChecker(["tenant:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """创建租户（name/code 必填，code 全局唯一）"""
+    from app.models.user import Tenant
+    name = (data.get("name") or "").strip()
+    code = (data.get("code") or "").strip()
+    if not name or not code:
+        raise HTTPException(status_code=400, detail="租户名称和编码不能为空")
+
+    dup = (await db.execute(select(Tenant).where(Tenant.code == code))).scalar_one_or_none()
+    if dup:
+        raise HTTPException(status_code=400, detail="租户编码已存在")
+
+    tenant = Tenant(
+        name=name,
+        code=code,
+        status=data.get("status") or "active",
+        config=data.get("config") or {},
+    )
+    if data.get("semantic_cache_threshold") is not None:
+        threshold = float(data["semantic_cache_threshold"])
+        if not (0.0 <= threshold <= 1.0):
+            raise HTTPException(status_code=400, detail="semantic_cache_threshold 取值范围 0.0~1.0")
+        tenant.semantic_cache_threshold = threshold
+
+    db.add(tenant)
+    await db.flush()
+    return ApiResponse(message="租户创建成功", data={"tenant_id": str(tenant.id)})
+
+
+@router.get("/tenants/{tenant_id}", response_model=ApiResponse)
+async def get_tenant(
+    tenant_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["tenant:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """租户详情"""
+    from app.models.user import Tenant
+    from app.models.knowledge import KnowledgeBase
+    from app.models.skill import Skill
+
+    result = await db.execute(select(Tenant).where(Tenant.id == tenant_id))
+    t = result.scalar_one_or_none()
+    if not t:
+        raise HTTPException(status_code=404, detail="租户不存在")
+
+    user_count = (await db.execute(
+        select(func.count(User.id)).where(User.tenant_id == tenant_id)
+    )).scalar() or 0
+    kb_count = (await db.execute(
+        select(func.count(KnowledgeBase.id)).where(KnowledgeBase.tenant_id == tenant_id)
+    )).scalar() or 0
+    skill_count = (await db.execute(
+        select(func.count(Skill.id)).where(Skill.tenant_id == tenant_id)
+    )).scalar() or 0
+
+    return ApiResponse(data={
         "id": str(t.id),
         "name": t.name,
         "code": t.code,
         "status": t.status,
-        "semantic_cache_threshold": t.semantic_cache_threshold,  # A3: NULL 表示用全局默认
+        "config": t.config or {},
+        "semantic_cache_threshold": t.semantic_cache_threshold,
+        "user_count": user_count,
+        "knowledge_base_count": kb_count,
+        "skill_count": skill_count,
         "created_at": to_utc_iso(t.created_at),
-    } for t in tenants])
+    })
 
 
 @router.put("/tenants/{tenant_id}", response_model=ApiResponse)
 async def update_tenant(
     tenant_id: uuid.UUID,
     data: dict,
-    current_user: dict = Depends(PermissionChecker(["system:config"])),  # S-3: 管理接口强制授权
+    current_user: dict = Depends(PermissionChecker(["tenant:manage"])),
     db: AsyncSession = Depends(get_db),
 ):
     """更新租户配置
 
-    A3: 支持 semantic_cache_threshold 字段更新（NULL 表示用全局默认 settings.SEMANTIC_CACHE_THRESHOLD）
-    允许的取值范围：0.0 ~ 1.0，建议 0.85 ~ 0.99
+    支持字段：
+    - name / status / config：租户基础信息
+    - semantic_cache_threshold：A3 租户级语义缓存阈值（NULL 用全局默认，0.0~1.0）
     更新后自动失效 Redis 中的租户阈值缓存（key: tenant:cache_threshold:{tid}），下次请求重新加载
     """
     from app.models.user import Tenant
@@ -569,7 +709,14 @@ async def update_tenant(
     if not tenant:
         raise HTTPException(status_code=404, detail="租户不存在")
 
-    # A3: 仅允许更新 semantic_cache_threshold 字段（白名单）
+    if data.get("name"):
+        tenant.name = data["name"].strip()
+    if data.get("status") in ("active", "disabled"):
+        tenant.status = data["status"]
+    if isinstance(data.get("config"), dict):
+        tenant.config = data["config"]
+
+    # A3: semantic_cache_threshold 字段（白名单）
     if "semantic_cache_threshold" in data:
         threshold = data["semantic_cache_threshold"]
         if threshold is not None:
@@ -593,6 +740,170 @@ async def update_tenant(
     return ApiResponse(message="租户配置更新成功", data={
         "id": str(tenant.id),
         "semantic_cache_threshold": tenant.semantic_cache_threshold,
+    })
+
+
+@router.delete("/tenants/{tenant_id}", response_model=ApiResponse)
+async def disable_tenant(
+    tenant_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["tenant:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """停用租户（软删除：有数据时改为 disabled，不物理删除）"""
+    from app.models.user import Tenant
+
+    result = await db.execute(select(Tenant).where(Tenant.id == tenant_id))
+    tenant = result.scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在")
+
+    user_count = (await db.execute(
+        select(func.count(User.id)).where(User.tenant_id == tenant_id)
+    )).scalar() or 0
+    if user_count > 0:
+        tenant.status = "disabled"
+        await db.flush()
+        return ApiResponse(message="租户存在关联用户，已改为停用状态")
+
+    await db.delete(tenant)
+    return ApiResponse(message="租户已删除")
+
+
+# ==================== 租户成员管理 ====================
+
+@router.get("/tenants/{tenant_id}/users", response_model=ApiResponse)
+async def list_tenant_users(
+    tenant_id: uuid.UUID,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(PermissionChecker(["tenant:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """租户成员列表"""
+    from app.models.user import Tenant
+
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在")
+
+    count_query = select(func.count()).select_from(User).where(User.tenant_id == tenant_id)
+    total = (await db.execute(count_query)).scalar() or 0
+    result = await db.execute(
+        select(User).where(User.tenant_id == tenant_id)
+        .offset((page - 1) * page_size).limit(page_size).order_by(User.created_at.desc())
+    )
+    users = result.scalars().all()
+
+    return ApiResponse(data={
+        "items": [{
+            "id": str(u.id),
+            "username": u.username,
+            "display_name": u.display_name,
+            "email": u.email,
+            "role": u.role,
+            "status": u.status,
+            "employee_no": u.employee_no,
+            "created_at": to_utc_iso(u.created_at),
+        } for u in users],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": max(1, (total + page_size - 1) // page_size),
+    })
+
+
+@router.post("/tenants/{tenant_id}/users", response_model=ApiResponse)
+async def assign_tenant_user(
+    tenant_id: uuid.UUID,
+    data: dict,
+    current_user: dict = Depends(PermissionChecker(["tenant:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """分配用户到租户（支持单个 user_id 或批量 user_ids）"""
+    from app.models.user import Tenant
+
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在")
+    if tenant.status != "active":
+        raise HTTPException(status_code=400, detail="租户已停用，无法分配用户")
+
+    user_ids = data.get("user_ids") or ([data["user_id"]] if data.get("user_id") else [])
+    if not user_ids:
+        raise HTTPException(status_code=400, detail="请指定要分配的用户")
+
+    assigned = 0
+    for uid in user_ids:
+        user = (await db.execute(select(User).where(User.id == uid))).scalar_one_or_none()
+        if user:
+            user.tenant_id = tenant_id
+            assigned += 1
+    await db.flush()
+    return ApiResponse(message=f"已分配 {assigned} 个用户到租户")
+
+
+@router.delete("/tenants/{tenant_id}/users/{user_id}", response_model=ApiResponse)
+async def remove_tenant_user(
+    tenant_id: uuid.UUID,
+    user_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["tenant:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """将用户移出租户"""
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if user.tenant_id != tenant_id:
+        raise HTTPException(status_code=400, detail="该用户不属于此租户")
+    user.tenant_id = None
+    await db.flush()
+    return ApiResponse(message="用户已移出租户")
+
+
+# ==================== 租户数据洞察 ====================
+
+@router.get("/tenants/{tenant_id}/stats", response_model=ApiResponse)
+async def get_tenant_stats(
+    tenant_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["tenant:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """租户数据洞察：用户/知识库/知识条目/技能/审批工作流 规模统计"""
+    from app.models.user import Tenant
+    from app.models.knowledge import KnowledgeBase, KnowledgeItem
+    from app.models.skill import Skill
+    from app.models.approval import ApprovalWorkflow
+
+    tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
+    if not tenant:
+        raise HTTPException(status_code=404, detail="租户不存在")
+
+    user_count = (await db.execute(
+        select(func.count(User.id)).where(User.tenant_id == tenant_id)
+    )).scalar() or 0
+    kb_count = (await db.execute(
+        select(func.count(KnowledgeBase.id)).where(KnowledgeBase.tenant_id == tenant_id)
+    )).scalar() or 0
+    item_count = (await db.execute(
+        select(func.count(KnowledgeItem.id)).where(KnowledgeItem.kb_id.in_(
+            select(KnowledgeBase.id).where(KnowledgeBase.tenant_id == tenant_id)
+        ))
+    )).scalar() or 0
+    skill_count = (await db.execute(
+        select(func.count(Skill.id)).where(Skill.tenant_id == tenant_id)
+    )).scalar() or 0
+    approval_count = (await db.execute(
+        select(func.count(ApprovalWorkflow.id)).where(ApprovalWorkflow.tenant_id == tenant_id)
+    )).scalar() or 0
+
+    return ApiResponse(data={
+        "tenant_id": str(tenant_id),
+        "tenant_name": tenant.name,
+        "user_count": user_count,
+        "knowledge_base_count": kb_count,
+        "knowledge_item_count": item_count,
+        "skill_count": skill_count,
+        "approval_count": approval_count,
     })
 
 

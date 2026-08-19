@@ -1,9 +1,10 @@
 'use client';
 import React, { useState, useEffect } from 'react';
 import { Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message, Tabs, Checkbox, Upload, Switch, InputNumber, Descriptions, Row, Col, Typography } from 'antd';
-import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, DownloadOutlined, UploadOutlined, HistoryOutlined, CloudServerOutlined, UserOutlined } from '@ant-design/icons';
+import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, DownloadOutlined, UploadOutlined, HistoryOutlined, CloudServerOutlined, UserOutlined, ApartmentOutlined } from '@ant-design/icons';
 import { adminApi } from '@/services/api';
 import { User } from '@/types';
+import TenantManagement from '@/components/admin/TenantManagement';
 
 const { Text } = Typography;
 
@@ -63,6 +64,9 @@ export default function AdminPage() {
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<any>(null);
 
+  // 租户列表（用户编辑时选择所属租户）
+  const [tenantOptions, setTenantOptions] = useState<{ label: string; value: string }[]>([]);
+
   // P2-35: 系统配置
   const [systemConfig, setSystemConfig] = useState<any>({});
   const [configLoading, setConfigLoading] = useState(false);
@@ -79,7 +83,16 @@ export default function AdminPage() {
   useEffect(() => {
     loadUsers();
     loadRoles();
+    loadTenantOptions();
   }, []);
+
+  const loadTenantOptions = async () => {
+    try {
+      const res = await adminApi.listTenants({ page: 1, page_size: 100, status: 'active' });
+      const items = res.data.data?.items || [];
+      setTenantOptions(items.map((t: any) => ({ label: t.name, value: t.id })));
+    } catch {}
+  };
 
   const loadUsers = async (p?: number, ps?: number) => {
     setLoading(true);
@@ -228,6 +241,7 @@ export default function AdminPage() {
       employee_no: (user as any).employee_no,
       role: user.role,
       status: user.status,
+      tenant_id: (user as any).tenant_id || undefined,
     });
     setEditModalOpen(true);
   };
@@ -235,7 +249,7 @@ export default function AdminPage() {
   const handleEditUser = async () => {
     try {
       const values = await editForm.validateFields();
-      await adminApi.updateUser(editingUser!.id, values);
+      await adminApi.updateUser(editingUser!.id, { ...values, tenant_id: values.tenant_id ?? null });
       message.success('用户已更新');
       setEditModalOpen(false);
       setEditingUser(null);
@@ -311,6 +325,11 @@ export default function AdminPage() {
     { title: '邮箱', dataIndex: 'email', key: 'email' },
     { title: '角色', dataIndex: 'role', key: 'role',
       render: (r: string) => <Tag>{ROLE_LABELS[r] || r}</Tag> },
+    { title: '所属租户', dataIndex: 'tenant_id', key: 'tenant_id', width: 140,
+      render: (v: string) => {
+        const t = tenantOptions.find((o) => o.value === v);
+        return t ? <Tag color="purple">{t.label}</Tag> : <Text type="secondary">-</Text>;
+      } },
     { title: '状态', dataIndex: 'status', key: 'status',
       render: (s: string) => <Tag color={s === 'active' ? 'green' : 'red'}>{s === 'active' ? '活跃' : '禁用'}</Tag> },
     { title: '最后登录', dataIndex: 'last_login_at', key: 'last_login_at',
@@ -423,6 +442,9 @@ export default function AdminPage() {
           <Card>
             <Table columns={roleColumns} dataSource={roles} rowKey="role" pagination={false} />
           </Card>
+        </Tabs.TabPane>
+        <Tabs.TabPane tab={<span><ApartmentOutlined /> 租户管理</span>} key="tenants">
+          <TenantManagement />
         </Tabs.TabPane>
         <Tabs.TabPane tab={<span><CloudServerOutlined /> 系统配置</span>} key="config">
           <Card loading={configLoading} title="系统配置">
@@ -576,6 +598,14 @@ export default function AdminPage() {
           </Form.Item>
           <Form.Item name="role" label="角色">
             <Select options={roles.map((r) => ({ label: r.role_label || ROLE_LABELS[r.role] || r.role, value: r.role }))} />
+          </Form.Item>
+          <Form.Item name="tenant_id" label="所属租户">
+            <Select
+              allowClear
+              placeholder="选择租户（留空表示无租户）"
+              options={tenantOptions}
+              notFoundContent="暂无租户，请先在「租户管理」中创建"
+            />
           </Form.Item>
           <Form.Item name="status" label="状态">
             <Select options={[

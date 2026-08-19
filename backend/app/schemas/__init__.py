@@ -46,6 +46,7 @@ class UserCreate(BaseModel):
     role: str = Field(default="viewer")
     display_name: Optional[str] = None
     employee_no: Optional[str] = None
+    tenant_id: Optional[UUID] = None  # 创建用户时可选指定所属租户
 
 
 class UserLogin(BaseModel):
