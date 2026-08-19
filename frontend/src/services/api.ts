@@ -18,6 +18,13 @@ api.interceptors.request.use((config) => {
   if (authToken) {
     config.headers.Authorization = `Bearer ${authToken}`;
   }
+  // 平台级租户切换：附带当前选中租户，由后端认证层校验并临时限定数据作用域
+  if (typeof window !== 'undefined') {
+    const tid = localStorage.getItem('current_tenant_id');
+    if (tid) {
+      config.headers['X-Tenant-Id'] = tid;
+    }
+  }
   return config;
 });
 
@@ -79,6 +86,10 @@ export const authApi = {
   refreshToken: (refreshToken: string) =>
     api.post('/auth/refresh', { refresh_token: refreshToken }),
   getMe: () => api.get('/auth/me'),
+  // 平台级租户切换：当前用户可访问的租户列表
+  getMyTenants: () => api.get('/auth/me/tenants'),
+  // 全部启用租户（申请租户用），标注是否已可访问
+  getTenantOptions: () => api.get('/auth/tenant-options'),
   logout: () => api.post('/auth/logout'),
   changePassword: (data: { old_password: string; new_password: string }) =>
     api.put('/auth/me/password', data),
@@ -306,6 +317,14 @@ export const adminApi = {
   createUser: (data: any) => api.post('/admin/users', data),
   updateUser: (id: string, data: any) => api.put(`/admin/users/${id}`, data),
   deleteUser: (id: string) => api.delete(`/admin/users/${id}`),
+  // 多租户授权：用户可访问租户
+  getUserTenantAccess: (id: string) => api.get(`/admin/users/${id}/tenant-access`),
+  setUserTenantAccess: (id: string, tenantIds: string[]) => api.post(`/admin/users/${id}/tenant-access`, { tenant_ids: tenantIds }),
+  // 租户访问权限申请 / 审批
+  applyTenantAccess: (tenantId: string, reason?: string) => api.post('/admin/tenant-applications', { tenant_id: tenantId, reason }),
+  listTenantApplications: (params?: any) => api.get('/admin/tenant-applications', { params }),
+  approveTenantApplication: (id: string, comment?: string) => api.post(`/admin/tenant-applications/${id}/approve`, { comment }),
+  rejectTenantApplication: (id: string, comment?: string) => api.post(`/admin/tenant-applications/${id}/reject`, { comment }),
   // 批量导入/导出
   exportUsers: (params?: any) => api.get('/admin/users/export', { params, responseType: 'blob' }),
   importUsers: (file: File) => {
@@ -328,6 +347,11 @@ export const adminApi = {
   assignTenantUsers: (id: string, data: any) => api.post(`/admin/tenants/${id}/users`, data),
   removeTenantUser: (id: string, userId: string) => api.delete(`/admin/tenants/${id}/users/${userId}`),
   getTenantStats: (id: string) => api.get(`/admin/tenants/${id}/stats`),
+  // 多租户：配置中心 / 资源配额
+  getTenantConfig: (id: string) => api.get(`/admin/tenants/${id}/config`),
+  updateTenantConfig: (id: string, data: any) => api.put(`/admin/tenants/${id}/config`, data),
+  getTenantQuota: (id: string) => api.get(`/admin/tenants/${id}/quota`),
+  updateTenantQuota: (id: string, data: any) => api.put(`/admin/tenants/${id}/quota`, data),
   getSettings: () => api.get('/admin/settings'),
   updateSettings: (data: any) => api.put('/admin/settings', data),
   listAuditLogs: (params?: any) => api.get('/admin/audit-logs', { params }),

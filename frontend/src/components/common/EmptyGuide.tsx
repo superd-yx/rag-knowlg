@@ -14,8 +14,14 @@ interface EmptyGuideProps {
   type: 'skill' | 'agent' | 'knowledge' | 'analytics' | 'approval' | 'chat';
   /** 自定义描述 */
   description?: string;
+  /** 覆盖默认标题 */
+  title?: string;
   /** 自定义操作按钮 */
   actions?: React.ReactNode;
+  /** 覆盖默认主操作按钮点击（默认跳转到 defaultAction.href） */
+  onCreate?: () => void;
+  /** 覆盖次操作按钮点击（skill 的"浏览技能模板"/agent 的"浏览 Agent 模板"） */
+  onExplore?: () => void;
 }
 
 const GUIDE_CONFIG: Record<string, {
@@ -62,9 +68,18 @@ const GUIDE_CONFIG: Record<string, {
   },
 };
 
-export default function EmptyGuide({ type, description, actions }: EmptyGuideProps) {
+export default function EmptyGuide({ type, title, description, actions, onCreate, onExplore }: EmptyGuideProps) {
   const router = useRouter();
   const config = GUIDE_CONFIG[type] || GUIDE_CONFIG.skill;
+
+  const handlePrimary = () => {
+    if (onCreate) onCreate();
+    else if (config.defaultAction) router.push(config.defaultAction.href);
+  };
+  const handleExplore = () => {
+    if (onExplore) onExplore();
+    else router.push(type === 'skill' ? '/skill-market' : '/agent-market');
+  };
 
   return (
     <Card
@@ -80,7 +95,7 @@ export default function EmptyGuide({ type, description, actions }: EmptyGuidePro
         {config.icon}
       </div>
       <Title level={4} style={{ marginBottom: 8, color: '#333' }}>
-        {config.title}
+        {title || config.title}
       </Title>
       <Text type="secondary" style={{ display: 'block', marginBottom: 24, fontSize: 14 }}>
         {description || config.description}
@@ -92,7 +107,7 @@ export default function EmptyGuide({ type, description, actions }: EmptyGuidePro
               type="primary"
               size="large"
               icon={config.defaultAction.icon}
-              onClick={() => router.push(config.defaultAction!.href)}
+              onClick={handlePrimary}
               style={{ borderRadius: 8 }}
             >
               {config.defaultAction.label}
@@ -103,7 +118,7 @@ export default function EmptyGuide({ type, description, actions }: EmptyGuidePro
           <Button
             size="large"
             icon={<AppstoreAddOutlined />}
-            onClick={() => router.push('/skill-market')}
+            onClick={handleExplore}
             style={{ borderRadius: 8 }}
           >
             浏览技能模板
@@ -113,7 +128,7 @@ export default function EmptyGuide({ type, description, actions }: EmptyGuidePro
           <Button
             size="large"
             icon={<RobotOutlined />}
-            onClick={() => router.push('/agent-market')}
+            onClick={handleExplore}
             style={{ borderRadius: 8 }}
           >
             浏览 Agent 模板

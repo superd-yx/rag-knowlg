@@ -5,15 +5,40 @@ import type { User, ChatSession, ChatMessage, Skill, AgentTemplate } from '@/typ
 interface AuthStore {
   user: User | null;
   isAuthenticated: boolean;
+  // 平台级租户切换：当前选中租户（仅 super_admin/admin 可切换）
+  currentTenantId: string | null;
+  canSwitchTenant: boolean;
   setUser: (user: User) => void;
+  setCurrentTenantId: (id: string | null) => void;
   logout: () => void;
+}
+
+function readStoredTenant(): string | null {
+  if (typeof window === 'undefined') return null;
+  return localStorage.getItem('current_tenant_id');
 }
 
 export const useAuthStore = create<AuthStore>((set) => ({
   user: null,
   isAuthenticated: false,
-  setUser: (user) => set({ user, isAuthenticated: true }),
-  logout: () => set({ user: null, isAuthenticated: false }),
+  currentTenantId: readStoredTenant(),
+  canSwitchTenant: false,
+  setUser: (user) => set({
+    user,
+    isAuthenticated: true,
+    canSwitchTenant: user?.role === 'super_admin' || user?.role === 'admin',
+  }),
+  setCurrentTenantId: (id) => {
+    if (typeof window !== 'undefined') {
+      if (id) localStorage.setItem('current_tenant_id', id);
+      else localStorage.removeItem('current_tenant_id');
+    }
+    set({ currentTenantId: id });
+  },
+  logout: () => {
+    if (typeof window !== 'undefined') localStorage.removeItem('current_tenant_id');
+    set({ user: null, isAuthenticated: false, currentTenantId: null, canSwitchTenant: false });
+  },
 }));
 
 interface UIStore {

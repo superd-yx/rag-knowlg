@@ -135,6 +135,24 @@ def _check_session_owner(session, current_user):
         raise HTTPException(status_code=404, detail="会话不存在")
 
 
+async def _chat_tenant_scope(db: AsyncSession, current_user: dict):
+    """当前生效的会话租户作用域 UUID。
+
+    显式切换租户后返回选中租户；否则实时查 DB 用户归属租户（避免 JWT 中 tenant_id 快照过期
+    导致错用到其他租户）。无租户返回 None。
+    """
+    switched = current_user.get("switched_tenant_id")
+    if switched:
+        return uuid.UUID(switched)
+    try:
+        u = await db.get(User, uuid.UUID(current_user["user_id"]))
+        if u and u.tenant_id:
+            return u.tenant_id
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 async def _knowledge_fingerprint(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> str:
     """计算租户知识库版本指纹：MAX(updated_at) + 总 chunk 数 + RAG 缓存版本
 
@@ -278,10 +296,11 @@ async def _build_user_context(db: AsyncSession, current_user: dict, tenant_id: O
     """
     user_id = current_user.get("user_id")
     role = current_user.get("role", "user")
+    switched_tenant_id = current_user.get("switched_tenant_id")
 
     # super_admin 无过滤
     if role == "super_admin":
-        return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": "*"}
+        return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": "*", "switched_tenant_id": switched_tenant_id}
 
     # 普通用户：先查 Redis 缓存
     cache_key = f"user:kb_memberships:{user_id}"
@@ -290,7 +309,7 @@ async def _build_user_context(db: AsyncSession, current_user: dict, tenant_id: O
         cached = await redis.get(cache_key)
         if cached:
             import json as _json
-            return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": set(_json.loads(cached))}
+            return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": set(_json.loads(cached)), "switched_tenant_id": switched_tenant_id}
     except Exception as e:
         logger.warning(f"读取用户 KB 成员资格缓存失败: {e}")
 
@@ -315,7 +334,7 @@ async def _build_user_context(db: AsyncSession, current_user: dict, tenant_id: O
     except Exception as e:
         logger.warning(f"写入用户 KB 成员资格缓存失败: {e}")
 
-    return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": kb_ids}
+    return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": kb_ids, "switched_tenant_id": switched_tenant_id}
 
 
 async def _get_tenant_cache_threshold(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> float:
@@ -595,10 +614,22 @@ async def list_sessions(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取会话列表"""
+    """获取会话列表（本轮会话始终限本人；显式切换租户后按选中租户过滤）"""
     user_id = uuid.UUID(current_user["user_id"])
+    # 会话列表作用域：显式切租户→选中租户；全局角色未切换→本人全部会话（不限租户，避免历史被过滤空）；
+    # 其他角色→归属租户
+    _sw2 = current_user.get("switched_tenant_id")
+    if _sw2:
+        scope_tid = uuid.UUID(_sw2)
+    elif current_user.get("role") in ("super_admin", "admin"):
+        scope_tid = None
+    else:
+        scope_tid = await _chat_tenant_scope(db, current_user)
     query = select(ChatSession).where(ChatSession.user_id == user_id)
     count_query = select(func.count()).select_from(ChatSession).where(ChatSession.user_id == user_id)
+    if scope_tid is not None:
+        query = query.where(ChatSession.tenant_id == scope_tid)
+        count_query = count_query.where(ChatSession.tenant_id == scope_tid)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
@@ -1446,8 +1477,8 @@ async def send_message(
     )
     db.add(user_msg)
     session.message_count = (session.message_count or 0) + 1
-    # 首条消息自动命名会话
-    if session.message_count == 1:
+    # 首条消息自动命名会话：标题仍为默认/"新对话" 或计数为首条都更新为问题文本，杜绝"新对话"滞留
+    if session.title is None or session.title == "新对话" or session.message_count == 1:
         session.title = data.content[:50]
     await db.flush()
     chat_messages_total.labels(tenant_id=str(session.tenant_id) if session.tenant_id else "global", role="user").inc()
@@ -1955,7 +1986,15 @@ async def send_message(
         return StreamingResponse(chitchat_stream(), media_type="text/event-stream")
 
     # 答案缓存：查询前先尝试命中
-    tenant_id = session.tenant_id
+    # 检索/缓存作用域租户：切租户后按选中租户检索；非全局角色按自身租户；全局角色未切换保持会话租户
+    # （retriever 对 super_admin/admin 未切换时维持全库语义）
+    _sw = current_user.get("switched_tenant_id")
+    if _sw:
+        tenant_id = uuid.UUID(_sw)
+    elif current_user.get("role") not in ("super_admin", "admin"):
+        tenant_id = (await _chat_tenant_scope(db, current_user)) or session.tenant_id
+    else:
+        tenant_id = session.tenant_id
     fingerprint = None
     cached = None
     query_embedding = None

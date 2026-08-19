@@ -96,6 +96,8 @@ class AgentSession(Base):
     plan: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     current_step: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     final_output: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # 生成的 docx 报告产物（AgentReportArtifact.id，可空）
+    report_artifact_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
 
     # 元数据
     total_duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
@@ -203,3 +205,70 @@ class AgentRating(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
     template: Mapped["AgentTemplate"] = relationship(back_populates="ratings")
+
+
+class AgentDataSource(Base):
+    """Agent 数据源配置：postgres | http_api | mysql | orm
+
+    各类型 config 结构（见方案文档）：
+    - postgres: {"sql": "...", "params": {...}, "max_rows": N}
+    - http_api: {"url": "...", "method": "GET", "headers": {...},
+                 "auth_type": "none|bearer|basic", "auth_config": {...},
+                 "params": {}, "json_body": {}, "timeout": N, "result_path": "..."}
+    - mysql:    {"dsn": "...", "sql": "...", "params": {...}, "max_rows": N, "timeout": N}
+    - orm:      {"model": "KnowledgeItem", "query_spec": {...}}
+    """
+    __tablename__ = "agent_data_sources"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(100), nullable=False, unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    source_type: Mapped[str] = mapped_column(String(20), nullable=False)  # postgres|http_api|mysql|orm
+    config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+
+    # 权限/状态
+    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)  # active|disabled
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class AgentDocxTemplate(Base):
+    """Agent docx 报告模板（用户上传，含 docxtpl 占位符）"""
+    __tablename__ = "agent_docx_templates"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(100), nullable=False, unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    file_path: Mapped[str] = mapped_column(String(500), nullable=False)  # data/uploads/docx_templates/{uuid}.docx
+    version: Mapped[str] = mapped_column(String(20), default="1.0", nullable=False)
+
+    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)  # active|disabled
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class AgentReportArtifact(Base):
+    """Agent 生成的 docx 报告产物"""
+    __tablename__ = "agent_report_artifacts"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    agent_session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("agent_sessions.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    file_path: Mapped[str] = mapped_column(String(500), nullable=False)  # data/uploads/reports/{session_id}.docx
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)   # 下载文件名（含 .docx）
+    file_size: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    template_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        Uuid, ForeignKey("agent_docx_templates.id", ondelete="SET NULL"), nullable=True
+    )
+    created_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

@@ -243,6 +243,15 @@ async def get_me(current_user: dict = Depends(get_current_user), db: AsyncSessio
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
 
+    # 多租户：返回用户租户归属（供前端租户管理员自服务面板定位本租户）
+    tenant_name = tenant_code = None
+    if user.tenant_id:
+        from app.models.user import Tenant
+        t = (await db.execute(select(Tenant).where(Tenant.id == user.tenant_id))).scalar_one_or_none()
+        if t:
+            tenant_name = t.name
+            tenant_code = t.code
+
     return ApiResponse(data={
         "id": str(user.id),
         "username": user.username,
@@ -251,8 +260,91 @@ async def get_me(current_user: dict = Depends(get_current_user), db: AsyncSessio
         "status": user.status,
         "display_name": user.display_name,
         "avatar": user.avatar,
+        "tenant_id": str(user.tenant_id) if user.tenant_id else None,
+        "tenant_name": tenant_name,
+        "tenant_code": tenant_code,
         "created_at": to_utc_iso(user.created_at),
     })
+
+
+@router.get("/me/tenants", response_model=ApiResponse)
+async def my_accessible_tenants(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """当前用户可访问的租户列表（平台级租户切换器数据源）
+
+    - super_admin / admin：全部启用租户
+    - 其他用户：默认归属租户 + user_tenant_access 授权的租户
+    """
+    from app.models.user import Tenant, UserTenantAccess
+    role = current_user.get("role")
+    if role in ("super_admin", "admin"):
+        rows = (await db.execute(
+            select(Tenant).where(Tenant.status == "active").order_by(Tenant.name)
+        )).scalars().all()
+        return ApiResponse(data=[{"id": str(t.id), "name": t.name, "code": t.code} for t in rows])
+
+    tenant_map: dict = {}
+    own = current_user.get("tenant_id")
+    if own:
+        t = (await db.execute(select(Tenant).where(Tenant.id == uuid.UUID(own)))).scalar_one_or_none()
+        if t and t.status == "active":
+            tenant_map[str(t.id)] = t
+    acc_tids = (await db.execute(
+        select(UserTenantAccess.tenant_id).where(UserTenantAccess.user_id == uuid.UUID(current_user["user_id"]))
+    )).scalars().all()
+    if acc_tids:
+        rows = (await db.execute(
+            select(Tenant).where(Tenant.id.in_(acc_tids), Tenant.status == "active").order_by(Tenant.name)
+        )).scalars().all()
+        for t in rows:
+            tenant_map[str(t.id)] = t
+
+    # 首次登录但无任何租户权限：默认落到系统默认租户（code='default'，否则取第一个启用租户），
+    # 保证租户切换器长驻展示并有可访问内容。
+    if not tenant_map:
+        default_tenant = (await db.execute(
+            select(Tenant).where(Tenant.status == "active", Tenant.code == "default")
+        )).scalar_one_or_none()
+        if default_tenant:
+            tenant_map[str(default_tenant.id)] = default_tenant
+        else:
+            first = (await db.execute(
+                select(Tenant).where(Tenant.status == "active").order_by(Tenant.created_at.asc()).limit(1)
+            )).scalars().first()
+            if first:
+                tenant_map[str(first.id)] = first
+
+    return ApiResponse(data=[{"id": str(t.id), "name": t.name, "code": t.code} for t in tenant_map.values()])
+
+
+@router.get("/tenant-options", response_model=ApiResponse)
+async def tenant_options(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """全部启用租户（供租户切换器"申请租户"选择），标注当前用户是否已可访问"""
+    from app.models.user import Tenant, UserTenantAccess
+    rows = (await db.execute(
+        select(Tenant).where(Tenant.status == "active").order_by(Tenant.name)
+    )).scalars().all()
+    role = current_user.get("role")
+    accessible_ids: set = set()
+    if role in ("super_admin", "admin"):
+        accessible_ids = {str(t.id) for t in rows}
+    else:
+        own = current_user.get("tenant_id")
+        if own:
+            accessible_ids.add(str(own))
+        acc = (await db.execute(
+            select(UserTenantAccess.tenant_id).where(UserTenantAccess.user_id == uuid.UUID(current_user["user_id"]))
+        )).scalars().all()
+        accessible_ids.update(str(x) for x in acc)
+    return ApiResponse(data=[
+        {"id": str(t.id), "name": t.name, "code": t.code, "accessible": str(t.id) in accessible_ids}
+        for t in rows
+    ])
 
 
 @router.put("/me/password", response_model=ApiResponse)

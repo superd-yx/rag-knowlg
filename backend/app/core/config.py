@@ -205,6 +205,15 @@ class Settings(BaseSettings):
     # 满足等保 2.0 三级防篡改存储要求
     AUDIT_ARCHIVE_WORM_ENABLED: bool = False
 
+    # ===== Agent 数据源 + docx 报告生成 =====
+    REPORT_DIR: str = "data/uploads/reports"              # 生成 docx 报告落盘目录
+    DOCX_TEMPLATE_DIR: str = "data/uploads/docx_templates"  # docx 模板文件目录
+    DATA_SOURCE_MAX_ROWS: int = 500                       # 单次数据源查询最大行数
+    DATA_SOURCE_TIMEOUT: int = 15                         # 数据源查询超时（秒）
+    DATA_SOURCE_ALLOWED_API_HOSTS: list = []              # HTTP API 数据源 SSRF 白名单（空=放行+告警日志）
+    DOCX_CHART_ENABLED: bool = True                       # 是否启用报告图表生成
+    DOCX_CHART_DPI: int = 150                             # 图表 PNG 分辨率
+
     class Config:
         env_file = ".env"
         case_sensitive = True

@@ -4,7 +4,9 @@ import { Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message, T
 import { PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined, SettingOutlined, DownloadOutlined, UploadOutlined, HistoryOutlined, CloudServerOutlined, UserOutlined, ApartmentOutlined } from '@ant-design/icons';
 import { adminApi } from '@/services/api';
 import { User } from '@/types';
+import { useAuthStore } from '@/stores';
 import TenantManagement from '@/components/admin/TenantManagement';
+import TenantAdminSelfDashboard from '@/components/admin/TenantAdminSelfDashboard';
 
 const { Text } = Typography;
 
@@ -17,6 +19,7 @@ const ROLE_LABELS: Record<string, string> = {
   editor: '编辑者',
   viewer: '只读用户',
   api_user: 'API用户',
+  tenant_admin: '租户管理员',
 };
 const PERMISSION_LABELS: Record<string, string> = {
   'knowledge:view': '知识条目查看',
@@ -31,9 +34,16 @@ const PERMISSION_LABELS: Record<string, string> = {
   'system:config': '系统配置',
   'audit:view': '审计日志查看',
   'analytics:view': '数据看板查看',
+  'tenant:manage': '租户管理',
+  'tenant:user:manage': '管理本租户用户',
+  'tenant:config:view': '查看本租户配置',
+  'tenant:config:edit': '编辑本租户配置',
+  'tenant:analytics:view': '查看本租户数据看板',
 };
 
 export default function AdminPage() {
+  const { user, currentTenantId } = useAuthStore();
+  const isTenantAdmin = user?.role === 'tenant_admin';
   const [users, setUsers] = useState<User[]>([]);
   const [loading, setLoading] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(false);
@@ -81,10 +91,13 @@ export default function AdminPage() {
   const [userSearchOptions, setUserSearchOptions] = useState<{ label: string; value: string }[]>([]);
 
   useEffect(() => {
+    // 登录状态就绪后加载；切换账号/租户时依赖变化自动重载，避免需手动刷新
+    if (!user) return;
     loadUsers();
     loadRoles();
     loadTenantOptions();
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, currentTenantId]);
 
   const loadTenantOptions = async () => {
     try {
@@ -233,7 +246,7 @@ export default function AdminPage() {
     }
   };
 
-  const handleOpenEdit = (user: User) => {
+  const handleOpenEdit = async (user: User) => {
     setEditingUser(user);
     editForm.setFieldsValue({
       display_name: user.display_name,
@@ -242,7 +255,13 @@ export default function AdminPage() {
       role: user.role,
       status: user.status,
       tenant_id: (user as any).tenant_id || undefined,
+      tenant_access: [],
     });
+    // 多租户授权：加载用户当前可访问的租户
+    try {
+      const r = await adminApi.getUserTenantAccess(user.id);
+      editForm.setFieldsValue({ tenant_access: r.data?.data?.tenant_ids || [] });
+    } catch { /* 忽略 */ }
     setEditModalOpen(true);
   };
 
@@ -250,6 +269,13 @@ export default function AdminPage() {
     try {
       const values = await editForm.validateFields();
       await adminApi.updateUser(editingUser!.id, { ...values, tenant_id: values.tenant_id ?? null });
+      // 保存多租户访问授权
+      try {
+        await adminApi.setUserTenantAccess(editingUser!.id, values.tenant_access || []);
+      } catch (err: any) {
+        message.error(err?.response?.data?.detail || '保存可访问租户失败');
+        return;
+      }
       message.success('用户已更新');
       setEditModalOpen(false);
       setEditingUser(null);
@@ -438,14 +464,17 @@ export default function AdminPage() {
             />
           </Card>
         </Tabs.TabPane>
-        <Tabs.TabPane tab="角色权限" key="roles">
-          <Card>
-            <Table columns={roleColumns} dataSource={roles} rowKey="role" pagination={false} />
-          </Card>
+        {!isTenantAdmin && (
+          <Tabs.TabPane tab="角色权限" key="roles">
+            <Card>
+              <Table columns={roleColumns} dataSource={roles} rowKey="role" pagination={false} />
+            </Card>
+          </Tabs.TabPane>
+        )}
+        <Tabs.TabPane tab={<span><ApartmentOutlined /> {isTenantAdmin ? '租户设置' : '租户管理'}</span>} key="tenants">
+          {isTenantAdmin ? <TenantAdminSelfDashboard /> : <TenantManagement />}
         </Tabs.TabPane>
-        <Tabs.TabPane tab={<span><ApartmentOutlined /> 租户管理</span>} key="tenants">
-          <TenantManagement />
-        </Tabs.TabPane>
+        {!isTenantAdmin && (
         <Tabs.TabPane tab={<span><CloudServerOutlined /> 系统配置</span>} key="config">
           <Card loading={configLoading} title="系统配置">
             <Descriptions column={1} bordered size="small">
@@ -504,6 +533,8 @@ export default function AdminPage() {
             </Button>
           </Card>
         </Tabs.TabPane>
+        )}
+        {!isTenantAdmin && (
         <Tabs.TabPane tab={<span><HistoryOutlined /> 用户活动</span>} key="activity">
           <Card>
             <div style={{ marginBottom: 16 }}>
@@ -557,6 +588,7 @@ export default function AdminPage() {
             />
           </Card>
         </Tabs.TabPane>
+        )}
       </Tabs>
 
       <Modal title="添加用户" open={createModalOpen} onOk={handleCreateUser} onCancel={() => setCreateModalOpen(false)} styles={{ body: { overscrollBehavior: 'contain' } }}>
@@ -605,6 +637,17 @@ export default function AdminPage() {
               placeholder="选择租户（留空表示无租户）"
               options={tenantOptions}
               notFoundContent="暂无租户，请先在「租户管理」中创建"
+            />
+          </Form.Item>
+          <Form.Item name="tenant_access" label="可访问租户（多租户切换）"
+            extra="除所属租户外，该用户可在这些租户间切换；super_admin/admin 自动拥有全部租户">
+            <Select
+              mode="multiple"
+              allowClear
+              placeholder="选择该用户可切换的租户"
+              options={tenantOptions}
+              optionFilterProp="label"
+              notFoundContent="暂无租户"
             />
           </Form.Item>
           <Form.Item name="status" label="状态">

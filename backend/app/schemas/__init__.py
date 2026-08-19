@@ -570,6 +570,9 @@ class AgentTemplateCreate(BaseModel):
     icon: str = Field(default="RobotOutlined", max_length=50)
     allowed_skill_ids: List[str] = Field(default_factory=list)
     allowed_tool_types: List[str] = Field(default_factory=list)
+    # Agent 报告生成：数据源 / docx 模板
+    data_source_ids: List[str] = Field(default_factory=list)
+    docx_template_ids: List[str] = Field(default_factory=list)
     enable_rag: bool = True
     enable_memory: bool = True
     task_type: Optional[str] = None
@@ -589,6 +592,8 @@ class AgentTemplateUpdate(BaseModel):
     icon: Optional[str] = Field(default=None, max_length=50)
     allowed_skill_ids: Optional[List[str]] = None
     allowed_tool_types: Optional[List[str]] = None
+    data_source_ids: Optional[List[str]] = None
+    docx_template_ids: Optional[List[str]] = None
     enable_rag: Optional[bool] = None
     enable_memory: Optional[bool] = None
     task_type: Optional[str] = None
@@ -611,6 +616,8 @@ class AgentTemplateResponse(UTCSchema):
     icon: str
     allowed_skill_ids: list
     allowed_tool_types: list
+    data_source_ids: list = Field(default_factory=list)
+    docx_template_ids: list = Field(default_factory=list)
     enable_rag: bool
     enable_memory: bool
     task_type: Optional[str]
@@ -736,6 +743,7 @@ class AgentSessionResponse(UTCSchema):
     plan: dict
     current_step: int
     final_output: Optional[str]
+    report_artifact_id: Optional[UUID] = None
     total_duration_ms: Optional[int]
     total_tokens: int
     tool_call_count: int
@@ -781,6 +789,78 @@ class AutoPlanResponse(BaseModel):
     steps: list
     system_prompt: str
     task_type: str
+
+
+# ========== Agent 数据源 ==========
+class AgentDataSourceCreate(BaseModel):
+    name: str = Field(..., max_length=100, description="数据源唯一标识名")
+    display_name: str = Field(..., max_length=200)
+    description: Optional[str] = None
+    source_type: str = Field(..., pattern="^(postgres|http_api|mysql|orm)$")
+    config: dict = Field(default_factory=dict)
+    status: str = Field(default="active", max_length=20)
+
+
+class AgentDataSourceUpdate(BaseModel):
+    display_name: Optional[str] = Field(default=None, max_length=200)
+    description: Optional[str] = None
+    config: Optional[dict] = None
+    status: Optional[str] = Field(default=None, max_length=20)
+
+
+class AgentDataSourceResponse(UTCSchema):
+    id: UUID
+    name: str
+    display_name: str
+    description: Optional[str]
+    source_type: str
+    config: dict
+    owner_id: Optional[UUID]
+    tenant_id: Optional[UUID]
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class AgentDataSourceTestRequest(BaseModel):
+    """数据源试运行：可选覆盖运行时上下文（user/session）"""
+    inject: dict = Field(default_factory=dict, description="运行时注入 {{user.*}} / {{session.*}} 参数覆盖")
+
+
+class AgentDataSourceTestResponse(BaseModel):
+    success: bool
+    columns: list = Field(default_factory=list)
+    rows: list = Field(default_factory=list)
+    row_count: int = 0
+    elapsed_ms: int = 0
+    error: Optional[str] = None
+
+
+# ========== Agent docx 模板 ==========
+class AgentDocxTemplateResponse(UTCSchema):
+    id: UUID
+    name: str
+    display_name: str
+    description: Optional[str]
+    file_path: Optional[str] = None
+    version: str
+    owner_id: Optional[UUID]
+    tenant_id: Optional[UUID]
+    status: str
+    created_at: datetime
+    updated_at: datetime
+
+
+# ========== Agent 报告产物 ==========
+class AgentReportArtifactResponse(UTCSchema):
+    id: UUID
+    agent_session_id: Optional[UUID]
+    filename: str
+    file_size: int
+    mime_type: str
+    template_id: Optional[UUID]
+    created_by: Optional[UUID]
+    created_at: datetime
 
 
 # ========== Agent 执行历史对比 ==========

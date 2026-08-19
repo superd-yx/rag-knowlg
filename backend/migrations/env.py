@@ -14,6 +14,8 @@ from app.core.config import settings
 from app.core.database import Base
 # 导入所有 model 以便 autogenerate 能检测到
 from app.models import user, knowledge, chat, approval, analytics, skill  # noqa
+from app.models import tenant_config  # noqa: F401  多租户配置/配额
+from app.models import system_config  # noqa: F401  全局系统配置
 
 config = context.config
 

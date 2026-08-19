@@ -4,7 +4,7 @@
 import uuid
 from datetime import datetime
 from typing import Optional
-from sqlalchemy import String, Boolean, DateTime, ForeignKey, func, Uuid, JSON, Float
+from sqlalchemy import String, Boolean, DateTime, ForeignKey, func, Uuid, JSON, Float, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
 
@@ -47,3 +47,20 @@ class User(Base):
     department: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
 
     tenant: Mapped["Tenant"] = relationship(back_populates="users")
+
+
+class UserTenantAccess(Base):
+    """用户-多租户访问授权
+
+    用户除了默认归属租户(users.tenant_id)外，可被额外授权访问其他租户，
+    用于平台级租户切换（前端切换器 + 后端 X-Tenant-Id 校验）。
+    super_admin/admin 视为可访问所有租户，无需此表记录。
+    """
+    __tablename__ = "user_tenant_access"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("tenants.id", ondelete="CASCADE"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("user_id", "tenant_id", name="uq_user_tenant_access"),)

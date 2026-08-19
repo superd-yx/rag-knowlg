@@ -49,7 +49,7 @@ class HybridRetriever:
     # ==================== A4: 密级权限过滤辅助方法 ====================
 
     def _build_milvus_filter(self, user_context: Optional[Dict[str, Any]]) -> Optional[str]:
-        """构造 Milvus filter_expr：super_admin 无过滤，普通 user 按 tenant_id 过滤
+        """构造 Milvus filter_expr：默认按 tenant_id 隔离；显式切换租户时即使 super_admin 也按其过滤。
 
         源头过滤策略：仅按 tenant_id 隔离租户（cross-tenant 不可见）。
         confidential/secret 的 KB 成员资格检查在 _post_filter_by_permission 中完成
@@ -57,6 +57,10 @@ class HybridRetriever:
         """
         if not user_context:
             return None
+        # 平台级切租户：super_admin/admin 切租户后也按其过滤，避免跨租户检索泄漏
+        switched = user_context.get("switched_tenant_id")
+        if switched:
+            return f'tenant_id == "{switched}"'
         role = user_context.get("role")
         if role in ("super_admin", "admin"):
             return None
@@ -67,9 +71,12 @@ class HybridRetriever:
         return f'tenant_id == "{tenant_id}"'
 
     def _build_es_filter(self, user_context: Optional[Dict[str, Any]]) -> Optional[Dict]:
-        """构造 ES filters：super_admin 无过滤，普通 user 按 tenant_id 过滤"""
+        """构造 ES filters：默认按 tenant_id 隔离；显式切租户时 super_admin 同样按其过滤"""
         if not user_context:
             return None
+        switched = user_context.get("switched_tenant_id")
+        if switched:
+            return {"tenant_id": switched}
         role = user_context.get("role")
         if role in ("super_admin", "admin"):
             return None

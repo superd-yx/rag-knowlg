@@ -1061,7 +1061,7 @@ export default function SkillMarketPage() {
                 </div>
                 <Spin spinning={marketLoading}>
                   {marketSkills.length === 0 && !marketLoading ? (
-                    <EmptyGuide type="skill" />
+                    <EmptyGuide type="skill" onCreate={() => { setActiveTab('my'); setTimeout(handleOpenCreateSkill, 0); }} onExplore={() => setActiveTab('templates')} />
                   ) : (
                     <>
                       <Row gutter={[24, 24]}>
@@ -1142,7 +1142,7 @@ export default function SkillMarketPage() {
                 <Spin spinning={myLoading}>
                   {filteredMySkills.length === 0 && !myLoading ? (
                     mySkills.length === 0 ? (
-                      <EmptyGuide type="skill" />
+                      <EmptyGuide type="skill" onCreate={() => { setActiveTab('my'); setTimeout(handleOpenCreateSkill, 0); }} onExplore={() => setActiveTab('templates')} />
                     ) : (
                       <Card style={{ textAlign: 'center', padding: '40px 0', borderRadius: 14 }}>
                         <Empty description="没有匹配的技能，尝试调整筛选条件" />
@@ -1216,7 +1216,7 @@ export default function SkillMarketPage() {
                 <Spin spinning={templateLoading}>
                   {filteredTemplates.length === 0 && !templateLoading ? (
                     templates.length === 0 ? (
-                      <EmptyGuide type="skill" description="创建技能模板，让团队成员快速复用标准化技能配置" />
+                      <EmptyGuide type="skill" title="还没有 Agent，点击右上角创建" onCreate={() => { setActiveTab('my'); setTimeout(handleOpenCreateSkill, 0); }} onExplore={() => setActiveTab('templates')} description="点击右上角「创建技能」创建您的专属技能，或从模板快速开始" />
                     ) : (
                       <Card style={{ textAlign: 'center', padding: '40px 0', borderRadius: 14 }}>
                         <Empty description="没有匹配的模板，尝试调整筛选条件" />

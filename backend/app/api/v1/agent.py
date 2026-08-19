@@ -6,17 +6,22 @@ Agent API 接口 - Phase 1 MVP
 - Agent 执行（流式 SSE）
 - Agent 会话查询
 - 步骤查询
+- 数据源管理（postgres/http_api/mysql/orm）
+- docx 报告模板管理
+- 生成报告下载
 """
+import os
 import uuid
 from typing import Optional, List, Tuple
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
+from fastapi.responses import StreamingResponse, FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, or_
 from app.core.database import get_db
 from app.core.security import get_current_user, PermissionChecker
 from app.models.agent import (
     AgentTemplate, AgentSession, AgentStep, AgentRating, AgentMember, AgentTaskType,
+    AgentDataSource, AgentDocxTemplate, AgentReportArtifact,
 )
 from app.models.user import User
 from app.schemas import (
@@ -28,7 +33,11 @@ from app.schemas import (
     AgentMemberCreate, AgentMemberResponse,
     AgentTaskTypeCreate, AgentTaskTypeUpdate, AgentTaskTypeResponse,
     AgentSessionCompareRequest,
+    AgentDataSourceCreate, AgentDataSourceUpdate, AgentDataSourceResponse,
+    AgentDataSourceTestRequest, AgentDataSourceTestResponse,
+    AgentDocxTemplateResponse, AgentReportArtifactResponse,
 )
+from app.core.config import settings
 from app.core.logging import logger
 
 router = APIRouter()
@@ -176,6 +185,7 @@ _TASK_TYPE_DESCRIPTIONS = {
     "compare_analysis": "对比分析与差异识别",
     "fault_diagnosis": "设备故障诊断与排查",
     "report_generate": "结构化报告生成",
+    "data_report": "数据拉取与 docx 报告生成",
     "single_skill": "技能调用执行",
     "free_qa": "知识库问答",
 }
@@ -223,7 +233,7 @@ async def _call_llm_for_plan(prompt: str) -> list:
             if not isinstance(s, dict):
                 continue
             tool_type = str(s.get("tool_type") or "function")
-            if tool_type not in ("rag_search", "prompt_skill", "function"):
+            if tool_type not in ("rag_search", "prompt_skill", "function", "data_source", "docx_render"):
                 tool_type = "function"
             normalized.append({
                 "step_name": str(s.get("step_name") or "")[:200],
@@ -792,6 +802,8 @@ async def create_template(
         icon=data.icon,
         allowed_skill_ids=data.allowed_skill_ids,
         allowed_tool_types=data.allowed_tool_types,
+        data_source_ids=data.data_source_ids,
+        docx_template_ids=data.docx_template_ids,
         enable_rag=data.enable_rag,
         enable_memory=data.enable_memory,
         task_type=data.task_type,
@@ -830,7 +842,8 @@ async def update_template(
 
     update_fields = [
         "display_name", "description", "icon", "allowed_skill_ids",
-        "allowed_tool_types", "enable_rag", "enable_memory",
+        "allowed_tool_types", "data_source_ids", "docx_template_ids",
+        "enable_rag", "enable_memory",
         "task_type", "plan_template", "max_steps", "max_duration_ms",
         "llm_config", "system_prompt", "visibility", "status", "schedule",
     ]
@@ -1129,6 +1142,16 @@ async def get_agent_stats(
     """
     user_id = uuid.UUID(current_user["user_id"])
 
+    # 执行统计按当前生效租户隔离：切租户→选中；非全局角色→其实时归属租户；全局角色未切→全部
+    scope_tid = None
+    _sw = current_user.get("switched_tenant_id")
+    if _sw:
+        scope_tid = uuid.UUID(_sw)
+    elif current_user.get("role") not in ("super_admin", "admin"):
+        from app.models.user import User
+        u = await db.get(User, user_id)
+        scope_tid = u.tenant_id if u else None
+
     market_count = (await db.execute(
         select(func.count()).select_from(AgentTemplate).where(
             AgentTemplate.status == "published",
@@ -1143,14 +1166,13 @@ async def get_agent_stats(
     template_count = (await db.execute(
         select(func.count()).select_from(AgentTemplate)
     )).scalar() or 0
-    exec_count = (await db.execute(
-        select(func.count()).select_from(AgentSession)
-    )).scalar() or 0
-    success_count = (await db.execute(
-        select(func.count()).select_from(AgentSession).where(
-            AgentSession.status == "completed"
-        )
-    )).scalar() or 0
+    _exec_q = select(func.count()).select_from(AgentSession)
+    _success_q = select(func.count()).select_from(AgentSession).where(AgentSession.status == "completed")
+    if scope_tid is not None:
+        _exec_q = _exec_q.where(AgentSession.tenant_id == scope_tid)
+        _success_q = _success_q.where(AgentSession.tenant_id == scope_tid)
+    exec_count = (await db.execute(_exec_q)).scalar() or 0
+    success_count = (await db.execute(_success_q)).scalar() or 0
 
     success_rate = round(success_count / exec_count * 100, 2) if exec_count > 0 else 0.0
 
@@ -1303,6 +1325,8 @@ async def copy_orchestration_template(
         icon=source.icon,
         allowed_skill_ids=source.allowed_skill_ids,
         allowed_tool_types=source.allowed_tool_types,
+        data_source_ids=source.data_source_ids,
+        docx_template_ids=source.docx_template_ids,
         enable_rag=source.enable_rag,
         enable_memory=source.enable_memory,
         task_type=source.task_type,
@@ -1406,3 +1430,303 @@ async def compare_sessions(
         "steps_diff": steps_diff,
         "summary": summary,
     })
+
+
+# ==================== Agent 数据源管理 ====================
+
+def _get_ds_tenant_filter(tenant_id: Optional[uuid.UUID]):
+    """数据源/模板租户过滤：系统级 + 同租户"""
+    if tenant_id is None:
+        return None
+    return or_(AgentDataSource.tenant_id == tenant_id, AgentDataSource.tenant_id.is_(None))
+
+
+async def _require_ds_owner_or_admin(ds, current_user: dict) -> None:
+    """数据源修改/删除权限：owner 或全局管理员"""
+    if not ds:
+        raise HTTPException(status_code=404, detail="数据源不存在")
+    role = current_user.get("role")
+    if role in ("super_admin", "admin"):
+        return
+    if ds.owner_id and ds.owner_id == uuid.UUID(current_user["user_id"]):
+        return
+    raise HTTPException(status_code=403, detail="您没有权限操作该数据源")
+
+
+@router.get("/data-sources", response_model=List[AgentDataSourceResponse])
+async def list_data_sources(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取数据源列表（系统级 + 同租户，status=active）"""
+    query = select(AgentDataSource).where(AgentDataSource.status == "active")
+    tenant_id = current_user.get("tenant_id")
+    tenant_filter = _get_ds_tenant_filter(tenant_id)
+    if tenant_filter is not None:
+        query = query.where(tenant_filter)
+    query = query.order_by(AgentDataSource.created_at.asc())
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.post("/data-sources", response_model=AgentDataSourceResponse)
+async def create_data_source(
+    data: AgentDataSourceCreate,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """创建数据源（admin）"""
+    existing = await db.execute(select(AgentDataSource).where(AgentDataSource.name == data.name))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"数据源 name '{data.name}' 已存在")
+    ds = AgentDataSource(
+        name=data.name,
+        display_name=data.display_name,
+        description=data.description,
+        source_type=data.source_type,
+        config=data.config,
+        status=data.status,
+        owner_id=uuid.UUID(current_user["user_id"]),
+        tenant_id=current_user.get("tenant_id"),
+    )
+    db.add(ds)
+    await db.commit()
+    await db.refresh(ds)
+    return ds
+
+
+@router.put("/data-sources/{ds_id}", response_model=AgentDataSourceResponse)
+async def update_data_source(
+    ds_id: uuid.UUID,
+    data: AgentDataSourceUpdate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新数据源（owner/admin）"""
+    ds = await db.get(AgentDataSource, ds_id)
+    await _require_ds_owner_or_admin(ds, current_user)
+    if data.display_name is not None:
+        ds.display_name = data.display_name
+    if data.description is not None:
+        ds.description = data.description
+    if data.config is not None:
+        ds.config = data.config
+    if data.status is not None:
+        ds.status = data.status
+    await db.commit()
+    await db.refresh(ds)
+    return ds
+
+
+@router.delete("/data-sources/{ds_id}", response_model=ApiResponse)
+async def delete_data_source(
+    ds_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除数据源（owner/admin；被 Agent 模板引用时拒绝）"""
+    ds = await db.get(AgentDataSource, ds_id)
+    await _require_ds_owner_or_admin(ds, current_user)
+    # 检查是否被 Agent 模板引用
+    templates = (await db.execute(
+        select(AgentTemplate).where(
+            AgentTemplate.data_source_ids != None,  # noqa: E711
+        )
+    )).scalars().all()
+    for t in templates:
+        if str(ds_id) in [str(x) for x in (t.data_source_ids or [])]:
+            raise HTTPException(status_code=400, detail=f"数据源正被 Agent「{t.display_name}」引用，无法删除")
+    await db.delete(ds)
+    await db.commit()
+    return ApiResponse(message="数据源已删除")
+
+
+@router.post("/data-sources/{ds_id}/test", response_model=AgentDataSourceTestResponse)
+async def test_data_source(
+    ds_id: uuid.UUID,
+    data: AgentDataSourceTestRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """试运行数据源：校验 SQL/API 连通性，返回前 N 行"""
+    ds = await db.get(AgentDataSource, ds_id)
+    if not ds or ds.status != "active":
+        raise HTTPException(status_code=404, detail="数据源不存在或已禁用")
+    from app.rag.data_source_engine import data_source_engine
+    inject = data.inject or {}
+    runtime_ctx = {
+        "user": inject.get("user") or {},
+        "session": inject.get("session") or {},
+    }
+    result = await data_source_engine.execute(ds, runtime_ctx)
+    if "error" in result:
+        return AgentDataSourceTestResponse(
+            success=False, error=result["error"], elapsed_ms=result.get("elapsed_ms", 0)
+        )
+    return AgentDataSourceTestResponse(
+        success=True,
+        columns=result.get("columns", []),
+        rows=result.get("rows", []),
+        row_count=result.get("row_count", 0),
+        elapsed_ms=result.get("elapsed_ms", 0),
+    )
+
+
+# ==================== Agent docx 模板管理 ====================
+
+def _get_docx_tpl_tenant_filter(tenant_id: Optional[uuid.UUID]):
+    if tenant_id is None:
+        return None
+    return or_(AgentDocxTemplate.tenant_id == tenant_id, AgentDocxTemplate.tenant_id.is_(None))
+
+
+async def _require_docx_tpl_owner_or_admin(tpl, current_user: dict) -> None:
+    if not tpl:
+        raise HTTPException(status_code=404, detail="docx 模板不存在")
+    role = current_user.get("role")
+    if role in ("super_admin", "admin"):
+        return
+    if tpl.owner_id and tpl.owner_id == uuid.UUID(current_user["user_id"]):
+        return
+    raise HTTPException(status_code=403, detail="您没有权限操作该模板")
+
+
+@router.get("/docx-templates", response_model=List[AgentDocxTemplateResponse])
+async def list_docx_templates(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取 docx 报告模板列表（系统级 + 同租户，status=active）"""
+    query = select(AgentDocxTemplate).where(AgentDocxTemplate.status == "active")
+    tenant_id = current_user.get("tenant_id")
+    tenant_filter = _get_docx_tpl_tenant_filter(tenant_id)
+    if tenant_filter is not None:
+        query = query.where(tenant_filter)
+    query = query.order_by(AgentDocxTemplate.created_at.asc())
+    result = await db.execute(query)
+    return result.scalars().all()
+
+
+@router.post("/docx-templates", response_model=AgentDocxTemplateResponse)
+async def upload_docx_template(
+    name: str = Form(..., max_length=100, description="模板唯一标识名"),
+    display_name: str = Form(..., max_length=200),
+    description: str = Form("", description="模板说明"),
+    file: UploadFile = File(...),
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """上传 docx 报告模板（admin；校验为合法 docx 文件）"""
+    import io
+    filename = (file.filename or "").lower()
+    if not filename.endswith(".docx"):
+        raise HTTPException(status_code=400, detail="仅支持 .docx 格式模板")
+    existing = await db.execute(select(AgentDocxTemplate).where(AgentDocxTemplate.name == name))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail=f"模板 name '{name}' 已存在")
+
+    content = await file.read()
+    if len(content) > settings.MAX_UPLOAD_SIZE:
+        raise HTTPException(status_code=400, detail="模板文件过大")
+    # 校验为合法 docx
+    try:
+        from docx import Document
+        Document(io.BytesIO(content))
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"非法 docx 文件: {e}")
+
+    os.makedirs(settings.DOCX_TEMPLATE_DIR, exist_ok=True)
+    tpl_uuid = uuid.uuid4()
+    file_path = os.path.join(settings.DOCX_TEMPLATE_DIR, f"{tpl_uuid}.docx")
+    with open(file_path, "wb") as f:
+        f.write(content)
+
+    tpl = AgentDocxTemplate(
+        id=tpl_uuid,
+        name=name,
+        display_name=display_name,
+        description=description or None,
+        file_path=file_path,
+        version="1.0",
+        owner_id=uuid.UUID(current_user["user_id"]),
+        tenant_id=current_user.get("tenant_id"),
+        status="active",
+    )
+    db.add(tpl)
+    await db.commit()
+    await db.refresh(tpl)
+    return tpl
+
+
+@router.delete("/docx-templates/{tpl_id}", response_model=ApiResponse)
+async def delete_docx_template(
+    tpl_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除 docx 模板（owner/admin；被 Agent 模板引用时拒绝）"""
+    tpl = await db.get(AgentDocxTemplate, tpl_id)
+    await _require_docx_tpl_owner_or_admin(tpl, current_user)
+    templates = (await db.execute(
+        select(AgentTemplate).where(AgentTemplate.docx_template_ids != None)  # noqa: E711
+    )).scalars().all()
+    for t in templates:
+        if str(tpl_id) in [str(x) for x in (t.docx_template_ids or [])]:
+            raise HTTPException(status_code=400, detail=f"模板正被 Agent「{t.display_name}」引用，无法删除")
+    file_path = tpl.file_path
+    await db.delete(tpl)
+    await db.commit()
+    if file_path and os.path.isfile(file_path):
+        try:
+            os.remove(file_path)
+        except Exception as e:
+            logger.warning(f"删除 docx 模板文件失败: {e}")
+    return ApiResponse(message="docx 模板已删除")
+
+
+@router.post("/docx-templates/{tpl_id}/preview", response_model=ApiResponse)
+async def preview_docx_template(
+    tpl_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """预览 docx 模板：复用 parse_document_content 解析文本（含表格）"""
+    tpl = await db.get(AgentDocxTemplate, tpl_id)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="docx 模板不存在")
+    if not os.path.isfile(tpl.file_path):
+        raise HTTPException(status_code=404, detail="模板文件不存在")
+    try:
+        from app.api.v1.knowledge import parse_document_content
+        with open(tpl.file_path, "rb") as f:
+            content = f.read()
+        text = await parse_document_content(content, "docx", tpl.file_path)
+        return ApiResponse(data={"name": tpl.name, "display_name": tpl.display_name, "content": text[:20000]})
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"模板预览失败: {e}")
+
+
+# ==================== 生成报告下载 ====================
+
+@router.get("/sessions/{session_id}/report")
+async def download_report(
+    session_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """下载 Agent 生成的 docx 报告"""
+    session = await db.get(AgentSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if session.user_id != uuid.UUID(current_user["user_id"]) and current_user.get("role") not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="无权查看他人会话")
+    if not session.report_artifact_id:
+        raise HTTPException(status_code=404, detail="该会话未生成报告")
+    artifact = await db.get(AgentReportArtifact, session.report_artifact_id)
+    if not artifact or not os.path.isfile(artifact.file_path):
+        raise HTTPException(status_code=404, detail="报告文件不存在")
+    return FileResponse(
+        artifact.file_path,
+        filename=artifact.filename,
+        media_type=artifact.mime_type or "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )

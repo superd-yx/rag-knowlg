@@ -71,6 +71,9 @@ openpyxl==3.1.0
 python-pptx==0.6.23
 Pillow==10.4.0
 reportlab==4.2.5  # 合规报表 PDF 导出
+docxtpl==0.16.8  # Agent docx 模板渲染（Jinja2 占位符/循环）
+matplotlib==3.8.4  # Agent 报告图表生成（Agg 后端）
+pymysql==1.1.1  # MySQL 数据源（sqlalchemy 方言）
 
 # 异步HTTP
 httpx==0.27.0

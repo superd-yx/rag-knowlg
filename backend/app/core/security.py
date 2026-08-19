@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, List
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, status, Header
 from fastapi.security import OAuth2PasswordBearer
 from app.core.config import settings
 from app.core.logging import logger
@@ -355,7 +355,10 @@ def parse_saml_response(saml_response_b64: str) -> Optional[dict]:
         return None
 
 
-async def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
+async def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    x_tenant: Optional[str] = Header(None, alias="X-Tenant-Id"),
+) -> dict:
     payload = decode_token(token)
     if payload.get("type") != "access":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="无效的令牌类型")
@@ -377,7 +380,67 @@ async def get_current_user(token: str = Depends(oauth2_scheme)) -> dict:
             logger.warning(f"[安全] 令牌黑名单校验异常, 失败-关闭拒绝认证: {exc}")
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="认证服务不可用")
 
-    return {"user_id": user_id, "tenant_id": payload.get("tenant_id"), "role": payload.get("role")}
+    role = payload.get("role")
+    tenant_id = payload.get("tenant_id")
+    # 平台级租户切换：可切换到"当前用户可访问的租户"。
+    # 规则 —— super_admin/admin 可切换所有启用租户；其他用户可切换其被授权(user_tenant_access)
+    # 或本身份租户的租户（多租户用户）。无权/停用则拒绝（before 亦不回退为）
+    # switched_tenant_id 标记显式切换，供各模块作用域辅助识别。
+    switched_tenant_id = None
+    if x_tenant:
+        try:
+            requested = uuid.UUID(x_tenant)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="无效的租户ID")
+        if str(requested) != (tenant_id or ""):
+            if not await _tenant_switch_allowed(user_id, role, requested):
+                raise HTTPException(status_code=400, detail="无权访问该租户或租户已停用")
+        switched_tenant_id = str(requested)
+        tenant_id = switched_tenant_id
+
+    return {
+        "user_id": user_id,
+        "tenant_id": tenant_id,
+        "role": role,
+        "switched_tenant_id": switched_tenant_id,
+    }
+
+
+async def _tenant_is_active(tid: uuid.UUID) -> bool:
+    """校验租户是否存在且启用"""
+    from sqlalchemy import select
+    from app.core.database import async_session_factory
+    from app.models.user import Tenant
+    try:
+        async with async_session_factory() as db:
+            row = (await db.execute(select(Tenant).where(Tenant.id == tid))).scalar_one_or_none()
+            return bool(row and row.status == "active")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _tenant_switch_allowed(user_id: str, role: Optional[str], tid: uuid.UUID) -> bool:
+    """判断用户是否可以切换到目标租户。
+
+    - super_admin / admin：任意启用租户
+    - 其他用户：须在 user_tenant_access 授权表中被授予该租户访问权
+    """
+    if role in ("super_admin", "admin"):
+        return await _tenant_is_active(tid)
+    from sqlalchemy import select
+    from app.core.database import async_session_factory
+    from app.models.user import UserTenantAccess
+    try:
+        async with async_session_factory() as db:
+            row = (await db.execute(
+                select(UserTenantAccess).where(
+                    UserTenantAccess.user_id == uuid.UUID(user_id),
+                    UserTenantAccess.tenant_id == tid,
+                )
+            )).scalar_one_or_none()
+            return row is not None
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # ========== S-9 / S-10: Redis 安全辅助函数 ==========
@@ -459,18 +522,30 @@ async def is_token_blacklisted(jti: str) -> bool:
 
 
 class PermissionChecker:
-    """权限校验器"""
+    """权限校验器
 
-    def __init__(self, required_permissions: List[str]):
+    any_of=False 时要求具备全部 required_permissions；
+    any_of=True 时满足任一即通过（用于"全局管理员 或 租户管理员"这类场景）。
+    """
+
+    def __init__(self, required_permissions: List[str], any_of: bool = False):
         self.required_permissions = required_permissions
+        self.any_of = any_of
 
     async def __call__(self, current_user: dict = Depends(get_current_user)):
         # 简化实现：基于角色校验
         role = current_user.get("role", "viewer")
         role_permissions = ROLE_PERMISSIONS.get(role, [])
-        for perm in self.required_permissions:
-            if perm not in role_permissions:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"权限不足: {perm}")
+        if self.any_of:
+            if not any(perm in role_permissions for perm in self.required_permissions):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"权限不足: {', '.join(self.required_permissions)}",
+                )
+        else:
+            for perm in self.required_permissions:
+                if perm not in role_permissions:
+                    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"权限不足: {perm}")
         return current_user
 
 
@@ -508,6 +583,16 @@ ROLE_PERMISSIONS = {
         "knowledge:view",
         "chat:use",
     ],
+    # 多租户：租户管理员。权限范围限定在本租户内（由租户过滤中间件/辅助函数保证），
+    # 可管理本租户用户、查看/编辑本租户配置、查看本租户数据看板，不可跨租户操作。
+    "tenant_admin": [
+        "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
+        "chat:use", "chat:history:view", "chat:export",
+        "tenant:user:manage",
+        "tenant:config:view", "tenant:config:edit",
+        "tenant:analytics:view",
+        "analytics:view",
+    ],
 }
 
 
@@ -531,6 +616,10 @@ PERMISSION_LABELS = {
     "ops:manage": "运维管理操作",
     "system:view": "系统信息查看",
     "tenant:manage": "租户管理",
+    "tenant:user:manage": "管理本租户用户",
+    "tenant:config:view": "查看本租户配置",
+    "tenant:config:edit": "编辑本租户配置",
+    "tenant:analytics:view": "查看本租户数据看板",
 }
 
 # 角色码 → 中文名称
@@ -542,4 +631,5 @@ ROLE_LABELS = {
     "editor": "编辑者",
     "viewer": "只读用户",
     "api_user": "API用户",
+    "tenant_admin": "租户管理员",
 }

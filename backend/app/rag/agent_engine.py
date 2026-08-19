@@ -16,6 +16,8 @@ import asyncio
 import time
 import uuid
 import re
+import json
+from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Dict, Any, Optional, AsyncGenerator, List, Union, Tuple
 
@@ -154,6 +156,30 @@ PLAN_TEMPLATES = {
         ],
         "aggregation_strategy": "last_step",
     },
+    "data_report": {
+        "name": "数据报告生成",
+        "steps": [
+            {
+                "step_index": 0,
+                "step_name": "数据拉取",
+                "tool_type": "data_source",
+                "depends_on": [],
+                "params": {"data_source_id": "__template_configured__"},
+            },
+            {
+                "step_index": 1,
+                "step_name": "文档渲染",
+                "tool_type": "docx_render",
+                "depends_on": [0],
+                "params": {
+                    "template_id": "__template_configured__",
+                    "data_ref": "step_0",
+                    "filename": "{{display_name}}_{{date}}.docx",
+                },
+            },
+        ],
+        "aggregation_strategy": "last_step",
+    },
 }
 
 
@@ -177,6 +203,7 @@ class Planner:
         (r"总结|摘要|概括|summarize", "multi_doc_summary"),
         (r"对比|比较|区别|compare|vs", "compare_analysis"),
         (r"故障|异常|报错|维修|排查|诊断|fault", "fault_diagnosis"),
+        (r"docx|生成.*文档|汇总.*文档|导出.*(文档|docx)|生成.*(周报|月报|日报).*(文档|docx)", "data_report"),
         (r"报告|报表|生成|report", "report_generate"),
         (r"^/\S+", "single_skill"),  # /skill_name 命令
     ]
@@ -387,6 +414,125 @@ class ToolOrchestrator:
             return "\n\n---\n\n".join(parts)
         return input_text
 
+    @staticmethod
+    def _user_can_use_resource(
+        resource_id: str,
+        template_allowed: list,
+        template: AgentTemplate,
+        user_context: dict,
+    ) -> bool:
+        """校验数据源/docx 模板是否可被当前 Agent 执行使用
+
+        放行条件：资源 ID 在模板允许列表内，或当前用户为该 Agent 的 owner/全局管理员。
+        """
+        if resource_id in [str(x) for x in (template_allowed or [])]:
+            return True
+        role = (user_context or {}).get("role")
+        if role in ("super_admin", "admin"):
+            return True
+        if template.owner_id and str(template.owner_id) == str((user_context or {}).get("user_id")):
+            return True
+        return False
+
+    @classmethod
+    async def _execute_data_source(
+        cls,
+        ds_id: str,
+        runtime_ctx: dict,
+        template: AgentTemplate,
+        user_context: dict,
+    ) -> str:
+        """执行数据源查询，返回 JSON 字符串（存入 working_memory）"""
+        try:
+            from app.models.agent import AgentDataSource
+            from app.rag.data_source_engine import data_source_engine
+            async with async_session_factory() as db:
+                ds = await db.get(AgentDataSource, uuid.UUID(ds_id))
+            if not ds or ds.status != "active":
+                return f"[数据源 {ds_id} 不存在或已禁用]"
+            if not cls._user_can_use_resource(ds_id, template.data_source_ids, template, user_context):
+                return "[数据源未授权：该 Agent 未允许使用此数据源]"
+            result = await data_source_engine.execute(ds, runtime_ctx)
+            if "error" in result:
+                return f"[数据源执行失败: {result['error']}]"
+            return json.dumps(result, ensure_ascii=False, default=str)
+        except Exception as e:
+            logger.warning(f"Agent 数据源执行失败: {e}")
+            return f"[数据源执行失败: {e}]"
+
+    @classmethod
+    async def _execute_docx_render(
+        cls,
+        params: dict,
+        working_memory: dict,
+        user_context: dict,
+        template: AgentTemplate,
+        session_id: Optional[str],
+        depends_on: Optional[List[int]] = None,
+    ) -> str:
+        """执行 docx 渲染：读取模板 + 引用数据 → 生成报告 → 返回下载提示"""
+        try:
+            from app.models.agent import AgentDocxTemplate
+            from app.rag.docx_renderer import docx_renderer
+
+            tpl_id = params.get("template_id")
+            if not tpl_id or tpl_id == "__template_configured__":
+                tpl_ids = template.docx_template_ids or []
+                tpl_id = tpl_ids[0] if tpl_ids else None
+            if not tpl_id:
+                return "[Agent 未配置 docx 模板]"
+            if not cls._user_can_use_resource(str(tpl_id), template.docx_template_ids, template, user_context):
+                return "[docx 模板未授权：该 Agent 未允许使用此模板]"
+
+            async with async_session_factory() as db:
+                tpl = await db.get(AgentDocxTemplate, uuid.UUID(str(tpl_id)))
+            if not tpl or tpl.status != "active":
+                return "[docx 模板不存在或已禁用]"
+
+            # 数据引用：data_ref 形如 step_0 / 0；缺省取依赖的上一步
+            raw = ""
+            data_ref = params.get("data_ref")
+            if data_ref:
+                key = str(data_ref).replace("step_", "").strip()
+                try:
+                    raw = working_memory.get(int(key), "")
+                except ValueError:
+                    raw = working_memory.get(data_ref, "")
+            else:
+                dep_idx = (depends_on[-1] if depends_on else 0)
+                raw = working_memory.get(dep_idx, "")
+            try:
+                data = json.loads(raw) if raw else {}
+            except (TypeError, ValueError):
+                data = {"text": raw}
+
+            # 文件名：支持 {{display_name}} / {{date}} 占位
+            filename = str(params.get("filename") or f"报告_{session_id}.docx")
+            filename = (
+                filename
+                .replace("{{display_name}}", template.display_name or template.name or "报告")
+                .replace("{{date}}", datetime.now().strftime("%Y%m%d"))
+            )
+            if not filename.lower().endswith(".docx"):
+                filename += ".docx"
+
+            user_id = (user_context or {}).get("user_id")
+            author = (user_context or {}).get("username") or (user_context or {}).get("display_name") or ""
+            result = await docx_renderer.render(
+                tpl, data, session_id, filename,
+                user_id=str(user_id) if user_id else None,
+                author_name=author,
+            )
+            if "error" in result:
+                return f"[{result['error']}]"
+            return (
+                f"📄 报告已生成：{result['filename']}\n"
+                f"下载地址：/api/v1/agent/sessions/{session_id}/report"
+            )
+        except Exception as e:
+            logger.warning(f"Agent docx 渲染失败: {e}")
+            return f"[docx 渲染失败: {e}]"
+
     @classmethod
     async def execute_step(
         cls,
@@ -397,6 +543,7 @@ class ToolOrchestrator:
         template: AgentTemplate,
         knowledge_texts: Optional[List[str]] = None,
         attachment_texts: Optional[List[str]] = None,
+        session_id: Optional[str] = None,
     ) -> str:
         """执行单个步骤"""
         tool_type = step.get("tool_type", "rag_search")
@@ -434,6 +581,20 @@ class ToolOrchestrator:
                 input_text,
                 resolved_params,
                 working_memory,
+            )
+        elif tool_type == "data_source":
+            ds_id = resolved_params.get("data_source_id") or resolved_params.get("data_source")
+            if not ds_id or ds_id == "__template_configured__":
+                ds_ids = template.data_source_ids or []
+                ds_id = str(ds_ids[0]) if ds_ids else None
+            if not ds_id:
+                return "[Agent 未配置数据源]"
+            runtime_ctx = {"user": user_context or {}, "session": {}}
+            return await cls._execute_data_source(str(ds_id), runtime_ctx, template, user_context)
+        elif tool_type == "docx_render":
+            return await cls._execute_docx_render(
+                resolved_params, working_memory, user_context, template, session_id,
+                depends_on=step.get("depends_on") or [],
             )
         return ""
 
@@ -537,6 +698,7 @@ class AgentOrchestrator:
                     step, step_input, user_context, working_memory, template,
                     knowledge_texts=knowledge_texts,
                     attachment_texts=attachment_texts,
+                    session_id=str(session.id) if session.id else None,
                 )
                 working_memory[step_index] = result
                 step_duration = int((time.time() - step_start) * 1000)

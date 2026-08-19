@@ -8,11 +8,12 @@ import {
   AppstoreOutlined, RobotOutlined,
 } from '@ant-design/icons';
 import { useRouter, usePathname } from 'next/navigation';
-import { useAuthStore } from '@/stores';
+import { useAuthStore, useChatStore } from '@/stores';
 import { clearToken, authApi } from '@/services/api';
 import { showErrorMessage } from '@/utils/errorMessage';
 import GlobalSearch from '@/components/common/GlobalSearch';
 import NotificationCenter from '@/components/common/NotificationCenter';
+import TenantSwitcher from '@/components/common/TenantSwitcher';
 
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
@@ -63,6 +64,7 @@ export default function DashboardLayout({ children, themeWrapper }: {
   const handleLogout = () => {
     clearToken();
     storeLogout();
+    useChatStore.getState().reset(); // 切换账号：清空聊天会话/消息/输入，回到欢迎页
     router.push('/login');
   };
 
@@ -138,6 +140,7 @@ export default function DashboardLayout({ children, themeWrapper }: {
             aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
           />
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <TenantSwitcher />
             <GlobalSearch />
             <NotificationCenter />
             <Dropdown menu={{ items: userMenuItems }} placement="bottomRight">

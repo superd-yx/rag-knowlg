@@ -39,7 +39,13 @@ router = APIRouter()
 
 
 def _check_tenant_access(resource_tenant_id, current_user):
-    """S-5: 租户归属校验，越权返回 404（不泄露存在性）"""
+    """S-5: 租户归属校验，越权返回 404（不泄露存在性）。
+    显式切换租户后，即使 super_admin 也只允许访问选中租户的资源。"""
+    switched = current_user.get("switched_tenant_id")
+    if switched:
+        if str(resource_tenant_id) != str(switched):
+            raise HTTPException(status_code=404, detail="资源不存在")
+        return
     if current_user.get("role") == "super_admin":
         return
     user_tenant = current_user.get("tenant_id")
@@ -48,7 +54,14 @@ def _check_tenant_access(resource_tenant_id, current_user):
 
 
 def _user_tenant_filter(current_user):
-    """S-5: 获取当前用户的租户 UUID；非 super_admin 且无租户时返回 None（用于过滤空集）"""
+    """S-5: 当前生效的租户 UUID。
+
+    显式切换租户后，即使 super_admin 也按其过滤（返回选中租户，非 None）；
+    未切换时：super_admin → None（全量），其他 → 自身租户（无租户则 None）。
+    """
+    switched = current_user.get("switched_tenant_id")
+    if switched:
+        return uuid.UUID(switched)
     if current_user.get("role") == "super_admin":
         return None
     user_tenant = current_user.get("tenant_id")
@@ -1013,10 +1026,12 @@ async def upload_document(
     if ext not in settings.ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"不支持的文件类型: {ext}")
 
-    # 读取文件内容 + 大小校验
+    # 读取文件内容 + 大小校验（生效上限按 租户/全局/默认 三级回落）
+    from app.services.system_config_service import get_upload_limit_bytes
+    upload_limit = await get_upload_limit_bytes(kb.tenant_id)
     content_bytes = await file.read()
-    if len(content_bytes) > settings.MAX_UPLOAD_SIZE:
-        raise HTTPException(status_code=400, detail="文件大小超过限制(50MB)")
+    if len(content_bytes) > upload_limit:
+        raise HTTPException(status_code=400, detail=f"文件大小超过限制({upload_limit // (1024 * 1024)}MB)")
 
     # [P3] 文档去重：检查内容哈希是否已存在
     content_hash = hashlib.sha256(content_bytes).hexdigest()
@@ -1248,10 +1263,12 @@ async def reupload_document(
     if ext not in settings.ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"不支持的文件类型: {ext}")
 
-    # 读取文件内容 + 大小校验
+    # 读取文件内容 + 大小校验（生效上限按 租户/全局/默认 三级回落）
+    from app.services.system_config_service import get_upload_limit_bytes
+    upload_limit = await get_upload_limit_bytes(kb.tenant_id)
     content_bytes = await file.read()
-    if len(content_bytes) > settings.MAX_UPLOAD_SIZE:
-        raise HTTPException(status_code=400, detail="文件大小超过限制(10MB)")
+    if len(content_bytes) > upload_limit:
+        raise HTTPException(status_code=400, detail=f"文件大小超过限制({upload_limit // (1024 * 1024)}MB)")
 
     # 第一步：保存当前版本为历史版本快照
     old_version = KnowledgeVersion(
@@ -1395,6 +1412,10 @@ async def upload_documents_batch(
     new_items_count = 0
     _security_flag = _classification in ("confidential", "secret")
 
+    # 生效上传上限（租户/全局/默认 三级回落），循环内复用
+    from app.services.system_config_service import get_upload_limit_bytes
+    batch_upload_limit = await get_upload_limit_bytes(kb.tenant_id)
+
     # 批量上传分组：同一批次的所有 ApprovalRequest 共享同一 batch_group
     batch_group_id = uuid.uuid4() if not auto_approve else None
 
@@ -1419,11 +1440,11 @@ async def upload_documents_batch(
                 "error": f"读取文件失败: {e}",
             })
             continue
-        if len(content_bytes) > settings.MAX_UPLOAD_SIZE:
+        if len(content_bytes) > batch_upload_limit:
             results.append({
                 "filename": file.filename,
                 "status": "error",
-                "error": "文件大小超过限制(50MB)",
+                "error": f"文件大小超过限制({batch_upload_limit // (1024 * 1024)}MB)",
             })
             continue
 

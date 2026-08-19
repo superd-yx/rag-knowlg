@@ -1,12 +1,13 @@
 'use client';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs, Steps, Spin, Typography, Select, DatePicker, Row, Col, Statistic, Badge, Popover, List, Empty } from 'antd';
-import { CheckOutlined, CloseOutlined, BellOutlined, EyeOutlined, ClockCircleOutlined, CheckCircleOutlined, CloseCircleOutlined, FileSearchOutlined } from '@ant-design/icons';
+import { CheckOutlined, CloseOutlined, BellOutlined, EyeOutlined, ClockCircleOutlined, CheckCircleOutlined, CloseCircleOutlined, FileSearchOutlined, KeyOutlined } from '@ant-design/icons';
 import dynamic from 'next/dynamic';
 import { approvalApi, analyticsApi, knowledgeApi } from '@/services/api';
 import { ApprovalRequest, VersionDiff, QAPair, ApprovalNotification, ApprovalStats } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import ApprovalTable from '@/components/approval/ApprovalTable';
+import TenantApplicationsPanel from '@/components/approval/TenantApplicationsPanel';
 import ApproveModal, { KnowledgeItemPreview, QaDeletionPreview } from '@/components/approval/ApproveModal';
 import { fmtTime } from '@/lib/time';
 
@@ -482,6 +483,11 @@ export default function ApprovalPage() {
                 </Card>
               </>
             )}
+          </Card>
+        </Tabs.TabPane>
+        <Tabs.TabPane tab={<span><KeyOutlined /> 租户申请</span>} key="tenant_apps">
+          <Card size="small">
+            <TenantApplicationsPanel />
           </Card>
         </Tabs.TabPane>
       </Tabs>

@@ -2,14 +2,16 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message,
-  Drawer, Popconfirm, InputNumber, Descriptions, Typography, Empty,
+  Drawer, Popconfirm, InputNumber, Descriptions, Typography, Empty, Row, Col, Statistic, Divider, Tabs,
 } from 'antd';
 import {
   PlusOutlined, DeleteOutlined, EditOutlined, SearchOutlined,
-  TeamOutlined, BarChartOutlined, UserAddOutlined, ApartmentOutlined,
+  TeamOutlined, BarChartOutlined, UserAddOutlined, ApartmentOutlined, SettingOutlined, DashboardOutlined,
 } from '@ant-design/icons';
 import { adminApi } from '@/services/api';
 import { fmtDateTime } from '@/lib/time';
+import TenantConfigPanel from '@/components/admin/TenantConfigPanel';
+import TenantQuotaPanel from '@/components/admin/TenantQuotaPanel';
 
 const { Text } = Typography;
 
@@ -51,9 +53,9 @@ export default function TenantManagement() {
   const [assignForm] = Form.useForm();
   const [assigning, setAssigning] = useState(false);
 
-  // 数据洞察
-  const [statsTenant, setStatsTenant] = useState<TenantItem | null>(null);
-  const [stats, setStats] = useState<any>(null);
+  // 详情抽屉
+  const [detailTenant, setDetailTenant] = useState<TenantItem | null>(null);
+  const [detailStats, setDetailStats] = useState<any>(null);
   const [statsLoading, setStatsLoading] = useState(false);
 
   const loadTenants = useCallback(async (p?: number, ps?: number) => {
@@ -211,20 +213,27 @@ export default function TenantManagement() {
     }
   };
 
-  // ============ 数据洞察 ============
-  const openStats = async (t: TenantItem) => {
-    setStatsTenant(t);
-    setStats(null);
+  // ============ 详情抽屉 ============
+  const openDetail = async (t: TenantItem) => {
+    setDetailTenant(t);
+    setDetailStats(null);
     setStatsLoading(true);
     try {
       const res = await adminApi.getTenantStats(t.id);
-      setStats(res.data.data);
+      setDetailStats(res.data.data);
     } catch {
       message.error('加载统计失败');
     } finally {
       setStatsLoading(false);
     }
   };
+
+  // ============ 统计卡片 ============
+  const statCards = [
+    { title: '总租户数', value: total, icon: <ApartmentOutlined />, color: '#4B3FE3' },
+    { title: '启用中', value: tenants.filter((t) => t.status === 'active').length, icon: <DashboardOutlined />, color: '#1DC981' },
+    { title: '已停用', value: tenants.filter((t) => t.status === 'disabled').length, icon: <BarChartOutlined />, color: '#faad14' },
+  ];
 
   const columns: any[] = [
     { title: '租户名称', dataIndex: 'name', key: 'name', render: (v: string, r: TenantItem) => (
@@ -240,15 +249,13 @@ export default function TenantManagement() {
     )},
     { title: '成员数', dataIndex: 'user_count', key: 'user_count', width: 90 },
     { title: '知识库数', dataIndex: 'knowledge_base_count', key: 'knowledge_base_count', width: 100 },
-    { title: '语义缓存阈值', dataIndex: 'semantic_cache_threshold', key: 'semantic_cache_threshold', width: 130,
-      render: (v: number | null) => v != null ? v.toFixed(2) : <Text type="secondary">全局默认</Text> },
     { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 170,
       render: (v: string) => v ? fmtDateTime(v) : '-' },
-    { title: '操作', key: 'actions', width: 260,
+    { title: '操作', key: 'actions', width: 300,
       render: (_: any, record: TenantItem) => (
         <Space size="small">
+          <Button type="link" size="small" icon={<DashboardOutlined />} onClick={() => openDetail(record)}>详情</Button>
           <Button type="link" size="small" icon={<TeamOutlined />} onClick={() => openMembers(record)}>成员</Button>
-          <Button type="link" size="small" icon={<BarChartOutlined />} onClick={() => openStats(record)}>统计</Button>
           <Button type="link" size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)}>编辑</Button>
           <Popconfirm
             title={record.user_count > 0 ? '该租户存在用户，将改为停用状态' : '确定删除该租户？'}
@@ -262,50 +269,67 @@ export default function TenantManagement() {
   ];
 
   return (
-    <Card
-      extra={
-        <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>新建租户</Button>
-      }
-    >
-      <div style={{ marginBottom: 16, display: 'flex', gap: 12 }}>
-        <Input
-          allowClear
-          placeholder="搜索租户名称/编码"
-          style={{ width: 260 }}
-          prefix={<SearchOutlined />}
-          value={keyword}
-          onChange={(e) => setKeyword(e.target.value)}
-          onPressEnter={handleSearch}
+    <div>
+      {/* 统计概览卡片 */}
+      <Row gutter={16} style={{ marginBottom: 16 }}>
+        {statCards.map((s) => (
+          <Col span={8} key={s.title}>
+            <Card size="small">
+              <Statistic
+                title={<Space size={6}><span style={{ color: s.color }}>{s.icon}</span>{s.title}</Space>}
+                value={s.value}
+                valueStyle={{ color: '#171717', fontWeight: 600 }}
+              />
+            </Card>
+          </Col>
+        ))}
+      </Row>
+
+      <Card
+        extra={
+          <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>新建租户</Button>
+        }
+      >
+        <div style={{ marginBottom: 16, display: 'flex', gap: 12 }}>
+          <Input
+            allowClear
+            placeholder="搜索租户名称/编码"
+            style={{ width: 260 }}
+            prefix={<SearchOutlined />}
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+            onPressEnter={handleSearch}
+          />
+          <Select
+            allowClear
+            placeholder="状态筛选"
+            style={{ width: 130 }}
+            value={filterStatus}
+            onChange={(v) => { setFilterStatus(v); setPage(1); }}
+            options={[
+              { label: '启用', value: 'active' },
+              { label: '停用', value: 'disabled' },
+            ]}
+          />
+          <Button type="primary" onClick={handleSearch}>搜索</Button>
+        </div>
+        <Table
+          columns={columns}
+          dataSource={tenants}
+          rowKey="id"
+          loading={loading}
+          pagination={{
+            current: page,
+            pageSize,
+            total,
+            showSizeChanger: true,
+            pageSizeOptions: ['10', '20', '50'],
+            onChange: (p, ps) => loadTenants(p, ps),
+            showTotal: (t) => `共 ${t} 个租户`,
+          }}
+          scroll={{ x: 1100 }}
         />
-        <Select
-          allowClear
-          placeholder="状态筛选"
-          style={{ width: 130 }}
-          value={filterStatus}
-          onChange={(v) => { setFilterStatus(v); setPage(1); }}
-          options={[
-            { label: '启用', value: 'active' },
-            { label: '停用', value: 'disabled' },
-          ]}
-        />
-        <Button type="primary" onClick={handleSearch}>搜索</Button>
-      </div>
-      <Table
-        columns={columns}
-        dataSource={tenants}
-        rowKey="id"
-        loading={loading}
-        pagination={{
-          current: page,
-          pageSize,
-          total,
-          showSizeChanger: true,
-          pageSizeOptions: ['10', '20', '50'],
-          onChange: (p, ps) => loadTenants(p, ps),
-          showTotal: (t) => `共 ${t} 个租户`,
-        }}
-        scroll={{ x: 1100 }}
-      />
+      </Card>
 
       {/* 新建/编辑租户 */}
       <Modal
@@ -338,6 +362,63 @@ export default function TenantManagement() {
           </Form.Item>
         </Form>
       </Modal>
+
+      {/* 详情抽屉：概览 / 配置 / 配额 */}
+      <Drawer
+        title={
+          <Space>
+            <ApartmentOutlined style={{ color: '#4B3FE3' }} />
+            <span>{detailTenant?.name}</span>
+            {detailTenant?.status === 'disabled' && <Tag color="default">已停用</Tag>}
+          </Space>
+        }
+        open={!!detailTenant}
+        onClose={() => setDetailTenant(null)}
+        width={720}
+      >
+        {detailTenant && (
+          <Tabs
+            defaultActiveKey="overview"
+            items={[
+              {
+                key: 'overview',
+                label: <span><BarChartOutlined /> 概览</span>,
+                children: (
+                  <div>
+                    <Descriptions column={1} bordered size="small" style={{ marginBottom: 16 }}>
+                      <Descriptions.Item label="租户编码"><Text code>{detailTenant.code}</Text></Descriptions.Item>
+                      <Descriptions.Item label="创建时间">{detailTenant.created_at ? fmtDateTime(detailTenant.created_at) : '-'}</Descriptions.Item>
+                      <Descriptions.Item label="语义缓存阈值">
+                        {detailTenant.semantic_cache_threshold != null ? detailTenant.semantic_cache_threshold.toFixed(2) : <Text type="secondary">全局默认</Text>}
+                      </Descriptions.Item>
+                    </Descriptions>
+                    <Divider orientation="left" style={{ fontSize: 13, color: '#4B3FE3', fontWeight: 600 }}>数据规模</Divider>
+                    {statsLoading ? <Empty description="加载中..." /> : detailStats ? (
+                      <Row gutter={[16, 16]}>
+                        <Col span={8}><Card size="small"><Statistic title="用户数" value={detailStats.user_count} /></Card></Col>
+                        <Col span={8}><Card size="small"><Statistic title="知识库" value={detailStats.knowledge_base_count} /></Card></Col>
+                        <Col span={8}><Card size="small"><Statistic title="知识条目" value={detailStats.knowledge_item_count} /></Card></Col>
+                        <Col span={8}><Card size="small"><Statistic title="技能" value={detailStats.skill_count} /></Card></Col>
+                        <Col span={8}><Card size="small"><Statistic title="审批" value={detailStats.approval_count} /></Card></Col>
+                      </Row>
+                    ) : null}
+                  </div>
+                ),
+              },
+              {
+                key: 'config',
+                label: <span><SettingOutlined /> 配置</span>,
+                children: <TenantConfigPanel tenantId={detailTenant.id} tenantName={detailTenant.name} />,
+              },
+              {
+                key: 'quota',
+                label: <span><DashboardOutlined /> 配额</span>,
+                children: <TenantQuotaPanel tenantId={detailTenant.id} tenantName={detailTenant.name} editable />,
+              },
+            ]}
+          />
+        )}
+      </Drawer>
 
       {/* 成员管理 Drawer */}
       <Drawer
@@ -406,25 +487,6 @@ export default function TenantManagement() {
           </Form.Item>
         </Form>
       </Modal>
-
-      {/* 数据洞察 Modal */}
-      <Modal
-        title={`数据洞察 - ${statsTenant?.name || ''}`}
-        open={!!statsTenant}
-        onCancel={() => setStatsTenant(null)}
-        footer={null}
-        width={560}
-      >
-        {statsLoading ? <Empty description="加载中..." /> : stats ? (
-          <Descriptions column={2} bordered size="small" style={{ marginTop: 8 }}>
-            <Descriptions.Item label="用户数">{stats.user_count}</Descriptions.Item>
-            <Descriptions.Item label="知识库数">{stats.knowledge_base_count}</Descriptions.Item>
-            <Descriptions.Item label="知识条目数">{stats.knowledge_item_count}</Descriptions.Item>
-            <Descriptions.Item label="技能数">{stats.skill_count}</Descriptions.Item>
-            <Descriptions.Item label="审批数">{stats.approval_count}</Descriptions.Item>
-          </Descriptions>
-        ) : null}
-      </Modal>
-    </Card>
+    </div>
   );
 }

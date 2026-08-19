@@ -4,7 +4,7 @@ import { Form, Input, Button, Card, message, Typography, Space, Divider } from '
 import { UserOutlined, LockOutlined, SafetyOutlined, SyncOutlined } from '@ant-design/icons';
 import { useRouter } from 'next/navigation';
 import { authApi, setToken } from '@/services/api';
-import { useAuthStore } from '@/stores';
+import { useAuthStore, useChatStore } from '@/stores';
 import { showErrorMessage } from '@/utils/errorMessage';
 
 const { Text } = Typography;
@@ -36,6 +36,7 @@ export default function LoginPage() {
     setToken(access_token);
     localStorage.setItem('refresh_token', refresh_token);
     setUser(user);
+    useChatStore.getState().reset(); // 新账号登录：清空上一个账号的聊天会话/消息/输入，回到智能对话欢迎页
     message.success('登录成功');
     router.push('/chat');
   };
