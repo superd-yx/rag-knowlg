@@ -34,7 +34,7 @@ from app.schemas import (
     AgentTaskTypeCreate, AgentTaskTypeUpdate, AgentTaskTypeResponse,
     AgentSessionCompareRequest,
     AgentDataSourceCreate, AgentDataSourceUpdate, AgentDataSourceResponse,
-    AgentDataSourceTestRequest, AgentDataSourceTestResponse,
+    AgentDataSourceTestRequest, AgentDataSourceTestResponse, AgentDataSourceTestConfigRequest,
     AgentDocxTemplateResponse, AgentReportArtifactResponse,
 )
 from app.core.config import settings
@@ -277,8 +277,9 @@ async def auto_plan(
                 continue
             sid = s.get("id", "")
             sname = s.get("name", "")
+            sdisp = s.get("display_name") or sname
             sdesc = s.get("description", "")
-            skills_lines.append(f"- ID: {sid}, 名称: {sname}, 描述: {sdesc}")
+            skills_lines.append(f"- ID: {sid}, 名称: {sname}, 显示名称: {sdisp}, 描述: {sdesc}")
         skills_text = "\n".join(skills_lines) if skills_lines else "（无可用技能）"
     else:
         skills_text = "（无可用技能）"
@@ -291,10 +292,12 @@ async def auto_plan(
         "你是一个 Agent 编排专家。请根据用户需求，将其拆解为具体的执行步骤。\n\n"
         f"可用技能列表：\n{skills_text}\n\n"
         f"用户需求：\n{data.requirement}\n\n"
+        "若用户需求中指定了要调用的技能（通常用名称/显示名称表述，如技能A、技能B或技能的具体名字），"
+        "必须从上面的可用技能列表中匹配，并把该技能的 ID 填入对应步骤的 skill_id 字段。\n"
         "请返回 JSON 数组，每个元素包含：\n"
         "- step_name: 步骤名称\n"
         "- tool_type: 工具类型 (rag_search/prompt_skill/function)\n"
-        "- skill_id: 如果是技能调用，填入技能ID，否则为null\n"
+        "- skill_id: 如果是技能调用，从可用技能列表匹配并填入技能ID，否则为null\n"
         "- description: 步骤说明\n"
         "- depends_on: 依赖的前置步骤序号列表（从0开始）\n\n"
         "只返回JSON数组，不要其他文字。"
@@ -1572,7 +1575,38 @@ async def test_data_source(
     )
 
 
-# ==================== Agent docx 模板管理 ====================
+@router.post("/data-sources/test-config", response_model=AgentDataSourceTestResponse)
+async def test_data_source_config(
+    data: AgentDataSourceTestConfigRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    """按配置试运行（不落库）：新增/编辑数据源时，在保存前用当前填写的 config 验证连通性"""
+    from app.models.agent import AgentDataSource
+    from app.rag.data_source_engine import data_source_engine
+    # 仅读取 source_type/config 用于执行，不持久化
+    ds = AgentDataSource(
+        name="_test_config_",
+        display_name="_test_config_",
+        source_type=data.source_type,
+        config=data.config,
+    )
+    inject = data.inject or {}
+    runtime_ctx = {
+        "user": inject.get("user") or {},
+        "session": inject.get("session") or {},
+    }
+    result = await data_source_engine.execute(ds, runtime_ctx)
+    if "error" in result:
+        return AgentDataSourceTestResponse(
+            success=False, error=result["error"], elapsed_ms=result.get("elapsed_ms", 0)
+        )
+    return AgentDataSourceTestResponse(
+        success=True,
+        columns=result.get("columns", []),
+        rows=result.get("rows", []),
+        row_count=result.get("row_count", 0),
+        elapsed_ms=result.get("elapsed_ms", 0),
+    )
 
 def _get_docx_tpl_tenant_filter(tenant_id: Optional[uuid.UUID]):
     if tenant_id is None:

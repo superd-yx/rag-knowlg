@@ -796,7 +796,7 @@ class AgentDataSourceCreate(BaseModel):
     name: str = Field(..., max_length=100, description="数据源唯一标识名")
     display_name: str = Field(..., max_length=200)
     description: Optional[str] = None
-    source_type: str = Field(..., pattern="^(postgres|http_api|mysql|orm)$")
+    source_type: str = Field(..., pattern="^(postgres|http_api|mysql|orm|oracle|mongodb|elasticsearch|hdfs)$")
     config: dict = Field(default_factory=dict)
     status: str = Field(default="active", max_length=20)
 
@@ -824,6 +824,13 @@ class AgentDataSourceResponse(UTCSchema):
 
 class AgentDataSourceTestRequest(BaseModel):
     """数据源试运行：可选覆盖运行时上下文（user/session）"""
+    inject: dict = Field(default_factory=dict, description="运行时注入 {{user.*}} / {{session.*}} 参数覆盖")
+
+
+class AgentDataSourceTestConfigRequest(BaseModel):
+    """按配置试运行（不落库）：给定 source_type + config 直接验证连通性"""
+    source_type: str = Field(..., pattern="^(postgres|http_api|mysql|orm|oracle|mongodb|elasticsearch|hdfs)$")
+    config: dict = Field(default_factory=dict)
     inject: dict = Field(default_factory=dict, description="运行时注入 {{user.*}} / {{session.*}} 参数覆盖")
 
 

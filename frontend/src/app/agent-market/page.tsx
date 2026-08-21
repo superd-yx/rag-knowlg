@@ -4,7 +4,7 @@ import {
   Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message,
   Tabs, Tooltip, Statistic, Row, Col, Empty, Spin, Switch, Typography,
   Divider, Timeline, Steps, DatePicker, TimePicker, InputNumber, Alert,
-  Collapse, Rate, Radio,
+  Collapse, Rate, Radio, Upload,
 } from 'antd';
 import {
   PlusOutlined, RobotOutlined, DeleteOutlined, EditOutlined,
@@ -13,10 +13,12 @@ import {
   FileTextOutlined, ExperimentOutlined, ToolOutlined, BarChartOutlined,
   LoadingOutlined, CloseCircleOutlined, ExclamationCircleOutlined,
   RocketOutlined, CopyOutlined, SearchOutlined, StarFilled,
+  DatabaseOutlined, FileWordOutlined, UploadOutlined, DownloadOutlined,
+  CloudServerOutlined, ApiOutlined, TableOutlined,
 } from '@ant-design/icons';
 import { agentApi, skillApi, knowledgeApi } from '@/services/api';
 import {
-  AgentTemplate, AgentSession, AgentStep,
+  AgentTemplate, AgentSession, AgentStep, AgentDataSource, AgentDocxTemplate,
   AGENT_STATUS_LABELS, AGENT_STATUS_COLORS,
   AGENT_TEMPLATE_STATUS_LABELS, AGENT_TEMPLATE_STATUS_COLORS,
   AGENT_TASK_TYPE_LABELS, AGENT_TOOL_TYPE_LABELS,
@@ -57,7 +59,8 @@ const DEFAULT_TASK_TYPE_OPTIONS = [
   { value: 'multi_doc_summary', label: '多文档摘要' },
   { value: 'compare_analysis', label: '对比分析' },
   { value: 'fault_diagnosis', label: '故障诊断' },
-  { value: 'report_generate', label: '报告生成' },
+  { value: 'data_report', label: '数据报告(docx)' },
+  { value: 'report_generate', label: '结构化报告生成' },
   { value: 'single_skill', label: '单技能' },
 ];
 
@@ -107,6 +110,7 @@ export default function AgentMarketPage() {
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [stats, setStats] = useState<Record<string, any>>({});
   const [marketSkills, setMarketSkills] = useState<any[]>([]);
+  const [mySkills, setMySkills] = useState<any[]>([]);
   const [knowledgeItems, setKnowledgeItems] = useState<any[]>([]);
   // 加载状态
   const [marketLoading, setMarketLoading] = useState(false);
@@ -118,6 +122,7 @@ export default function AgentMarketPage() {
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [editingTemplate, setEditingTemplate] = useState<AgentTemplate | null>(null);
   const [templateForm] = Form.useForm();
+  const watchedTaskType = Form.useWatch('task_type', templateForm) || '';
   // 执行 Agent Modal
   const [executeModalOpen, setExecuteModalOpen] = useState(false);
   const [selectedTemplateForExec, setSelectedTemplateForExec] = useState<AgentTemplate | null>(null);
@@ -158,6 +163,29 @@ export default function AgentMarketPage() {
   const [members, setMembers] = useState<MemberItem[]>([]);
   const [memberModalOpen, setMemberModalOpen] = useState(false);
   const [memberTemplate, setMemberTemplate] = useState<AgentTemplate | null>(null);
+  // 数据源 + docx 模板（Agent 报告生成）
+  const [dataSources, setDataSources] = useState<AgentDataSource[]>([]);
+  const [docxTemplates, setDocxTemplates] = useState<AgentDocxTemplate[]>([]);
+  // 数据源管理弹窗
+  const [dsManagerOpen, setDsManagerOpen] = useState(false);
+  const [dsEditModalOpen, setDsEditModalOpen] = useState(false);
+  const [dsForm] = Form.useForm();
+  const [dsEditing, setDsEditing] = useState<AgentDataSource | null>(null);
+  const [dsSaving, setDsSaving] = useState(false);
+  const [dsTestModalOpen, setDsTestModalOpen] = useState(false);
+  const [dsTestTarget, setDsTestTarget] = useState<AgentDataSource | null>(null);
+  const [dsTestResult, setDsTestResult] = useState<string>('');
+  const [dsTestLoading, setDsTestLoading] = useState(false);
+  // 新增/编辑表单内「试运行」（保存前验证当前配置）
+  const [dsFormTestResult, setDsFormTestResult] = useState<string>('');
+  const [dsFormTestLoading, setDsFormTestLoading] = useState(false);
+  // docx 模板管理弹窗
+  const [tplManagerOpen, setTplManagerOpen] = useState(false);
+  const [uplTplName, setUplTplName] = useState('');
+  const [uplTplDisplay, setUplTplDisplay] = useState('');
+  const [uplTplDesc, setUplTplDesc] = useState('');
+  const [uplTplFile, setUplTplFile] = useState<any>(null);
+  const [uplTplLoading, setUplTplLoading] = useState(false);
 
   const loadTaskTypes = useCallback(async () => {
     try {
@@ -177,6 +205,24 @@ export default function AgentMarketPage() {
       setMembers(res.data || []);
     } catch {
       setMembers([]);
+    }
+  }, []);
+
+  const loadDataSources = useCallback(async () => {
+    try {
+      const res = await agentApi.listDataSources();
+      setDataSources(res.data || []);
+    } catch {
+      setDataSources([]);
+    }
+  }, []);
+
+  const loadDocxTemplates = useCallback(async () => {
+    try {
+      const res = await agentApi.listDocxTemplates();
+      setDocxTemplates(res.data || []);
+    } catch {
+      setDocxTemplates([]);
     }
   }, []);
 
@@ -262,6 +308,17 @@ export default function AgentMarketPage() {
     }
   }, []);
 
+  const loadMySkills = useCallback(async () => {
+    try {
+      const res = await skillApi.listMySkills();
+      const data = res.data;
+      const list = Array.isArray(data) ? data : (data?.data || []);
+      setMySkills(Array.isArray(list) ? list : []);
+    } catch {
+      setMySkills([]);
+    }
+  }, []);
+
   const loadKnowledgeItems = useCallback(async (keyword?: string) => {
     try {
       const res = await knowledgeApi.listItems({ keyword, limit: 200 });
@@ -282,8 +339,11 @@ export default function AgentMarketPage() {
       loadAllTemplates(),
       loadSessions(),
       loadMarketSkills(),
+      loadMySkills(),
       loadKnowledgeItems(),
       loadTaskTypes(),
+      loadDataSources(),
+      loadDocxTemplates(),
     ]).finally(() => setInitialLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -363,6 +423,8 @@ export default function AgentMarketPage() {
       enable_memory: true,
       visibility: 'private',
       system_prompt: '',
+      data_source_ids: [],
+      docx_template_ids: [],
       orchestration_steps: [
         { step_name: '', tool_type: 'rag_search', skill_id: undefined, knowledge_item_ids: [], depends_on: [] },
       ],
@@ -389,6 +451,8 @@ export default function AgentMarketPage() {
       enable_memory: template.enable_memory,
       visibility: template.visibility,
       system_prompt: template.system_prompt || '',
+      data_source_ids: template.data_source_ids || [],
+      docx_template_ids: template.docx_template_ids || [],
       orchestration_steps: rawSteps.map((s: any) => ({
         step_name: s.step_name || s.name || '',
         tool_type: s.tool_type || 'rag_search',
@@ -421,6 +485,8 @@ export default function AgentMarketPage() {
       enable_memory: template.enable_memory,
       visibility: 'private',
       system_prompt: template.system_prompt || '',
+      data_source_ids: template.data_source_ids || [],
+      docx_template_ids: template.docx_template_ids || [],
       orchestration_steps: rawSteps.length > 0
         ? rawSteps.map((s: any) => ({
             step_name: s.step_name || s.name || '',
@@ -446,9 +512,9 @@ export default function AgentMarketPage() {
     }
     setAutoPlanning(true);
     try {
-      const skills = marketSkills.map((s: any) => ({
+      const skills = agentSkills.map((s: any) => ({
         id: s.id,
-        name: s.name,
+        name: s.name || s.skill_name,
         display_name: s.display_name || s.skill_name || s.name,
         description: s.description,
       }));
@@ -471,10 +537,11 @@ export default function AgentMarketPage() {
   const handleSaveTemplate = async () => {
     try {
       const values = await templateForm.validateFields();
-      // 优先使用自动编排生成的步骤，否则回退到手动 Form.List 中的步骤
-      const sourceSteps = generatedSteps.length > 0
+      // data_report 用内置「数据源→docx 渲染」计划，步骤留空（避免误覆盖为技能/检索步骤）
+      const isDataReport = values.task_type === 'data_report';
+      const sourceSteps = isDataReport ? [] : (generatedSteps.length > 0
         ? generatedSteps
-        : (values.orchestration_steps || []);
+        : (values.orchestration_steps || []));
       const steps = sourceSteps.map((s: any, idx: number) => ({
         step_index: idx,
         step_name: s.step_name,
@@ -496,6 +563,8 @@ export default function AgentMarketPage() {
         visibility: values.visibility,
         system_prompt: values.system_prompt,
         plan_template: { steps },
+        data_source_ids: Array.isArray(values.data_source_ids) ? values.data_source_ids : [],
+        docx_template_ids: Array.isArray(values.docx_template_ids) ? values.docx_template_ids : [],
         allowed_skill_ids: steps.map((s: any) => s.skill_id).filter(Boolean),
         allowed_tool_types: Array.from(new Set(steps.map((s: any) => s.tool_type).filter(Boolean))),
       };
@@ -629,6 +698,224 @@ export default function AgentMarketPage() {
     if (!memberTemplate) return;
     await agentApi.removeMember(memberTemplate.id, userId);
     loadMembers(memberTemplate.id);
+  };
+
+  // ====== 生成报告下载 ======
+  const handleDownloadReport = async (sessionId: string) => {
+    try {
+      const res = await agentApi.downloadReport(sessionId);
+      const blob = res.data as Blob;
+      const disposition = String((res.headers as any)['content-disposition'] || '');
+      let filename = 'report.docx';
+      const md = disposition.match(/filename\*?=(?:UTF-8''|")([^";]+)/i);
+      if (md && md[1]) filename = decodeURIComponent(md[1].replace(/"/g, ''));
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      message.success('报告已开始下载');
+    } catch (err: any) {
+      showErrorMessage(err, '报告下载失败');
+    }
+  };
+
+  // ====== 数据源管理 ======
+  const openDsManager = () => {
+    setDsEditing(null);
+    dsForm.resetFields();
+    loadDataSources();
+    setDsManagerOpen(true);
+  };
+
+  const handleDsNew = () => {
+    setDsEditing(null);
+    dsForm.resetFields();
+    dsForm.setFieldsValue({ source_type: 'postgres' });
+    setDsFormTestResult('');
+    setDsEditModalOpen(true);
+  };
+
+  const handleDsEdit = (ds: AgentDataSource) => {
+    setDsEditing(ds);
+    dsForm.resetFields();
+    dsForm.setFieldsValue({
+      name: ds.name,
+      display_name: ds.display_name,
+      description: ds.description,
+      source_type: ds.source_type,
+      config: JSON.stringify(ds.config || {}, null, 2),
+    });
+    setDsFormTestResult('');
+    setDsEditModalOpen(true);
+  };
+
+  const handleDsSave = async () => {
+    let values: any;
+    try {
+      values = await dsForm.validateFields();
+    } catch { return; }
+    setDsSaving(true);
+    try {
+      let config: Record<string, any> = {};
+      try { config = JSON.parse(values.config || '{}'); }
+      catch { message.error('config 必须是合法 JSON'); return; }
+      const payload = {
+        display_name: values.display_name,
+        description: values.description,
+        source_type: values.source_type,
+        config,
+        status: 'active',
+      };
+      if (dsEditing) {
+        await agentApi.updateDataSource(dsEditing.id, payload);
+      } else {
+        await agentApi.createDataSource({ ...payload, name: values.name });
+      }
+      message.success(dsEditing ? '数据源已更新' : '数据源已创建');
+      setDsEditModalOpen(false);
+      setDsEditing(null);
+      loadDataSources();
+    } catch (e: any) {
+      if (e?.errorFields) return;
+      showErrorMessage(e, '保存数据源失败');
+    } finally {
+      setDsSaving(false);
+    }
+  };
+
+  const handleDsDelete = (ds: AgentDataSource) => {
+    Modal.confirm({
+      title: '确认删除数据源',
+      icon: <ExclamationCircleOutlined />,
+      content: `确定要删除数据源「${ds.display_name}」吗？`,
+      okText: '确认删除',
+      okType: 'danger',
+      onOk: async () => {
+        try {
+          await agentApi.deleteDataSource(ds.id);
+          message.success('数据源已删除');
+          loadDataSources();
+        } catch (e: any) {
+          showErrorMessage(e, '删除数据源失败');
+        }
+      },
+    });
+  };
+
+  const openDsTest = (ds: AgentDataSource) => {
+    setDsTestTarget(ds);
+    setDsTestResult('');
+    setDsTestModalOpen(true);
+  };
+
+  const runDsTest = async () => {
+    if (!dsTestTarget) return;
+    setDsTestLoading(true);
+    setDsTestResult('');
+    try {
+      const res = await agentApi.testDataSource(dsTestTarget.id, { inject: {} });
+      const data = res.data?.data || res.data || {};
+      if (data.success) {
+        setDsTestResult(
+          `查询成功（${data.elapsed_ms}ms，${data.row_count} 行）\n列：${(data.columns || []).join(', ')}\n\n` +
+          JSON.stringify(data.rows, null, 2)
+        );
+      } else {
+        setDsTestResult(`查询失败：${data.error || '未知错误'}`);
+      }
+    } catch (e: any) {
+      showErrorMessage(e, '试运行失败');
+    } finally {
+      setDsTestLoading(false);
+    }
+  };
+
+  // 新增/编辑表单内「试运行」：用当前填写的 config 验证连通性（不落库）
+  const runDsFormTest = async () => {
+    let values: any;
+    try {
+      values = await dsForm.validateFields(['source_type', 'config']);
+    } catch { return; }
+    setDsFormTestLoading(true);
+    setDsFormTestResult('');
+    try {
+      let config: Record<string, any> = {};
+      try { config = JSON.parse(values.config || '{}'); }
+      catch { setDsFormTestResult('config 不是合法 JSON'); return; }
+      const res = await agentApi.testDataSourceConfig({ source_type: values.source_type, config });
+      const data = res.data?.data || res.data || {};
+      if (data.success) {
+        setDsFormTestResult(
+          `✓ 试运行成功（${data.elapsed_ms}ms，${data.row_count} 行）\n列：${(data.columns || []).join(', ')}\n` +
+          JSON.stringify(data.rows, null, 2)
+        );
+      } else {
+        setDsFormTestResult(`✗ 失败：${data.error || '未知错误'}`);
+      }
+    } catch (e: any) {
+      showErrorMessage(e, '试运行失败');
+    } finally {
+      setDsFormTestLoading(false);
+    }
+  };
+
+  // ====== docx 模板管理 ======
+  const openTplManager = () => {
+    loadDocxTemplates();
+    setTplManagerOpen(true);
+  };
+
+  const handleUploadTpl = async () => {
+    if (!uplTplName.trim() || !uplTplDisplay.trim()) {
+      message.warning('请输入模板名称与显示名称');
+      return;
+    }
+    if (!uplTplFile) {
+      message.warning('请选择 .docx 模板文件');
+      return;
+    }
+    setUplTplLoading(true);
+    try {
+      const fd = new FormData();
+      fd.append('name', uplTplName);
+      fd.append('display_name', uplTplDisplay);
+      fd.append('description', uplTplDesc);
+      fd.append('file', uplTplFile);
+      await agentApi.uploadDocxTemplate(fd);
+      message.success('模板已上传');
+      setUplTplName('');
+      setUplTplDisplay('');
+      setUplTplDesc('');
+      setUplTplFile(null);
+      loadDocxTemplates();
+    } catch (e: any) {
+      showErrorMessage(e, '模板上传失败');
+    } finally {
+      setUplTplLoading(false);
+    }
+  };
+
+  const handleDeleteTpl = (tpl: AgentDocxTemplate) => {
+    Modal.confirm({
+      title: '确认删除模板',
+      icon: <ExclamationCircleOutlined />,
+      content: `确定要删除 docx 模板「${tpl.display_name}」吗？`,
+      okText: '确认删除',
+      okType: 'danger',
+      onOk: async () => {
+        try {
+          await agentApi.deleteDocxTemplate(tpl.id);
+          message.success('模板已删除');
+          loadDocxTemplates();
+        } catch (e: any) {
+          showErrorMessage(e, '删除模板失败');
+        }
+      },
+    });
   };
 
   // ====== 新增自定义任务类型 ======
@@ -783,14 +1070,76 @@ export default function AgentMarketPage() {
   };
 
   // ====== 选择器选项 ======
+  // Agent 可调用技能 = 我的技能 + 市场技能（去重），供手动步骤技能选择与自动编排可用技能
+  const agentSkills = useMemo(() => {
+    const seen = new Set<string>();
+    const out: any[] = [];
+    for (const s of [...mySkills, ...marketSkills]) {
+      if (s && s.id && !seen.has(s.id)) { seen.add(s.id); out.push(s); }
+    }
+    return out;
+  }, [mySkills, marketSkills]);
   const skillOptions = useMemo(
-    () => marketSkills.map((s: any) => ({ value: s.id, label: s.display_name || s.skill_name || s.name })),
-    [marketSkills]
+    () => agentSkills.map((s: any) => ({ value: s.id, label: s.display_name || s.skill_name || s.name })),
+    [agentSkills]
   );
   const knowledgeOptions = useMemo(
     () => knowledgeItems.map((k: any) => ({ value: k.id, label: k.title || k.name })),
     [knowledgeItems]
   );
+  const dataSourceOptions = useMemo(
+    () => dataSources.map((d) => ({ value: d.id, label: `${d.display_name}（${d.source_type}）` })),
+    [dataSources]
+  );
+  const docxTemplateOptions = useMemo(
+    () => docxTemplates.map((t) => ({ value: t.id, label: t.display_name })),
+    [docxTemplates]
+  );
+  const SOURCE_TYPE_LABELS: Record<string, string> = {
+    postgres: '主库 PostgreSQL',
+    http_api: '外部 HTTP API',
+    mysql: '其他数据库(MySQL)',
+    orm: '系统数据模型',
+    oracle: 'Oracle',
+    mongodb: 'MongoDB',
+    elasticsearch: 'Elasticsearch',
+    hdfs: 'HDFS',
+  };
+  // 各类型 config JSON 的占位提示 + 说明
+  const SOURCE_CONFIG_HINTS: Record<string, { placeholder: string; hint: string }> = {
+    postgres: {
+      placeholder: '{"sql": "SELECT ... FROM ...", "params": {}, "max_rows": 500}',
+      hint: '主库 PostgreSQL：仅允许只读 SELECT。params 支持 {{user.tenant_id}} 等运行时注入；未写 LIMIT 会自动补 500 上限。',
+    },
+    http_api: {
+      placeholder: '{"url": "https://...", "method": "GET", "headers": {}, "auth_type": "none|bearer|basic", "auth_config": {}, "params": {}, "result_path": "", "timeout": 15}',
+      hint: '外部 HTTP API：method 支持 GET/POST；auth_type=none/bearer/basic；result_path 用点号提取响应字段（如 data.items）。',
+    },
+    mysql: {
+      placeholder: '{"dsn": "mysql+pymysql://user:pass@host:3306/db", "sql": "SELECT ...", "params": {}, "max_rows": 500, "timeout": 10}',
+      hint: 'MySQL：dsn 用 mysql+pymysql 连接串；仅允许只读 SELECT。',
+    },
+    oracle: {
+      placeholder: '{"dsn": "oracle+oracledb://user:pass@host:1521/?service_name=ORCLPDB1", "sql": "SELECT ...", "params": {}, "max_rows": 500, "timeout": 10}',
+      hint: 'Oracle：dsn 用 oracle+oracledb 连接串；仅允许只读 SELECT。',
+    },
+    mongodb: {
+      placeholder: '{"uri": "mongodb://localhost:27017", "db": "mydb", "collection": "mycoll", "filter": {}, "pipeline": [], "limit": 500, "timeout": 15}',
+      hint: 'MongoDB：uri/db/collection 必填；filter 为 find 过滤，pipeline 为聚合管道（二选一）；返回文档列表。',
+    },
+    elasticsearch: {
+      placeholder: '{"index": "my_index", "query": {"query": {"match_all": {}}}, "size": 20, "timeout": 15}',
+      hint: 'Elasticsearch：index 必填；query 为 ES 检索体（默认 match_all）；返回 _source 文档。',
+    },
+    hdfs: {
+      placeholder: '{"endpoint": "http://namenode:9870", "path": "/data/file.csv", "separator": ",", "timeout": 15}',
+      hint: 'HDFS：经 WebHDFS REST 读取 path 文件内容，每行一条记录（separator 用于展示列分隔，默认逗号）。',
+    },
+    orm: {
+      placeholder: '{"model": "KnowledgeItem", "query_spec": {"fields": [], "filters": {}, "order_by": "-created_at", "limit": 100}}',
+      hint: '系统数据模型：model 取白名单（KnowledgeItem/QAPair/KnowledgeBase/AgentSession/ChatMessage）；按 query_spec 查询。',
+    },
+  };
 
   // ====== 执行步骤可视化（Steps） ======
   const execStepsItems = execSteps.map((s: any, idx: number) => {
@@ -936,9 +1285,14 @@ export default function AgentMarketPage() {
       render: (v: number) => v ? `${(v / 1000).toFixed(1)}s` : '-' },
     { title: '时间', dataIndex: 'created_at', key: 'created_at', width: 120,
       render: (v: string) => v ? dayjs.utc(v).tz('Asia/Shanghai').format('MM-DD HH:mm') : '-' },
-    { title: '操作', key: 'actions', width: 100,
+    { title: '操作', key: 'actions', width: 150,
       render: (_: any, record: AgentSession) => (
-        <Button size="small" type="link" onClick={() => handleViewSession(record)}>查看详情</Button>
+        <Space size={0}>
+          <Button size="small" type="link" onClick={() => handleViewSession(record)}>查看详情</Button>
+          {record.report_artifact_id && (
+            <Button size="small" type="link" icon={<DownloadOutlined />} onClick={() => handleDownloadReport(record.id)}>下载报告</Button>
+          )}
+        </Space>
       ) },
   ];
 
@@ -1033,7 +1387,11 @@ export default function AgentMarketPage() {
                       onChange={(e) => setMyKeyword(e.target.value)}
                     />
                   </Space>
-                  <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenCreateTemplate}>创建 Agent</Button>
+                  <Space>
+                    <Button icon={<DatabaseOutlined />} onClick={openDsManager}>数据源</Button>
+                    <Button icon={<FileWordOutlined />} onClick={openTplManager}>docx模板</Button>
+                    <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenCreateTemplate}>创建 Agent</Button>
+                  </Space>
                 </div>
                 <Spin spinning={myLoading}>
                   {filteredMyTemplates.length === 0 && !myLoading ? (
@@ -1209,14 +1567,51 @@ export default function AgentMarketPage() {
               </Form.Item>
             </Col>
           </Row>
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item name="data_source_ids" label="数据源" extra="用于 data_report 报告生成，可多选">
+                <Select
+                  mode="multiple"
+                  placeholder="选择数据源（可选）"
+                  options={dataSourceOptions}
+                  optionFilterProp="label"
+                  showSearch
+                  notFoundContent={<Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="先在「我的Agent」页配置数据源" />}
+                />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="docx_template_ids" label="docx 模板" extra="用于 data_report 报告生成">
+                <Select
+                  mode="multiple"
+                  placeholder="选择 docx 模板（可选）"
+                  options={docxTemplateOptions}
+                  optionFilterProp="label"
+                  showSearch
+                  notFoundContent={<Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="先在「我的Agent」页上传模板" />}
+                />
+              </Form.Item>
+            </Col>
+          </Row>
           <Form.Item name="system_prompt" label="系统提示词">
             <TextArea rows={3} placeholder="Agent 的系统提示词..." />
           </Form.Item>
           <Divider>智能编排</Divider>
+          {watchedTaskType === 'data_report' && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message="data_report（数据报告）使用内置的「数据源→docx 模板渲染」计划，无需编写步骤/自动编排，直接保存即可。"
+            />
+          )}
           <Form.Item label="需求描述">
             <TextArea
               rows={3}
-              placeholder="描述您希望 Agent 完成的任务，例如：对A知识条目调用数据分析技能完成分析，再调用查询技能清洗数据，最后调用入库技能完成入库"
+              disabled={watchedTaskType === 'data_report'}
+              placeholder={watchedTaskType === 'data_report'
+                ? 'data_report 无需需求描述，保存后直接执行即可'
+                : "描述您希望 Agent 完成的任务，例如：对A知识条目调用数据分析技能完成分析，再调用查询技能清洗数据，最后调用入库技能完成入库"}
               value={planRequirement}
               onChange={e => setPlanRequirement(e.target.value)}
             />
@@ -1225,6 +1620,7 @@ export default function AgentMarketPage() {
             type="primary"
             icon={<RobotOutlined />}
             loading={autoPlanning}
+            disabled={watchedTaskType === 'data_report'}
             onClick={handleAutoPlan}
             style={{ marginBottom: 16 }}
           >
@@ -1526,6 +1922,13 @@ export default function AgentMarketPage() {
                 </Paragraph>
               </div>
             )}
+            {selectedSession.report_artifact_id && (
+              <div style={{ marginBottom: 16, textAlign: 'right' }}>
+                <Button type="primary" icon={<DownloadOutlined />} onClick={() => handleDownloadReport(selectedSession.id)}>
+                  下载 docx 报告
+                </Button>
+              </div>
+            )}
             {selectedSession.final_output && (
               <div style={{ marginBottom: 16 }}>
                 <Text type="secondary">最终输出：</Text>
@@ -1611,6 +2014,221 @@ export default function AgentMarketPage() {
             />
           </div>
         </div>
+      </Modal>
+
+      {/* 数据源管理 Modal */}
+      <Modal
+        title="数据源管理"
+        open={dsManagerOpen}
+        onCancel={() => setDsManagerOpen(false)}
+        width={900}
+        footer={null}
+        destroyOnClose
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="数据源用于 Agent 的 data_report 报告生成：拉取数据库/API 数据后按 docx 模板出报告。"
+        />
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+          <Text type="secondary">已配置数据源：{dataSources.length}</Text>
+          <Button
+            type="primary"
+            icon={<PlusOutlined />}
+            onClick={handleDsNew}
+          >
+            新增数据源
+          </Button>
+        </div>
+        <Table
+          size="small"
+          rowKey="id"
+          dataSource={dataSources}
+          pagination={{ pageSize: 6, showSizeChanger: false }}
+          columns={[
+            { title: '名称', key: 'name', render: (_, r) => <Text strong>{r.display_name}</Text> },
+            { title: '标识', dataIndex: 'name' },
+            { title: '类型', dataIndex: 'source_type', width: 150,
+              render: (v) => <Tag style={{ borderRadius: 10 }}>{SOURCE_TYPE_LABELS[v] || v}</Tag> },
+            { title: '说明', dataIndex: 'description', ellipsis: true },
+            { title: '操作', key: 'actions', width: 220,
+              render: (_, r) => (
+                <Space size={0}>
+                  <Button size="small" type="link" onClick={() => handleDsEdit(r)}>编辑</Button>
+                  <Button size="small" type="link" onClick={() => openDsTest(r)}>试运行</Button>
+                  <Button size="small" type="link" danger onClick={() => handleDsDelete(r)}>删除</Button>
+                </Space>
+              ) },
+          ]}
+        />
+      </Modal>
+
+      {/* 数据源编辑/新增 Modal */}
+      <Modal
+        title={dsEditing ? '编辑数据源' : '新增数据源'}
+        open={dsEditModalOpen}
+        onCancel={() => { setDsEditModalOpen(false); setDsEditing(null); }}
+        width={600}
+        footer={[
+          <Button key="test" icon={<PlayCircleOutlined />} loading={dsFormTestLoading} onClick={runDsFormTest}>
+            试运行
+          </Button>,
+          <Button key="cancel" onClick={() => { setDsEditModalOpen(false); setDsEditing(null); }}>
+            取消
+          </Button>,
+          <Button key="ok" type="primary" loading={dsSaving} onClick={handleDsSave}>
+            保存
+          </Button>,
+        ]}
+      >
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="postgres/mysql 仅允许只读 SELECT；外部 API 请确认目标主机安全。config 为合法的 JSON 字符串。"
+        />
+        {dsFormTestResult && (
+          <Alert
+            type={dsFormTestResult.startsWith('✓') ? 'success' : 'error'}
+            showIcon
+            style={{ marginBottom: 16 }}
+            message={<pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 12 }}>{dsFormTestResult}</pre>}
+          />
+        )}
+        <Form form={dsForm} layout="vertical" initialValues={{ source_type: 'postgres' }}>
+          <Row gutter={16}>
+            <Col span={12}>
+              <Form.Item name="name" label="标识名" rules={[{ required: true, message: '请输入标识名' }]}>
+                <Input placeholder="如：fault_stats_source" disabled={!!dsEditing} />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="display_name" label="显示名称" rules={[{ required: true, message: '请输入显示名称' }]}>
+                <Input placeholder="如：设备故障统计" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item
+            name="source_type"
+            label="类型"
+            rules={[{ required: true }]}
+            extra="切换类型会更新下方 config 的格式提示"
+          >
+            <Select
+              onChange={() => setDsFormTestResult('')}
+              options={[
+                { value: 'postgres', label: '主库 PostgreSQL（只读 SQL）' },
+                { value: 'http_api', label: '外部 HTTP API' },
+                { value: 'mysql', label: '其他数据库(MySQL)' },
+                { value: 'oracle', label: 'Oracle' },
+                { value: 'mongodb', label: 'MongoDB' },
+                { value: 'elasticsearch', label: 'Elasticsearch' },
+                { value: 'hdfs', label: 'HDFS' },
+                { value: 'orm', label: '系统数据模型（白名单）' },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item name="description" label="说明">
+            <Input placeholder="可选" />
+          </Form.Item>
+          <Form.Item shouldUpdate noStyle>
+            {() => {
+              const st = dsForm.getFieldValue('source_type') || 'postgres';
+              const cfgHint = SOURCE_CONFIG_HINTS[st] || SOURCE_CONFIG_HINTS.postgres;
+              return (
+                <>
+                  <Alert type="info" showIcon style={{ marginBottom: 8 }} message={<span style={{ fontSize: 12 }}>{cfgHint.hint}</span>} />
+                  <Form.Item
+                    name="config"
+                    label="config（JSON）"
+                    rules={[{ required: true, message: '请输入 config JSON' }]}
+                  >
+                    <TextArea rows={6} placeholder={cfgHint.placeholder} className="code-textarea" />
+                  </Form.Item>
+                </>
+              );
+            }}
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* 数据源试运行 Modal */}
+      <Modal
+        title={`试运行数据源：${dsTestTarget?.display_name || ''}`}
+        open={dsTestModalOpen}
+        onCancel={() => setDsTestModalOpen(false)}
+        footer={
+          <Space>
+            <Button onClick={() => setDsTestModalOpen(false)}>关闭</Button>
+            <Button type="primary" icon={<PlayCircleOutlined />} onClick={runDsTest} loading={dsTestLoading}>
+              运行
+            </Button>
+          </Space>
+        }
+        width={680}
+      >
+        {dsTestResult && (
+          <pre style={{ whiteSpace: 'pre-wrap', background: '#f5f5f5', padding: 12, borderRadius: 4, maxHeight: 400, overflow: 'auto', fontSize: 12 }}>
+            {dsTestResult}
+          </pre>
+        )}
+        {!dsTestResult && (
+          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="点击「运行」测试数据源连通性" />
+        )}
+      </Modal>
+
+      {/* docx 模板管理 Modal */}
+      <Modal
+        title="docx 报告模板管理"
+        open={tplManagerOpen}
+        onCancel={() => setTplManagerOpen(false)}
+        width={880}
+        footer={null}
+        destroyOnClose
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+          message="上传 docx 模板（含 docxtpl 占位符），Agent 拉取数据后按模板渲染生成报告。支持 {{title}}、{%p for %}/{%tr for %} 循环、{{chart_xxx}} 图表。"
+        />
+        <Card size="small" title="上传模板" style={{ marginBottom: 16 }}>
+          <Row gutter={12} align="middle">
+            <Col span={4}><Input value={uplTplName} onChange={e => setUplTplName(e.target.value)} placeholder="模板标识名" /></Col>
+            <Col span={4}><Input value={uplTplDisplay} onChange={e => setUplTplDisplay(e.target.value)} placeholder="显示名称" /></Col>
+            <Col span={6}><Input value={uplTplDesc} onChange={e => setUplTplDesc(e.target.value)} placeholder="说明（可选）" /></Col>
+            <Col span={6}>
+              <Upload
+                accept=".docx"
+                maxCount={1}
+                beforeUpload={(file) => { setUplTplFile(file); return false; }}
+                onRemove={() => setUplTplFile(null)}
+              >
+                <Button icon={<UploadOutlined />}>选择 .docx</Button>
+              </Upload>
+            </Col>
+            <Col span={4}>
+              <Button type="primary" icon={<CloudServerOutlined />} loading={uplTplLoading} onClick={handleUploadTpl}>上传</Button>
+            </Col>
+          </Row>
+        </Card>
+        <Table
+          size="small"
+          rowKey="id"
+          dataSource={docxTemplates}
+          pagination={{ pageSize: 6, showSizeChanger: false }}
+          columns={[
+            { title: '名称', key: 'name', render: (_, r) => <Text strong>{r.display_name}</Text> },
+            { title: '标识', dataIndex: 'name' },
+            { title: '版本', dataIndex: 'version', width: 80 },
+            { title: '说明', dataIndex: 'description', ellipsis: true },
+            { title: '操作', key: 'actions', width: 120,
+              render: (_, r) => (
+                <Button size="small" type="link" danger onClick={() => handleDeleteTpl(r)}>删除</Button>
+              ) },
+          ]}
+        />
       </Modal>
 
       {/* Agent 卡片精致样式：hover 上浮 + 图标渐变背景 */}

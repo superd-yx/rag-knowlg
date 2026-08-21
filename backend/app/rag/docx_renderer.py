@@ -157,7 +157,7 @@ class DocxRenderer:
                     from docx.shared import Cm
                     with open(template.file_path, "rb") as f:
                         content = f.read()
-                    tpl = DocxTemplate(io.BytesIO(content), jinja_env=_jinja_env)
+                    tpl = DocxTemplate(io.BytesIO(content))
                     context: dict = dict(data)
                     for key, spec in chart_specs.items():
                         png_path = os.path.join(tmpdir, f"chart_{uuid.uuid4().hex}.png")
@@ -170,7 +170,7 @@ class DocxRenderer:
                         if ph and path and os.path.isfile(str(path)):
                             width_mm = img.get("width_mm")
                             context[ph] = InlineImage(tpl, str(path), width=Cm(width_mm / 10 if width_mm else 14))
-                    tpl.render(context)
+                    tpl.render(context, jinja_env=_jinja_env)
                     buf = io.BytesIO()
                     tpl.save(buf)
                     return buf.getvalue()

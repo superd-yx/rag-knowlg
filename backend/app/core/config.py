@@ -40,6 +40,10 @@ class Settings(BaseSettings):
     RATE_LIMIT_GLOBAL: int = 100
     RATE_LIMIT_LOGIN: int = 10
     RATE_LIMIT_BATCH_UPLOAD: int = 10  # B6: 批量上传接口限流（单请求含50文件，1000文档仅需20请求）
+    # B: 按 HTTP 方法拆分独立限流桶。
+    # 读方法(GET/HEAD/OPTIONS)承载页面加载/列表/统计等高频请求，单独放宽；
+    # 写方法(POST/PUT/PATCH/DELETE)默认沿用 RATE_LIMIT_GLOBAL 的严格限制，保证防护不缩小。
+    RATE_LIMIT_READ: int = 300
 
     # 数据库
     DATABASE_URL: str = "postgresql+asyncpg://rag_user:rag_password@localhost:5432/rag_knowlg"

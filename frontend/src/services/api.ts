@@ -52,6 +52,7 @@ api.interceptors.response.use(
       }
       localStorage.removeItem('access_token');
       localStorage.removeItem('refresh_token');
+      localStorage.removeItem('current_tenant_id'); // 会话失效跳登录，一并清空遗留租户缓存
       window.location.href = '/login';
     }
     return Promise.reject(error);
@@ -650,6 +651,25 @@ export const agentApi = {
   // 执行历史对比
   compareSessions: (data: { session_id_1: string; session_id_2: string }) =>
     api.post('/agent/sessions/compare', data),
+  // 数据源管理
+  listDataSources: () => api.get('/agent/data-sources'),
+  createDataSource: (data: any) => api.post('/agent/data-sources', data),
+  updateDataSource: (id: string, data: any) => api.put(`/agent/data-sources/${id}`, data),
+  deleteDataSource: (id: string) => api.delete(`/agent/data-sources/${id}`),
+  testDataSource: (id: string, data: { inject?: Record<string, any> }) =>
+    api.post(`/agent/data-sources/${id}/test`, data),
+  // 按当前配置试运行（不落库，供新增/编辑表单保存前验证）
+  testDataSourceConfig: (data: { source_type: string; config: Record<string, any>; inject?: Record<string, any> }) =>
+    api.post('/agent/data-sources/test-config', data),
+  // docx 报告模板管理
+  listDocxTemplates: () => api.get('/agent/docx-templates'),
+  uploadDocxTemplate: (data: FormData) =>
+    api.post('/agent/docx-templates', data, { headers: { 'Content-Type': 'multipart/form-data' } }),
+  deleteDocxTemplate: (id: string) => api.delete(`/agent/docx-templates/${id}`),
+  previewDocxTemplate: (id: string) => api.post(`/agent/docx-templates/${id}/preview`),
+  // 生成报告下载（返回 blob）
+  downloadReport: (sessionId: string) =>
+    api.get(`/agent/sessions/${sessionId}/report`, { responseType: 'blob' }),
 };
 
 export default api;

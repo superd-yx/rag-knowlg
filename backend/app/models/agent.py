@@ -27,6 +27,9 @@ class AgentTemplate(Base):
     # 工具配置
     allowed_skill_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     allowed_tool_types: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    # 数据源 / docx 模板（Agent 报告生成）
+    data_source_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    docx_template_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     enable_rag: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     enable_memory: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 

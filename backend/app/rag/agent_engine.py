@@ -368,19 +368,33 @@ class ToolOrchestrator:
         rag_context: str = "",
         knowledge_texts: Optional[List[str]] = None,
         attachment_texts: Optional[List[str]] = None,
+        skill_id: Optional[str] = None,
     ) -> str:
-        """执行 prompt_skill 工具：查找技能并调用 SkillEngine"""
+        """执行 prompt_skill 工具：按 skill_id（优先）或 skill_name 查找技能并调用 SkillEngine"""
         try:
             async with async_session_factory() as db:
-                q = select(Skill).where(
-                    Skill.skill_name == skill_name,
-                    Skill.status == "published",
-                )
+                if skill_id:
+                    try:
+                        q = select(Skill).where(
+                            Skill.id == uuid.UUID(str(skill_id)),
+                            Skill.status == "published",
+                        )
+                    except (ValueError, TypeError):
+                        q = select(Skill).where(
+                            Skill.skill_name == skill_name,
+                            Skill.status == "published",
+                        )
+                else:
+                    q = select(Skill).where(
+                        Skill.skill_name == skill_name,
+                        Skill.status == "published",
+                    )
                 result = await db.execute(q)
                 skill = result.scalar_one_or_none()
 
+            skill_desc = skill.skill_name if skill else (skill_id or skill_name)
             if not skill:
-                return f"[技能 {skill_name} 不存在或未发布]"
+                return f"[技能 {skill_desc} 不存在或未发布]"
 
             # 构建增强输入：RAG 上下文 + 用户输入
             enhanced_input = input_text
@@ -561,8 +575,9 @@ class ToolOrchestrator:
             return await cls._execute_rag_search(input_text, user_context, resolved_params)
         elif tool_type == "prompt_skill":
             skill_name = resolved_params.get("skill_name", "")
-            if not skill_name:
-                # 尝试从模板允许的技能中查找
+            skill_id = resolved_params.get("skill_id") or step.get("skill_id")
+            if not skill_name and not skill_id:
+                # 无显式技能时兜底默认技能
                 skill_name = "document_summary"
             # 使用工作记忆中上一步的 RAG 结果作为上下文
             rag_ctx = ""
@@ -574,6 +589,7 @@ class ToolOrchestrator:
                 input_text, skill_name, user_context, rag_ctx,
                 knowledge_texts=knowledge_texts,
                 attachment_texts=attachment_texts,
+                skill_id=skill_id,
             )
         elif tool_type == "function":
             return await cls._execute_function(

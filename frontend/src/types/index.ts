@@ -492,6 +492,8 @@ export interface AgentTemplate {
   icon: string;
   allowed_skill_ids: string[];
   allowed_tool_types: string[];
+  data_source_ids?: string[];
+  docx_template_ids?: string[];
   enable_rag: boolean;
   enable_memory: boolean;
   task_type?: string;
@@ -513,6 +515,33 @@ export interface AgentTemplate {
   updated_at: string;
 }
 
+export interface AgentDataSource {
+  id: string;
+  name: string;
+  display_name: string;
+  description?: string;
+  source_type: 'postgres' | 'http_api' | 'mysql' | 'orm';
+  config: Record<string, any>;
+  owner_id?: string;
+  tenant_id?: string;
+  status: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface AgentDocxTemplate {
+  id: string;
+  name: string;
+  display_name: string;
+  description?: string;
+  version: string;
+  owner_id?: string;
+  tenant_id?: string;
+  status: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface AgentSession {
   id: string;
   chat_session_id?: string;
@@ -526,6 +555,7 @@ export interface AgentSession {
   plan: Record<string, any>;
   current_step: number;
   final_output?: string;
+  report_artifact_id?: string;
   total_duration_ms?: number;
   total_tokens: number;
   tool_call_count: number;

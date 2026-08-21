@@ -170,6 +170,20 @@ def _orm_whitelist() -> dict:
     }
 
 
+def _run_sync_sql(dsn: str, sql: str, params: dict, max_rows: int) -> list:
+    """同步 SQLAlchemy 执行只读查询（适用于 mysql/oracle 等 sync 驱动），在 to_thread 中运行"""
+    from sqlalchemy import create_engine, text as sa_text
+    _assert_read_only(sql)
+    sql = _enforce_limit(sql, max_rows)
+    eng = create_engine(dsn, pool_pre_ping=True)
+    try:
+        with eng.connect() as conn:
+            res = conn.execute(sa_text(sql), params)
+            return [dict(r) for r in res.mappings()]
+    finally:
+        eng.dispose()
+
+
 class DataSourceEngine:
     """数据源执行器（单例）"""
 
@@ -184,8 +198,14 @@ class DataSourceEngine:
                 result = await self._execute_postgres(config, ctx)
             elif st == "http_api":
                 result = await self._execute_http_api(config, ctx)
-            elif st == "mysql":
-                result = await self._execute_mysql(config, ctx)
+            elif st in ("mysql", "oracle"):
+                result = await self._execute_sql_family(st, config, ctx)
+            elif st == "mongodb":
+                result = await self._execute_mongodb(config, ctx)
+            elif st == "elasticsearch":
+                result = await self._execute_elasticsearch(config, ctx)
+            elif st == "hdfs":
+                result = await self._execute_hdfs(config, ctx)
             elif st == "orm":
                 result = await self._execute_orm(config, ctx)
             else:
@@ -261,29 +281,92 @@ class DataSourceEngine:
             data = node
         return _normalize_data(data)
 
-    # ---- mysql ----
-    async def _execute_mysql(self, config: dict, runtime_ctx: dict) -> dict:
+    # ---- mysql / oracle（SQL 家族，sync 驱动走 to_thread）----
+    def _sql_dsn(self, st: str, config: dict) -> str:
         dsn = config.get("dsn", "")
-        sql = config.get("sql", "")
         if not dsn:
-            raise ValueError("MySQL 数据源缺少 dsn")
+            raise ValueError(f"{st} 数据源缺少 dsn")
+        return dsn
+
+    async def _execute_sql_family(self, st: str, config: dict, runtime_ctx: dict) -> dict:
+        dsn = self._sql_dsn(st, config)
+        sql = config.get("sql", "")
+        if not sql:
+            raise ValueError(f"{st} 数据源缺少 sql")
         _assert_read_only(sql)
         params = _resolve_params(config.get("params") or {}, runtime_ctx)
         max_rows = min(int(config.get("max_rows") or settings.DATA_SOURCE_MAX_ROWS), settings.DATA_SOURCE_MAX_ROWS)
         timeout = float(config.get("timeout") or settings.DATA_SOURCE_TIMEOUT)
-        sql = _enforce_limit(sql, max_rows)
+        rows = await asyncio.wait_for(
+            asyncio.to_thread(_run_sync_sql, dsn, sql, params, max_rows),
+            timeout=timeout,
+        )
+        return _normalize_data(rows, max_rows)
 
-        from sqlalchemy.ext.asyncio import create_async_engine
-        eng = create_async_engine(dsn, pool_pre_ping=True)
-        try:
-            async with asyncio.timeout(timeout):
-                async with eng.connect() as conn:
-                    result = await conn.execute(sa_text(sql), params)
-                    rows = result.mappings().all()
-        finally:
-            await eng.dispose()
-        data = [dict(r) for r in rows]
-        return _normalize_data(data, max_rows)
+    # ---- mongodb ----
+    async def _execute_mongodb(self, config: dict, runtime_ctx: dict) -> dict:
+        import motor.motor_asyncio
+        uri = config.get("uri") or "mongodb://localhost:27017"
+        db_name = config.get("db")
+        coll = config.get("collection")
+        if not db_name or not coll:
+            raise ValueError("MongoDB 数据源缺少 db/collection")
+        pipeline = config.get("pipeline") or []
+        filter_q = config.get("filter") or {}
+        max_rows = min(int(config.get("limit") or settings.DATA_SOURCE_MAX_ROWS), settings.DATA_SOURCE_MAX_ROWS)
+        timeout = float(config.get("timeout") or settings.DATA_SOURCE_TIMEOUT)
+
+        async def _run():
+            client = motor.motor_asyncio.AsyncIOMotorClient(uri, serverSelectionTimeoutMS=15000)
+            try:
+                c = client[db_name][coll]
+                if pipeline:
+                    docs = [d async for d in c.aggregate(pipeline).limit(max_rows)]
+                else:
+                    docs = await c.find(filter_q).limit(max_rows).to_list(max_rows)
+                return docs
+            finally:
+                client.close()
+
+        docs = await asyncio.wait_for(_run(), timeout=timeout)
+        return _normalize_data(docs, max_rows)
+
+    # ---- elasticsearch（复用底层 ES 客户端，任意 index/query）----
+    async def _execute_elasticsearch(self, config: dict, runtime_ctx: dict) -> dict:
+        from app.rag.es_client import es_client as es_manager
+        index = config.get("index")
+        if not index:
+            raise ValueError("ES 数据源缺少 index")
+        body = config.get("query") or {"query": {"match_all": {}}}
+        size = min(int(config.get("size") or 20), 200)
+        timeout = float(config.get("timeout") or settings.DATA_SOURCE_TIMEOUT)
+
+        def _run():
+            client = es_manager.get_client()
+            if client is None:
+                raise ValueError("ES 客户端不可用")
+            resp = client.search(index=index, body=body, size=size)
+            return [h.get("_source", {}) for h in resp.get("hits", {}).get("hits", [])]
+
+        rows = await asyncio.wait_for(asyncio.to_thread(_run), timeout=timeout)
+        return _normalize_data(rows)
+
+    # ---- hdfs（WebHDFS REST 读文件，每行一条）----
+    async def _execute_hdfs(self, config: dict, runtime_ctx: dict) -> dict:
+        import httpx
+        endpoint = config.get("endpoint")
+        path = config.get("path")
+        if not endpoint or not path:
+            raise ValueError("HDFS 数据源缺少 endpoint/path")
+        timeout = float(config.get("timeout") or settings.DATA_SOURCE_TIMEOUT)
+        sep = config.get("separator", ",")
+        url = f"{endpoint}/webhdfs/v1{path}?op=OPEN"
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            text = resp.text
+        rows = [{"line": " | ".join(l.split(sep))} for l in text.splitlines() if l.strip()]
+        return _normalize_data(rows)
 
     # ---- orm ----
     async def _execute_orm(self, config: dict, runtime_ctx: dict) -> dict:
