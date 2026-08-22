@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>企业智能助手 — 高保真设计稿</title>
+  <link rel="preload" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" as="style" onload="this.rel='stylesheet'">
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap"></noscript>
+  <link rel="stylesheet" href="design-system.css">
+  <link rel="stylesheet" href="components.css">
+  <style>
+    .hero {
+      background: var(--bg-inverse);
+      color: var(--text-inverse);
+      padding: 64px 48px 48px;
+      position: relative;
+      overflow: hidden;
+    }
+    .hero::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background-image:
+        linear-gradient(rgba(255,255,255,0.03) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255,255,255,0.03) 1px, transparent 1px);
+      background-size: 40px 40px;
+    }
+    .hero-content { position: relative; z-index: 1; max-width: 960px; }
+    .hero-badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 12px; border-radius: var(--radius-full);
+      background: rgba(255,255,255,0.1); color: rgba(255,255,255,0.8);
+      font-size: var(--text-xs); font-weight: var(--font-medium);
+      margin-bottom: var(--space-4);
+    }
+    .hero h1 {
+      font-family: var(--font-display);
+      font-size: 42px; font-weight: var(--font-bold);
+      line-height: 1.2; margin-bottom: var(--space-3);
+    }
+    .hero p { font-size: var(--text-md); color: rgba(255,255,255,0.6); max-width: 560px; }
+    .design-section { padding: 48px; max-width: 1200px; margin: 0 auto; }
+    .section-title {
+      font-family: var(--font-display); font-size: var(--text-xl);
+      font-weight: var(--font-semibold); color: var(--text-primary);
+      margin-bottom: var(--space-1);
+    }
+    .section-desc { font-size: var(--text-sm); color: var(--text-tertiary); margin-bottom: var(--space-6); }
+    .color-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--space-3); }
+    .color-swatch {
+      border-radius: var(--radius-md); overflow: hidden;
+      border: 1px solid var(--border-default);
+    }
+    .color-block { height: 72px; }
+    .color-info { padding: var(--space-2) var(--space-3); }
+    .color-name { font-size: var(--text-xs); font-weight: var(--font-semibold); color: var(--text-primary); }
+    .color-value { font-size: var(--text-xs); color: var(--text-tertiary); font-family: var(--font-mono); }
+    .type-sample { margin-bottom: var(--space-4); }
+    .type-label { font-size: var(--text-xs); color: var(--text-tertiary); margin-bottom: 2px; }
+    .page-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--space-4); }
+    .page-card {
+      background: var(--bg-surface); border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg); padding: var(--space-6);
+      cursor: pointer; transition: all var(--transition-base);
+      text-decoration: none; display: block;
+      animation: fadeUp 0.4s cubic-bezier(0.4,0,0.2,1) both;
+    }
+    .page-card:hover { box-shadow: var(--shadow-lg); transform: translateY(-2px); border-color: var(--accent-primary-border); }
+    .page-card-num {
+      font-family: var(--font-display); font-size: var(--text-xs);
+      color: var(--accent-primary); font-weight: var(--font-semibold);
+      margin-bottom: var(--space-2);
+    }
+    .page-card-title {
+      font-family: var(--font-display); font-size: var(--text-lg);
+      font-weight: var(--font-semibold); color: var(--text-primary);
+      margin-bottom: var(--space-2);
+    }
+    .page-card-desc { font-size: var(--text-sm); color: var(--text-secondary); line-height: 1.6; }
+    .page-card-arrow { margin-top: var(--space-4); font-size: var(--text-md); color: var(--accent-primary); }
+    .group-label {
+      font-size: var(--text-xs); font-weight: var(--font-semibold);
+      color: var(--text-tertiary); letter-spacing: var(--tracking-wider);
+      text-transform: uppercase; margin: var(--space-8) 0 var(--space-4);
+    }
+    .notice {
+      background: var(--status-warning-bg); border: 1px solid var(--status-warning-border);
+      border-radius: var(--radius-md); padding: var(--space-3) var(--space-4);
+      font-size: var(--text-sm); color: var(--status-warning);
+      margin-bottom: var(--space-6); display: flex; align-items: center; gap: var(--space-2);
+    }
+  </style>
+</head>
+<body>
+  <!-- Hero -->
+  <div class="hero">
+    <div class="hero-content">
+      <span class="hero-badge">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>
+        高保真设计稿 · 仅供评审
+      </span>
+      <h1>企业智能助手 RAG 知识管理平台</h1>
+      <p>浅色商务风全模块界面重设计。深墨蓝品牌主色、暖白底色、衬线+无衬线字体配对、4 组信息架构重组。以下为 9 个高保真设计页面，点击查看各模块设计方案。</p>
+    </div>
+  </div>
+
+  <div class="design-section">
+    <div class="notice">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/></svg>
+      本目录为高保真设计稿，非生产代码。所有数据为 Mock 模拟数据，图表为 CSS+SVG 静态示意。实际实现将使用交互式组件库。
+    </div>
+
+    <!-- 设计系统概览 -->
+    <div class="group-label">设计系统</div>
+
+    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 48px; margin-bottom: 48px;">
+      <!-- 色彩 -->
+      <div>
+        <div class="section-title">色彩体系</div>
+        <div class="section-desc">深墨蓝主色 + 暖白底色 + 柔和状态色</div>
+        <div class="color-grid">
+          <div class="color-swatch">
+            <div class="color-block" style="background: #2D3B5E;"></div>
+            <div class="color-info"><div class="color-name">品牌主色</div><div class="color-value">#2D3B5E</div></div>
+          </div>
+          <div class="color-swatch">
+            <div class="color-block" style="background: #FAFAF8; border-bottom: 1px solid #E8E6E1;"></div>
+            <div class="color-info"><div class="color-name">画布背景</div><div class="color-value">#FAFAF8</div></div>
+          </div>
+          <div class="color-swatch">
+            <div class="color-block" style="background: #F8F7F4; border-bottom: 1px solid #E8E6E1;"></div>
+            <div class="color-info"><div class="color-name">侧边栏</div><div class="color-value">#F8F7F4</div></div>
+          </div>
+          <div class="color-swatch">
+            <div class="color-block" style="background: #B7791F;"></div>
+            <div class="color-info"><div class="color-name">金色强调</div><div class="color-value">#B7791F</div></div>
+          </div>
+          <div class="color-swatch">
+            <div class="color-block" style="background: #2D6A6A;"></div>
+            <div class="color-info"><div class="color-name">青色强调</div><div class="color-value">#2D6A6A</div></div>
+          </div>
+          <div class="color-swatch">
+            <div class="color-block" style="background: #2D6A4F;"></div>
+            <div class="color-info"><div class="color-name">成功</div><div class="color-value">#2D6A4F</div></div>
+          </div>
+          <div class="color-swatch">
+            <div class="color-block" style="background: #B91C1C;"></div>
+            <div class="color-info"><div class="color-name">错误</div><div class="color-value">#B91C1C</div></div>
+          </div>
+          <div class="color-swatch">
+            <div class="color-block" style="background: #1A1A2E;"></div>
+            <div class="color-info"><div class="color-name">深墨文本</div><div class="color-value">#1A1A2E</div></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 排版 -->
+      <div>
+        <div class="section-title">排版系统</div>
+        <div class="section-desc">Source Serif 4 标题 + Plus Jakarta Sans 正文</div>
+        <div class="type-sample">
+          <div class="type-label">Display / 28px Serif Semibold</div>
+          <div style="font-family: var(--font-display); font-size: 28px; font-weight: 600; color: var(--text-primary);">数据看板</div>
+        </div>
+        <div class="type-sample">
+          <div class="type-label">Heading / 18px Serif Semibold</div>
+          <div style="font-family: var(--font-display); font-size: 18px; font-weight: 600; color: var(--text-primary);">知识管理</div>
+        </div>
+        <div class="type-sample">
+          <div class="type-label">Body / 14px Sans Regular</div>
+          <div style="font-size: 14px; color: var(--text-secondary);">基于 RAG 技术的企业知识问答与智能助手系统，支持多知识库管理、技能编排与 Agent 自动化。</div>
+        </div>
+        <div class="type-sample">
+          <div class="type-label">Caption / 12px Sans Medium</div>
+          <div style="font-size: 12px; font-weight: 500; color: var(--text-tertiary);">最后更新: 2025-01-15 14:30</div>
+        </div>
+        <div class="type-sample">
+          <div class="type-label">Mono / 13px JetBrains Mono</div>
+          <div style="font-family: var(--font-mono); font-size: 13px; color: var(--accent-primary);">APR-2025-0012</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 页面入口 -->
+    <div class="group-label">设计页面</div>
+
+    <div class="page-grid">
+      <a href="login.html" class="page-card" style="animation-delay: 60ms;">
+        <div class="page-card-num">01</div>
+        <div class="page-card-title">登录页</div>
+        <div class="page-card-desc">分屏布局：左侧品牌展示区（深墨蓝+几何纹理），右侧凭据输入区（暖白底+下划线输入框）。支持 SSO 单点登录与 MFA 二步验证。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="chat.html" class="page-card" style="animation-delay: 120ms;">
+        <div class="page-card-num">02</div>
+        <div class="page-card-title">智能对话</div>
+        <div class="page-card-desc">三栏布局：会话列表 + 消息区（气泡+来源引用芯片）+ 溯源面板。空闲态展示热门问题卡片网格，输入栏支持技能/Agent/知识条目上下文选择。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="knowledge.html" class="page-card" style="animation-delay: 180ms;">
+        <div class="page-card-num">03</div>
+        <div class="page-card-title">知识管理</div>
+        <div class="page-card-desc">三 Tab 设计：知识条目表格（密级药丸标签+文件图标）、知识库卡片网格、问答对左右分栏。底线指示器 Tab 样式。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="skill-market.html" class="page-card" style="animation-delay: 240ms;">
+        <div class="page-card-num">04</div>
+        <div class="page-card-title">技能市场</div>
+        <div class="page-card-desc">分类侧栏 + 卡片网格。技能卡片含图标圆框、评分星级、使用次数。执行历史采用时间轴+表格混合布局。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="agent-market.html" class="page-card" style="animation-delay: 300ms;">
+        <div class="page-card-num">05</div>
+        <div class="page-card-title">Agent 市场</div>
+        <div class="page-card-desc">Agent 卡片含步骤预览流程图、数据源列表、调度信息。详情抽屉展示完整节点连线流程、数据源配置与输出模板。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="approval.html" class="page-card" style="animation-delay: 360ms;">
+        <div class="page-card-num">06</div>
+        <div class="page-card-title">审批工作台</div>
+        <div class="page-card-desc">审批表格优化（类型彩色图标标签）。详情抽屉含流程步骤条（脉动动画）、条目预览、版本差异查看器（等宽字体 diff）。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="analytics.html" class="page-card" style="animation-delay: 420ms;">
+        <div class="page-card-num">07</div>
+        <div class="page-card-title">数据看板</div>
+        <div class="page-card-desc">KPI 卡片（大数字衬线体+同比箭头）。纯 CSS+SVG 图表：饼图(conic-gradient)、柱状图、折线图。大屏模式深墨背景轮播。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="admin.html" class="page-card" style="animation-delay: 480ms;">
+        <div class="page-card-num">08</div>
+        <div class="page-card-title">系统管理</div>
+        <div class="page-card-desc">左侧设置导航（Stripe 风格）。用户表格含头像+在线状态+角色彩色标签。角色权限矩阵表格（冻结表头首列）。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="ops.html" class="page-card" style="animation-delay: 540ms;">
+        <div class="page-card-num">09</div>
+        <div class="page-card-title">运维管控</div>
+        <div class="page-card-desc">11 子 Tab 重组为 3 组（监控/诊断/管理）。监控仪表盘含实时指标卡片（sparkline）、服务状态列表（状态灯）、对话链路追踪流程图。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+    </div>
+
+    <!-- 信息架构 -->
+    <div class="group-label">信息架构重组</div>
+    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 32px;">
+      <div>
+        <div class="section-title">原侧边栏（8 项扁平列表）</div>
+        <div class="section-desc">无分组，8 个同级菜单项，超出 7±2 认知负荷</div>
+        <div style="background: var(--bg-subtle); border-radius: var(--radius-md); padding: 16px; font-size: 13px; color: var(--text-secondary); line-height: 2.2;">
+          智能对话 · 知识管理 · 技能市场 · Agent 市场 · 审批工作台 · 数据看板 · 系统管理 · 运维管控
+        </div>
+      </div>
+      <div>
+        <div class="section-title">新侧边栏（4 组分组）</div>
+        <div class="section-desc">按工作流分组，高频前置，管理后置</div>
+        <div style="background: var(--bg-sidebar); border-radius: var(--radius-md); padding: 16px; font-size: 13px; line-height: 1.8;">
+          <div style="font-size: 11px; font-weight: 600; color: var(--text-tertiary); letter-spacing: 0.05em; text-transform: uppercase; margin-bottom: 4px;">工作台</div>
+          <div style="color: var(--accent-primary); margin-bottom: 12px;">智能对话</div>
+          <div style="font-size: 11px; font-weight: 600; color: var(--text-tertiary); letter-spacing: 0.05em; text-transform: uppercase; margin-bottom: 4px;">知识资产</div>
+          <div style="color: var(--text-secondary); margin-bottom: 12px;">知识管理 · 技能市场 · Agent 市场</div>
+          <div style="font-size: 11px; font-weight: 600; color: var(--text-tertiary); letter-spacing: 0.05em; text-transform: uppercase; margin-bottom: 4px;">运营治理</div>
+          <div style="color: var(--text-secondary); margin-bottom: 12px;">审批工作台 · 数据看板</div>
+          <div style="font-size: 11px; font-weight: 600; color: var(--text-tertiary); letter-spacing: 0.05em; text-transform: uppercase; margin-bottom: 4px;">系统管控</div>
+          <div style="color: var(--text-secondary);">系统管理 · 运维管控</div>
+        </div>
+      </div>
+    </div>
+
+    <div style="margin-top: 48px; padding-top: 24px; border-top: 1px solid var(--border-default); text-align: center; color: var(--text-tertiary); font-size: var(--text-sm);">
+      © 2025 企业智能助手 · RAG 知识管理平台 · 高保真设计稿
+    </div>
+  </div>
+</body>
+</html>

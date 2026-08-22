@@ -1,0 +1,779 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>数据看板 — 企业智能助手</title>
+  <link rel="preload" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" as="style" onload="this.rel='stylesheet'">
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap"></noscript>
+  <link rel="stylesheet" href="design-system.css">
+  <link rel="stylesheet" href="components.css">
+  <style>
+    /* ===== 页面级样式：数据看板 ===== */
+
+    /* 顶栏时间范围选择器 */
+    .range-select {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-2);
+      padding: var(--space-2) var(--space-3);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      font-size: var(--text-md);
+      color: var(--text-primary);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+    }
+    .range-select:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+    .range-select svg { width: 15px; height: 15px; color: var(--text-tertiary); }
+    .range-select .chev { margin-left: var(--space-1); color: var(--text-tertiary); }
+
+    /* 页面副标题 */
+    .page-subtitle {
+      font-size: var(--text-md);
+      color: var(--text-tertiary);
+      margin-top: var(--space-1);
+      font-weight: var(--font-normal);
+    }
+
+    /* KPI 卡片 */
+    .kpi-stat {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+    }
+    .kpi-stat .stat-card-value { letter-spacing: -0.02em; }
+    .kpi-stat .stat-card-value .unit {
+      font-size: var(--text-md);
+      font-weight: var(--font-normal);
+      color: var(--text-tertiary);
+      margin-left: var(--space-1);
+      font-family: var(--font-body);
+    }
+    .kpi-stat .stat-card-delta {
+      font-size: var(--text-xs);
+      font-weight: var(--font-medium);
+    }
+    .kpi-stat .stat-card-delta svg { width: 13px; height: 13px; }
+    .kpi-sparkline {
+      margin-top: var(--space-3);
+      width: 100%;
+      height: 36px;
+      display: block;
+    }
+    .kpi-sparkline .spark-area { fill: url(#sparkFillUp); opacity: 0.12; }
+    .kpi-sparkline .spark-line { fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+    /* 图表 2×2 网格 */
+    .chart-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: var(--card-gap);
+      margin-top: var(--space-4);
+    }
+    .chart-card { padding: var(--space-6); }
+    .chart-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: var(--space-5);
+    }
+    .chart-title {
+      font-family: var(--font-display);
+      font-size: var(--text-lg);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+    .chart-sub {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      font-weight: var(--font-normal);
+    }
+    .chart-foot-note {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      margin-top: var(--space-4);
+    }
+
+    /* ---- 饼图（conic-gradient donut） ---- */
+    .pie-wrap {
+      display: flex;
+      align-items: center;
+      gap: var(--space-8);
+      flex-wrap: wrap;
+    }
+    .pie-chart {
+      position: relative;
+      width: 200px;
+      height: 200px;
+      border-radius: var(--radius-full);
+      flex-shrink: 0;
+      background: conic-gradient(
+        #2D3B5E 0 32%,
+        #2D6A6A 32% 55%,
+        #B7791F 55% 71%,
+        #2D4A7E 71% 89%,
+        #8E8E9E 89% 100%
+      );
+      box-shadow: var(--shadow-sm);
+    }
+    .pie-chart::after {
+      content: '';
+      position: absolute;
+      inset: 28%;
+      background: var(--bg-surface);
+      border-radius: var(--radius-full);
+      box-shadow: inset 0 1px 3px rgba(26,26,46,0.04);
+    }
+    .pie-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      z-index: 1;
+      pointer-events: none;
+    }
+    .pie-center-num {
+      font-family: var(--font-display);
+      font-size: var(--text-xl);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      line-height: 1;
+    }
+    .pie-center-label {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      margin-top: 2px;
+    }
+    .pie-legend {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+      flex: 1;
+      min-width: 180px;
+    }
+    .pie-legend-item {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+    }
+    .pie-legend-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      flex-shrink: 0;
+    }
+    .pie-legend-name {
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      font-weight: var(--font-medium);
+      flex: 1;
+    }
+    .pie-legend-count {
+      font-size: var(--text-sm);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-weight: var(--font-medium);
+    }
+    .pie-legend-pct {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      width: 40px;
+      text-align: right;
+    }
+
+    /* ---- 柱状图 ---- */
+    .bar-chart {
+      display: flex;
+      flex-direction: column;
+    }
+    .bar-chart-area {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-around;
+      gap: var(--space-4);
+      height: 220px;
+      padding: 0 var(--space-2);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .bar-col {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      height: 100%;
+      gap: var(--space-2);
+      flex: 1;
+    }
+    .bar-value {
+      font-size: var(--text-xs);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-weight: var(--font-medium);
+    }
+    .bar {
+      width: 100%;
+      max-width: 44px;
+      background: linear-gradient(to top, var(--accent-primary) 0%, var(--accent-primary-hover) 100%);
+      border-radius: 4px 4px 0 0;
+      transition: filter var(--transition-fast);
+    }
+    .bar-col:hover .bar { filter: brightness(1.08); }
+    .bar.is-current {
+      background: linear-gradient(to top, var(--accent-gold) 0%, #D49A3D 100%);
+    }
+    .bar-chart-labels {
+      display: flex;
+      justify-content: space-around;
+      gap: var(--space-4);
+      padding: var(--space-2) var(--space-2) 0;
+    }
+    .bar-chart-labels span {
+      flex: 1;
+      text-align: center;
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      font-weight: var(--font-medium);
+    }
+
+    /* ---- 水平条形图 ---- */
+    .hbar-list {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-4);
+    }
+    .hbar-item { display: flex; flex-direction: column; gap: var(--space-2); }
+    .hbar-info {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .hbar-name {
+      font-size: var(--text-sm);
+      color: var(--text-primary);
+      font-weight: var(--font-medium);
+    }
+    .hbar-meta {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      font-family: var(--font-mono);
+    }
+    .hbar-meta .hbar-pct { color: var(--text-secondary); font-weight: var(--font-medium); }
+    .hbar-track {
+      height: 8px;
+      background: var(--bg-subtle);
+      border-radius: var(--radius-full);
+      overflow: hidden;
+    }
+    .hbar-fill {
+      height: 100%;
+      border-radius: var(--radius-full);
+      transition: width var(--transition-slow);
+    }
+
+    /* ---- 关键词列表 ---- */
+    .keyword-list {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+    }
+    .keyword-item {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      padding: var(--space-2) var(--space-3);
+      border-radius: var(--radius-md);
+      transition: background var(--transition-fast);
+    }
+    .keyword-item:hover { background: var(--bg-hover); }
+    .keyword-rank {
+      width: 20px;
+      height: 20px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-subtle);
+      color: var(--text-tertiary);
+      font-size: var(--text-xs);
+      font-weight: var(--font-semibold);
+      font-family: var(--font-mono);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .keyword-item:nth-child(1) .keyword-rank { background: var(--accent-primary); color: var(--text-inverse); }
+    .keyword-item:nth-child(2) .keyword-rank { background: var(--accent-teal); color: var(--text-inverse); }
+    .keyword-item:nth-child(3) .keyword-rank { background: var(--accent-gold); color: var(--text-inverse); }
+    .keyword-text {
+      font-size: var(--text-sm);
+      color: var(--text-primary);
+      font-weight: var(--font-medium);
+      width: 130px;
+      flex-shrink: 0;
+    }
+    .keyword-bar {
+      flex: 1;
+      height: 6px;
+      background: var(--bg-subtle);
+      border-radius: var(--radius-full);
+      overflow: hidden;
+    }
+    .keyword-fill {
+      height: 100%;
+      background: linear-gradient(to right, var(--accent-primary), var(--accent-primary-hover));
+      border-radius: var(--radius-full);
+    }
+    .keyword-count {
+      font-size: var(--text-xs);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-weight: var(--font-medium);
+      width: 48px;
+      text-align: right;
+      flex-shrink: 0;
+    }
+
+    /* 大屏模式按钮图标对齐 */
+    .btn-ghost svg { width: 15px; height: 15px; }
+
+    /* 响应式：窄屏图表单列 */
+    @media (max-width: 1100px) {
+      .chart-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ===== 侧边栏 ===== -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="sidebar-brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></div>
+        <span class="sidebar-brand-text">企业智能助手</span>
+      </div>
+      <nav class="sidebar-nav">
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">工作台</div>
+          <a href="chat.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>智能对话</span></a>
+        </div>
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">知识资产</div>
+          <a href="knowledge.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><span>知识管理</span></a>
+          <a href="skill-market.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m13 2-3 7h6l-3 7"/><path d="M5 14h.01M19 14h.01"/></svg><span>技能市场</span></a>
+          <a href="agent-market.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="10" x="3" y="11" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><line x1="8" x2="8" y1="16" y2="16"/><line x1="16" x2="16" y1="16" y2="16"/></svg><span>Agent 市场</span></a>
+        </div>
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">运营治理</div>
+          <a href="approval.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg><span>审批工作台</span></a>
+          <a href="analytics.html" class="sidebar-item active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg><span>数据看板</span></a>
+        </div>
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">系统管控</div>
+          <a href="admin.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg><span>系统管理</span></a>
+          <a href="ops.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg><span>运维管控</span></a>
+        </div>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="sidebar-tenant">
+          <div class="sidebar-tenant-avatar">技</div>
+          <div><div style="font-size: var(--text-sm); font-weight: var(--font-medium); color: var(--text-primary);">技术研发部</div><div style="font-size: var(--text-xs); color: var(--text-tertiary);">Enterprise Tenant</div></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ===== 主区域 ===== -->
+    <div class="main-area">
+      <!-- 顶栏 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="topbar-breadcrumb">
+            <span>运营治理</span>
+            <span class="breadcrumb-sep">/</span>
+            <span class="topbar-breadcrumb-current">数据看板</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <!-- 时间范围选择器 -->
+          <label class="range-select">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18M8 2v4M16 2v4"/></svg>
+            <select class="select" style="border:none;background:none;outline:none;font-size:var(--text-md);cursor:pointer;padding:0;">
+              <option>今日</option>
+              <option selected>本周</option>
+              <option>本月</option>
+              <option>本季度</option>
+            </select>
+          </label>
+          <!-- 导出按钮 -->
+          <button class="btn btn-ghost btn-sm">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>
+            导出
+          </button>
+          <!-- 通知 -->
+          <button class="icon-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            <span class="icon-btn-badge"></span>
+          </button>
+          <!-- 用户头像 -->
+          <div class="user-avatar">
+            <div class="user-avatar-img">林</div>
+            <span class="user-avatar-name">林晓东</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- 内容区 -->
+      <main class="content-area">
+        <!-- 页面头部 -->
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">数据看板</h1>
+            <p class="page-subtitle">2026年8月运营数据概览</p>
+          </div>
+          <div class="page-actions">
+            <button class="btn btn-ghost btn-sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>
+              大屏模式
+            </button>
+          </div>
+        </div>
+
+        <!-- Tab 栏 -->
+        <div class="tabs">
+          <div class="tab-item active">知识分析</div>
+          <div class="tab-item">对话分析</div>
+          <div class="tab-item">质量评估</div>
+          <div class="tab-item">用户活跃</div>
+          <div class="tab-item">系统指标</div>
+        </div>
+
+        <!-- ===== Tab 1: 知识分析（当前显示） ===== -->
+        <div class="tab-panel">
+          <!-- KPI 卡片行 -->
+          <div class="grid grid-4">
+            <!-- KPI 1: 知识总量 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">知识总量</div>
+              <div class="stat-card-value">12,580<span class="unit">条</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                同比 +8.2%
+              </div>
+              <svg class="kpi-sparkline" viewBox="0 0 200 36" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="sparkFillUp" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#2D6A4F" stop-opacity="0.25"/>
+                    <stop offset="100%" stop-color="#2D6A4F" stop-opacity="0"/>
+                  </linearGradient>
+                </defs>
+                <path class="spark-area" d="M0,28 L33,24 L66,20 L100,17 L133,12 L166,8 L200,4 L200,36 L0,36 Z"/>
+                <path class="spark-line" stroke="#2D6A4F" d="M0,28 L33,24 L66,20 L100,17 L133,12 L166,8 L200,4"/>
+                <circle cx="200" cy="4" r="2.4" fill="#2D6A4F"/>
+              </svg>
+            </div>
+
+            <!-- KPI 2: 本月新增 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">本月新增</div>
+              <div class="stat-card-value">342<span class="unit">条</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                同比 +15.3%
+              </div>
+              <svg class="kpi-sparkline" viewBox="0 0 200 36" preserveAspectRatio="none">
+                <path class="spark-area" d="M0,24 L33,16 L66,22 L100,12 L133,18 L166,8 L200,10 L200,36 L0,36 Z"/>
+                <path class="spark-line" stroke="#2D6A4F" d="M0,24 L33,16 L66,22 L100,12 L133,18 L166,8 L200,10"/>
+                <circle cx="200" cy="10" r="2.4" fill="#2D6A4F"/>
+              </svg>
+            </div>
+
+            <!-- KPI 3: 检索命中率 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">检索命中率</div>
+              <div class="stat-card-value">87.6<span class="unit">%</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                同比 +2.1%
+              </div>
+              <svg class="kpi-sparkline" viewBox="0 0 200 36" preserveAspectRatio="none">
+                <path class="spark-area" d="M0,16 L33,15 L66,17 L100,15 L133,16 L166,14 L200,15 L200,36 L0,36 Z"/>
+                <path class="spark-line" stroke="#2D6A4F" d="M0,16 L33,15 L66,17 L100,15 L133,16 L166,14 L200,15"/>
+                <circle cx="200" cy="15" r="2.4" fill="#2D6A4F"/>
+              </svg>
+            </div>
+
+            <!-- KPI 4: 知识库数量 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">知识库数量</div>
+              <div class="stat-card-value">45<span class="unit">个</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                较上月 +2
+              </div>
+              <svg class="kpi-sparkline" viewBox="0 0 200 36" preserveAspectRatio="none">
+                <path class="spark-area" d="M0,18 L33,18 L66,17 L100,17 L133,16 L166,16 L200,14 L200,36 L0,36 Z"/>
+                <path class="spark-line" stroke="#2D6A4F" d="M0,18 L33,18 L66,17 L100,17 L133,16 L166,16 L200,14"/>
+                <circle cx="200" cy="14" r="2.4" fill="#2D6A4F"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- 图表区域 2×2 -->
+          <div class="chart-grid">
+
+            <!-- 图表 1：知识库分布饼图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">知识库条目分布</div>
+                  <div class="chart-sub">按知识库维度统计 · 共 12,580 条</div>
+                </div>
+              </div>
+              <div class="pie-wrap">
+                <div class="pie-chart">
+                  <div class="pie-center">
+                    <div class="pie-center-num">12,580</div>
+                    <div class="pie-center-label">知识总量</div>
+                  </div>
+                </div>
+                <div class="pie-legend">
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#2D3B5E"></span>
+                    <span class="pie-legend-name">产品知识库</span>
+                    <span class="pie-legend-count">4,026</span>
+                    <span class="pie-legend-pct">32%</span>
+                  </div>
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#2D6A6A"></span>
+                    <span class="pie-legend-name">技术文档库</span>
+                    <span class="pie-legend-count">2,893</span>
+                    <span class="pie-legend-pct">23%</span>
+                  </div>
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#B7791F"></span>
+                    <span class="pie-legend-name">规章制度库</span>
+                    <span class="pie-legend-count">2,013</span>
+                    <span class="pie-legend-pct">16%</span>
+                  </div>
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#2D4A7E"></span>
+                    <span class="pie-legend-name">客户服务库</span>
+                    <span class="pie-legend-count">2,264</span>
+                    <span class="pie-legend-pct">18%</span>
+                  </div>
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#8E8E9E"></span>
+                    <span class="pie-legend-name">人力资源库</span>
+                    <span class="pie-legend-count">1,384</span>
+                    <span class="pie-legend-pct">11%</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 图表 2：月度增长趋势柱状图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">近 6 个月知识增长趋势</div>
+                  <div class="chart-sub">单位：条 · 2026年3月–8月</div>
+                </div>
+                <span class="tag tag-success">累计 +1,907</span>
+              </div>
+              <div class="bar-chart">
+                <div class="bar-chart-area">
+                  <div class="bar-col">
+                    <span class="bar-value">280</span>
+                    <div class="bar" style="height: 70%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">310</span>
+                    <div class="bar" style="height: 77.5%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">295</span>
+                    <div class="bar" style="height: 73.7%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">330</span>
+                    <div class="bar" style="height: 82.5%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">350</span>
+                    <div class="bar" style="height: 87.5%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">342</span>
+                    <div class="bar is-current" style="height: 85.5%"></div>
+                  </div>
+                </div>
+                <div class="bar-chart-labels">
+                  <span>3月</span><span>4月</span><span>5月</span><span>6月</span><span>7月</span><span>8月</span>
+                </div>
+              </div>
+              <div class="chart-foot-note">8月当月新增 342 条，环比 7 月下降 2.3%，整体保持高位运行。</div>
+            </div>
+
+            <!-- 图表 3：知识类型构成水平条形图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">知识类型构成</div>
+                  <div class="chart-sub">按文档载体维度统计</div>
+                </div>
+              </div>
+              <div class="hbar-list">
+                <div class="hbar-item">
+                  <div class="hbar-info">
+                    <span class="hbar-name">PDF 文档</span>
+                    <span class="hbar-meta">4,820 · <span class="hbar-pct">38%</span></span>
+                  </div>
+                  <div class="hbar-track"><div class="hbar-fill" style="width: 38%; background:#2D3B5E"></div></div>
+                </div>
+                <div class="hbar-item">
+                  <div class="hbar-info">
+                    <span class="hbar-name">Word 文档</span>
+                    <span class="hbar-meta">3,560 · <span class="hbar-pct">28%</span></span>
+                  </div>
+                  <div class="hbar-track"><div class="hbar-fill" style="width: 28%; background:#2D6A6A"></div></div>
+                </div>
+                <div class="hbar-item">
+                  <div class="hbar-info">
+                    <span class="hbar-name">Excel 表格</span>
+                    <span class="hbar-meta">2,100 · <span class="hbar-pct">17%</span></span>
+                  </div>
+                  <div class="hbar-track"><div class="hbar-fill" style="width: 17%; background:#B7791F"></div></div>
+                </div>
+                <div class="hbar-item">
+                  <div class="hbar-info">
+                    <span class="hbar-name">QA 问答对</span>
+                    <span class="hbar-meta">1,520 · <span class="hbar-pct">12%</span></span>
+                  </div>
+                  <div class="hbar-track"><div class="hbar-fill" style="width: 12%; background:#2D4A7E"></div></div>
+                </div>
+                <div class="hbar-item">
+                  <div class="hbar-info">
+                    <span class="hbar-name">其他</span>
+                    <span class="hbar-meta">580 · <span class="hbar-pct">5%</span></span>
+                  </div>
+                  <div class="hbar-track"><div class="hbar-fill" style="width: 5%; background:#8E8E9E"></div></div>
+                </div>
+              </div>
+              <div class="chart-foot-note">结构化文档（PDF + Word）占比 66%，建议持续补充 QA 问答对以提升检索精度。</div>
+            </div>
+
+            <!-- 图表 4：检索热门关键词 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">热门检索关键词 TOP 10</div>
+                  <div class="chart-sub">2026年8月 · 累计检索 5,600 次</div>
+                </div>
+                <button class="icon-btn" title="搜索">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                </button>
+              </div>
+              <div class="keyword-list">
+                <div class="keyword-item">
+                  <span class="keyword-rank">1</span>
+                  <span class="keyword-text">产品质量标准</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width: 100%"></div></div>
+                  <span class="keyword-count">1,240</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">2</span>
+                  <span class="keyword-text">客户服务话术</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width: 71.8%"></div></div>
+                  <span class="keyword-count">890</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">3</span>
+                  <span class="keyword-text">安全管理规定</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width: 61.3%"></div></div>
+                  <span class="keyword-count">760</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">4</span>
+                  <span class="keyword-text">供应商评估</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width: 46.8%"></div></div>
+                  <span class="keyword-count">580</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">5</span>
+                  <span class="keyword-text">合同审批流程</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width: 33.9%"></div></div>
+                  <span class="keyword-count">420</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">6</span>
+                  <span class="keyword-text">新员工入职</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width: 30.6%"></div></div>
+                  <span class="keyword-count">380</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">7</span>
+                  <span class="keyword-text">数据安全管理</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width: 27.4%"></div></div>
+                  <span class="keyword-count">340</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">8</span>
+                  <span class="keyword-text">检验记录模板</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width: 22.6%"></div></div>
+                  <span class="keyword-count">280</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">9</span>
+                  <span class="keyword-text">项目管理手册</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width: 17.7%"></div></div>
+                  <span class="keyword-count">220</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">10</span>
+                  <span class="keyword-text">代码审查规范</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width: 14.5%"></div></div>
+                  <span class="keyword-count">180</span>
+                </div>
+              </div>
+            </div>
+
+          </div>
+        </div>
+
+        <!--
+          ===== Tab 2: 对话分析 =====
+          设计意图：
+          - KPI 行：对话总会话数、日均会话、平均轮次、首Token延迟(ms)
+          - 图表区：会话量趋势折线图、按部门会话分布、对话满意度分布(饼图)、热门意图TOP10
+          - 用于衡量智能对话使用规模与体验质量
+        -->
+
+        <!--
+          ===== Tab 3: 质量评估 =====
+          设计意图：
+          - KPI 行：检索准确率、引用覆盖率、幻觉率(反向)、人工标注通过率
+          - 图表区：检索质量趋势、知识库质量评分雷达、低质知识清单表格、未命中Query列表
+          - 用于驱动知识资产治理与召回优化
+        -->
+
+        <!--
+          ===== Tab 4: 用户活跃 =====
+          设计意图：
+          - KPI 行：活跃用户数(DAU/MAU)、人均会话、留存率、新增用户
+          - 图表区：DAU/MAU趋势双折线、部门活跃热力、时段活跃分布(柱状)、用户分层(新/活/沉)
+          - 用于刻画用户使用画像与生命周期
+        -->
+
+        <!--
+          ===== Tab 5: 系统指标 =====
+          设计意图：
+          - KPI 行：接口QPS、平均响应时延、服务可用性、错误率
+          - 图表区：QPS趋势、响应时延分位(P50/P95/P99)、错误率趋势、资源占用率(GPU/内存)
+          - 用于运维监控与容量规划
+        -->
+
+      </main>
+    </div>
+  </div>
+</body>
+</html>

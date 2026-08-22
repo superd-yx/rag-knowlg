@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 — 企业智能助手</title>
+  <link rel="preload" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" as="style" onload="this.rel='stylesheet'">
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap"></noscript>
+  <link rel="stylesheet" href="design-system.css">
+  <link rel="stylesheet" href="components.css">
+  <style>
+    /* ============ 分屏外壳 ============ */
+    .login-shell {
+      display: flex;
+      height: 100vh;
+      width: 100%;
+      overflow: hidden;
+    }
+
+    /* ============ 左侧品牌区 ============ */
+    .login-brand {
+      flex: 0 0 55%;
+      position: relative;
+      background: var(--bg-inverse);
+      color: var(--text-inverse);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 64px;
+      overflow: hidden;
+      animation: brandFadeIn 0.7s cubic-bezier(0.4, 0, 0.2, 1) both;
+    }
+    @keyframes brandFadeIn {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    /* 几何网格纹理 */
+    .login-brand::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0; bottom: 0;
+      background-image:
+        linear-gradient(rgba(255,255,255,0.035) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255,255,255,0.035) 1px, transparent 1px);
+      background-size: 40px 40px;
+      pointer-events: none;
+    }
+    /* 主色光晕 */
+    .login-brand::after {
+      content: '';
+      position: absolute;
+      width: 560px; height: 560px;
+      right: -200px; top: -160px;
+      background: radial-gradient(circle, rgba(61, 80, 128, 0.45) 0%, rgba(45, 59, 94, 0.12) 45%, transparent 70%);
+      pointer-events: none;
+    }
+
+    .login-brand-content {
+      position: relative;
+      z-index: 1;
+      max-width: 520px;
+    }
+
+    .brand-logo {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 40px;
+    }
+    .brand-logo-icon {
+      width: 28px; height: 28px;
+      border-radius: var(--radius-md);
+      background: var(--accent-primary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: #fff;
+      box-shadow: 0 0 0 1px rgba(255,255,255,0.10), 0 6px 16px rgba(45, 59, 94, 0.45);
+    }
+    .brand-logo-icon svg { width: 16px; height: 16px; }
+    .brand-logo-name {
+      font-family: var(--font-display);
+      font-size: var(--text-lg);
+      font-weight: var(--font-semibold);
+      color: #fff;
+      letter-spacing: var(--tracking-tight);
+    }
+
+    .brand-tagline {
+      font-family: var(--font-display);
+      font-size: 36px;
+      font-weight: var(--font-semibold);
+      line-height: 1.2;
+      color: #fff;
+      letter-spacing: var(--tracking-tight);
+      margin-bottom: 14px;
+    }
+    .brand-sub {
+      font-size: 14px;
+      color: rgba(255,255,255,0.6);
+      line-height: 1.65;
+      max-width: 460px;
+      margin-bottom: 36px;
+    }
+
+    .brand-features {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .feature-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 14px;
+    }
+    .feature-icon {
+      width: 36px; height: 36px;
+      border-radius: var(--radius-md);
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.06);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: rgba(255,255,255,0.92);
+    }
+    .feature-icon svg { width: 18px; height: 18px; }
+    .feature-title {
+      font-size: var(--text-md);
+      font-weight: var(--font-semibold);
+      color: rgba(255,255,255,0.95);
+      margin-bottom: 2px;
+      line-height: 1.4;
+    }
+    .feature-desc {
+      font-size: var(--text-sm);
+      color: rgba(255,255,255,0.55);
+      line-height: 1.5;
+    }
+
+    .login-brand-foot {
+      position: absolute;
+      bottom: 36px;
+      left: 64px;
+      right: 64px;
+      z-index: 1;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: var(--text-xs);
+      color: rgba(255,255,255,0.42);
+      letter-spacing: var(--tracking-wide);
+    }
+    .login-brand-foot .foot-version {
+      font-family: var(--font-mono);
+    }
+
+    /* ============ 右侧表单区 ============ */
+    .login-form-area {
+      flex: 0 0 45%;
+      background: var(--bg-canvas);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 64px;
+      overflow-y: auto;
+      animation: slideInRight 0.7s cubic-bezier(0.4, 0, 0.2, 1) both;
+    }
+    @keyframes slideInRight {
+      from { opacity: 0; transform: translateX(40px); }
+      to { opacity: 1; transform: translateX(0); }
+    }
+    .login-form {
+      width: 100%;
+      max-width: 400px;
+    }
+
+    .login-form-header { margin-bottom: 32px; }
+    .login-title {
+      font-family: var(--font-display);
+      font-size: 28px;
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      line-height: 1.2;
+      letter-spacing: var(--tracking-tight);
+      margin-bottom: 8px;
+    }
+    .login-subtitle {
+      font-size: var(--text-md);
+      color: var(--text-secondary);
+      line-height: 1.5;
+    }
+
+    /* ============ 表单字段 ============ */
+    .field { margin-bottom: 22px; }
+    .field-label {
+      display: block;
+      font-size: var(--text-sm);
+      font-weight: var(--font-medium);
+      color: var(--text-tertiary);
+      margin-bottom: 6px;
+      letter-spacing: var(--tracking-wide);
+    }
+    .field-input-wrap { position: relative; }
+    .field-input-wrap .input-underline {
+      padding-right: 34px;
+      font-size: var(--text-md);
+    }
+    .field .input-underline:focus {
+      border-bottom-color: var(--border-focus);
+      box-shadow: 0 4px 12px -6px rgba(45, 59, 94, 0.24);
+    }
+    .pwd-toggle {
+      position: absolute;
+      right: 0;
+      top: 50%;
+      transform: translateY(-50%);
+      background: none;
+      border: none;
+      padding: 4px;
+      color: var(--text-tertiary);
+      cursor: pointer;
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: color var(--transition-fast);
+    }
+    .pwd-toggle:hover { color: var(--text-primary); }
+    .pwd-toggle svg { width: 18px; height: 18px; }
+
+    /* ============ 记住我 + 忘记密码 ============ */
+    .login-options {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 16px 0 28px;
+    }
+    .checkbox-custom {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      user-select: none;
+      position: relative;
+    }
+    .checkbox-custom input {
+      position: absolute;
+      opacity: 0;
+      width: 0; height: 0;
+    }
+    .checkbox-box {
+      width: 16px; height: 16px;
+      border: 1.5px solid var(--border-strong);
+      border-radius: 4px;
+      background: var(--bg-surface);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: all var(--transition-fast);
+      flex-shrink: 0;
+    }
+    .checkbox-box svg {
+      width: 12px; height: 12px;
+      color: #fff;
+      opacity: 0;
+      transition: opacity var(--transition-fast);
+    }
+    .checkbox-custom input:checked + .checkbox-box {
+      background: var(--accent-primary);
+      border-color: var(--accent-primary);
+    }
+    .checkbox-custom input:checked + .checkbox-box svg { opacity: 1; }
+    .checkbox-custom input:focus-visible + .checkbox-box {
+      box-shadow: var(--shadow-focus);
+    }
+    .checkbox-label {
+      font-size: var(--text-md);
+      color: var(--text-secondary);
+    }
+
+    /* ============ 按钮 ============ */
+    .btn-block {
+      width: 100%;
+      justify-content: center;
+    }
+    .login-submit {
+      height: 40px;
+      font-size: var(--text-md);
+    }
+    .login-submit.btn-primary:hover {
+      box-shadow: var(--shadow-md);
+    }
+    .login-submit.btn-primary:active {
+      box-shadow: var(--shadow-sm);
+    }
+
+    /* ============ 分隔线 ============ */
+    .login-divider {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 24px 0;
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+    }
+    .login-divider::before,
+    .login-divider::after {
+      content: '';
+      flex: 1;
+      height: 1px;
+      background: var(--border-default);
+    }
+    .login-divider-text { padding: 0 2px; }
+
+    /* ============ 底部文字 ============ */
+    .login-footer-text {
+      text-align: center;
+      margin-top: 28px;
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+    }
+    .login-footer-text a {
+      color: var(--accent-primary);
+      font-weight: var(--font-medium);
+      transition: color var(--transition-fast);
+    }
+    .login-footer-text a:hover { color: var(--accent-primary-hover); }
+
+    /* ============ MFA 二步验证区（默认隐藏） ============ */
+    .mfa-section { display: none; }
+
+    .step-indicator {
+      display: flex;
+      align-items: center;
+      gap: 0;
+      margin-bottom: 18px;
+    }
+    .step-dot {
+      width: 10px; height: 10px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .step.done .step-dot {
+      background: var(--accent-primary);
+      border: 2px solid var(--accent-primary);
+    }
+    .step.active .step-dot {
+      background: var(--bg-canvas);
+      border: 2px solid var(--accent-primary);
+    }
+    .step-line {
+      width: 48px;
+      height: 2px;
+      background: var(--accent-primary-soft);
+    }
+    .step-label {
+      font-size: var(--text-sm);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      margin-bottom: 4px;
+    }
+    .mfa-desc {
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      line-height: 1.5;
+      margin-bottom: 20px;
+    }
+    .code-inputs {
+      display: flex;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 28px;
+    }
+    .code-box {
+      width: 40px;
+      height: 48px;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: 20px;
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      outline: none;
+      transition: all var(--transition-fast);
+    }
+    .code-box:hover { border-color: var(--border-strong); }
+    .code-box:focus {
+      border-color: var(--border-focus);
+      box-shadow: var(--shadow-focus);
+    }
+    .mfa-back {
+      width: 100%;
+      justify-content: center;
+      margin-top: 12px;
+    }
+
+    /* ============ 响应式（窄屏退化为单列） ============ */
+    @media (max-width: 960px) {
+      .login-shell { flex-direction: column; height: auto; min-height: 100vh; }
+      .login-brand, .login-form-area { flex: none; width: 100%; }
+      .login-brand { padding: 48px; min-height: 360px; }
+      .login-brand-foot { position: static; margin-top: 40px; }
+      .login-form-area { padding: 48px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="login-shell">
+
+    <!-- ============ 左侧品牌展示区 ============ -->
+    <aside class="login-brand">
+      <div class="login-brand-content">
+        <!-- 品牌标识 -->
+        <div class="brand-logo">
+          <div class="brand-logo-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3l1.91 5.825a2 2 0 0 0 1.265 1.265L21 12l-5.825 1.91a2 2 0 0 0-1.265 1.265L12 21l-1.91-5.825a2 2 0 0 0-1.265-1.265L3 12l5.825-1.91a2 2 0 0 0 1.265-1.265L12 3Z"/>
+            </svg>
+          </div>
+          <span class="brand-logo-name">企业智能助手</span>
+        </div>
+
+        <!-- 品牌标语 -->
+        <h1 class="brand-tagline">让知识流动起来</h1>
+        <p class="brand-sub">基于 RAG 技术的企业级智能知识管理与问答平台</p>
+
+        <!-- 产品特性列表 -->
+        <ul class="brand-features">
+          <li class="feature-item">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/>
+              </svg>
+            </div>
+            <div class="feature-text">
+              <div class="feature-title">多知识库管理</div>
+              <div class="feature-desc">统一管理文档、QA、结构化数据</div>
+            </div>
+          </li>
+          <li class="feature-item">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <rect width="8" height="8" x="3" y="3" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect width="8" height="8" x="13" y="13" rx="2"/>
+              </svg>
+            </div>
+            <div class="feature-text">
+              <div class="feature-title">智能技能编排</div>
+              <div class="feature-desc">可视化构建自动化工作流</div>
+            </div>
+          </li>
+          <li class="feature-item">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>
+              </svg>
+            </div>
+            <div class="feature-text">
+              <div class="feature-title">Agent 自动化</div>
+              <div class="feature-desc">端到端任务自动执行</div>
+            </div>
+          </li>
+          <li class="feature-item">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.5 5-3 .5 1.5 3 3 5 3a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/>
+              </svg>
+            </div>
+            <div class="feature-text">
+              <div class="feature-title">企业级安全</div>
+              <div class="feature-desc">密级管控、审批流转、审计追溯</div>
+            </div>
+          </li>
+        </ul>
+      </div>
+
+      <!-- 底部版本与版权 -->
+      <div class="login-brand-foot">
+        <span class="foot-version">版本 v2.4.0</span>
+        <span>© 2026 企业智能助手</span>
+      </div>
+    </aside>
+
+    <!-- ============ 右侧登录表单区 ============ -->
+    <main class="login-form-area">
+      <div class="login-form">
+
+        <!--
+          默认状态：密码登录（显示）
+          预览 MFA 状态：将下方 .login-form-default 设为 display:none，
+          并将 .mfa-section 设为 display:block。
+        -->
+        <section class="login-form-default">
+          <div class="login-form-header">
+            <h2 class="login-title">欢迎回来</h2>
+            <p class="login-subtitle">登录到企业智能助手平台</p>
+          </div>
+
+          <form onsubmit="return false;">
+            <!-- 用户名 -->
+            <div class="field">
+              <label class="field-label" for="username">用户名</label>
+              <input id="username" class="input input-underline" type="text" placeholder="请输入用户名" autocomplete="username">
+            </div>
+
+            <!-- 密码 -->
+            <div class="field">
+              <label class="field-label" for="password">密码</label>
+              <div class="field-input-wrap">
+                <input id="password" class="input input-underline" type="password" placeholder="请输入密码" autocomplete="current-password">
+                <button type="button" class="pwd-toggle" aria-label="显示密码">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+
+            <!-- 记住我 + 忘记密码 -->
+            <div class="login-options">
+              <label class="checkbox-custom">
+                <input type="checkbox" checked>
+                <span class="checkbox-box">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M20 6 9 17l-5-5"/>
+                  </svg>
+                </span>
+                <span class="checkbox-label">记住我</span>
+              </label>
+              <button type="button" class="btn btn-text">忘记密码？</button>
+            </div>
+
+            <!-- 登录按钮 -->
+            <button type="submit" class="btn btn-primary btn-block login-submit">
+              <span>登录</span>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
+              </svg>
+            </button>
+
+            <!-- 分隔线 -->
+            <div class="login-divider">
+              <span class="login-divider-text">或</span>
+            </div>
+
+            <!-- SSO 按钮 -->
+            <button type="button" class="btn btn-ghost btn-block login-submit">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6 22V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v18Z"/><path d="M6 12H4a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h2"/><path d="M18 9h2a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2"/><path d="M10 6h4"/><path d="M10 10h4"/><path d="M10 14h4"/><path d="M10 18h4"/>
+              </svg>
+              <span>使用企业账号登录 (SSO)</span>
+            </button>
+          </form>
+
+          <!-- 底部注册引导 -->
+          <p class="login-footer-text">还没有账号？<a href="#">联系管理员开通</a></p>
+        </section>
+
+        <!-- ============ MFA 二步验证状态（默认隐藏） ============ -->
+        <section class="mfa-section">
+          <!-- 步骤指示器 -->
+          <div class="step-indicator">
+            <div class="step done"><span class="step-dot"></span></div>
+            <div class="step-line"></div>
+            <div class="step active"><span class="step-dot"></span></div>
+          </div>
+
+          <div class="login-form-header">
+            <h2 class="login-title">双因素验证</h2>
+            <div class="step-label">步骤 2 / 2 · 验证身份</div>
+            <p class="mfa-desc">请打开身份验证器应用，输入显示的 6 位验证码以完成登录。</p>
+          </div>
+
+          <!-- 6 位验证码输入 -->
+          <div class="code-inputs">
+            <input class="code-box" type="text" maxlength="1" value="3" inputmode="numeric">
+            <input class="code-box" type="text" maxlength="1" value="7" inputmode="numeric">
+            <input class="code-box" type="text" maxlength="1" inputmode="numeric" autofocus>
+            <input class="code-box" type="text" maxlength="1" inputmode="numeric">
+            <input class="code-box" type="text" maxlength="1" inputmode="numeric">
+            <input class="code-box" type="text" maxlength="1" inputmode="numeric">
+          </div>
+
+          <!-- 验证按钮 -->
+          <button type="button" class="btn btn-primary btn-block login-submit">
+            <span>验证</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
+            </svg>
+          </button>
+
+          <!-- 返回上一步 -->
+          <button type="button" class="btn btn-text mfa-back">返回上一步</button>
+        </section>
+
+      </div>
+    </main>
+
+  </div>
+</body>
+</html>

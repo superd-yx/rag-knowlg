@@ -1,0 +1,1251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>智能对话 — 企业智能助手</title>
+  <link rel="preload" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" as="style" onload="this.rel='stylesheet'">
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap"></noscript>
+  <link rel="stylesheet" href="design-system.css">
+  <link rel="stylesheet" href="components.css">
+  <style>
+    /* ===== 三栏布局外壳 ===== */
+    .chat-layout {
+      display: flex;
+      height: calc(100vh - var(--header-height));
+      overflow: hidden;
+    }
+
+    /* ===== 第一栏：会话列表 ===== */
+    .conv-list {
+      width: 280px;
+      flex-shrink: 0;
+      background: var(--bg-surface);
+      border-right: 1px solid var(--border-default);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .conv-list-header {
+      padding: var(--space-3);
+      border-bottom: 1px solid var(--border-subtle);
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+      flex-shrink: 0;
+    }
+
+    .conv-list-header .search-box {
+      width: 100%;
+    }
+
+    .conv-new-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--space-2);
+      width: 100%;
+      padding: var(--space-2) var(--space-3);
+      border-radius: var(--radius-md);
+      font-size: var(--text-md);
+      font-weight: var(--font-medium);
+      font-family: var(--font-body);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+      border: 1px solid var(--accent-primary-border);
+      background: var(--accent-primary-soft);
+      color: var(--accent-primary);
+    }
+
+    .conv-new-btn:hover {
+      background: var(--accent-primary);
+      color: var(--accent-on-primary);
+      border-color: var(--accent-primary);
+    }
+
+    .conv-new-btn svg { width: 16px; height: 16px; stroke-width: 1.5; }
+
+    .conv-list-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: var(--space-2) 0;
+    }
+
+    .conv-item {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-3);
+      padding: var(--space-3) var(--space-3);
+      cursor: pointer;
+      transition: background var(--transition-fast);
+      position: relative;
+      border-left: 3px solid transparent;
+    }
+
+    .conv-item:hover { background: var(--bg-hover); }
+
+    .conv-item.active {
+      background: var(--bg-active);
+      border-left-color: var(--accent-primary);
+    }
+
+    .conv-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: var(--radius-full);
+      flex-shrink: 0;
+      margin-top: 6px;
+    }
+
+    .conv-content {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .conv-top-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+    }
+
+    .conv-title {
+      font-size: var(--text-md);
+      font-weight: var(--font-medium);
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+
+    .conv-item.active .conv-title { color: var(--accent-primary); }
+
+    .conv-time {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .conv-preview {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-top: 2px;
+    }
+
+    .conv-list-footer {
+      flex-shrink: 0;
+      padding: var(--space-2) var(--space-3);
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      gap: var(--space-1);
+    }
+
+    .conv-filter {
+      flex: 1;
+      text-align: center;
+      padding: var(--space-1) var(--space-2);
+      font-size: var(--text-xs);
+      font-weight: var(--font-medium);
+      color: var(--text-tertiary);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+      border: none;
+      background: none;
+    }
+
+    .conv-filter:hover { background: var(--bg-hover); color: var(--text-secondary); }
+    .conv-filter.active { background: var(--accent-primary-soft); color: var(--accent-primary); }
+
+    /* ===== 第二栏：消息区 ===== */
+    .chat-main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      background: var(--bg-canvas);
+      position: relative;
+    }
+
+    .chat-header {
+      height: 52px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 var(--space-5);
+      background: var(--bg-surface);
+      border-bottom: 1px solid var(--border-default);
+    }
+
+    .chat-header-left {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+    }
+
+    .chat-title {
+      font-size: var(--text-md);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+
+    .chat-participants {
+      display: flex;
+      align-items: center;
+    }
+
+    .chat-participants .avatar-mini {
+      width: 22px;
+      height: 22px;
+      border-radius: var(--radius-full);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: var(--text-xs);
+      font-weight: var(--font-semibold);
+      color: var(--text-inverse);
+      border: 2px solid var(--bg-surface);
+    }
+
+    .chat-participants .avatar-mini + .avatar-mini { margin-left: -6px; }
+
+    .chat-header-right {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+    }
+
+    .trace-toggle {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+      padding: var(--space-1) var(--space-3);
+      border-radius: var(--radius-md);
+      font-size: var(--text-sm);
+      font-weight: var(--font-medium);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+      border: 1px solid var(--border-default);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+    }
+
+    .trace-toggle:hover { background: var(--bg-hover); }
+    .trace-toggle.active {
+      background: var(--accent-primary-soft);
+      border-color: var(--accent-primary-border);
+      color: var(--accent-primary);
+    }
+
+    .trace-toggle svg { width: 14px; height: 14px; stroke-width: 1.5; }
+
+    /* ===== 消息列表 ===== */
+    .message-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: var(--space-6) var(--space-5);
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-5);
+    }
+
+    .msg-row {
+      display: flex;
+      gap: var(--space-3);
+      animation: fadeUp 0.35s cubic-bezier(0.4, 0, 0.2, 1) both;
+    }
+
+    .msg-row.user {
+      flex-direction: row-reverse;
+    }
+
+    .msg-avatar {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-full);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: var(--text-xs);
+      font-weight: var(--font-semibold);
+      flex-shrink: 0;
+      color: var(--text-inverse);
+    }
+
+    .msg-avatar.assistant {
+      background: var(--accent-primary);
+    }
+
+    .msg-avatar.user-avatar-msg {
+      background: var(--accent-teal);
+    }
+
+    .msg-bubble-wrap {
+      max-width: 72%;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .msg-row.user .msg-bubble-wrap {
+      align-items: flex-end;
+    }
+
+    .msg-sender {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      margin-bottom: var(--space-1);
+      font-weight: var(--font-medium);
+    }
+
+    /* 用户消息气泡 */
+    .msg-bubble-user {
+      background: var(--accent-primary);
+      color: var(--text-inverse);
+      padding: var(--space-3) var(--space-4);
+      border-radius: var(--radius-lg) var(--radius-lg) var(--radius-sm) var(--radius-lg);
+      font-size: var(--text-md);
+      line-height: var(--leading-relaxed);
+    }
+
+    /* 助手消息卡片 */
+    .msg-bubble-assistant {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      border-left: 3px solid var(--accent-primary);
+      border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+      padding: var(--space-4);
+      box-shadow: var(--shadow-xs);
+      width: 100%;
+      max-width: 680px;
+    }
+
+    .msg-bubble-assistant .msg-text {
+      font-size: var(--text-md);
+      line-height: var(--leading-relaxed);
+      color: var(--text-primary);
+    }
+
+    .msg-bubble-assistant .msg-text strong {
+      font-weight: var(--font-semibold);
+      color: var(--accent-primary);
+    }
+
+    /* 来源引用芯片 */
+    .msg-sources {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-2);
+      margin-top: var(--space-3);
+      padding-top: var(--space-3);
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .src-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+      padding: var(--space-1) var(--space-2);
+      border-radius: var(--radius-sm);
+      background: var(--accent-primary-soft);
+      color: var(--accent-primary);
+      font-size: var(--text-xs);
+      font-weight: var(--font-medium);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+      max-width: 220px;
+    }
+
+    .src-chip:hover {
+      background: var(--accent-primary-border);
+    }
+
+    .src-chip svg { width: 12px; height: 12px; stroke-width: 1.5; flex-shrink: 0; }
+
+    .src-chip-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .src-chip-more {
+      display: inline-flex;
+      align-items: center;
+      padding: var(--space-1) var(--space-2);
+      font-size: var(--text-xs);
+      font-weight: var(--font-medium);
+      color: var(--accent-primary);
+      cursor: pointer;
+      background: none;
+      border: none;
+    }
+
+    .src-chip-more:hover { text-decoration: underline; }
+
+    /* 回复操作按钮组 */
+    .msg-actions {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+      margin-top: var(--space-3);
+      opacity: 0;
+      transition: opacity var(--transition-fast);
+    }
+
+    .msg-bubble-assistant:hover .msg-actions { opacity: 1; }
+
+    .msg-action-btn {
+      width: 28px;
+      height: 28px;
+      border: none;
+      background: none;
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      color: var(--text-tertiary);
+      transition: all var(--transition-fast);
+    }
+
+    .msg-action-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .msg-action-btn.liked { color: var(--status-success); }
+    .msg-action-btn.disliked { color: var(--status-error); }
+
+    .msg-action-btn svg { width: 14px; height: 14px; stroke-width: 1.5; }
+
+    /* 正在输入指示 */
+    .msg-typing {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      border-left: 3px solid var(--accent-primary);
+      border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+      padding: var(--space-4);
+      box-shadow: var(--shadow-xs);
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-2);
+    }
+
+    .msg-typing .typing-dots span {
+      background: var(--accent-primary);
+    }
+
+    .msg-typing-text {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+    }
+
+    /* ===== 底部输入栏 ===== */
+    .chat-input-bar {
+      flex-shrink: 0;
+      padding: var(--space-3) var(--space-5) var(--space-4);
+      background: var(--bg-canvas);
+    }
+
+    .chat-input-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-md);
+      overflow: hidden;
+      transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+    }
+
+    .chat-input-card:focus-within {
+      border-color: var(--border-focus);
+      box-shadow: var(--shadow-md), var(--shadow-focus);
+    }
+
+    .ctx-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-2);
+      padding: var(--space-2) var(--space-3);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .ctx-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+      padding: var(--space-1) var(--space-2) var(--space-1) var(--space-2);
+      border-radius: var(--radius-full);
+      font-size: var(--text-xs);
+      font-weight: var(--font-medium);
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      border: 1px solid var(--border-default);
+    }
+
+    .ctx-pill .ctx-label {
+      color: var(--text-tertiary);
+      font-weight: var(--font-normal);
+    }
+
+    .ctx-pill .ctx-value {
+      color: var(--text-primary);
+    }
+
+    .ctx-pill .ctx-remove {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 14px;
+      height: 14px;
+      border-radius: var(--radius-full);
+      cursor: pointer;
+      color: var(--text-tertiary);
+      transition: all var(--transition-fast);
+      background: none;
+      border: none;
+      padding: 0;
+    }
+
+    .ctx-pill .ctx-remove:hover {
+      background: var(--text-tertiary);
+      color: var(--text-inverse);
+    }
+
+    .ctx-pill .ctx-remove svg { width: 10px; height: 10px; stroke-width: 2; }
+
+    .ctx-pill.ctx-skill { background: var(--accent-gold-soft); border-color: var(--accent-gold); }
+    .ctx-pill.ctx-skill .ctx-label { color: var(--accent-gold); }
+    .ctx-pill.ctx-agent { background: var(--accent-teal-soft); border-color: var(--accent-teal); }
+    .ctx-pill.ctx-agent .ctx-label { color: var(--accent-teal); }
+    .ctx-pill.ctx-knowledge { background: var(--accent-primary-soft); border-color: var(--accent-primary-border); }
+    .ctx-pill.ctx-knowledge .ctx-label { color: var(--accent-primary); }
+
+    .chat-textarea {
+      width: 100%;
+      border: none;
+      outline: none;
+      background: none;
+      resize: none;
+      padding: var(--space-3);
+      font-size: var(--text-md);
+      font-family: var(--font-body);
+      color: var(--text-primary);
+      line-height: var(--leading-relaxed);
+      min-height: 56px;
+      max-height: 160px;
+    }
+
+    .chat-textarea::placeholder { color: var(--text-tertiary); }
+
+    .chat-input-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: var(--space-2) var(--space-3);
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    .chat-input-tools {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+    }
+
+    .chat-tool-btn {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+      padding: var(--space-1) var(--space-2);
+      border-radius: var(--radius-md);
+      border: 1px solid transparent;
+      background: none;
+      cursor: pointer;
+      font-size: var(--text-xs);
+      font-weight: var(--font-medium);
+      color: var(--text-tertiary);
+      transition: all var(--transition-fast);
+    }
+
+    .chat-tool-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-secondary);
+      border-color: var(--border-default);
+    }
+
+    .chat-tool-btn svg { width: 16px; height: 16px; stroke-width: 1.5; }
+
+    .chat-input-right {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+    }
+
+    .char-hint {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      font-family: var(--font-mono);
+    }
+
+    .send-btn {
+      width: 34px;
+      height: 34px;
+      border-radius: var(--radius-full);
+      background: var(--accent-primary);
+      color: var(--accent-on-primary);
+      border: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: all var(--transition-fast);
+      flex-shrink: 0;
+    }
+
+    .send-btn:hover {
+      background: var(--accent-primary-hover);
+      box-shadow: var(--shadow-sm);
+      transform: scale(1.05);
+    }
+
+    .send-btn:active { transform: scale(0.95); }
+
+    .send-btn svg { width: 16px; height: 16px; stroke-width: 2; }
+
+    /* ===== 第三栏：溯源面板 ===== */
+    .trace-panel {
+      width: 320px;
+      flex-shrink: 0;
+      background: var(--bg-surface);
+      border-left: 1px solid var(--border-default);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .trace-header {
+      flex-shrink: 0;
+      height: 52px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 var(--space-4);
+      border-bottom: 1px solid var(--border-default);
+    }
+
+    .trace-header-title {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      font-size: var(--text-md);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+
+    .trace-header-title svg { width: 16px; height: 16px; stroke-width: 1.5; color: var(--accent-primary); }
+
+    .trace-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: var(--space-3);
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+    }
+
+    .trace-doc {
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      padding: var(--space-3);
+      transition: all var(--transition-fast);
+      cursor: pointer;
+    }
+
+    .trace-doc:hover {
+      border-color: var(--accent-primary-border);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .trace-doc-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: var(--space-2);
+      margin-bottom: var(--space-2);
+    }
+
+    .trace-doc-name {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      font-size: var(--text-sm);
+      font-weight: var(--font-medium);
+      color: var(--text-primary);
+      line-height: 1.4;
+    }
+
+    .trace-doc-name svg { width: 14px; height: 14px; stroke-width: 1.5; color: var(--text-tertiary); flex-shrink: 0; }
+
+    .trace-doc-tags {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+      margin-bottom: var(--space-2);
+      flex-wrap: wrap;
+    }
+
+    .trace-doc-tags .tag { font-size: var(--text-xs); }
+
+    .trace-doc-preview {
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      line-height: 1.5;
+      display: -webkit-box;
+      -webkit-line-clamp: 3;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      background: var(--bg-subtle);
+      border-radius: var(--radius-sm);
+      padding: var(--space-2);
+      margin-bottom: var(--space-2);
+    }
+
+    .trace-doc-score {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+    }
+
+    .trace-score-bar {
+      flex: 1;
+      height: 4px;
+      background: var(--bg-subtle);
+      border-radius: var(--radius-full);
+      overflow: hidden;
+    }
+
+    .trace-score-fill {
+      height: 100%;
+      border-radius: var(--radius-full);
+      background: var(--accent-primary);
+      transition: width var(--transition-slow);
+    }
+
+    .trace-score-value {
+      font-size: var(--text-xs);
+      font-weight: var(--font-semibold);
+      color: var(--accent-primary);
+      font-family: var(--font-mono);
+      min-width: 32px;
+      text-align: right;
+    }
+
+    .trace-footer {
+      flex-shrink: 0;
+      padding: var(--space-3);
+      border-top: 1px solid var(--border-subtle);
+      text-align: center;
+    }
+
+    .trace-footer-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+      font-size: var(--text-sm);
+      font-weight: var(--font-medium);
+      color: var(--accent-primary);
+      cursor: pointer;
+      background: none;
+      border: none;
+      padding: var(--space-1) var(--space-2);
+      border-radius: var(--radius-md);
+      transition: all var(--transition-fast);
+    }
+
+    .trace-footer-btn:hover { background: var(--accent-primary-soft); }
+    .trace-footer-btn svg { width: 14px; height: 14px; stroke-width: 1.5; }
+
+    /* ===== 空闲态热门问题卡片 ===== */
+    .hot-questions {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: var(--space-3);
+      max-width: 720px;
+      width: 100%;
+    }
+
+    .hot-q-card {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+      padding: var(--space-4);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      background: var(--bg-surface);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+    }
+
+    .hot-q-card:hover {
+      border-color: var(--accent-primary-border);
+      box-shadow: var(--shadow-md);
+      transform: translateY(-2px);
+    }
+
+    .hot-q-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-md);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .hot-q-icon svg { width: 16px; height: 16px; stroke-width: 1.5; }
+
+    .hot-q-text {
+      font-size: var(--text-sm);
+      font-weight: var(--font-medium);
+      color: var(--text-primary);
+      line-height: 1.4;
+    }
+
+    .hot-q-tag {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ===== 侧边栏 ===== -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="sidebar-brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></div>
+        <span class="sidebar-brand-text">企业智能助手</span>
+      </div>
+      <nav class="sidebar-nav">
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">工作台</div>
+          <a href="chat.html" class="sidebar-item active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>智能对话</span></a>
+        </div>
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">知识资产</div>
+          <a href="knowledge.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><span>知识管理</span></a>
+          <a href="skill-market.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m13 2-3 7h6l-3 7"/><path d="M5 14h.01M19 14h.01"/></svg><span>技能市场</span></a>
+          <a href="agent-market.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="10" x="3" y="11" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><line x1="8" x2="8" y1="16" y2="16"/><line x1="16" x2="16" y1="16" y2="16"/></svg><span>Agent 市场</span></a>
+        </div>
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">运营治理</div>
+          <a href="approval.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg><span>审批工作台</span></a>
+          <a href="analytics.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg><span>数据看板</span></a>
+        </div>
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">系统管控</div>
+          <a href="admin.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg><span>系统管理</span></a>
+          <a href="ops.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg><span>运维管控</span></a>
+        </div>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="sidebar-tenant">
+          <div class="sidebar-tenant-avatar">技</div>
+          <div><div style="font-size: var(--text-sm); font-weight: var(--font-medium); color: var(--text-primary);">技术研发部</div><div style="font-size: var(--text-xs); color: var(--text-tertiary);">Enterprise Tenant</div></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ===== 主区域 ===== -->
+    <div class="main-area">
+      <!-- 顶栏 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="topbar-breadcrumb"><span>工作台</span><span class="breadcrumb-sep">/</span><span class="topbar-breadcrumb-current">智能对话</span></div>
+        </div>
+        <div class="topbar-right">
+          <div class="search-box"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg><input type="text" placeholder="搜索..."><span class="search-kbd">⌘K</span></div>
+          <button class="icon-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 3a2 2 0 0 0-1.4 2.6"/></svg><span class="icon-btn-badge"></span></button>
+          <div class="user-avatar"><div class="user-avatar-img">张</div><span class="user-avatar-name">张明</span></div>
+        </div>
+      </header>
+
+      <!-- ===== 三栏布局 ===== -->
+      <div class="chat-layout">
+
+        <!-- 第一栏：会话列表 -->
+        <div class="conv-list">
+          <div class="conv-list-header">
+            <div class="search-box">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+              <input type="text" placeholder="搜索对话...">
+            </div>
+            <button class="conv-new-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+              新建对话
+            </button>
+          </div>
+
+          <div class="conv-list-body">
+            <!-- 会话 1 (active) -->
+            <div class="conv-item active">
+              <div class="conv-dot" style="background: var(--accent-primary);"></div>
+              <div class="conv-content">
+                <div class="conv-top-row">
+                  <span class="conv-title">产品质量咨询</span>
+                  <span class="conv-time">14:30</span>
+                </div>
+                <div class="conv-preview">根据《产品质量检验标准SOP》，检验分为A、B、C三类...</div>
+              </div>
+            </div>
+            <!-- 会话 2 -->
+            <div class="conv-item">
+              <div class="conv-dot" style="background: var(--accent-teal);"></div>
+              <div class="conv-content">
+                <div class="conv-top-row">
+                  <span class="conv-title">销售数据分析</span>
+                  <span class="conv-time">11:20</span>
+                </div>
+                <div class="conv-preview">本季度销售额同比增长15.3%，华东区域贡献最大...</div>
+              </div>
+            </div>
+            <!-- 会话 3 -->
+            <div class="conv-item">
+              <div class="conv-dot" style="background: var(--accent-gold);"></div>
+              <div class="conv-content">
+                <div class="conv-top-row">
+                  <span class="conv-title">客户服务话术</span>
+                  <span class="conv-time">昨天 16:45</span>
+                </div>
+                <div class="conv-preview">客户投诉处理标准话术分为倾听、确认、致歉、解决四步...</div>
+              </div>
+            </div>
+            <!-- 会话 4 -->
+            <div class="conv-item">
+              <div class="conv-dot" style="background: var(--status-error);"></div>
+              <div class="conv-content">
+                <div class="conv-top-row">
+                  <span class="conv-title">安全管理规定咨询</span>
+                  <span class="conv-time">昨天 09:30</span>
+                </div>
+                <div class="conv-preview">数据安全管理规定涵盖数据分类、访问控制、加密传输...</div>
+              </div>
+            </div>
+            <!-- 会话 5 -->
+            <div class="conv-item">
+              <div class="conv-dot" style="background: var(--status-success);"></div>
+              <div class="conv-content">
+                <div class="conv-top-row">
+                  <span class="conv-title">供应商评估流程</span>
+                  <span class="conv-time">08-20 15:00</span>
+                </div>
+                <div class="conv-preview">供应商评估包括资质审查、实地考察、样品测试三个阶段...</div>
+              </div>
+            </div>
+            <!-- 会话 6 -->
+            <div class="conv-item">
+              <div class="conv-dot" style="background: var(--status-info);"></div>
+              <div class="conv-content">
+                <div class="conv-top-row">
+                  <span class="conv-title">新员工入职问答</span>
+                  <span class="conv-time">08-19 10:15</span>
+                </div>
+                <div class="conv-preview">新员工入职流程包括材料提交、系统开通、导师分配等...</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="conv-list-footer">
+            <button class="conv-filter active">全部</button>
+            <button class="conv-filter">今天</button>
+            <button class="conv-filter">未读</button>
+          </div>
+        </div>
+
+        <!-- 第二栏：消息区 -->
+        <div class="chat-main">
+          <!-- 对话头部 -->
+          <div class="chat-header">
+            <div class="chat-header-left">
+              <span class="chat-title">产品质量咨询</span>
+              <div class="chat-participants">
+                <div class="avatar-mini" style="background: var(--accent-primary);">AI</div>
+                <div class="avatar-mini" style="background: var(--accent-teal);">张</div>
+                <div class="avatar-mini" style="background: var(--accent-gold);">李</div>
+              </div>
+            </div>
+            <div class="chat-header-right">
+              <button class="trace-toggle active">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                溯源
+              </button>
+              <button class="icon-btn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- 消息列表 -->
+          <div class="message-list">
+            <!-- 用户消息 -->
+            <div class="msg-row user">
+              <div class="msg-avatar user-avatar-msg">张</div>
+              <div class="msg-bubble-wrap">
+                <div class="msg-sender">张明 · 14:30</div>
+                <div class="msg-bubble-user">产品质量检验标准是什么？请详细说明检验分级和流程。</div>
+              </div>
+            </div>
+
+            <!-- 助手消息 -->
+            <div class="msg-row">
+              <div class="msg-avatar assistant">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></svg>
+              </div>
+              <div class="msg-bubble-wrap">
+                <div class="msg-sender">企业智能助手 · 14:30</div>
+                <div class="msg-bubble-assistant">
+                  <div class="msg-text">
+                    根据<strong>《产品质量检验标准SOP》</strong>（文档编号 QMS-SOP-2026-001），产品质量检验分为三个等级：<br><br>
+                    <strong>A类（关键项）</strong>：影响产品安全性和核心功能的检验项，不合格则直接拒收；<br>
+                    <strong>B类（重要项）</strong>：影响产品性能和可靠性的检验项，不合格需返工处理；<br>
+                    <strong>C类（一般项）</strong>：外观、包装等非关键检验项，不合格可让步接收。<br><br>
+                    检验流程包括：<strong>来料检验 → 过程检验 → 成品检验 → 出厂检验</strong>。每个环节均需填写《检验记录表》并由质检员签字确认，A类项还需质量主管复核。
+                  </div>
+
+                  <!-- 来源引用芯片 -->
+                  <div class="msg-sources">
+                    <span class="src-chip">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      <span class="src-chip-text">产品质量检验标准SOP.pdf</span>
+                    </span>
+                    <span class="src-chip">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      <span class="src-chip-text">质量管理体系手册.docx</span>
+                    </span>
+                    <span class="src-chip">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                      <span class="src-chip-text">检验记录模板.xlsx</span>
+                    </span>
+                    <button class="src-chip-more">查看全部 (5)</button>
+                  </div>
+
+                  <!-- 回复操作按钮组 -->
+                  <div class="msg-actions">
+                    <button class="msg-action-btn liked" title="赞同">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10v12"/><path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z"/></svg>
+                    </button>
+                    <button class="msg-action-btn" title="反对">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M17 14V2"/><path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z"/></svg>
+                    </button>
+                    <button class="msg-action-btn" title="复制">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                    </button>
+                    <button class="msg-action-btn" title="重新生成">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 用户追问 -->
+            <div class="msg-row user">
+              <div class="msg-avatar user-avatar-msg">张</div>
+              <div class="msg-bubble-wrap">
+                <div class="msg-sender">张明 · 14:31</div>
+                <div class="msg-bubble-user">A类关键项具体包含哪些检验内容？</div>
+              </div>
+            </div>
+
+            <!-- 助手正在输入 -->
+            <div class="msg-row">
+              <div class="msg-avatar assistant">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/></svg>
+              </div>
+              <div class="msg-bubble-wrap">
+                <div class="msg-sender">企业智能助手 · 正在回复</div>
+                <div class="msg-typing">
+                  <div class="typing-dots"><span></span><span></span><span></span></div>
+                  <span class="msg-typing-text">正在检索知识库...</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 底部输入栏 -->
+          <div class="chat-input-bar">
+            <div class="chat-input-card">
+              <!-- 上下文选择器药丸 -->
+              <div class="ctx-pills">
+                <span class="ctx-pill ctx-skill">
+                  <span class="ctx-label">技能:</span>
+                  <span class="ctx-value">文档摘要生成</span>
+                  <button class="ctx-remove"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+                </span>
+                <span class="ctx-pill ctx-agent">
+                  <span class="ctx-label">Agent:</span>
+                  <span class="ctx-value">日报生成</span>
+                  <button class="ctx-remove"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+                </span>
+                <span class="ctx-pill ctx-knowledge">
+                  <span class="ctx-label">知识:</span>
+                  <span class="ctx-value">产品质量检验标准SOP</span>
+                  <button class="ctx-remove"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+                </span>
+              </div>
+
+              <!-- 文本输入区 -->
+              <textarea class="chat-textarea" placeholder="输入您的问题，按 Enter 发送..." rows="2"></textarea>
+
+              <!-- 底部工具栏 -->
+              <div class="chat-input-toolbar">
+                <div class="chat-input-tools">
+                  <button class="chat-tool-btn" title="添加附件">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 17.93 8.8l-8.57 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                    附件
+                  </button>
+                  <button class="chat-tool-btn" title="选择技能">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+                    技能
+                  </button>
+                  <button class="chat-tool-btn" title="选择 Agent">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="10" x="3" y="11" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><line x1="8" x2="8" y1="16" y2="16"/><line x1="16" x2="16" y1="16" y2="16"/></svg>
+                    Agent
+                  </button>
+                  <button class="chat-tool-btn" title="选择知识库">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+                    知识库
+                  </button>
+                </div>
+                <div class="chat-input-right">
+                  <span class="char-hint">0 / 2000</span>
+                  <button class="send-btn" title="发送">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 第三栏：溯源面板 -->
+        <div class="trace-panel">
+          <div class="trace-header">
+            <div class="trace-header-title">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+              溯源信息
+            </div>
+            <button class="icon-btn" title="关闭">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+
+          <div class="trace-body">
+            <!-- 文档 1 -->
+            <div class="trace-doc">
+              <div class="trace-doc-top">
+                <div class="trace-doc-name">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                  产品质量检验标准SOP.pdf
+                </div>
+              </div>
+              <div class="trace-doc-tags">
+                <span class="tag tag-primary">产品知识库</span>
+                <span class="cls-tag cls-internal">内部</span>
+              </div>
+              <div class="trace-doc-preview">
+                产品质量检验分为A类（关键项）、B类（重要项）、C类（一般项）三个等级。A类检验项包括：电气安全、机械强度、材料环保性等，不合格则直接拒收...
+              </div>
+              <div class="trace-doc-score">
+                <div class="trace-score-bar">
+                  <div class="trace-score-fill" style="width: 92%;"></div>
+                </div>
+                <span class="trace-score-value">92%</span>
+              </div>
+            </div>
+
+            <!-- 文档 2 -->
+            <div class="trace-doc">
+              <div class="trace-doc-top">
+                <div class="trace-doc-name">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                  质量管理体系手册.docx
+                </div>
+              </div>
+              <div class="trace-doc-tags">
+                <span class="tag tag-primary">产品知识库</span>
+                <span class="cls-tag cls-internal">内部</span>
+              </div>
+              <div class="trace-doc-preview">
+                质量管理体系涵盖来料检验、过程检验、成品检验和出厂检验四个环节，每个环节需填写检验记录表并由质检员签字确认，A类项需质量主管复核...
+              </div>
+              <div class="trace-doc-score">
+                <div class="trace-score-bar">
+                  <div class="trace-score-fill" style="width: 87%;"></div>
+                </div>
+                <span class="trace-score-value">87%</span>
+              </div>
+            </div>
+
+            <!-- 文档 3 -->
+            <div class="trace-doc">
+              <div class="trace-doc-top">
+                <div class="trace-doc-name">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                  检验记录模板.xlsx
+                </div>
+              </div>
+              <div class="trace-doc-tags">
+                <span class="tag tag-primary">产品知识库</span>
+                <span class="cls-tag cls-public">公开</span>
+              </div>
+              <div class="trace-doc-preview">
+                检验记录模板包含检验项目、检验标准、实测值、判定结果、检验员、复核员等字段。A类项需额外填写不合格品处理单编号...
+              </div>
+              <div class="trace-doc-score">
+                <div class="trace-score-bar">
+                  <div class="trace-score-fill" style="width: 85%;"></div>
+                </div>
+                <span class="trace-score-value">85%</span>
+              </div>
+            </div>
+
+            <!-- 文档 4 -->
+            <div class="trace-doc">
+              <div class="trace-doc-top">
+                <div class="trace-doc-name">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                  质量检验流程规范.pdf
+                </div>
+              </div>
+              <div class="trace-doc-tags">
+                <span class="tag tag-warning">规章制度</span>
+                <span class="cls-tag cls-confidential">机密</span>
+              </div>
+              <div class="trace-doc-preview">
+                质量检验流程规范明确了各检验环节的操作步骤、责任部门和时限要求。来料检验应在收货后24小时内完成，过程检验按批次抽样...
+              </div>
+              <div class="trace-doc-score">
+                <div class="trace-score-bar">
+                  <div class="trace-score-fill" style="width: 76%;"></div>
+                </div>
+                <span class="trace-score-value">76%</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="trace-footer">
+            <button class="trace-footer-btn">
+              查看完整溯源链
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+            </button>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </div>
+</body>
+</html>

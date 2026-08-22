@@ -1,0 +1,878 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>运维管控 — 企业智能助手</title>
+  <link rel="preload" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" as="style" onload="this.rel='stylesheet'">
+    <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap"></noscript>
+  <link rel="stylesheet" href="design-system.css">
+  <link rel="stylesheet" href="components.css">
+  <style>
+    /* ============================================================
+       运维管控页 — 页面级样式
+       ============================================================ */
+
+    /* ===== 分组导航 ===== */
+    .tabs-grouped {
+      display: flex;
+      align-items: stretch;
+      gap: var(--space-2);
+      border-bottom: 1px solid var(--border-default);
+      margin-bottom: var(--space-6);
+      flex-wrap: wrap;
+    }
+
+    .tab-group {
+      display: flex;
+      align-items: center;
+      gap: var(--space-1);
+      padding-bottom: 0;
+    }
+
+    .tab-group-label {
+      font-size: var(--text-xs);
+      font-weight: var(--font-semibold);
+      color: var(--text-tertiary);
+      letter-spacing: var(--tracking-wider);
+      text-transform: uppercase;
+      margin-right: var(--space-2);
+      white-space: nowrap;
+      padding: var(--space-3) 0;
+    }
+
+    .tab-group .tab-item {
+      padding: var(--space-3) var(--space-3);
+      font-size: var(--text-base);
+    }
+
+    .tab-group-divider {
+      width: 1px;
+      background: var(--border-default);
+      align-self: stretch;
+      margin: var(--space-2) var(--space-1);
+    }
+
+    /* ===== 实时指标卡片 ===== */
+    .metric-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: var(--space-5);
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+      transition: box-shadow var(--transition-base), transform var(--transition-base), border-color var(--transition-base);
+      animation: fadeUp 0.4s cubic-bezier(0.4, 0, 0.2, 1) both;
+    }
+
+    .metric-card:nth-child(1) { animation-delay: var(--stagger-1); }
+    .metric-card:nth-child(2) { animation-delay: var(--stagger-2); }
+    .metric-card:nth-child(3) { animation-delay: var(--stagger-3); }
+    .metric-card:nth-child(4) { animation-delay: var(--stagger-4); }
+
+    .metric-card:hover {
+      box-shadow: var(--shadow-md);
+      transform: translateY(-1px);
+      border-color: var(--border-strong);
+    }
+
+    .metric-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .metric-label {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+      font-weight: var(--font-medium);
+    }
+
+    .metric-value-row {
+      display: flex;
+      align-items: baseline;
+      gap: var(--space-2);
+    }
+
+    .metric-value {
+      font-family: var(--font-display);
+      font-size: var(--text-3xl);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      line-height: 1;
+      letter-spacing: var(--tracking-tight);
+    }
+
+    .metric-unit {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+      font-weight: var(--font-medium);
+    }
+
+    .metric-sparkline {
+      height: 36px;
+      width: 100%;
+      overflow: hidden;
+    }
+
+    .metric-sparkline svg {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .metric-status {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+      font-size: var(--text-xs);
+      font-weight: var(--font-medium);
+      color: var(--status-success);
+    }
+
+    /* ===== 状态灯 ===== */
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: var(--radius-full);
+      flex-shrink: 0;
+      position: relative;
+    }
+
+    .status-dot.ok {
+      background: var(--status-success);
+      box-shadow: 0 0 0 3px rgba(45, 106, 79, 0.12);
+    }
+
+    .status-dot.warn {
+      background: var(--status-warning);
+      box-shadow: 0 0 0 3px rgba(183, 121, 31, 0.12);
+      animation: pulse 2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+
+    .status-dot.error {
+      background: var(--status-error);
+      box-shadow: 0 0 0 3px rgba(185, 28, 28, 0.15);
+      animation: pulse 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+    }
+
+    .status-dot.sm {
+      width: 6px;
+      height: 6px;
+    }
+
+    /* ===== 区块标题 ===== */
+    .section-card {
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      overflow: hidden;
+      animation: fadeUp 0.4s cubic-bezier(0.4, 0, 0.2, 1) both;
+    }
+
+    .section-card.delay-1 { animation-delay: var(--stagger-4); }
+    .section-card.delay-2 { animation-delay: var(--stagger-5); }
+
+    .section-card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: var(--space-4) var(--space-5);
+      border-bottom: 1px solid var(--border-default);
+    }
+
+    .section-card-title {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      font-size: var(--text-md);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+
+    .section-card-title svg {
+      width: 16px;
+      height: 16px;
+      color: var(--accent-primary);
+    }
+
+    .section-card-body {
+      padding: var(--space-2) var(--space-5) var(--space-4);
+    }
+
+    /* ===== 服务状态列表 ===== */
+    .service-list {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .service-row {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr 0.9fr 0.9fr 0.7fr 44px;
+      align-items: center;
+      gap: var(--space-3);
+      padding: var(--space-3) 0;
+      border-bottom: 1px solid var(--border-subtle);
+      transition: background var(--transition-fast);
+      border-radius: var(--radius-sm);
+    }
+
+    .service-row:last-child {
+      border-bottom: none;
+    }
+
+    .service-row:hover {
+      background: var(--bg-hover);
+    }
+
+    .service-row-header {
+      font-size: var(--text-xs);
+      font-weight: var(--font-semibold);
+      color: var(--text-tertiary);
+      letter-spacing: var(--tracking-wider);
+      text-transform: uppercase;
+      padding: var(--space-2) 0 var(--space-3);
+      border-bottom: 1px solid var(--border-default);
+      pointer-events: none;
+    }
+
+    .service-row-header:hover {
+      background: none;
+    }
+
+    .service-name {
+      font-size: var(--text-md);
+      font-weight: var(--font-medium);
+      color: var(--text-primary);
+    }
+
+    .service-status-cell {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      font-size: var(--text-sm);
+      font-weight: var(--font-medium);
+      color: var(--text-secondary);
+    }
+
+    .service-status-cell.warn { color: var(--status-warning); }
+
+    .service-metric {
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+    }
+
+    .service-detail-btn {
+      width: 28px;
+      height: 28px;
+      border: none;
+      background: none;
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      color: var(--text-tertiary);
+      transition: all var(--transition-fast);
+    }
+
+    .service-detail-btn:hover {
+      background: var(--accent-primary-soft);
+      color: var(--accent-primary);
+    }
+
+    .service-detail-btn svg { width: 15px; height: 15px; }
+
+    /* ===== 资源使用率 ===== */
+    .resource-item {
+      padding: var(--space-4) 0;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .resource-item:last-child { border-bottom: none; }
+
+    .resource-header {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      margin-bottom: var(--space-3);
+    }
+
+    .resource-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-md);
+      background: var(--bg-subtle);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: var(--accent-primary);
+    }
+
+    .resource-icon svg { width: 17px; height: 17px; }
+
+    .resource-name {
+      font-size: var(--text-md);
+      font-weight: var(--font-medium);
+      color: var(--text-primary);
+      flex: 1;
+    }
+
+    .resource-pct {
+      font-family: var(--font-mono);
+      font-size: var(--text-md);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+
+    .resource-pct.warn { color: var(--status-warning); }
+    .resource-pct.error { color: var(--status-error); }
+
+    .progress-bar {
+      height: 6px;
+      background: var(--bg-subtle);
+      border-radius: var(--radius-full);
+      overflow: hidden;
+      margin-bottom: var(--space-2);
+    }
+
+    .progress-bar-fill {
+      height: 100%;
+      border-radius: var(--radius-full);
+      transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1);
+    }
+
+    .progress-bar-fill.ok {
+      background: linear-gradient(90deg, #4a9d6f, #2d6a4f);
+    }
+
+    .progress-bar-fill.warn {
+      background: linear-gradient(90deg, #d4942a, #b7791f);
+    }
+
+    .progress-bar-fill.error {
+      background: linear-gradient(90deg, #d44040, #b91c1c);
+    }
+
+    .resource-detail {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+    }
+
+    .resource-trend {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      font-weight: var(--font-medium);
+    }
+
+    .resource-trend.up { color: var(--status-error); }
+    .resource-trend.down { color: var(--status-success); }
+    .resource-trend.flat { color: var(--text-tertiary); }
+
+    .resource-trend svg { width: 12px; height: 12px; }
+
+    /* ===== 顶栏时间范围 ===== */
+    .time-range-select {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-2);
+      padding: var(--space-1) var(--space-3);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+    }
+
+    .time-range-select:hover {
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    .time-range-select svg {
+      width: 14px;
+      height: 14px;
+      color: var(--text-tertiary);
+    }
+
+    /* ===== 副标题 ===== */
+    .page-subtitle {
+      font-size: var(--text-md);
+      color: var(--text-tertiary);
+      margin-top: var(--space-1);
+    }
+
+    /* ===== 网格辅助 ===== */
+    .ops-grid-2 {
+      display: grid;
+      grid-template-columns: 1.3fr 1fr;
+      gap: var(--space-4);
+      margin-top: var(--space-4);
+    }
+
+    @media (max-width: 1100px) {
+      .ops-grid-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- ===== 侧边栏 ===== -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="sidebar-brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></div>
+        <span class="sidebar-brand-text">企业智能助手</span>
+      </div>
+      <nav class="sidebar-nav">
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">工作台</div>
+          <a href="chat.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>智能对话</span></a>
+        </div>
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">知识资产</div>
+          <a href="knowledge.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg><span>知识管理</span></a>
+          <a href="skill-market.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m13 2-3 7h6l-3 7"/><path d="M5 14h.01M19 14h.01"/></svg><span>技能市场</span></a>
+          <a href="agent-market.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="10" x="3" y="11" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><line x1="8" x2="8" y1="16" y2="16"/><line x1="16" x2="16" y1="16" y2="16"/></svg><span>Agent 市场</span></a>
+        </div>
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">运营治理</div>
+          <a href="approval.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg><span>审批工作台</span></a>
+          <a href="analytics.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg><span>数据看板</span></a>
+        </div>
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">系统管控</div>
+          <a href="admin.html" class="sidebar-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></svg><span>系统管理</span></a>
+          <a href="ops.html" class="sidebar-item active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg><span>运维管控</span></a>
+        </div>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="sidebar-tenant">
+          <div class="sidebar-tenant-avatar">技</div>
+          <div><div style="font-size: var(--text-sm); font-weight: var(--font-medium); color: var(--text-primary);">技术研发部</div><div style="font-size: var(--text-xs); color: var(--text-tertiary);">Enterprise Tenant</div></div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ===== 主区域 ===== -->
+    <div class="main-area">
+      <!-- 顶栏 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="topbar-breadcrumb">
+            <span>系统管控</span>
+            <svg class="breadcrumb-sep-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;color:var(--text-disabled);"><path d="m9 18 6-6-6-6"/></svg>
+            <span class="topbar-breadcrumb-current">运维管控</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="time-range-select">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+            <span>最近 1 小时</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="width:12px;height:12px;"><path d="m6 9 6 6 6-6"/></svg>
+          </div>
+          <button class="icon-btn" title="刷新数据">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></svg>
+          </button>
+          <div class="user-avatar">
+            <div class="user-avatar-img">张</div>
+            <span class="user-avatar-name">张明</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- 内容区 -->
+      <main class="content-area">
+        <!-- 页面头部 -->
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">运维管控</h1>
+            <p class="page-subtitle">系统运行状态、诊断与管理</p>
+          </div>
+          <div class="page-actions">
+            <button class="btn btn-ghost btn-sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></svg>
+              刷新
+            </button>
+          </div>
+        </div>
+
+        <!-- 分组导航 -->
+        <div class="tabs-grouped">
+          <!-- 监控组 -->
+          <div class="tab-group">
+            <span class="tab-group-label">监控</span>
+            <div class="tab-item active">运维监控</div>
+            <div class="tab-item">告警中心</div>
+            <div class="tab-item">事件管理</div>
+          </div>
+          <div class="tab-group-divider"></div>
+          <!-- 诊断组 -->
+          <div class="tab-group">
+            <span class="tab-group-label">诊断</span>
+            <div class="tab-item">日志搜索</div>
+            <div class="tab-item">对话链路追踪</div>
+            <div class="tab-item">自动化测试</div>
+          </div>
+          <div class="tab-group-divider"></div>
+          <!-- 管理组 -->
+          <div class="tab-group">
+            <span class="tab-group-label">管理</span>
+            <div class="tab-item">CI/CD 流水线</div>
+            <div class="tab-item">配置中心</div>
+            <div class="tab-item">审计日志</div>
+            <div class="tab-item">备份管理</div>
+            <div class="tab-item">自定义面板</div>
+          </div>
+        </div>
+
+        <!-- ========== 运维监控（当前 Tab） ========== -->
+
+        <!-- 实时指标卡片行 -->
+        <div class="grid grid-4">
+          <!-- QPS -->
+          <div class="metric-card">
+            <div class="metric-header">
+              <span class="metric-label">QPS</span>
+              <span class="metric-status"><span class="status-dot ok sm"></span>正常</span>
+            </div>
+            <div class="metric-value-row">
+              <span class="metric-value">1,284</span>
+              <span class="metric-unit">req/s</span>
+            </div>
+            <div class="metric-sparkline">
+              <svg viewBox="0 0 120 36" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="spark-qps" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#2d6a4f" stop-opacity="0.18"/>
+                    <stop offset="100%" stop-color="#2d6a4f" stop-opacity="0"/>
+                  </linearGradient>
+                </defs>
+                <path d="M0,22 L12,16 L24,24 L36,14 L48,18 L60,10 L72,20 L84,8 L96,16 L108,6 L120,12 L120,36 L0,36 Z" fill="url(#spark-qps)"/>
+                <path d="M0,22 L12,16 L24,24 L36,14 L48,18 L60,10 L72,20 L84,8 L96,16 L108,6 L120,12" fill="none" stroke="#2d6a4f" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- 平均响应时间 -->
+          <div class="metric-card">
+            <div class="metric-header">
+              <span class="metric-label">平均响应时间</span>
+              <span class="metric-status"><span class="status-dot ok sm"></span>正常</span>
+            </div>
+            <div class="metric-value-row">
+              <span class="metric-value">127</span>
+              <span class="metric-unit">ms</span>
+            </div>
+            <div class="metric-sparkline">
+              <svg viewBox="0 0 120 36" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="spark-rt" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#2d6a4f" stop-opacity="0.18"/>
+                    <stop offset="100%" stop-color="#2d6a4f" stop-opacity="0"/>
+                  </linearGradient>
+                </defs>
+                <path d="M0,18 L12,17 L24,19 L36,16 L48,18 L60,17 L72,18 L84,16 L96,18 L108,17 L120,18 L120,36 L0,36 Z" fill="url(#spark-rt)"/>
+                <path d="M0,18 L12,17 L24,19 L36,16 L48,18 L60,17 L72,18 L84,16 L96,18 L108,17 L120,18" fill="none" stroke="#2d6a4f" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- 错误率 -->
+          <div class="metric-card">
+            <div class="metric-header">
+              <span class="metric-label">错误率</span>
+              <span class="metric-status"><span class="status-dot ok sm"></span>正常</span>
+            </div>
+            <div class="metric-value-row">
+              <span class="metric-value">0.03</span>
+              <span class="metric-unit">%</span>
+            </div>
+            <div class="metric-sparkline">
+              <svg viewBox="0 0 120 36" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="spark-err" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#2d6a4f" stop-opacity="0.18"/>
+                    <stop offset="100%" stop-color="#2d6a4f" stop-opacity="0"/>
+                  </linearGradient>
+                </defs>
+                <path d="M0,28 L12,26 L24,30 L36,27 L48,29 L60,28 L72,30 L84,27 L96,29 L108,28 L120,29 L120,36 L0,36 Z" fill="url(#spark-err)"/>
+                <path d="M0,28 L12,26 L24,30 L36,27 L48,29 L60,28 L72,30 L84,27 L96,29 L108,28 L120,29" fill="none" stroke="#2d6a4f" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+              </svg>
+            </div>
+          </div>
+
+          <!-- 活跃会话 -->
+          <div class="metric-card">
+            <div class="metric-header">
+              <span class="metric-label">活跃会话</span>
+              <span class="metric-status"><span class="status-dot ok sm"></span>上升</span>
+            </div>
+            <div class="metric-value-row">
+              <span class="metric-value">342</span>
+              <span class="metric-unit">sessions</span>
+            </div>
+            <div class="metric-sparkline">
+              <svg viewBox="0 0 120 36" preserveAspectRatio="none">
+                <defs>
+                  <linearGradient id="spark-sess" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#2d6a4f" stop-opacity="0.18"/>
+                    <stop offset="100%" stop-color="#2d6a4f" stop-opacity="0"/>
+                  </linearGradient>
+                </defs>
+                <path d="M0,26 L12,24 L24,22 L36,20 L48,18 L60,15 L72,12 L84,9 L96,7 L108,6 L120,4 L120,36 L0,36 Z" fill="url(#spark-sess)"/>
+                <path d="M0,26 L12,24 L24,22 L36,20 L48,18 L60,15 L72,12 L84,9 L96,7 L108,6 L120,4" fill="none" stroke="#2d6a4f" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+              </svg>
+            </div>
+          </div>
+        </div>
+
+        <!-- 系统资源监控 -->
+        <div class="ops-grid-2">
+          <!-- 左列：服务状态列表 -->
+          <div class="section-card delay-1">
+            <div class="section-card-header">
+              <div class="section-card-title">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                服务状态
+              </div>
+              <span class="tag tag-success">8 个服务 · 1 个降级</span>
+            </div>
+            <div class="section-card-body">
+              <div class="service-list">
+                <!-- 表头 -->
+                <div class="service-row service-row-header">
+                  <span>服务名称</span>
+                  <span>状态</span>
+                  <span>可用性</span>
+                  <span>平均响应</span>
+                  <span>实例</span>
+                  <span></span>
+                </div>
+                <!-- API 网关 -->
+                <div class="service-row">
+                  <div class="service-name">API 网关</div>
+                  <div class="service-status-cell"><span class="status-dot ok"></span>正常</div>
+                  <div class="service-metric">99.99%</div>
+                  <div class="service-metric">12ms</div>
+                  <div class="service-metric">3/3</div>
+                  <button class="service-detail-btn" title="查看详情"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></button>
+                </div>
+                <!-- 对话引擎 -->
+                <div class="service-row">
+                  <div class="service-name">对话引擎</div>
+                  <div class="service-status-cell"><span class="status-dot ok"></span>正常</div>
+                  <div class="service-metric">99.98%</div>
+                  <div class="service-metric">127ms</div>
+                  <div class="service-metric">2/2</div>
+                  <button class="service-detail-btn" title="查看详情"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></button>
+                </div>
+                <!-- 检索引擎 -->
+                <div class="service-row">
+                  <div class="service-name">检索引擎</div>
+                  <div class="service-status-cell"><span class="status-dot ok"></span>正常</div>
+                  <div class="service-metric">99.95%</div>
+                  <div class="service-metric">89ms</div>
+                  <div class="service-metric">3/3</div>
+                  <button class="service-detail-btn" title="查看详情"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></button>
+                </div>
+                <!-- 知识入库 -->
+                <div class="service-row">
+                  <div class="service-name">知识入库</div>
+                  <div class="service-status-cell warn"><span class="status-dot warn"></span>降级</div>
+                  <div class="service-metric">98.20%</div>
+                  <div class="service-metric">340ms</div>
+                  <div class="service-metric">2/3</div>
+                  <button class="service-detail-btn" title="查看详情"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></button>
+                </div>
+                <!-- 向量数据库 -->
+                <div class="service-row">
+                  <div class="service-name">向量数据库</div>
+                  <div class="service-status-cell"><span class="status-dot ok"></span>正常</div>
+                  <div class="service-metric">100.00%</div>
+                  <div class="service-metric">23ms</div>
+                  <div class="service-metric">1/1</div>
+                  <button class="service-detail-btn" title="查看详情"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></button>
+                </div>
+                <!-- 技能执行器 -->
+                <div class="service-row">
+                  <div class="service-name">技能执行器</div>
+                  <div class="service-status-cell"><span class="status-dot ok"></span>正常</div>
+                  <div class="service-metric">99.97%</div>
+                  <div class="service-metric">156ms</div>
+                  <div class="service-metric">2/2</div>
+                  <button class="service-detail-btn" title="查看详情"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></button>
+                </div>
+                <!-- Agent 调度器 -->
+                <div class="service-row">
+                  <div class="service-name">Agent 调度器</div>
+                  <div class="service-status-cell"><span class="status-dot ok"></span>正常</div>
+                  <div class="service-metric">99.99%</div>
+                  <div class="service-metric">45ms</div>
+                  <div class="service-metric">1/1</div>
+                  <button class="service-detail-btn" title="查看详情"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></button>
+                </div>
+                <!-- 审批引擎 -->
+                <div class="service-row">
+                  <div class="service-name">审批引擎</div>
+                  <div class="service-status-cell"><span class="status-dot ok"></span>正常</div>
+                  <div class="service-metric">99.98%</div>
+                  <div class="service-metric">78ms</div>
+                  <div class="service-metric">1/1</div>
+                  <button class="service-detail-btn" title="查看详情"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右列：资源使用率 -->
+          <div class="section-card delay-2">
+            <div class="section-card-header">
+              <div class="section-card-title">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+                资源使用率
+              </div>
+              <span class="tag tag-default">集群 prod-cn-east-1</span>
+            </div>
+            <div class="section-card-body">
+              <!-- CPU -->
+              <div class="resource-item">
+                <div class="resource-header">
+                  <div class="resource-icon">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/></svg>
+                  </div>
+                  <span class="resource-name">CPU</span>
+                  <span class="resource-pct">42%</span>
+                </div>
+                <div class="progress-bar"><div class="progress-bar-fill ok" style="width: 42%"></div></div>
+                <div class="resource-detail">
+                  <span>8.4 / 20 核心</span>
+                  <span class="resource-trend down">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                    3%
+                  </span>
+                </div>
+              </div>
+
+              <!-- 内存 -->
+              <div class="resource-item">
+                <div class="resource-header">
+                  <div class="resource-icon">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+                  </div>
+                  <span class="resource-name">内存</span>
+                  <span class="resource-pct warn">67%</span>
+                </div>
+                <div class="progress-bar"><div class="progress-bar-fill warn" style="width: 67%"></div></div>
+                <div class="resource-detail">
+                  <span>21.4 / 32 GB</span>
+                  <span class="resource-trend up">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 15 6-6 6 6"/></svg>
+                    5%
+                  </span>
+                </div>
+              </div>
+
+              <!-- 磁盘 -->
+              <div class="resource-item">
+                <div class="resource-header">
+                  <div class="resource-icon">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>
+                  </div>
+                  <span class="resource-name">磁盘</span>
+                  <span class="resource-pct">55%</span>
+                </div>
+                <div class="progress-bar"><div class="progress-bar-fill ok" style="width: 55%"></div></div>
+                <div class="resource-detail">
+                  <span>1.1 / 2 TB</span>
+                  <span class="resource-trend flat">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg>
+                    稳定
+                  </span>
+                </div>
+              </div>
+
+              <!-- 网络 -->
+              <div class="resource-item">
+                <div class="resource-header">
+                  <div class="resource-icon">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>
+                  </div>
+                  <span class="resource-name">网络</span>
+                  <span class="resource-pct">23%</span>
+                </div>
+                <div class="progress-bar"><div class="progress-bar-fill ok" style="width: 23%"></div></div>
+                <div class="resource-detail">
+                  <span>230 Mbps / 1 Gbps</span>
+                  <span class="resource-trend down">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                    8%
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!--
+          ================================================================
+          以下为分组导航中其他 Tab 的设计说明（注释标记，当前不渲染）
+          ================================================================
+
+          【对话链路追踪】（诊断组）
+          - 节点流程图（横向），链路：
+            用户查询 → 查询改写 → 向量检索 → 重排序 → 上下文组装 → LLM 生成 → 响应输出
+          - 每个节点：圆形图标（28px）+ 节点名称（14px medium）+ 耗时（mono 字体）+ 状态色边框
+            正常节点绿色边框，慢节点黄色边框，超时节点红色边框
+          - 节点之间用带箭头的连接线（SVG）相连，线上标注耗时占比百分比
+          - 顶部工具栏：Trace ID 搜索框 + 时间范围 + 状态过滤（全部/正常/慢/超时）
+          - 底部：耗时分解表格（data-table）
+            列：阶段 / 调用次数 / 平均耗时 / P95 耗时 / P99 耗时 / 状态
+          - 交互：点击节点展开该阶段下钻详情抽屉
+          - Mock 数据示例：
+            查询改写 8ms / 向量检索 45ms / 重排序 12ms / 上下文组装 5ms / LLM 生成 52ms
+
+          【告警中心】（监控组）
+          - 告警列表表格（data-table），列：
+            级别 / 标题 / 来源 / 触发时间 / 状态 / 操作
+          - 级别彩色标签（tag）：
+            严重 → tag-error（红底红字）
+            重要 → tag-warning（黄底黄字）
+            信息 → tag-info（蓝底蓝字）
+          - 顶部统计行：活跃告警数（红）/ 今日已恢复（绿）/ 待处理（黄）
+          - 状态列：未处理/处理中/已恢复，用 pill 样式表示
+          - 操作列：认领按钮 + 详情按钮（hover 显示）
+          - 左侧可加告警级别筛选 chip 组
+          - Mock 数据示例：
+            严重 | 知识入库服务可用性低于 95% | 知识入库 | 2026-08-22 09:12:03 | 未处理
+            重要 | 对话引擎响应时间 P95 超过阈值 | 对话引擎 | 2026-08-22 08:45:17 | 处理中
+            信息 | 向量数据库索引重建完成 | 向量数据库 | 2026-08-22 07:30:00 | 已恢复
+
+          【审计日志】（管理组）
+          - 时间轴 + 表格混合布局
+          - 左侧时间轴（竖向）：按时间倒序排列，每个节点显示时间戳 + 操作人头像
+          - 右侧表格（data-table），列：
+            操作人 / 操作类型 / 操作对象 / 时间 / IP 地址
+          - 操作类型彩色标签：创建(green)/更新(blue)/删除(red)/导出(gold)/配置(info)
+          - 顶部搜索栏：操作人 + 操作类型筛选 + 时间范围
+          - Mock 数据示例：
+            张明 | 修改配置 | 检索引擎参数 top_k: 5→10 | 2026-08-22 10:23:45 | 10.0.12.34
+            李华 | 删除文档 | 知识库"产品手册"条目 #2341 | 2026-08-22 09:58:12 | 10.0.12.56
+          ================================================================
+        -->
+
+      </main>
+    </div>
+  </div>
+</body>
+</html>
