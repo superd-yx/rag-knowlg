@@ -36,6 +36,8 @@ export default function LoginPage() {
     setToken(access_token);
     localStorage.setItem('refresh_token', refresh_token);
     setUser(user);
+    // 新登录：清空上一个账号遗留的租户选择缓存，避免过期 current_tenant_id 使后续请求全部 400
+    useAuthStore.getState().setCurrentTenantId(null);
     useChatStore.getState().reset(); // 新账号登录：清空上一个账号的聊天会话/消息/输入，回到智能对话欢迎页
     message.success('登录成功');
     router.push('/chat');

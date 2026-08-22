@@ -500,6 +500,20 @@ class SkillExecuteRequest(BaseModel):
     input_params: dict = Field(default_factory=dict)
 
 
+# ========== 技能智能生成 ==========
+class SkillGenerateRequest(BaseModel):
+    """根据业务需求生成技能草稿（一次性生成，不落库）"""
+    requirement: str = Field(..., min_length=2, max_length=2000, description="业务需求描述")
+    kb_ids: List[str] = Field(default_factory=list, description="候选绑定知识库ID（供生成感知）")
+
+
+class SkillGenerateResponse(BaseModel):
+    """技能生成结果（供预览，落库由 POST /skill 完成）"""
+    skill: dict
+    fallback: bool = False
+    message: Optional[str] = None
+
+
 class SkillExecutionResponse(UTCSchema):
     id: UUID
     skill_id: UUID

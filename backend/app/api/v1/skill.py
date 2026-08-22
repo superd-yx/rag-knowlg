@@ -22,6 +22,7 @@ from app.schemas import (
     SkillTemplateCreate, SkillTemplateResponse,
     SkillCreate, SkillFromTemplateCreate, SkillUpdate, SkillResponse,
     SkillExecuteRequest, SkillExecutionResponse,
+    SkillGenerateRequest, SkillGenerateResponse,
     SkillRatingRequest, SkillRatingResponse, SkillUserRatingResponse,
     SkillMemberCreate, SkillMemberResponse,
     SkillVersionResponse, SkillVersionRollbackRequest,
@@ -541,6 +542,39 @@ async def list_categories(
 ):
     """获取技能分类列表"""
     return SKILL_CATEGORIES
+
+
+# ==================== 技能智能生成 ====================
+# 注意：静态路径 /generate 声明在动态路径 /{skill_id} 之前，避免被拦截
+
+@router.post("/generate", response_model=SkillGenerateResponse)
+async def generate_skill(
+    data: SkillGenerateRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """根据业务需求自动生成技能草稿（一次性生成，不落库）
+
+    返回规范化草稿供前端预览，确认后由 POST /skill 创建 draft。
+    """
+    from app.rag.skill_generator import generate_skill_from_requirement
+
+    # 查询当前租户可用知识库（供生成感知；无租户的非超管返回空）
+    available_kbs = []
+    try:
+        from app.models.knowledge import KnowledgeBase
+        kb_query = select(KnowledgeBase)
+        tenant_id = current_user.get("tenant_id")
+        if tenant_id is not None:
+            kb_query = kb_query.where(KnowledgeBase.tenant_id == tenant_id)
+        elif current_user.get("role") != "super_admin":
+            kb_query = kb_query.where(False)
+        kb_result = await db.execute(kb_query.limit(50))
+        available_kbs = [{"id": str(kb.id), "name": kb.name} for kb in kb_result.scalars().all()]
+    except Exception as e:
+        logger.warning(f"技能生成查询知识库失败: {e}")
+
+    return await generate_skill_from_requirement(data.requirement, available_kbs)
 
 
 # ==================== 执行历史 ====================

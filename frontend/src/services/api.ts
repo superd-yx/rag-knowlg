@@ -559,6 +559,9 @@ export const skillApi = {
     api.get('/skill/market', { params }),
   listMySkills: () => api.get('/skill/my'),
   getSkill: (id: string) => api.get(`/skill/${id}`),
+  // AI 生成技能草稿（不落库，返回预览）
+  generateSkill: (data: { requirement: string; kb_ids?: string[] }) =>
+    api.post('/skill/generate', data),
   createSkill: (data: any) => api.post('/skill', data),
   createSkillFromTemplate: (templateId: string, data: any) =>
     api.post(`/skill/from-template/${templateId}`, data),

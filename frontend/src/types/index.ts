@@ -429,6 +429,22 @@ export interface Skill {
   updated_at: string;
 }
 
+export interface SkillDraft {
+  skill_name: string;
+  display_name: string;
+  description?: string;
+  icon: string;
+  category: string;
+  prompt_template: string;
+  prompt_config: SkillPromptConfig;
+  parameter_schema: Record<string, any>;
+  kb_ids: string[];
+  enable_rag: boolean;
+  enable_attachment: boolean;
+  llm_config: Record<string, any>;
+  output_format: string;
+}
+
 export interface SkillExecution {
   id: string;
   skill_id: string;

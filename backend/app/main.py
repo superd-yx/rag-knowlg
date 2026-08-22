@@ -104,15 +104,23 @@ app.add_middleware(
 
 # S-4: 中间件按 LIFO 执行 (后添加=外层)。先加 Audit, 再加 RateLimit,
 # 使 RateLimit 位于最外层, 被限流请求不再进入审计。
+# B: 按 HTTP 方法拆分限流桶——读方法用 RATE_LIMIT_READ(放宽)，写方法沿用 RATE_LIMIT_GLOBAL(严格)。
 app.add_middleware(AuditMiddleware)
 app.add_middleware(
     RateLimitMiddleware,
     rate=settings.RATE_LIMIT_GLOBAL,
     per_seconds=60,
+    read_rate=settings.RATE_LIMIT_READ,
     path_limits={
         "/api/v1/auth/login": (settings.RATE_LIMIT_LOGIN, 60),
         # B6: 批量上传接口走独立限流桶（通配符匹配任意 kb_id）
         "/api/v1/knowledge/bases/*/upload-batch": (settings.RATE_LIMIT_BATCH_UPLOAD, 60),
+        # B: 重负载/敏感写接口——即使读方法放宽也保持严格，避免资源密集操作被刷爆
+        "/api/v1/ops/backup": (5, 60),
+        "/api/v1/ops/monitoring/diagnose-report": (10, 60),
+        "/api/v1/ops/lora/export": (5, 60),
+        "/api/v1/ops/audit/reports/generate": (10, 60),
+        "/api/v1/admin/users": (30, 60),
     },
 )
 

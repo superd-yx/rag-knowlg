@@ -16,7 +16,7 @@ import {
 } from '@ant-design/icons';
 import { skillApi, knowledgeApi } from '@/services/api';
 import {
-  SkillTemplate, Skill, SkillExecution, SkillCategory,
+  SkillTemplate, Skill, SkillExecution, SkillCategory, SkillDraft,
   SKILL_CATEGORY_LABELS, SKILL_CATEGORY_COLORS,
   SKILL_VISIBILITY_LABELS, SKILL_STATUS_LABELS,
 } from '@/types';
@@ -122,6 +122,14 @@ export default function SkillMarketPage() {
   const [versions, setVersions] = useState<any[]>([]);
   const [versionLoading, setVersionLoading] = useState(false);
   const [currentVersion, setCurrentVersion] = useState<number>(0);
+  // AI 生成技能
+  const [aiGenModalOpen, setAiGenModalOpen] = useState(false);
+  const [aiGenRequirement, setAiGenRequirement] = useState('');
+  const [aiGenKbIds, setAiGenKbIds] = useState<string[]>([]);
+  const [aiGenerating, setAiGenerating] = useState(false);
+  const [aiDraft, setAiDraft] = useState<SkillDraft | null>(null);
+  const [aiFallback, setAiFallback] = useState(false);
+  const [aiDraftKey, setAiDraftKey] = useState(0);
 
   const loadSkillMembers = useCallback(async (skillId: string) => {
     try {
@@ -387,6 +395,68 @@ export default function SkillMarketPage() {
     });
     setEditingSkill(null);
     setCreateSkillModalOpen(true);
+  };
+
+  // ====== AI 生成技能 ======
+  const handleOpenAIGen = () => {
+    setAiGenRequirement('');
+    setAiGenKbIds([]);
+    setAiDraft(null);
+    setAiFallback(false);
+    setAiGenModalOpen(true);
+  };
+
+  const handleAIGenerate = async () => {
+    if (!aiGenRequirement.trim() || aiGenRequirement.trim().length < 2) {
+      message.warning('请输入业务需求描述（至少 2 个字符）');
+      return;
+    }
+    setAiGenerating(true);
+    setAiDraft(null);
+    setAiFallback(false);
+    try {
+      const res = await skillApi.generateSkill({
+        requirement: aiGenRequirement.trim(),
+        kb_ids: aiGenKbIds,
+      });
+      // 响应为 SkillGenerateResponse：{ skill, fallback, message }
+      const data = res.data;
+      setAiDraft(data?.skill || null);
+      setAiFallback(!!data?.fallback);
+      if (data?.fallback && data?.message) {
+        message.warning(data.message);
+      }
+    } catch (err: any) {
+      showErrorMessage(err, '技能生成失败');
+    } finally {
+      setAiGenerating(false);
+    }
+  };
+
+  const handleAIApply = () => {
+    if (!aiDraft) return;
+    // 用生成草稿预填「创建技能」表单（不 resetFields，避免清空草稿）
+    skillForm.setFieldsValue({
+      skill_name: aiDraft.skill_name,
+      display_name: aiDraft.display_name,
+      description: aiDraft.description || '',
+      icon: aiDraft.icon,
+      category: aiDraft.category,
+      prompt_template: aiDraft.prompt_template || '',
+      prompt_config: aiDraft.prompt_config || {},
+      parameter_schema: aiDraft.parameter_schema || {},
+      kb_ids: aiDraft.kb_ids || [],
+      enable_rag: aiDraft.enable_rag,
+      enable_attachment: aiDraft.enable_attachment,
+      llm_config: aiDraft.llm_config || {},
+      output_format: aiDraft.output_format || 'markdown',
+      visibility: 'private',
+    });
+    setAiGenModalOpen(false);
+    setEditingSkill(null);
+    setAiDraftKey(Date.now());
+    setCreateSkillModalOpen(true);
+    message.success('已根据需求生成技能草稿，请核对后保存');
   };
 
   const handleOpenEditSkill = (skill: Skill) => {
@@ -1119,7 +1189,10 @@ export default function SkillMarketPage() {
                       全选
                     </Checkbox>
                   </Space>
-                  <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenCreateSkill}>创建技能</Button>
+                  <Space>
+                    <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenCreateSkill}>创建技能</Button>
+                    <Button icon={<ThunderboltOutlined />} onClick={handleOpenAIGen}>AI 生成</Button>
+                  </Space>
                 </div>
                 {selectedIds.size > 0 && (
                   <div style={{
@@ -1278,6 +1351,118 @@ export default function SkillMarketPage() {
         ]}
       />
 
+      {/* AI 生成技能 Modal */}
+      <Modal
+        title={<span><ThunderboltOutlined /> AI 生成技能</span>}
+        open={aiGenModalOpen}
+        onCancel={() => setAiGenModalOpen(false)}
+        footer={null}
+        width={720}
+        destroyOnClose
+      >
+        <Alert
+          type="info"
+          showIcon
+          message="输入一段业务需求描述，AI 将自动生成可执行的工作流技能草稿（含执行步骤、输入参数、输出规范等），确认后可继续编辑完善。"
+          style={{ marginBottom: 16 }}
+        />
+        <Form layout="vertical">
+          <Form.Item label="业务需求描述" required>
+            <TextArea
+              rows={4}
+              value={aiGenRequirement}
+              onChange={e => setAiGenRequirement(e.target.value)}
+              placeholder="例如：把设备维护工单整理成结构化报告，需包含故障类型、处理时长、负责人，输出为表格，并给出维修建议"
+              maxLength={2000}
+              showCount
+            />
+          </Form.Item>
+          <Form.Item label="候选绑定知识库（可选，供 AI 感知）">
+            <Select
+              mode="multiple"
+              placeholder="选择知识库（可选）"
+              value={aiGenKbIds}
+              onChange={setAiGenKbIds}
+              options={knowledgeBases.map(kb => ({ value: kb.id, label: kb.name }))}
+              optionFilterProp="label"
+            />
+          </Form.Item>
+          <Button
+            type="primary"
+            icon={<ThunderboltOutlined />}
+            onClick={handleAIGenerate}
+            loading={aiGenerating}
+          >
+            生成技能
+          </Button>
+        </Form>
+
+        {aiFallback && (
+          <Alert
+            type="warning"
+            showIcon
+            message="基于当前需求生成的技能质量可能有限，建议进入编辑后人工完善再保存。"
+            style={{ marginTop: 16 }}
+          />
+        )}
+
+        {aiDraft && (
+          <Card size="small" style={{ marginTop: 16, borderRadius: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 8 }}>
+              <Space wrap>
+                <Text strong style={{ fontSize: 15 }}>{aiDraft.display_name}</Text>
+                <Text code style={{ fontSize: 12 }}>/{aiDraft.skill_name}</Text>
+                <Tag color={SKILL_CATEGORY_COLORS[aiDraft.category] || 'default'} style={{ borderRadius: 10, margin: 0 }}>
+                  {SKILL_CATEGORY_LABELS[aiDraft.category] || aiDraft.category}
+                </Tag>
+              </Space>
+            </div>
+            <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
+              {aiDraft.description || '暂无描述'}
+            </Paragraph>
+            <div style={{ fontSize: 12, marginBottom: 8 }}>
+              <Text strong>任务：</Text>
+              <Text>{aiDraft.prompt_config?.task || '-'}</Text>
+            </div>
+            {!!aiDraft.prompt_config?.execution_steps?.length && (
+              <Collapse
+                size="small"
+                style={{ marginBottom: 8 }}
+                items={[{
+                  key: 'steps',
+                  label: <Text style={{ fontSize: 12 }}>执行步骤（{aiDraft.prompt_config.execution_steps.length}）</Text>,
+                  children: (
+                    <ol style={{ margin: 0, paddingLeft: 18 }}>
+                      {aiDraft.prompt_config.execution_steps.map((s, i) => (
+                        <li key={i} style={{ fontSize: 12, marginBottom: 4 }}>
+                          {s.name}
+                          {s.action && <Text type="secondary"> — {s.action}</Text>}
+                        </li>
+                      ))}
+                    </ol>
+                  ),
+                }]}
+              />
+            )}
+            <div style={{ fontSize: 12, marginBottom: 8 }}>
+              <Text strong>输出格式：</Text>
+              <Text>{aiDraft.output_format || 'markdown'}</Text>
+              {!!aiDraft.prompt_config?.output_spec?.required_fields?.length && (
+                <>
+                  <span style={{ margin: '0 8px' }}>|</span>
+                  <Text strong>必含字段：</Text>
+                  <Text>{aiDraft.prompt_config.output_spec.required_fields.join('、')}</Text>
+                </>
+              )}
+            </div>
+            <Space>
+              <Button type="primary" icon={<EditOutlined />} onClick={handleAIApply}>确认并编辑</Button>
+              <Button icon={<ReloadOutlined />} onClick={handleAIGenerate} loading={aiGenerating}>重新生成</Button>
+            </Space>
+          </Card>
+        )}
+      </Modal>
+
       {/* 创建/编辑技能 Modal */}
       <Modal
         title={editingSkill ? '编辑技能' : '创建技能'}
@@ -1361,7 +1546,7 @@ export default function SkillMarketPage() {
             tooltip="简单模式：填表自动生成规范 prompt；专业模式：自由编辑 Jinja2 模板"
             required
           >
-            <SkillPromptEditorField form={skillForm} key={editingSkill ? `edit-${editingSkill.id}` : 'create'} />
+            <SkillPromptEditorField form={skillForm} key={editingSkill ? `edit-${editingSkill.id}` : aiDraftKey ? `ai-draft-${aiDraftKey}` : 'create'} />
           </Form.Item>
         </Form>
       </Modal>

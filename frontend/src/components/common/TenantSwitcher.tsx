@@ -27,10 +27,25 @@ export default function TenantSwitcher() {
     authApi.getMyTenants()
       .then((res) => {
         if (!active) return;
-        const items = res.data?.data || [];
-        setTenants(items.map((t: any) => ({ label: t.name || t.code, value: t.id })));
+        const items = (res.data?.data || []).map((t: any) => ({ label: t.name || t.code, value: t.id }));
+        setTenants(items);
+        // 校验兜底：当前选中租户不在可访问列表中时，回退到第一个租户并清理过期缓存，
+        // 避免出现"租户丢失 / 选择器无选项"（过期 current_tenant_id 会使后续请求全部 400）。
+        const cur = useAuthStore.getState().currentTenantId;
+        if (cur && !items.some((t) => t.value === cur)) {
+          setCurrentTenantId(items[0]?.value ?? null);
+        } else if (!cur && items.length > 0) {
+          // 首次登录未选中租户：落到第一个可访问租户，保证数据按租户加载
+          setCurrentTenantId(items[0].value);
+        }
       })
-      .catch(() => { /* 拉取失败静默 */ })
+      .catch(() => {
+        // 拉取失败（如临时限流 429）：不破坏当前已加载的租户列表；
+        // 若确有已选中租户则保留，避免把选项误清为空。
+        if (active && !useAuthStore.getState().currentTenantId) {
+          setCurrentTenantId(tenants[0]?.value ?? null);
+        }
+      })
       .finally(() => active && setLoading(false));
     return () => { active = false; };
   }, []);
