@@ -1,7 +1,7 @@
 'use client';
 import React, { useState, useEffect, useMemo } from 'react';
-import { Card, Table, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer, Switch, Progress, Alert } from 'antd';
-import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined, SettingOutlined, FolderOpenOutlined, InboxOutlined } from '@ant-design/icons';
+import { Card, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer, Switch, Progress, Alert } from 'antd';
+import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined, SettingOutlined, InboxOutlined } from '@ant-design/icons';
 import { knowledgeApi, analyticsApi, approvalApi, API_BASE } from '@/services/api';
 import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff, CLASSIFICATION_LABELS } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
@@ -9,6 +9,13 @@ import KnowledgeTable from '@/components/knowledge/KnowledgeTable';
 import VersionDrawer from '@/components/knowledge/VersionDrawer';
 import KbManageDrawer from '@/components/knowledge/KbManageDrawer';
 import QAPairsTab from './qa-pairs-tab';
+
+const CATEGORY_LABELS: Record<string, string> = {
+  sop: '标准作业程序 (SOP)',
+  technical_spec: '技术规格书',
+  regulation: '法规标准',
+  general: '通用知识',
+};
 
 export default function KnowledgePage() {
   const [bases, setBases] = useState<KnowledgeBase[]>([]);
@@ -33,29 +40,49 @@ export default function KnowledgePage() {
   const [diffData, setDiffData] = useState<VersionDiff | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffTitle, setDiffTitle] = useState('');
-  // 模块 A：上传文档时密级选择 + KB 管理抽屉
+  // 模块 A/A+B: 上传文档（含批量，收敛到同一入口）密级选择 + KB 管理抽屉
   const [uploadClassification, setUploadClassification] = useState<string>('internal');
+  const [uploadAutoApprove, setUploadAutoApprove] = useState(false);
+  const [uploadFileList, setUploadFileList] = useState<File[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number; success: number; failed: number; errors: string[] }>({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
   const [kbManageOpen, setKbManageOpen] = useState(false);
   const [managingKb, setManagingKb] = useState<KnowledgeBase | null>(null);
-  // B7: 批量上传
-  const [batchUploadModalOpen, setBatchUploadModalOpen] = useState(false);
-  const [batchUploadBase, setBatchUploadBase] = useState<string | null>(null);
-  const [batchUploadClassification, setBatchUploadClassification] = useState<string>('internal');
-  const [batchUploadAutoApprove, setBatchUploadAutoApprove] = useState(false);
-  const [batchUploading, setBatchUploading] = useState(false);
-  const [batchUploadFileList, setBatchUploadFileList] = useState<File[]>([]);
-  const [batchUploadProgress, setBatchUploadProgress] = useState<{ done: number; total: number; success: number; failed: number; errors: string[] }>({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
   // B12: 驳回重新上传弹窗
   const [reuploadModalOpen, setReuploadModalOpen] = useState(false);
   const [reuploadItem, setReuploadItem] = useState<KnowledgeItem | null>(null);
   const [reuploadFile, setReuploadFile] = useState<File | null>(null);
   const [reuploadClassification, setReuploadClassification] = useState<string>('internal');
+  // 左侧知识库树实时统计：条目总数 + 每个知识库条目数（依据 list_items 的 total）
+  const [totalItemCount, setTotalItemCount] = useState(0);
+  const [baseItemCounts, setBaseItemCounts] = useState<Record<string, number>>({});
   const [reuploading, setReuploading] = useState(false);
 
   useEffect(() => {
     loadBases();
     loadItems();
   }, []);
+
+  // 实时统计：知识条目新增/删除后（items 变化）或知识库列表变化后，刷新左侧树的总数与每库条目数。
+  // 轻量实现——按库请求 page_size=1 读取 list_items 返回的 total，避免拉取全部条目。
+  const refreshCounts = async () => {
+    if (!bases.length) return;
+    try {
+      const calls = [
+        knowledgeApi.listItems({ page_size: 1 }),
+        ...bases.map((b) => knowledgeApi.listItems({ kb_id: b.id, page_size: 1 })),
+      ];
+      const results = await Promise.all(calls);
+      setTotalItemCount(results[0].data.data?.total ?? results[0].data.data?.items?.length ?? 0);
+      setBaseItemCounts(
+        Object.fromEntries(bases.map((b, i) => [b.id, results[i + 1].data.data?.total ?? results[i + 1].data.data?.items?.length ?? 0]))
+      );
+    } catch {}
+  };
+  useEffect(() => {
+    if (bases.length) refreshCounts();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bases, items]);
 
   const loadBases = async () => {
     try {
@@ -145,101 +172,89 @@ export default function KnowledgePage() {
     }
   };
 
-  const handleUpload = async (file: File) => {
+  // 打开上传文档弹窗（收敛单文件 + 批量到同一入口），默认选中当前知识库
+  const openUploadModal = () => {
+    setSelectedBase(selectedBase);
+    setUploadFileList([]);
+    setUploadProgress({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
+    setUploadClassification(selectedBase ? (bases.find((b) => b.id === selectedBase)?.default_classification || 'internal') : 'internal');
+    setUploadModalOpen(true);
+  };
+
+  // 统一上传处理：单文件走单文件接口（保留覆盖/版本提示），多文件走批量接口（自动按 50 个/批分片）
+  const startUpload = async () => {
     if (!selectedBase) {
       message.warning('请先选择知识库');
       return;
     }
-    try {
-      const res = await knowledgeApi.uploadDocument(selectedBase, file, uploadClassification);
-      const data = res.data?.data || {};
-      if (data.is_overwrite) {
-        message.success(`已覆盖同名文件并创建新版本 v${data.new_version}，正在异步解析`);
-      } else {
-        message.success('文档已上传，正在异步解析');
-      }
-      // 埋点：上传文档
-      try {
-        analyticsApi.trackEvent({ event_type: 'knowledge_upload', event_data: { base_id: selectedBase } });
-      } catch {}
-      setUploadModalOpen(false);
-      loadBases();
-      loadItems(selectedBase);
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '上传失败');
-    }
-  };
-
-  // B7: 批量上传处理——前端自动按 50 个/批分片，串行调用 upload-batch 接口
-  const handleBatchUpload = async () => {
-    if (!batchUploadBase) {
-      message.warning('请先选择目标知识库');
-      return;
-    }
-    if (batchUploadFileList.length === 0) {
+    if (uploadFileList.length === 0) {
       message.warning('请先选择文件');
       return;
     }
-    setBatchUploading(true);
-    const BATCH_SIZE = 50; // 后端限制单次最多 50 个文件
-    const total = batchUploadFileList.length;
-    const batches: File[][] = [];
-    for (let i = 0; i < total; i += BATCH_SIZE) {
-      batches.push(batchUploadFileList.slice(i, i + BATCH_SIZE));
-    }
-    let success = 0;
-    let failed = 0;
-    const errors: string[] = [];
-    for (let i = 0; i < batches.length; i++) {
-      const batch = batches[i];
+    setUploading(true);
+    if (uploadFileList.length === 1) {
+      const file = uploadFileList[0];
       try {
-        const res = await knowledgeApi.uploadDocumentsBatch(batchUploadBase, batch, {
-          classification: batchUploadClassification,
-          autoApprove: batchUploadAutoApprove,
-        });
+        const res = await knowledgeApi.uploadDocument(selectedBase, file, uploadClassification);
         const data = res.data?.data || {};
-        success += data.success_count || batch.length;
-        if (data.failed_count) {
-          failed += data.failed_count;
+        if (data.is_overwrite) {
+          message.success(`已覆盖同名文件并创建新版本 v${data.new_version}，正在异步解析`);
+        } else {
+          message.success('文档已上传，正在异步解析');
         }
-        if (data.errors && Array.isArray(data.errors)) {
-          errors.push(...data.errors);
-        }
+        // 埋点：上传文档
+        try {
+          analyticsApi.trackEvent({ event_type: 'knowledge_upload', event_data: { base_id: selectedBase } });
+        } catch {}
       } catch (err: any) {
-        failed += batch.length;
-        errors.push(`第 ${i + 1} 批上传失败: ${err.response?.data?.detail || err.message}`);
+        message.error(err.response?.data?.detail || '上传失败');
       }
-      setBatchUploadProgress({ done: i + 1, total: batches.length, success, failed, errors });
-    }
-    setBatchUploading(false);
-    if (failed === 0) {
-      message.success(`批量上传完成：${success} 个文件已提交，正在异步解析`);
-    } else if (success === 0) {
-      message.error(`批量上传失败：${failed} 个文件上传失败`);
     } else {
-      message.warning(`批量上传部分成功：成功 ${success} 个，失败 ${failed} 个`);
+      const BATCH_SIZE = 50; // 后端限制单次最多 50 个文件
+      const total = uploadFileList.length;
+      const batches: File[][] = [];
+      for (let i = 0; i < total; i += BATCH_SIZE) {
+        batches.push(uploadFileList.slice(i, i + BATCH_SIZE));
+      }
+      let success = 0;
+      let failed = 0;
+      const errors: string[] = [];
+      for (let i = 0; i < batches.length; i++) {
+        const batch = batches[i];
+        try {
+          const res = await knowledgeApi.uploadDocumentsBatch(selectedBase, batch, {
+            classification: uploadClassification,
+            autoApprove: uploadAutoApprove,
+          });
+          const data = res.data?.data || {};
+          success += data.success_count || batch.length;
+          if (data.failed_count) {
+            failed += data.failed_count;
+          }
+          if (data.errors && Array.isArray(data.errors)) {
+            errors.push(...data.errors);
+          }
+        } catch (err: any) {
+          failed += batch.length;
+          errors.push(`第 ${i + 1} 批上传失败: ${err.response?.data?.detail || err.message}`);
+        }
+        setUploadProgress({ done: i + 1, total: batches.length, success, failed, errors });
+      }
+      if (failed === 0) {
+        message.success(`批量上传完成：${success} 个文件已提交，正在异步解析`);
+      } else if (success === 0) {
+        message.error(`批量上传失败：${failed} 个文件上传失败`);
+      } else {
+        message.warning(`批量上传部分成功：成功 ${success} 个，失败 ${failed} 个`);
+      }
     }
-    // 刷新列表
+    // 关闭弹窗并刷新列表
     loadBases();
-    loadItems(batchUploadBase);
-    if (failed === 0) {
-      setBatchUploadModalOpen(false);
-      setBatchUploadFileList([]);
-      setBatchUploadProgress({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
-    }
-  };
-
-  const openBatchUploadModal = () => {
-    // 自动选中当前筛选的知识库
-    setBatchUploadBase(selectedBase);
-    setBatchUploadFileList([]);
-    setBatchUploadProgress({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
-    // 自动取该 KB 的 default_classification 作为默认密级
-    if (selectedBase) {
-      const kb = bases.find((b) => b.id === selectedBase);
-      setBatchUploadClassification(kb?.default_classification || 'internal');
-    }
-    setBatchUploadModalOpen(true);
+    loadItems(selectedBase);
+    setUploadModalOpen(false);
+    setUploadFileList([]);
+    setUploadProgress({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
+    setUploading(false);
   };
 
   const handleDeleteItem = async (id: string) => {
@@ -469,34 +484,103 @@ export default function KnowledgePage() {
     );
   }, [bases, baseSearchKeyword]);
 
+  // 统计卡片：按知识库统计条目数 / 向量化进度
+  const baseStats = useMemo(() => {
+    const itemCount: Record<string, number> = {};
+    const indexedCount: Record<string, number> = {};
+    items.forEach((it) => {
+      if (!it.kb_id) return;
+      itemCount[it.kb_id] = (itemCount[it.kb_id] || 0) + 1;
+      if (it.status === 'indexed') indexedCount[it.kb_id] = (indexedCount[it.kb_id] || 0) + 1;
+    });
+    return { itemCount, indexedCount };
+  }, [items]);
+
+  const kbStats = (kb: KnowledgeBase) => {
+    const total = baseStats.itemCount[kb.id] || 0;
+    const indexed = baseStats.indexedCount[kb.id] || 0;
+    const progress = total > 0 ? Math.round((indexed / total) * 100) : (kb.status === 'active' ? 100 : 0);
+    return { items: total, progress };
+  };
+
   return (
     <div>
       <Tabs defaultActiveKey="items">
         <Tabs.TabPane tab="知识条目" key="items">
-          <KnowledgeTable
-            items={filteredItems}
-            loading={loading}
-            bases={bases}
-            selectedBase={selectedBase}
-            searchKeyword={searchKeyword}
-            statusFilter={statusFilter}
-            onBaseChange={(val) => { setSelectedBase(val); loadItems(val); }}
-            onSearchChange={setSearchKeyword}
-            onStatusFilterChange={setStatusFilter}
-            onUploadClick={() => setUploadModalOpen(true)}
-            onBatchUploadClick={openBatchUploadModal}
-            onEdit={handleEdit}
-            onViewVersions={handleViewVersions}
-            onDelete={handleDeleteItem}
-            onDownload={handleDownload}
-            onResubmit={handleResubmit}
-            onReupload={openReuploadModal}
-          />
+          {/* 对齐设计稿 kb-layout：左侧知识库树 + 右侧条目表格 */}
+          <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
+            <aside
+              className="kb-tree-panel"
+              style={{ width: 224, flexShrink: 0, background: 'var(--bg-surface)', border: '1px solid var(--border-default)', borderRadius: 'var(--radius-card)', padding: 12, display: 'flex', flexDirection: 'column', gap: 4 }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '2px 4px 8px', fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
+                <span>知识库</span>
+                <button type="button" title="新建知识库" onClick={() => setCreateModalOpen(true)}
+                  style={{ width: 22, height: 22, border: 'none', background: 'transparent', borderRadius: 6, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-secondary)' }}
+                  onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--bg-hover)'; e.currentTarget.style.color = 'var(--text-primary)'; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = 'var(--text-secondary)'; }}
+                  aria-label="新建知识库"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+                </button>
+              </div>
+              <div
+                onClick={() => { setSelectedBase(null); loadItems(null); }}
+                style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 6, cursor: 'pointer', fontSize: 13, fontWeight: selectedBase == null ? 600 : 400, color: 'var(--text-primary)', background: selectedBase == null ? 'var(--bg-active)' : 'transparent' }}
+                onMouseEnter={(e) => { if (selectedBase != null) e.currentTarget.style.background = 'var(--bg-hover)'; }}
+                onMouseLeave={(e) => { if (selectedBase != null) e.currentTarget.style.background = 'transparent'; }}
+              >
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect width="18" height="14" x="3" y="5" rx="2"/><path d="M3 10h18"/><path d="M7 15h4"/></svg>
+                <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>全部知识库</span>
+                <span style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{totalItemCount}</span>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 'calc(100vh - 340px)', overflowY: 'auto' }}>
+                {bases.map((kb) => {
+                  const isSel = selectedBase === kb.id;
+                  return (
+                    <div
+                      key={kb.id}
+                      onClick={() => { setSelectedBase(kb.id); loadItems(kb.id); }}
+                      style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px 6px 16px', borderRadius: 6, cursor: 'pointer', fontSize: 13, fontWeight: isSel ? 600 : 400, color: 'var(--text-primary)', background: isSel ? 'var(--bg-active)' : 'transparent' }}
+                      onMouseEnter={(e) => { if (!isSel) e.currentTarget.style.background = 'var(--bg-hover)'; }}
+                      onMouseLeave={(e) => { if (!isSel) e.currentTarget.style.background = 'transparent'; }}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ color: isSel ? 'var(--accent-primary)' : 'var(--text-tertiary)', flexShrink: 0 }}><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>
+                      <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{kb.name}</span>
+                      <span style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{baseItemCounts[kb.id] ?? 0}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </aside>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <KnowledgeTable
+                hideBaseFilter
+                items={filteredItems}
+                loading={loading}
+                bases={bases}
+                selectedBase={selectedBase}
+                searchKeyword={searchKeyword}
+                statusFilter={statusFilter}
+                onBaseChange={(val) => { setSelectedBase(val); loadItems(val); }}
+                onSearchChange={setSearchKeyword}
+                onStatusFilterChange={setStatusFilter}
+                onUploadClick={openUploadModal}
+                onEdit={handleEdit}
+                onViewVersions={handleViewVersions}
+                onDelete={handleDeleteItem}
+                onDownload={handleDownload}
+                onResubmit={handleResubmit}
+                onReupload={openReuploadModal}
+              />
+            </div>
+          </div>
         </Tabs.TabPane>
         <Tabs.TabPane tab="知识库管理" key="bases">
           <Card>
             <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-              <Input.Search
+              <Input
+                allowClear
                 placeholder="搜索知识库…"
                 value={baseSearchKeyword}
                 onChange={(e) => setBaseSearchKeyword(e.target.value)}
@@ -505,34 +589,68 @@ export default function KnowledgePage() {
               />
               <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalOpen(true)}>新建知识库</Button>
             </div>
-            <Table
-              dataSource={filteredBases}
-              rowKey="id"
-              columns={[
-                { title: '知识库ID', dataIndex: 'id', key: 'id', width: 280, ellipsis: true, render: (id: string) => id || '-' },
-                { title: '名称', dataIndex: 'name', key: 'name' },
-                { title: '分类', dataIndex: 'category', key: 'category' },
-                { title: '默认密级', dataIndex: 'default_classification', key: 'default_classification', width: 100,
-                  render: (c: string) => c ? <Tag color={c === 'secret' ? 'red' : c === 'confidential' ? 'orange' : c === 'public' ? 'green' : 'blue'}>{CLASSIFICATION_LABELS[c as keyof typeof CLASSIFICATION_LABELS] || c}</Tag> : <Tag color="blue">内部公开</Tag>,
-                },
-                { title: '文档数', dataIndex: 'doc_count', key: 'doc_count' },
-                { title: '切片数', dataIndex: 'chunk_count', key: 'chunk_count' },
-                { title: '状态', dataIndex: 'status', key: 'status',
-                  render: (s: string) => <Tag color={s === 'active' ? 'green' : 'default'}>{s}</Tag> },
-                { title: '创建者', dataIndex: 'created_by_name', key: 'created_by_name', width: 140, render: (text: string) => text || '-' },
-                { title: '创建时间', dataIndex: 'created_at', key: 'created_at',
-                  render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
-                { title: '操作', key: 'actions', width: 160,
-                  render: (_: any, record: KnowledgeBase) => (
-                    <Space>
-                      <Button type="text" size="small" icon={<SettingOutlined />} aria-label="管理" title="成员与密级策略" onClick={() => { setManagingKb(record); setKbManageOpen(true); }} />
-                      <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => handleEditBase(record)} />
-                      <Button type="text" size="small" danger icon={<DeleteOutlined />} aria-label="删除" onClick={() => handleDeleteBase(record)} />
-                    </Space>
-                  ),
-                },
-              ]}
-            />
+            {filteredBases.length === 0 ? (
+              <div style={{ padding: 40, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 13 }}>暂无知识库</div>
+            ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 16 }}>
+                {filteredBases.map((kb) => {
+                  const cls = (kb.default_classification || 'internal') as keyof typeof CLASSIFICATION_LABELS;
+                  const clsLabel = CLASSIFICATION_LABELS[cls] || '内部公开';
+                  const clsColor = cls === 'secret' ? '#B91C1C' : cls === 'confidential' ? '#B7791F' : cls === 'public' ? '#2D6A4F' : '#2D4A7E';
+                  const stats = kbStats(kb);
+                  return (
+                    <div
+                      key={kb.id}
+                      onMouseEnter={(e) => { e.currentTarget.style.boxShadow = 'var(--shadow-md)'; }}
+                      onMouseLeave={(e) => { e.currentTarget.style.boxShadow = 'none'; }}
+                      style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-default)', borderRadius: 'var(--radius-card)', padding: 20, transition: 'box-shadow 120ms, border-color 120ms' }}
+                    >
+                      <div style={{ fontFamily: 'var(--font-display)', fontSize: 16, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 12 }}>{kb.name}</div>
+                      <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap', alignItems: 'center' }}>
+                        <span style={{ display: 'inline-flex', padding: '2px 8px', borderRadius: 4, fontSize: 11, fontWeight: 500, background: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}>分类: {CATEGORY_LABELS[kb.category] || kb.category || '未分类'}</span>
+                        <Tag color={clsColor}>{clsLabel}</Tag>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', marginBottom: 16 }}>
+                        <div style={{ textAlign: 'center', padding: '0 8px', borderRight: '1px solid var(--border-subtle)' }}>
+                          <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 4 }}>条目数</div>
+                          <div style={{ fontWeight: 600, fontFamily: 'var(--font-display)', fontSize: 14 }}>{stats.items}</div>
+                        </div>
+                        <div style={{ textAlign: 'center', padding: '0 8px', borderRight: '1px solid var(--border-subtle)' }}>
+                          <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 4 }}>文档数</div>
+                          <div style={{ fontWeight: 600, fontFamily: 'var(--font-display)', fontSize: 14 }}>{kb.doc_count ?? 0}</div>
+                        </div>
+                        <div style={{ textAlign: 'center', padding: '0 8px' }}>
+                          <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 4 }}>切片数</div>
+                          <div style={{ fontWeight: 600, fontFamily: 'var(--font-display)', fontSize: 14 }}>{kb.chunk_count ?? 0}</div>
+                        </div>
+                      </div>
+                      <div style={{ marginBottom: 12 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+                          <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>向量化进度</span>
+                          <span style={{ fontSize: 11, color: 'var(--accent-primary)', fontWeight: 600 }}>{stats.progress}%</span>
+                        </div>
+                        <div style={{ height: 4, background: 'var(--bg-subtle)', borderRadius: 2, overflow: 'hidden' }}>
+                          <div style={{ width: `${stats.progress}%`, height: '100%', background: 'var(--accent-primary)', borderRadius: 2, transition: 'width 300ms' }} />
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>
+                          最后更新: {(() => {
+                            const t = (kb as any).updated_at || kb.created_at;
+                            return t ? new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(t)) : '-';
+                          })()}
+                        </span>
+                        <div style={{ display: 'flex', gap: 4 }}>
+                          <Button type="text" size="small" icon={<SettingOutlined />} title="配置" aria-label="配置" onClick={() => { setManagingKb(kb); setKbManageOpen(true); }} />
+                          <Button type="text" size="small" icon={<EditOutlined />} title="编辑" aria-label="编辑" onClick={() => handleEditBase(kb)} />
+                          <Button type="text" size="small" danger icon={<DeleteOutlined />} title="删除" aria-label="删除" onClick={() => handleDeleteBase(kb)} />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </Card>
         </Tabs.TabPane>
         <Tabs.TabPane tab="知识问答对" key="qa">
@@ -597,10 +715,25 @@ export default function KnowledgePage() {
         </Form>
       </Modal>
 
-      <Modal title="上传文档" open={uploadModalOpen} onCancel={() => setUploadModalOpen(false)} footer={null} styles={{ body: { overscrollBehavior: 'contain' } }}>
+      <Modal
+        title="上传文档"
+        open={uploadModalOpen}
+        onCancel={() => { if (!uploading) setUploadModalOpen(false); }}
+        width={640}
+        styles={{ body: { maxHeight: '70vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
+        footer={
+          <Space>
+            <Button onClick={() => setUploadModalOpen(false)} disabled={uploading}>取消</Button>
+            <Button type="primary" icon={<UploadOutlined />} onClick={startUpload} loading={uploading} disabled={uploadFileList.length === 0}>
+              开始上传 ({uploadFileList.length} 个文件)
+            </Button>
+          </Space>
+        }
+      >
         <Form layout="vertical">
           <Form.Item label="目标知识库" required>
             <Select
+              value={selectedBase ?? undefined}
               placeholder="选择知识库"
               style={{ width: '100%' }}
               onChange={(val) => {
@@ -619,73 +752,28 @@ export default function KnowledgePage() {
               options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))}
             />
           </Form.Item>
-          <Upload.Dragger
-            accept=".pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt,.txt,.csv,.png,.jpg,.jpeg"
-            beforeUpload={(file) => { handleUpload(file); return false; }}
-            showUploadList={false}
-          >
-            <p><UploadOutlined style={{ fontSize: 48, color: '#1677ff' }} /></p>
-            <p>点击或拖拽文件到此区域上传</p>
-            <p style={{ color: '#999' }}>支持 PDF, Word, Excel, TXT, 图片等格式</p>
-          </Upload.Dragger>
-        </Form>
-      </Modal>
-
-      {/* B7: 批量上传 Modal */}
-      <Modal
-        title="批量上传文档"
-        open={batchUploadModalOpen}
-        onCancel={() => { if (!batchUploading) setBatchUploadModalOpen(false); }}
-        footer={
-          <Space>
-            <Button onClick={() => setBatchUploadModalOpen(false)} disabled={batchUploading}>取消</Button>
-            <Button type="primary" onClick={handleBatchUpload} loading={batchUploading} disabled={batchUploadFileList.length === 0}>
-              开始上传 ({batchUploadFileList.length} 个文件)
-            </Button>
-          </Space>
-        }
-        width={640}
-        styles={{ body: { overscrollBehavior: 'contain' } }}
-      >
-        <Form layout="vertical">
-          <Form.Item label="目标知识库" required>
-            <Select
-              placeholder="选择知识库"
-              style={{ width: '100%' }}
-              value={batchUploadBase ?? undefined}
-              onChange={(val) => {
-                setBatchUploadBase(val);
-                const kb = bases.find((b) => b.id === val);
-                setBatchUploadClassification(kb?.default_classification || 'internal');
-              }}
-              options={bases.map((b) => ({ label: b.name, value: b.id }))}
-            />
-          </Form.Item>
-          <Form.Item label="密级" required tooltip="机密/绝密文档需走访问审批或 stricter 审批流程">
-            <Select
-              value={batchUploadClassification}
-              onChange={setBatchUploadClassification}
-              options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))}
-            />
-          </Form.Item>
           <Form.Item label="跳过自动审批" tooltip="勾选后不自动创建审批工单，后续可在审批工作台统一提交">
-            <Switch checked={batchUploadAutoApprove} onChange={setBatchUploadAutoApprove} />
+            <Switch
+              checked={uploadAutoApprove}
+              onChange={setUploadAutoApprove}
+            />
           </Form.Item>
           <Form.Item label="选择文件" required>
             <Upload.Dragger
               accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt"
               multiple
+              disabled={uploading}
               beforeUpload={(file) => {
-                setBatchUploadFileList((prev) => [...prev, file]);
+                setUploadFileList((prev) => [...prev, file]);
                 return false;
               }}
               onRemove={(file) => {
-                setBatchUploadFileList((prev) => prev.filter((f) => f.name !== file.name || f.size !== file.size));
+                setUploadFileList((prev) => prev.filter((f) => f.name !== file.name || f.size !== file.size));
               }}
-              fileList={batchUploadFileList.map((f, i) => ({ uid: String(i), name: f.name, size: f.size }))}
+              fileList={uploadFileList.map((f, i) => ({ uid: String(i), name: f.name, size: f.size }))}
             >
               <p><InboxOutlined style={{ fontSize: 48, color: '#1677ff' }} /></p>
-              <p>点击或拖拽文件到此区域（支持多选）</p>
+              <p>点击或拖拽文件到此区域（支持单文件 / 批量多选）</p>
               <p style={{ color: '#999', fontSize: 12 }}>
                 支持 TXT/CSV/JSON/MD/PDF/DOCX/DOC/XLSX/XLS，单文件最大 10MB
               </p>
@@ -694,24 +782,24 @@ export default function KnowledgePage() {
               </p>
             </Upload.Dragger>
           </Form.Item>
-          {batchUploadProgress.total > 0 && (
+          {uploadProgress.total > 0 && (
             <Alert
-              type={batchUploadProgress.failed > 0 ? (batchUploadProgress.success > 0 ? 'warning' : 'error') : 'success'}
+              type={uploadProgress.failed > 0 ? (uploadProgress.success > 0 ? 'warning' : 'error') : 'success'}
               showIcon
               message={
                 <Space direction="vertical" style={{ width: '100%' }}>
                   <span>
-                    进度：{batchUploadProgress.done}/{batchUploadProgress.total} 批，
-                    成功 {batchUploadProgress.success} 个，失败 {batchUploadProgress.failed} 个
+                    进度：{uploadProgress.done}/{uploadProgress.total} 批，
+                    成功 {uploadProgress.success} 个，失败 {uploadProgress.failed} 个
                   </span>
                   <Progress
-                    percent={Math.round((batchUploadProgress.done / batchUploadProgress.total) * 100)}
-                    status={batchUploadProgress.failed > 0 ? 'exception' : 'active'}
+                    percent={Math.round((uploadProgress.done / uploadProgress.total) * 100)}
+                    status={uploadProgress.failed > 0 ? 'exception' : 'active'}
                     size="small"
                   />
-                  {batchUploadProgress.errors.length > 0 && (
+                  {uploadProgress.errors.length > 0 && (
                     <ul style={{ margin: 0, paddingLeft: 20, fontSize: 12, color: '#999' }}>
-                      {batchUploadProgress.errors.slice(-5).map((e, i) => (<li key={i}>{e}</li>))}
+                      {uploadProgress.errors.slice(-5).map((e, i) => (<li key={i}>{e}</li>))}
                     </ul>
                   )}
                 </Space>

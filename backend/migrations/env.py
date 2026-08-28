@@ -16,6 +16,7 @@ from app.core.database import Base
 from app.models import user, knowledge, chat, approval, analytics, skill  # noqa
 from app.models import tenant_config  # noqa: F401  多租户配置/配额
 from app.models import system_config  # noqa: F401  全局系统配置
+from app.models import department  # noqa: F401  部门组织
 
 config = context.config
 

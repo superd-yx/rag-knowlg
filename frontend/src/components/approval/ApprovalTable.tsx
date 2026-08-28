@@ -1,9 +1,48 @@
 'use client';
 import React from 'react';
 import { Table, Tag, Button, Space, Tooltip } from 'antd';
-import { CheckOutlined, CloseOutlined, EyeOutlined, UndoOutlined } from '@ant-design/icons';
-import { ApprovalRequest, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
+import { CheckOutlined, CloseOutlined, EyeOutlined, UndoOutlined, AppstoreOutlined, DeleteOutlined, FileProtectOutlined, KeyOutlined } from '@ant-design/icons';
+import { ApprovalRequest } from '@/types';
 import { useAuthStore } from '@/stores';
+import { fmtTime } from '@/lib/time';
+
+// 审批类型：业务型图标 + 语义色（对齐 design-remediation-plan：平台业务型 vs 知识域型）
+export const APPROVAL_TYPE_META: Record<string, { icon: React.ReactNode; label: string; color: string; priority: 'high' | 'medium' | 'low' }> = {
+  knowledge_item: { icon: <FileProtectOutlined />, label: '知识发布', color: 'processing', priority: 'medium' },
+  knowledge_deletion: { icon: <DeleteOutlined />, label: '知识删除', color: 'volcano', priority: 'high' },
+  qa_pairs: { icon: <AppstoreOutlined />, label: 'QA对批量', color: 'purple', priority: 'medium' },
+  qa_deletion: { icon: <DeleteOutlined />, label: 'QA对删除', color: 'error', priority: 'high' },
+  document_access: { icon: <KeyOutlined />, label: '权限申请', color: 'magenta', priority: 'low' },
+};
+
+// 状态：中文 + 语义色（对齐设计稿：待审=金 / 审核中=蓝 / 已通过=绿 / 已驳回=红）
+const STATUS_META: Record<string, { text: string; color: string }> = {
+  pending: { text: '待审', color: 'pending' },
+  in_review: { text: '审核中', color: 'running' },
+  approved: { text: '已通过', color: 'success' },
+  rejected: { text: '已驳回', color: 'failed' },
+  recalled: { text: '已召回', color: 'cancelled' },
+  withdrawn: { text: '已撤回', color: 'cancelled' },
+};
+
+// 申请人头像彩色变体：按姓名哈希取 6 色
+const AVATAR_TONES = ['brand', 'success', 'warning', 'error', 'info', 'purple'] as const;
+const applicantTone = (name: string): string => {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return AVATAR_TONES[h % AVATAR_TONES.length];
+};
+
+// 审批类型 · 圆形图标徽章（对齐设计稿 .type-badge）
+function TypeBadge({ type }: { type: string }) {
+  const meta = APPROVAL_TYPE_META[type] || APPROVAL_TYPE_META.knowledge_item;
+  return (
+    <span className="type-badge">
+      <span className="type-badge-icon" data-tone={meta.color}>{meta.icon}</span>
+      <span>{meta.label}</span>
+    </span>
+  );
+}
 
 export interface ApprovalTableProps {
   dataSource: ApprovalRequest[];
@@ -11,77 +50,66 @@ export interface ApprovalTableProps {
   showActions?: boolean;
   onAction?: (record: ApprovalRequest, action: 'approve' | 'reject') => void;
   onPreview?: (record: ApprovalRequest) => void;
+  onDetail?: (record: ApprovalRequest) => void;
   onWithdraw?: (record: ApprovalRequest) => void;
   onRowClick?: (record: ApprovalRequest) => void;
 }
 
 /**
- * 审批表格组件
+ * 审批表格组件（对齐高保真设计稿：7 列收敛）
+ * - 列：类型 / 标题 / 提交人 / 提交时间 / 优先级 / 状态 / 操作
+ * - 低频业务列（电子流ID/QA数量/访问方式/文档密级/当前步骤/当前处理人/完成时间）移入详情抽屉
  * - 预览文件按钮：始终显示（只要传入 onPreview）
  * - 通过/驳回按钮：仅当当前登录用户是该请求的当前处理人时显示
  */
-export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview, onWithdraw, onRowClick }: ApprovalTableProps) {
-  const statusColor: Record<string, string> = {
-    pending: 'processing', approved: 'success', rejected: 'error', recalled: 'warning', withdrawn: 'default',
+export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview, onDetail, onWithdraw, onRowClick }: ApprovalTableProps) {
+  // 处理人显示：彩色字母头像 + 姓名（对齐设计稿 .applicant-cell）
+  const renderSubmitter = (name?: string) => {
+    if (!name) return '-';
+    const initial = name.charAt(0).toUpperCase();
+    return (
+      <span className="applicant-cell">
+        <span className="applicant-avatar" data-tone={applicantTone(name)}>{initial}</span>
+        <span>{name}</span>
+      </span>
+    );
   };
   // 当前登录用户，用于判断是否为当前处理人
   const currentUser = useAuthStore((s) => s.user);
 
   const columns: any[] = [
-    // 审批电子流 ID（完整显示，过长时 antd Table ellipsis + Tooltip 自动悬浮展示）
-    { title: '审批电子流ID', dataIndex: 'ticket_id', key: 'ticket_id', width: 220, ellipsis: true,
-      render: (ticketId: string, record: any) => ticketId || (record.id || '-'), },
-    // Phase D: 新增"类型"列，区分知识条目审批 / QA 对批量审批 / 文档访问审批 / QA对删除审批
-    { title: '类型', dataIndex: 'request_type', key: 'request_type', width: 110,
-      render: (t: string) => {
-        if (t === 'qa_pairs') return <Tag color="purple">QA对批量</Tag>;
-        if (t === 'qa_deletion') return <Tag color="red">QA对删除</Tag>;
-        if (t === 'document_access') return <Tag color="magenta">文档访问</Tag>;
-        if (t === 'knowledge_deletion') return <Tag color="volcano">知识删除</Tag>;
-        return <Tag color="blue">知识条目</Tag>;
+    // 类型：圆形图标徽章
+    { title: '类型', dataIndex: 'request_type', key: 'request_type', width: 130,
+      render: (t: string) => <TypeBadge type={t} /> },
+    // 标题列（可读性）：doc_access 用申请文档名，其余用知识条目名，QA批量为 N 条
+    { title: '标题', dataIndex: 'title', key: 'title', width: 260, ellipsis: true,
+      render: (_: any, record: ApprovalRequest) => {
+        if (record.request_type === 'document_access') return record.doc_item_title || record.knowledge_title || '-';
+        const base = record.knowledge_title || record.knowledge_id || '-';
+        if (record.request_type === 'qa_pairs' && record.qa_count != null) return `${base}（${record.qa_count} 条）`;
+        return base;
       } },
-    { title: '知识条目/QA对所属', dataIndex: 'knowledge_title', key: 'knowledge_title', width: 200, ellipsis: true,
-      render: (text: string, record: any) => text || record.knowledge_id || '-' },
-    // Phase D: 新增"QA数量"列，仅 qa_pairs 类型有值
-    { title: 'QA数量', dataIndex: 'qa_count', key: 'qa_count', width: 90,
-      render: (v: number) => v != null ? v : '-' },
-    // 模块 A：document_access 类型展示访问方式 + 文档密级
-    { title: '访问方式', dataIndex: 'access_type', key: 'access_type', width: 90,
-      render: (t: string, record: any) => {
-        if (record.request_type !== 'document_access' || !t) return '-';
-        return <Tag color={t === 'download' ? 'red' : 'orange'}>{t === 'download' ? '下载' : '预览'}</Tag>;
-      } },
-    { title: '文档密级', dataIndex: 'doc_classification', key: 'doc_classification', width: 100,
-      render: (c: string, record: any) => {
-        if (record.request_type !== 'document_access' || !c) return '-';
-        const cls = c as KnowledgeClassification;
-        const label = CLASSIFICATION_LABELS[cls] || c;
-        const color = CLASSIFICATION_COLORS[cls] || 'blue';
+    // 提交人：彩色字母头像 + 姓名
+    { title: '申请人', dataIndex: 'submitter_name', key: 'submitter_name', width: 150,
+      render: (text: string) => renderSubmitter(text || undefined) },
+    // 提交时间：精确到月日时分
+    { title: '提交时间', dataIndex: 'created_at', key: 'created_at', width: 140,
+      render: (t: string) => fmtTime(t, 'MM-DD HH:mm') },
+    // 优先级列：后端暂未下发 priority，缺省按类型语义给出（高/中/低）
+    { title: '优先级', dataIndex: 'priority', key: 'priority', width: 90,
+      render: (_: any, record: ApprovalRequest) => {
+        const meta = APPROVAL_TYPE_META[record.request_type || 'knowledge_item'];
+        const p: 'high' | 'medium' | 'low' = (record as any).priority || meta?.priority || 'medium';
+        const map = { high: ['error', '高'] as const, medium: ['warning', '中'] as const, low: ['default', '低'] as const };
+        const [color, label] = map[p];
         return <Tag color={color}>{label}</Tag>;
       } },
-    { title: '提交人', dataIndex: 'submitter_name', key: 'submitter_name', width: 140,
-      render: (text: string, record: any) => text || record.submitter_id || '-' },
+    // 状态：中文 + 语义色
     { title: '状态', dataIndex: 'status', key: 'status', width: 100,
-      render: (s: string) => <Tag color={statusColor[s] || 'default'}>{s}</Tag> },
-    { title: '当前步骤', dataIndex: 'current_step_name', key: 'current_step_name', width: 120,
-      render: (text: string) => {
-        if (!text) return '-';
-        const colors: Record<string, string> = {
-          '自动审核': 'blue',
-          '知识管理员初审': 'orange',
-          '部门主管复审': 'gold',
-          '已完成': 'green',
-        };
-        return <Tag color={colors[text] || 'default'}>{text}</Tag>;
+      render: (s: string) => {
+        const meta = STATUS_META[s] || { text: s || '-', color: 'default' };
+        return <Tag className={`history-status-tag ${meta.color}`} bordered={false}>{meta.text}</Tag>;
       } },
-    { title: '当前处理人', dataIndex: 'current_assignee_name', key: 'current_assignee', width: 140,
-      render: (name: string, record: any) => {
-        if (!name) return '-';
-        const empNo = record.current_assignee_employee_no;
-        return empNo ? `${name}（${empNo}）` : name;
-      } },
-    { title: '提交时间', dataIndex: 'created_at', key: 'created_at', width: 180,
-      render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
   ];
 
   // 判断当前登录用户是否为某条请求的当前处理人
@@ -104,20 +132,22 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
     return record.submitter_id === currentUser.id;
   };
 
-  // 操作列：预览按钮始终显示，通过/驳回仅当前处理人可见，撤回仅提交人可见
+  // 操作列：审批详情（历史）/ 通过·拒绝（当前处理人）/ 撤回（提交人），无边框语义按钮
   columns.push({
-    title: '操作', key: 'actions', width: 280,
+    title: '操作', key: 'actions', width: 230,
     render: (_: any, record: ApprovalRequest) => (
       <Space>
-        {onPreview && (
+        {onDetail ? (
+          <Button size="small" className="op-btn-borderless" icon={<EyeOutlined />} onClick={() => onDetail(record)}>审批详情</Button>
+        ) : onPreview ? (
           <Button size="small" icon={<EyeOutlined />} onClick={() => onPreview(record)}>
             {record.request_type === 'qa_deletion' || record.request_type === 'qa_pairs' ? '查看 QA 对' : '预览文件'}
           </Button>
-        )}
+        ) : null}
         {showActions && onAction && record.status === 'pending' && isCurrentAssignee(record) && (
           <>
-            <Button type="primary" size="small" icon={<CheckOutlined />} onClick={() => onAction(record, 'approve')}>通过</Button>
-            <Button danger size="small" icon={<CloseOutlined />} onClick={() => onAction(record, 'reject')}>驳回</Button>
+            <Button size="small" className="op-btn-approve" icon={<CheckOutlined />} onClick={() => onAction(record, 'approve')}>通过</Button>
+            <Button size="small" className="op-btn-reject" icon={<CloseOutlined />} onClick={() => onAction(record, 'reject')}>拒绝</Button>
           </>
         )}
         {showActions && onAction && record.status === 'pending' && !isCurrentAssignee(record) && !isSubmitter(record) && (
@@ -126,7 +156,7 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
           </Tooltip>
         )}
         {onWithdraw && record.status === 'pending' && isSubmitter(record) && (
-          <Button size="small" icon={<UndoOutlined />} onClick={() => onWithdraw(record)}>撤回</Button>
+          <Button size="small" className="op-btn-withdraw" icon={<UndoOutlined />} onClick={() => onWithdraw(record)}>撤回</Button>
         )}
       </Space>
     ),

@@ -231,9 +231,9 @@ export default function TestRunsTab() {
               <Card key={sIdx} size="small" title={suite.name || `Suite ${sIdx + 1}`} style={{ marginBottom: 12 }}>
                 <Space size="large">
                   <Tag color="blue">总计 {suite.tests}</Tag>
-                  <Tag color="green">通过 {suite.tests - (suite.failures || 0) - (suite.errors || 0) - (suite.skipped || 0)}</Tag>
-                  <Tag color="red">失败 {suite.failures || 0}</Tag>
-                  <Tag color="orange">错误 {suite.errors || 0}</Tag>
+                  <Tag color="#2D6A4F">通过 {suite.tests - (suite.failures || 0) - (suite.errors || 0) - (suite.skipped || 0)}</Tag>
+                  <Tag color="#B91C1C">失败 {suite.failures || 0}</Tag>
+                  <Tag color="#B7791F">错误 {suite.errors || 0}</Tag>
                   <Tag color="default">跳过 {suite.skipped || 0}</Tag>
                   <Tag color="purple">耗时 {(suite.time || 0)}s</Tag>
                 </Space>

@@ -165,10 +165,10 @@ export default function TraceFlowDrawer({ open, traceId, onClose, onDiagnoseNode
             <Text strong>{nodes.length}</Text>
           </span>
           <span>
-            <Tag color="success">成功 {stats.success}</Tag>
+            <Tag color="#2D6A4F">成功 {stats.success}</Tag>
           </span>
           <span>
-            <Tag color="error">失败 {stats.failed}</Tag>
+            <Tag color="#B91C1C">失败 {stats.failed}</Tag>
           </span>
           <span>
             <Tag>跳过 {stats.skipped}</Tag>

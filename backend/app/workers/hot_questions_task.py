@@ -44,6 +44,24 @@ def _invalidate_cache(tenant_id: Optional[str]) -> None:
         logger.warning(f"清空热门问题缓存失败（不阻塞）: {e}")
 
 
+def _get_count_sync(tenant_id: Optional[str]) -> int:
+    """读取管理员配置的展示条数（同步版，Celery worker 内使用），默认 6"""
+    try:
+        import redis as redis_sync
+        from app.core.config import settings
+        r = redis_sync.from_url(settings.REDIS_URL, decode_responses=True)
+        tid = tenant_id if tenant_id else "global"
+        v = r.get(f"chat:hot_questions:count:{tid}")
+        r.close()
+        if v:
+            c = int(v)
+            if c > 0:
+                return c
+    except Exception as e:
+        logger.warning(f"读取热门问题数量失败（默认 6）: {e}")
+    return 6
+
+
 def _compute_top_questions(db, tenant_id, days: int = 7, limit: int = 6):
     """统计近 N 天 Top N 用户提问
 
@@ -89,8 +107,9 @@ def refresh_hot_questions_task(tenant_id: Optional[str] = None):
     logger.info(f"开始刷新热门问题自动排名: tenant_id={tenant_id}")
     try:
         with sync_session_scope() as db:
-            # 1. 统计
-            rows = _compute_top_questions(db, tenant_id, days=7, limit=6)
+            # 1. 统计（数量以管理员配置为准，默认 6）
+            count = _get_count_sync(tenant_id)
+            rows = _compute_top_questions(db, tenant_id, days=7, limit=count)
             if not rows:
                 logger.info(f"近 7 天无足够用户提问数据，跳过: tenant_id={tenant_id}")
                 _invalidate_cache(tenant_id)

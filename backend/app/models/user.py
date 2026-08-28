@@ -45,6 +45,9 @@ class User(Base):
     employee_no: Mapped[Optional[str]] = mapped_column(String(50), unique=True, nullable=True)
     # 部门字段：用于数据看板部门活跃度统计（P0 任务）
     department: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    # 个人中心补充字段（v2 P1）：手机号 / 职位
+    phone: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    position: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
 
     tenant: Mapped["Tenant"] = relationship(back_populates="users")
 
@@ -64,3 +67,22 @@ class UserTenantAccess(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     __table_args__ = (UniqueConstraint("user_id", "tenant_id", name="uq_user_tenant_access"),)
+
+
+class UserSession(Base):
+    """用户设备会话（安全设置：真实设备列表 + 踢出）
+
+    - 每次登录/刷新令牌签发 refresh_token 时写入一条 sid 记录
+    - refresh_token 负载内含 sid，刷新令牌端点校验其未撤销（实现"踢出"）
+    """
+    __tablename__ = "user_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    sid: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    device_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    last_active_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    is_revoked: Mapped[bool] = mapped_column(Boolean, default=False)

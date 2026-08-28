@@ -276,11 +276,11 @@ export default function ChatInputBar({
                   title={
                     <span>
                       <span style={{ fontWeight: 500 }}>{skill.display_name}</span>
-                      <span style={{ marginLeft: 8, fontSize: 11, fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', color: '#722ed1', background: '#f9f0ff', padding: '0 4px', borderRadius: 3 }}>/ {skill.skill_name}</span>
+                      <span style={{ marginLeft: 8, fontSize: 11, fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', color: 'var(--accent-gold, #B7791F)', background: 'var(--accent-gold-soft, #FEF6E4)', padding: '0 4px', borderRadius: 3 }}>/ {skill.skill_name}</span>
                     </span>
                   }
                   description={
-                    <span style={{ fontSize: 12, color: '#999' }}>
+                    <span style={{ fontSize: 12, color: 'var(--text-tertiary, #8E8E9E)' }}>
                       {skill.description || '暂无描述'}
                     </span>
                   }
@@ -298,12 +298,12 @@ export default function ChatInputBar({
       <Input
         ref={knowledgeSearchRef as any}
         placeholder="输入条目名称或 ID 搜索…"
-        prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
+        prefix={<SearchOutlined style={{ color: 'var(--text-tertiary, #8E8E9E)' }} />}
         value={knowledgeKeyword}
         onChange={(e) => handleKnowledgeKeywordChange(e.target.value)}
         allowClear
         variant="borderless"
-        style={{ marginBottom: 8, borderBottom: '1px solid #f0f0f0', borderRadius: 0 }}
+        style={{ marginBottom: 8, borderBottom: '1px solid var(--border-subtle, #F0EEE9)', borderRadius: 0 }}
       />
       {selectedKnowledgeItems.length > 0 && (
         <div style={{ marginBottom: 8, display: 'flex', flexWrap: 'wrap', gap: 4 }}>
@@ -333,7 +333,7 @@ export default function ChatInputBar({
                 const selected = selectedKnowledgeItems.find(i => i.id === item.id);
                 return (
                   <List.Item
-                    style={{ cursor: 'pointer', padding: '8px 12px', borderRadius: 6, transition: 'all 0.15s', background: selected ? '#f6ffed' : undefined }}
+                    style={{ cursor: 'pointer', padding: '8px 12px', borderRadius: 6, transition: 'all 0.15s', background: selected ? 'var(--accent-primary-soft, #E8EAF0)' : undefined }}
                     onMouseEnter={(e) => { if (!selected) e.currentTarget.style.background = CHAT_THEME.surfaceHover; }}
                     onMouseLeave={(e) => { if (!selected) e.currentTarget.style.background = ''; }}
                     onClick={() => handleSelectKnowledgeItem(item)}
@@ -343,13 +343,13 @@ export default function ChatInputBar({
                         <span>
                           <span style={{ fontWeight: 500 }}>{item.title}</span>
                           {item.kb_name && (
-                            <span style={{ marginLeft: 8, fontSize: 11, color: '#8c8c8c' }}>{item.kb_name}</span>
+                            <span style={{ marginLeft: 8, fontSize: 11, color: 'var(--text-tertiary, #8E8E9E)' }}>{item.kb_name}</span>
                           )}
-                          {selected && <span style={{ marginLeft: 4, fontSize: 11, color: '#52c41a' }}>已选</span>}
+                          {selected && <span style={{ marginLeft: 4, fontSize: 11, color: 'var(--accent-primary, #2D3B5E)' }}>已选</span>}
                         </span>
                       }
                       description={
-                        <span style={{ fontSize: 12, color: '#999' }}>
+                        <span style={{ fontSize: 12, color: 'var(--text-tertiary, #8E8E9E)' }}>
                           {(item.content || '').slice(0, 60)}
                           {(item.content || '').length > 60 ? '…' : ''}
                         </span>
@@ -376,20 +376,20 @@ export default function ChatInputBar({
             renderItem={(agent) => (
               <List.Item
                 style={{ cursor: 'pointer', padding: '8px 12px', borderRadius: 6, transition: 'all 0.15s' }}
-                onMouseEnter={(e) => { e.currentTarget.style.background = CHAT_THEME.surfaceHover; e.currentTarget.style.borderLeft = '2px solid #13c2c2'; e.currentTarget.style.paddingLeft = '10px'; }}
+                onMouseEnter={(e) => { e.currentTarget.style.background = CHAT_THEME.surfaceHover; e.currentTarget.style.borderLeft = '2px solid var(--accent-teal, #2D6A6A)'; e.currentTarget.style.paddingLeft = '10px'; }}
                 onMouseLeave={(e) => { e.currentTarget.style.background = ''; e.currentTarget.style.borderLeft = ''; e.currentTarget.style.paddingLeft = '12px'; }}
                 onClick={() => handleSelectAgent(agent)}
               >
                 <List.Item.Meta
-                  avatar={<RobotOutlined style={{ color: '#13c2c2', fontSize: 18 }} />}
+                  avatar={<RobotOutlined style={{ color: 'var(--accent-teal, #2D6A6A)', fontSize: 18 }} />}
                   title={
                     <span>
                       <span style={{ fontWeight: 500 }}>{agent.display_name || agent.name}</span>
-                      <span style={{ marginLeft: 8, fontSize: 11, fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', color: '#08979c', background: '#e6fffb', padding: '0 4px', borderRadius: 3 }}>@ {agent.name}</span>
+                      <span style={{ marginLeft: 8, fontSize: 11, fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', color: 'var(--accent-teal, #2D6A6A)', background: 'var(--accent-teal-soft, #E0EDED)', padding: '0 4px', borderRadius: 3 }}>@ {agent.name}</span>
                     </span>
                   }
                   description={
-                    <span style={{ fontSize: 12, color: '#999' }}>
+                    <span style={{ fontSize: 12, color: 'var(--text-tertiary, #8E8E9E)' }}>
                       {agent.description || '暂无描述'}
                     </span>
                   }
@@ -406,6 +406,33 @@ export default function ChatInputBar({
 
   const hasContext = selectedSkill || selectedKnowledgeItems.length > 0 || selectedAgentTemplate;
 
+  // 工具栏按钮（附件/技能/引用/Agent）基础样式与 hover，对齐设计稿 .chat-tool-btn：
+  // 默认 text-tertiary，hover 变 bg-hover 底 + text-secondary 文字 + border-default 边框
+  const toolBtnStyle: React.CSSProperties = {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 4,
+    padding: '4px 8px',
+    height: 28,
+    borderRadius: 'var(--radius-md, 8px)',
+    border: '1px solid transparent',
+    color: 'var(--text-tertiary, #8E8E9E)',
+    fontSize: 12,
+    fontWeight: 500,
+    background: 'none',
+    transition: 'background 120ms cubic-bezier(0.4,0,0.2,1), color 120ms cubic-bezier(0.4,0,0.2,1), border-color 120ms cubic-bezier(0.4,0,0.2,1)',
+  };
+  const toolBtnHoverIn = (e: React.MouseEvent<HTMLElement>) => {
+    e.currentTarget.style.background = 'var(--bg-hover, #F0EFEB)';
+    e.currentTarget.style.color = 'var(--text-secondary, #5A5A6E)';
+    e.currentTarget.style.borderColor = 'var(--border-default, #E8E6E1)';
+  };
+  const toolBtnHoverOut = (e: React.MouseEvent<HTMLElement>) => {
+    e.currentTarget.style.background = 'none';
+    e.currentTarget.style.color = 'var(--text-tertiary, #8E8E9E)';
+    e.currentTarget.style.borderColor = 'transparent';
+  };
+
   return (
     <div>
       {/* ===== 统一圆角容器 ===== */}
@@ -414,17 +441,17 @@ export default function ChatInputBar({
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
         style={{
-          borderRadius: 14,
+          borderRadius: 'var(--radius-lg, 12px)',
           border: dragOver
             ? `2px dashed ${CHAT_THEME.primary}`
             : focused
-              ? `1px solid ${CHAT_THEME.primary}`
-              : '1px solid #E6EBF1',
-          background: dragOver ? '#F0F7FE' : focused ? '#fff' : '#FBFCFE',
+              ? `1px solid var(--border-focus, ${CHAT_THEME.primary})`
+              : '1px solid var(--border-default, #E8E6E1)',
+          background: dragOver ? 'var(--accent-primary-soft, #E8EAF0)' : 'var(--bg-surface, #FFFFFF)',
           boxShadow: focused
-            ? '0 0 0 3px rgba(22,119,255,0.10), 0 2px 12px rgba(15,23,42,0.06)'
-            : '0 2px 12px rgba(15,23,42,0.05)',
-          transition: 'all 0.2s ease',
+            ? 'var(--shadow-md, 0 4px 12px rgba(26,26,46,0.06)), 0 0 0 3px var(--accent-primary-border, #C5CAD8)'
+            : 'var(--shadow-md, 0 4px 12px rgba(26,26,46,0.06))',
+          transition: 'all var(--transition-fast, 120ms)',
           overflow: 'hidden',
           padding: '12px 16px 0 16px',
         }}
@@ -438,11 +465,11 @@ export default function ChatInputBar({
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 4,
-                  padding: '2px 8px',
-                  background: '#f3eaff',
-                  border: '1px solid #d3adf7',
-                  borderRadius: 6,
-                  color: '#531dab',
+                  padding: '3px 10px',
+                  background: 'var(--accent-gold-soft, #FEF6E4)',
+                  border: '1px solid var(--accent-gold, #B7791F)',
+                  borderRadius: 'var(--radius-full, 9999px)',
+                  color: 'var(--accent-gold, #B7791F)',
                   fontSize: 12,
                   fontWeight: 500,
                   animation: 'chatChipIn 0.2s ease',
@@ -467,10 +494,10 @@ export default function ChatInputBar({
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 4,
-                  padding: '2px 8px',
-                  background: CHAT_THEME.sourceChipBg,
-                  border: `1px solid ${CHAT_THEME.primaryBorder}`,
-                  borderRadius: 6,
+                  padding: '3px 10px',
+                  background: 'var(--accent-primary-soft, #E8EAF0)',
+                  border: '1px solid var(--accent-primary-border, #C5CAD8)',
+                  borderRadius: 'var(--radius-full, 9999px)',
                   color: CHAT_THEME.primary,
                   fontSize: 12,
                   fontWeight: 500,
@@ -495,11 +522,11 @@ export default function ChatInputBar({
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 4,
-                  padding: '2px 8px',
-                  background: '#e6fffb',
-                  border: '1px solid #5cdbd3',
-                  borderRadius: 6,
-                  color: '#08979c',
+                  padding: '3px 10px',
+                  background: 'var(--accent-teal-soft, #E0EDED)',
+                  border: '1px solid var(--accent-teal, #2D6A6A)',
+                  borderRadius: 'var(--radius-full, 9999px)',
+                  color: 'var(--accent-teal, #2D6A6A)',
                   fontSize: 12,
                   fontWeight: 500,
                   animation: 'chatChipIn 0.2s ease',
@@ -531,10 +558,10 @@ export default function ChatInputBar({
                   alignItems: 'center',
                   gap: 4,
                   padding: '2px 8px',
-                  background: '#f5f5f5',
-                  border: '1px solid #d9d9d9',
+                  background: 'var(--bg-subtle, #F5F4F1)',
+                  border: '1px solid var(--border-default, #E8E6E1)',
                   borderRadius: 6,
-                  color: '#595959',
+                  color: 'var(--text-secondary, #5A5A6E)',
                   fontSize: 12,
                 }}
               >
@@ -564,12 +591,14 @@ export default function ChatInputBar({
         >
           <TextArea
             ref={textareaRef}
+            data-chat-input
             value={inputValue}
             onChange={handleInputChange}
             onPressEnter={(e) => { if (!e.shiftKey) { e.preventDefault(); onSend(); } }}
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
             placeholder={placeholder}
+            maxLength={2000}
             autoSize={{ minRows: 1, maxRows: 4 }}
             disabled={loading}
             autoComplete="off"
@@ -586,7 +615,7 @@ export default function ChatInputBar({
         {/* ===== 底部操作栏 ===== */}
         <div
           style={{
-            borderTop: '1px solid #f0f0f0',
+            borderTop: '1px solid var(--border-subtle, #F0EEE9)',
             margin: '8px -16px 0 -16px',
             padding: '8px 16px',
             display: 'flex',
@@ -610,7 +639,9 @@ export default function ChatInputBar({
                   icon={<PaperClipOutlined />}
                   loading={uploadingAttachment}
                   size="small"
-                  style={{ color: '#66707A', borderRadius: 6, display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+                  style={toolBtnStyle}
+                  onMouseEnter={toolBtnHoverIn}
+                  onMouseLeave={toolBtnHoverOut}
                 />
               </Tooltip>
             </Upload>
@@ -618,11 +649,14 @@ export default function ChatInputBar({
               <Button
                 type="text"
                 size="small"
+                data-trigger="skill"
                 onClick={() => { if (inputValue === '') openSkillPicker(); }}
-                style={{ color: '#66707A', borderRadius: 6, display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 }}
+                style={toolBtnStyle}
+                onMouseEnter={toolBtnHoverIn}
+                onMouseLeave={toolBtnHoverOut}
               >
                 <ThunderboltOutlined />
-                <span style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: '#f9f0ff', padding: '0 4px', borderRadius: 3, fontSize: 11 }}>/</span>
+                <span style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: 'var(--accent-gold-soft, #FEF6E4)', color: 'var(--accent-gold, #B7791F)', padding: '0 4px', borderRadius: 3, fontSize: 11 }}>/</span>
                 技能
               </Button>
             </Tooltip>
@@ -631,10 +665,12 @@ export default function ChatInputBar({
                 type="text"
                 size="small"
                 onClick={() => { if (inputValue === '') openKnowledgePicker(); }}
-                style={{ color: '#66707A', borderRadius: 6, display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 }}
+                style={toolBtnStyle}
+                onMouseEnter={toolBtnHoverIn}
+                onMouseLeave={toolBtnHoverOut}
               >
                 <FileTextOutlined />
-                <span style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: CHAT_THEME.sourceChipBg, padding: '0 4px', borderRadius: 3, fontSize: 11 }}>#</span>
+                <span style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: 'var(--accent-primary-soft, #E8EAF0)', color: 'var(--accent-primary, #2D3B5E)', padding: '0 4px', borderRadius: 3, fontSize: 11 }}>#</span>
                 引用
               </Button>
             </Tooltip>
@@ -642,18 +678,32 @@ export default function ChatInputBar({
               <Button
                 type="text"
                 size="small"
+                data-trigger="agent"
                 onClick={() => { if (inputValue === '') openAgentPicker(); }}
-                style={{ color: '#66707A', borderRadius: 6, display: 'flex', alignItems: 'center', gap: 4, fontSize: 12 }}
+                style={toolBtnStyle}
+                onMouseEnter={toolBtnHoverIn}
+                onMouseLeave={toolBtnHoverOut}
               >
                 <RobotOutlined />
-                <span style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: '#e6fffb', padding: '0 4px', borderRadius: 3, fontSize: 11 }}>@</span>
+                <span style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', background: 'var(--accent-teal-soft, #E0EDED)', color: 'var(--accent-teal, #2D6A6A)', padding: '0 4px', borderRadius: 3, fontSize: 11 }}>@</span>
                 Agent
               </Button>
             </Tooltip>
           </div>
 
-          {/* 右侧：发送 / 停止按钮 */}
+          {/* 右侧：字符计数 + 发送 / 停止按钮（v2 send-btn: 34px 圆形主色；char-hint 等宽 0/2000） */}
           <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+            <span
+              style={{
+                fontSize: 12,
+                color: inputValue.length >= 2000 ? CHAT_THEME.danger : 'var(--text-tertiary, #8E8E9E)',
+                fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace',
+                fontVariantNumeric: 'tabular-nums',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {inputValue.length} / 2000
+            </span>
             {loading && onStop ? (
               <Tooltip title="停止生成">
                 <Button
@@ -661,47 +711,56 @@ export default function ChatInputBar({
                   onClick={onStop}
                   size="small"
                   style={{
-                    borderRadius: 8,
+                    width: 34,
+                    height: 34,
+                    borderRadius: 'var(--radius-full, 9999px)',
                     background: CHAT_THEME.danger,
                     border: 'none',
-                    boxShadow: '0 2px 6px rgba(255,64,64,0.3)',
-                    transition: 'all 0.2s ease',
+                    boxShadow: `0 2px 6px ${CHAT_THEME.dangerWeak}`,
+                    transition: 'all var(--transition-fast, 120ms)',
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
+                    flexShrink: 0,
                   }}
-                  onMouseEnter={(e) => { e.currentTarget.style.transform = 'scale(1.05)'; e.currentTarget.style.boxShadow = '0 4px 12px rgba(255,64,64,0.4)'; }}
-                  onMouseLeave={(e) => { e.currentTarget.style.transform = 'scale(1)'; e.currentTarget.style.boxShadow = '0 2px 6px rgba(255,64,64,0.3)'; }}
+                  onMouseEnter={(e) => { e.currentTarget.style.transform = 'scale(1.05)'; e.currentTarget.style.boxShadow = `0 4px 12px ${CHAT_THEME.dangerWeak}`; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.transform = 'scale(1)'; e.currentTarget.style.boxShadow = `0 2px 6px ${CHAT_THEME.dangerWeak}`; }}
                 >
-                  <span style={{ display: 'inline-block', width: 10, height: 10, background: '#fff', borderRadius: 2 }} />
+                  <span style={{ display: 'inline-block', width: 10, height: 10, background: 'var(--bg-elevated, #FFFFFF)', borderRadius: 2 }} />
                 </Button>
               </Tooltip>
             ) : (
-              <Button
-                type="primary"
-                icon={<ArrowUpOutlined />}
-                onClick={onSend}
-                loading={loading}
-                size="small"
-                style={{
-                  borderRadius: 8,
-                  background: `linear-gradient(135deg, ${CHAT_THEME.primary} 0%, #4096ff 100%)`,
-                  border: 'none',
-                  boxShadow: '0 2px 6px rgba(22,119,255,0.3)',
-                  transition: 'all 0.2s ease',
-                  display: 'flex',
-                  alignItems: 'center',
-                }}
-                onMouseEnter={(e) => { e.currentTarget.style.transform = 'scale(1.05)'; e.currentTarget.style.boxShadow = '0 4px 12px rgba(22,119,255,0.4)'; }}
-                onMouseLeave={(e) => { e.currentTarget.style.transform = 'scale(1)'; e.currentTarget.style.boxShadow = '0 2px 6px rgba(22,119,255,0.3)'; }}
-              />
+              <Tooltip title="发送">
+                <Button
+                  type="primary"
+                  icon={<ArrowUpOutlined />}
+                  onClick={onSend}
+                  loading={loading}
+                  size="small"
+                  style={{
+                    width: 34,
+                    height: 34,
+                    borderRadius: 'var(--radius-full, 9999px)',
+                    background: CHAT_THEME.primary,
+                    border: 'none',
+                    boxShadow: `0 2px 6px ${CHAT_THEME.primaryWeak}`,
+                    transition: 'all var(--transition-fast, 120ms)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    flexShrink: 0,
+                  }}
+                  onMouseEnter={(e) => { e.currentTarget.style.transform = 'scale(1.05)'; e.currentTarget.style.boxShadow = `0 4px 12px ${CHAT_THEME.primaryWeak}`; }}
+                  onMouseLeave={(e) => { e.currentTarget.style.transform = 'scale(1)'; e.currentTarget.style.boxShadow = `0 2px 6px ${CHAT_THEME.primaryWeak}`; }}
+                />
+              </Tooltip>
             )}
           </div>
         </div>
       </div>
 
       {/* 底部快捷提示行 */}
-      <div style={{ marginTop: 8, fontSize: 12, display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', color: '#bfbfbf' }}>
+      <div style={{ marginTop: 8, fontSize: 12, display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap', color: 'var(--text-tertiary, #8E8E9E)' }}>
         <span>
           <PaperClipOutlined style={{ marginRight: 4 }} />
           拖拽文件到输入框可直接上传

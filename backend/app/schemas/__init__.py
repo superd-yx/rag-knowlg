@@ -86,6 +86,9 @@ class ChangePasswordRequest(BaseModel):
 class UpdateProfileRequest(BaseModel):
     display_name: Optional[str] = None
     email: Optional[str] = None
+    phone: Optional[str] = None
+    department: Optional[str] = None
+    position: Optional[str] = None
 
 
 # ========== Task 15: MFA ==========
@@ -653,6 +656,17 @@ class AgentTemplateResponse(UTCSchema):
     is_template: bool = False
     created_at: datetime
     updated_at: datetime
+    # ==== 高保真整改新增：卡片展示聚合字段（列表接口填充）====
+    is_paused: bool = False
+    is_favorited: bool = False
+    task_type_label: Optional[str] = None
+    last_run_at: Optional[datetime] = None
+    run_count: int = 0
+    success_count: int = 0
+    success_rate: float = 0.0
+    latest_status: Optional[str] = None          # running | idle（来自最近会话）
+    recent_steps: List[dict] = Field(default_factory=list)  # [{step_name,status}...] 最近一次会话步骤
+    data_source_names: List[str] = Field(default_factory=list)
 
 
 class AgentRatingRequest(BaseModel):
@@ -765,6 +779,8 @@ class AgentSessionResponse(UTCSchema):
     created_at: datetime
     updated_at: datetime
     completed_at: Optional[datetime]
+    # 触发方式：定时 | API | 手动
+    trigger: Optional[str] = None
 
 
 class AgentStepResponse(UTCSchema):

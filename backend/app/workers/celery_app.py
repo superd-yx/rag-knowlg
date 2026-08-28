@@ -61,6 +61,7 @@ celery_app.conf.update(
         "cleanup_old_events": {"queue": "analytics"},
         "cleanup_expired_query_cache": {"queue": "analytics"},
         "export_lora_training_data": {"queue": "analytics"},
+        "weekly_report_generate": {"queue": "analytics"},
         "audit.anomaly_check": {"queue": "analytics"},
         "audit.retention_cleanup": {"queue": "analytics"},
         "audit.report_daily": {"queue": "analytics"},

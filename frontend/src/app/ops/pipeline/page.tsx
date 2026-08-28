@@ -1,8 +1,105 @@
 'use client';
-import React, { useEffect, useState } from 'react';
-import { Card, Row, Col, Table, Tag, Button, Modal, Input, Radio, Statistic, message } from 'antd';
-import { ReloadOutlined, RocketOutlined } from '@ant-design/icons';
+import React, { useEffect, useState, useMemo } from 'react';
+import { Button, Modal, Input, Radio, message, Tooltip } from 'antd';
+import { ReloadOutlined, RocketOutlined, PlusOutlined, HistoryOutlined, SearchOutlined } from '@ant-design/icons';
 import { opsApi } from '@/services/api';
+
+/** 流水线步骤（A 批前端按 run 状态推导；B 批后端补 steps 明细后替换） */
+const DEFAULT_STEPS = ['代码拉取', '依赖安装', '单元测试', '构建', '部署'];
+
+type StepState = 'done' | 'current' | 'failed' | 'pending';
+
+interface Step {
+  name: string;
+  state: StepState;
+  dur: string;
+}
+
+/** 推导每个步骤的展示耗时（仅用于 A 批占位） */
+const FAKE_DUR = ['3s', '45s', '32s', '1m 15s', '55s'];
+
+function deriveSteps(run: any): Step[] {
+  const conclusion = run.conclusion || '';
+  const status = run.status || '';
+
+  if (conclusion === 'success') {
+    return DEFAULT_STEPS.map((name, i) => ({ name, state: 'done' as StepState, dur: FAKE_DUR[i] || '0s' }));
+  }
+  if (conclusion === 'failure') {
+    // 单元测试步骤失败，其后待执行
+    return DEFAULT_STEPS.map((name, i) => {
+      if (i < 2) return { name, state: 'done' as StepState, dur: FAKE_DUR[i] || '0s' };
+      if (i === 2) return { name, state: 'failed' as StepState, dur: '失败 1m 4s' };
+      return { name, state: 'pending' as StepState, dur: '未执行' };
+    });
+  }
+  if (status === 'in_progress') {
+    // 构建步骤进行中
+    return DEFAULT_STEPS.map((name, i) => {
+      if (i < 3) return { name, state: 'done' as StepState, dur: FAKE_DUR[i] || '0s' };
+      if (i === 3) return { name, state: 'current' as StepState, dur: '进行中' };
+      return { name, state: 'pending' as StepState, dur: '待执行' };
+    });
+  }
+  return DEFAULT_STEPS.map((name) => ({ name, state: 'pending' as StepState, dur: '待执行' }));
+}
+
+/** GitHub event → 触发方式 tag 文案 */
+function triggerText(run: any): string {
+  const e = run.event || '';
+  if (e === 'push') return 'push 触发';
+  if (e === 'pull_request') return 'PR 触发';
+  if (e === 'schedule') return '定时触发';
+  if (e === 'workflow_dispatch') return '手动触发';
+  return '手动触发';
+}
+
+/** 状态 → 卡片 status-dot 语义类 */
+function runDotClass(run: any): string {
+  const conclusion = run.conclusion || '';
+  const status = run.status || '';
+  if (conclusion === 'success') return 'ok';
+  if (conclusion === 'failure' || conclusion === 'cancelled') return 'error';
+  if (status === 'in_progress') return 'info';
+  return 'default';
+}
+
+function runStatusText(run: any): string {
+  const conclusion = run.conclusion || '';
+  const status = run.status || '';
+  if (conclusion === 'success') return '成功';
+  if (conclusion === 'failure') return '失败';
+  if (conclusion === 'cancelled') return '已取消';
+  if (status === 'in_progress') return '运行中';
+  if (status === 'queued') return '排队中';
+  return status || conclusion || '未知';
+}
+
+/** created_at → updated_at 推导总耗时 */
+function runDuration(run: any): string {
+  const start = run.run_started_at || run.created_at;
+  const end = run.updated_at;
+  if (!start || !end) return '--';
+  try {
+    const ms = new Date(end).getTime() - new Date(start).getTime();
+    if (ms <= 0) return '--';
+    const m = Math.floor(ms / 60000);
+    const s = Math.round((ms % 60000) / 1000);
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  } catch {
+    return '--';
+  }
+}
+
+function formatTime(iso?: string): string {
+  if (!iso) return '-';
+  try {
+    return new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(iso));
+  } catch {
+    return iso;
+  }
+}
 
 export default function PipelinePage() {
   const [runs, setRuns] = useState<any[]>([]);
@@ -12,6 +109,11 @@ export default function PipelinePage() {
   const [deployEnv, setDeployEnv] = useState('dev');
   const [imageTag, setImageTag] = useState('latest');
   const [deploying, setDeploying] = useState(false);
+
+  // 筛选
+  const [fBranch, setFBranch] = useState<string | undefined>(undefined);
+  const [fStatus, setFStatus] = useState<string | undefined>(undefined);
+  const [fKeyword, setFKeyword] = useState('');
 
   const fetchData = async () => {
     setLoading(true);
@@ -57,103 +159,211 @@ export default function PipelinePage() {
     }
   };
 
-  const lastRun = runs[0];
-  const todayRuns = runs.filter((r) => r.created_at?.startsWith(new Date().toISOString().slice(0, 10))).length;
-  const successCount = runs.filter((r) => r.conclusion === 'success').length;
-  const successRate = runs.length ? ((successCount / runs.length) * 100).toFixed(1) : '0';
+  // 统计
+  const stats = useMemo(() => {
+    const today = new Date().toISOString().slice(0, 10);
+    const todayCount = runs.filter((r) => r.created_at?.startsWith(today)).length;
+    const success = runs.filter((r) => r.conclusion === 'success').length;
+    const failed = runs.filter((r) => r.conclusion === 'failure' || r.conclusion === 'cancelled').length;
+    return { total: runs.length, todayCount, success, failed };
+  }, [runs]);
+
+  // 分支选项
+  const branchOptions = useMemo(() => {
+    const set = new Set<string>();
+    runs.forEach((r) => r.head_branch && set.add(r.head_branch));
+    return Array.from(set);
+  }, [runs]);
+
+  const filteredRuns = useMemo(() => {
+    return runs.filter((r) => {
+      if (fBranch && r.head_branch !== fBranch) return false;
+      const text = runStatusText(r);
+      if (fStatus && text !== fStatus) return false;
+      if (fKeyword && !String(r.name || '').toLowerCase().includes(fKeyword.toLowerCase())) return false;
+      return true;
+    });
+  }, [runs, fBranch, fStatus, fKeyword]);
 
   return (
     <div>
-      <Row gutter={16} style={{ marginBottom: 16 }}>
-        <Col span={6}>
-          <Card>
-            <Statistic
-              title="最近构建"
-              value={lastRun?.conclusion || lastRun?.status || '--'}
-              valueStyle={{ color: lastRun?.conclusion === 'success' ? '#52c41a' : lastRun?.conclusion === 'failure' ? '#ff4d4f' : '#1890ff' }}
-            />
-          </Card>
-        </Col>
-        <Col span={6}>
-          <Card><Statistic title="今日构建数" value={todayRuns} /></Card>
-        </Col>
-        <Col span={6}>
-          <Card><Statistic title="成功率（近 20 次）" value={successRate} suffix="%" /></Card>
-        </Col>
-        <Col span={6}>
-          <Card>
-            <Statistic
-              title="部署总数"
-              value={deployHistory.length}
-            />
-          </Card>
-        </Col>
-      </Row>
+      {/* 统计 */}
+      <div className="stat-row">
+        <div className="stat-card-block">
+          <div className="stat-block-label">流水线总数</div>
+          <div className="stat-block-value">{stats.total}</div>
+        </div>
+        <div className="stat-card-block">
+          <div className="stat-block-label">今日执行</div>
+          <div className="stat-block-value">{stats.todayCount}</div>
+        </div>
+        <div className="stat-card-block">
+          <div className="stat-block-label"><span className="status-dot ok sm"></span>成功</div>
+          <div className="stat-block-value" style={{ color: 'var(--status-success, #2d6a4f)' }}>{stats.success}</div>
+        </div>
+        <div className="stat-card-block">
+          <div className="stat-block-label"><span className="status-dot error sm"></span>失败</div>
+          <div className="stat-block-value" style={{ color: 'var(--status-error, #b91c1c)' }}>{stats.failed}</div>
+        </div>
+      </div>
 
-      <Card
-        title="GitHub Actions Workflow Runs"
-        size="small"
-        style={{ marginBottom: 16 }}
-        extra={<Button icon={<ReloadOutlined />} onClick={fetchData} loading={loading}>刷新</Button>}
-      >
-        <Table
-          size="small"
-          rowKey="id"
-          dataSource={runs}
-          pagination={{ pageSize: 10 }}
-          columns={[
-            { title: 'Run ID', dataIndex: 'id', key: 'id', width: 100 },
-            { title: '分支', dataIndex: 'head_branch', key: 'head_branch', width: 100 },
-            { title: 'Commit', dataIndex: ['head_commit', 'message'], key: 'commit', ellipsis: true },
-            {
-              title: '状态',
-              key: 'status',
-              render: (_, r) => {
-                const s = r.conclusion || r.status;
-                const color = s === 'success' ? 'green' : s === 'failure' ? 'red' : 'blue';
-                return <Tag color={color}>{s}</Tag>;
-              },
-            },
-            { title: '触发时间', dataIndex: 'created_at', key: 'created_at' },
-            {
-              title: '操作',
-              key: 'action',
-              render: (_, r) => (
-                <Button size="small" onClick={() => handleRerun(r.id)}>重跑</Button>
-              ),
-            },
-          ]}
-        />
-      </Card>
+      {/* 工具栏 */}
+      <div className="panel-toolbar">
+        <div className="panel-toolbar-left">
+          <Button type="primary" icon={<PlusOutlined />} size="small" onClick={() => message.info('新建流水线：请在 GitHub Actions 中配置 workflow 后刷新')}>
+            新建流水线
+          </Button>
+          <Button className="btn-ghost" icon={<HistoryOutlined />} onClick={() => setDeployModalOpen(true)}>
+            触发部署
+          </Button>
+          <select
+            className="page-size-select"
+            value={fBranch || ''}
+            onChange={(e) => setFBranch(e.target.value || undefined)}
+            style={{ height: 30 }}
+          >
+            <option value="">全部分支</option>
+            {branchOptions.map((b) => (
+              <option key={b} value={b}>{b}</option>
+            ))}
+          </select>
+          <select
+            className="page-size-select"
+            value={fStatus || ''}
+            onChange={(e) => setFStatus(e.target.value || undefined)}
+            style={{ height: 30 }}
+          >
+            <option value="">全部状态</option>
+            <option value="成功">成功</option>
+            <option value="运行中">运行中</option>
+            <option value="失败">失败</option>
+            <option value="已取消">已取消</option>
+          </select>
+        </div>
+        <div className="panel-toolbar-right">
+          <Input
+            placeholder="搜索流水线名称"
+            value={fKeyword}
+            onChange={(e) => setFKeyword(e.target.value)}
+            allowClear
+            prefix={<SearchOutlined />}
+            style={{ width: 220 }}
+          />
+          <Button icon={<ReloadOutlined />} onClick={fetchData} loading={loading}>
+            刷新
+          </Button>
+        </div>
+      </div>
 
-      <Card
-        title="部署操作"
-        size="small"
-        extra={<Button type="primary" icon={<RocketOutlined />} onClick={() => setDeployModalOpen(true)}>触发部署</Button>}
-      >
-        <Table
-          size="small"
-          rowKey="id"
-          dataSource={deployHistory}
-          pagination={{ pageSize: 10 }}
-          columns={[
-            { title: '环境', dataIndex: 'environment', key: 'environment' },
-            { title: '镜像 Tag', dataIndex: 'image_tag', key: 'image_tag' },
-            {
-              title: '状态',
-              dataIndex: 'status',
-              key: 'status',
-              render: (s: string) => {
-                const color = s === 'success' ? 'green' : s === 'failed' ? 'red' : 'blue';
-                return <Tag color={color}>{s}</Tag>;
-              },
-            },
-            { title: '开始时间', dataIndex: 'started_at', key: 'started_at' },
-            { title: '完成时间', dataIndex: 'finished_at', key: 'finished_at' },
-          ]}
-        />
-      </Card>
+      {/* 流水线列表 */}
+      <div className="pipeline-list-v2">
+        {loading ? (
+          <div style={{ textAlign: 'center', padding: 48 }}>加载中…</div>
+        ) : filteredRuns.length === 0 ? (
+          <div style={{ textAlign: 'center', padding: 48, color: 'var(--text-tertiary, #8e8e9e)' }}>
+            暂无流水线记录
+          </div>
+        ) : (
+          filteredRuns.map((run) => {
+            // B 批：优先使用后端真实 steps（GitHub jobs），缺失时回退推导
+            const steps = Array.isArray(run.steps) && run.steps.length > 0 ? run.steps : deriveSteps(run);
+            const duration = runDuration(run);
+            return (
+              <div className="pipeline-card-v2" key={run.id}>
+                <div className="pipeline-v2-row">
+                  <div className="pipeline-v2-left">
+                    <div className="pipeline-v2-title">
+                      <span className={`status-dot ${runDotClass(run)}`}></span>
+                      <Tooltip title={run.name}>{run.name || `流水线 #${run.id}`}</Tooltip>
+                    </div>
+                    <div className="pipeline-v2-branch">
+                      {run.head_branch || 'main'} 分支 · {runStatusText(run)}
+                    </div>
+                  </div>
+                  <div className="pipeline-v2-steps">
+                    <div className="pipeline-step-track">
+                      {steps.map((s, i) => (
+                        <div className={`pipeline-step ${s.state}`} key={i}>
+                          <div className="pipeline-step-node-row"><div className="pipeline-step-node"></div></div>
+                          <div className="pipeline-step-name">{s.name}</div>
+                          <div className="pipeline-step-duration">{s.dur}</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="pipeline-v2-right">
+                    <span className="tag tag-default">{triggerText(run)}</span>
+                    <span className="pipeline-v2-duration">{duration}</span>
+                    <span className="pipeline-v2-time">{formatTime(run.created_at)}</span>
+                    <div className="pipeline-v2-actions">
+                      <a
+                        href={run.html_url || undefined}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="trace-op-link"
+                        style={{ fontSize: 12, color: 'var(--text-link, #2d4a7e)' }}
+                      >
+                        详情
+                      </a>
+                      <span className="trace-op-sep">·</span>
+                      <button className="btn-text btn-sm" style={{ height: 26 }} onClick={() => handleRerun(run.id)}>
+                        重新执行
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
 
+      {/* 部署操作 */}
+      <div className="section-card mt-4">
+        <div className="section-card-header">
+          <div className="section-card-title">
+            <RocketOutlined />
+            <span>部署历史</span>
+          </div>
+          <span className="tag tag-default">共 {deployHistory.length} 条</span>
+        </div>
+        {deployHistory.length === 0 ? (
+          <div className="section-card-body">
+            <div style={{ textAlign: 'center', padding: 24, color: 'var(--text-tertiary, #8e8e9e)' }}>暂无部署记录</div>
+          </div>
+        ) : (
+          <div style={{ overflowX: 'auto' }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>环境</th>
+                  <th>镜像 Tag</th>
+                  <th>状态</th>
+                  <th>开始时间</th>
+                  <th>完成时间</th>
+                </tr>
+              </thead>
+              <tbody>
+                {deployHistory.map((d) => (
+                  <tr key={d.id}>
+                    <td className="font-medium">{d.environment}</td>
+                    <td className="font-mono">{d.image_tag}</td>
+                    <td>
+                      <span className={`tag ${d.status === 'success' ? 'tag-success' : d.status === 'failed' ? 'tag-error' : 'tag-info'}`}>
+                        {d.status === 'success' ? '成功' : d.status === 'failed' ? '失败' : d.status || '运行中'}
+                      </span>
+                    </td>
+                    <td className="font-mono text-sm">{formatTime(d.started_at)}</td>
+                    <td className="font-mono text-sm">{formatTime(d.finished_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* 触发部署 Modal */}
       <Modal
         title="触发部署"
         open={deployModalOpen}

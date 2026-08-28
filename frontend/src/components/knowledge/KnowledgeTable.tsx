@@ -1,8 +1,19 @@
 'use client';
-import React from 'react';
-import { Card, Table, Button, Input, Select, Tag, Space } from 'antd';
-import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined, FolderOpenOutlined, CheckCircleOutlined, RedoOutlined } from '@ant-design/icons';
+import React, { useState } from 'react';
+import { Card, Table, Button, Input, Select, Tag, Space, Modal, Typography, Spin, message, Dropdown } from 'antd';
+import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined, CheckCircleOutlined, RedoOutlined, EyeOutlined } from '@ant-design/icons';
 import { KnowledgeBase, KnowledgeItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
+import { knowledgeApi } from '@/services/api';
+import dynamic from 'next/dynamic';
+// FilePreview 按需引入（ssr:false，避免 SSG 阶段加载 react-pdf/canvas 依赖）
+const FilePreview = dynamic(() => import('./FilePreview'), {
+  ssr: false,
+  loading: () => (
+    <div style={{ padding: 32, textAlign: 'center' }}>
+      <Spin size="small" />
+    </div>
+  ),
+});
 
 export interface KnowledgeTableProps {
   items: KnowledgeItem[];
@@ -15,13 +26,14 @@ export interface KnowledgeTableProps {
   onSearchChange: (val: string) => void;
   onStatusFilterChange: (val: string | null) => void;
   onUploadClick: () => void;
-  onBatchUploadClick: () => void;
   onEdit: (record: KnowledgeItem) => void;
   onViewVersions: (record: KnowledgeItem) => void;
   onDelete: (id: string) => void;
   onDownload: (record: KnowledgeItem) => void;
   onResubmit: (record: KnowledgeItem) => void;
   onReupload: (record: KnowledgeItem) => void;
+  /** 已有左侧知识库树面板时隐藏顶部"知识库"下拉，避免重复 */
+  hideBaseFilter?: boolean;
 }
 
 /**
@@ -39,26 +51,93 @@ export default function KnowledgeTable({
   onSearchChange,
   onStatusFilterChange,
   onUploadClick,
-  onBatchUploadClick,
   onEdit,
   onViewVersions,
   onDelete,
   onDownload,
   onResubmit,
   onReupload,
+  hideBaseFilter = false,
 }: KnowledgeTableProps) {
-  const statusColor: Record<string, string> = {
-    draft: 'default', pending_review: 'processing', approved: 'success', rejected: 'error', archived: 'warning', parsed: 'cyan', indexed: 'blue', failed: 'error',
+
+  // 文件类型识别配置（对齐设计稿 .file-type-icon / .type-badge）
+  const FILE_TYPE_CONFIG: Record<string, { label: string; color: string; bg: string; soft: string }> = {
+    pdf: { label: 'PDF', color: '#B91C1C', bg: 'var(--status-error)', soft: '#FEE2E2' },
+    doc: { label: 'Word', color: '#2D4A7E', bg: 'var(--status-info)', soft: '#E8EEF5' },
+    docx: { label: 'Word', color: '#2D4A7E', bg: 'var(--status-info)', soft: '#E8EEF5' },
+    xls: { label: 'Excel', color: '#2D6A4F', bg: 'var(--status-success)', soft: '#E8F5EE' },
+    xlsx: { label: 'Excel', color: '#2D6A4F', bg: 'var(--status-success)', soft: '#E8F5EE' },
+    csv: { label: 'Excel', color: '#2D6A4F', bg: 'var(--status-success)', soft: '#E8F5EE' },
+    ppt: { label: 'PPT', color: '#B7791F', bg: 'var(--status-warning)', soft: '#FEF6E4' },
+    pptx: { label: 'PPT', color: '#B7791F', bg: 'var(--status-warning)', soft: '#FEF6E4' },
+    txt: { label: 'TXT', color: '#8E8E9E', bg: 'var(--text-tertiary)', soft: '#F5F4F1' },
+    md: { label: 'TXT', color: '#8E8E9E', bg: 'var(--text-tertiary)', soft: '#F5F4F1' },
+    markdown: { label: 'TXT', color: '#8E8E9E', bg: 'var(--text-tertiary)', soft: '#F5F4F1' },
+  };
+  const getFileConfig = (ft?: string) => {
+    const ext = (ft || 'txt').toLowerCase();
+    return FILE_TYPE_CONFIG[ext] || { label: (ft || 'TEXT').toUpperCase() || 'TEXT', color: '#8E8E9E', bg: 'var(--text-tertiary)', soft: '#F5F4F1' };
   };
 
-  const statusLabel: Record<string, string> = {
-    draft: '草稿', pending_review: '待审批', approved: '已审批', rejected: '已拒绝', archived: '已归档', parsed: '已解析', indexed: '已索引', failed: '失败',
+  // 类型/密级筛选 + 复选批量删除 + 预览（design-remediation-plan 知识管理）
+  const [typeFilter, setTypeFilter] = useState<string | null>(null);
+  const [classFilter, setClassFilter] = useState<string | null>(null);
+  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  const [previewItem, setPreviewItem] = useState<KnowledgeItem | null>(null);
+
+  const visibleItems = React.useMemo(() => {
+    let result = items;
+    if (typeFilter) result = result.filter((i) => i.file_type === typeFilter);
+    if (classFilter) result = result.filter((i) => (i.classification || 'internal') === classFilter);
+    return result;
+  }, [items, typeFilter, classFilter]);
+
+  // 文件类型选项：从当前数据去重提取
+  const fileTypeOptions = React.useMemo(() => {
+    const set = new Set(items.map((i) => i.file_type).filter(Boolean));
+    return Array.from(set).sort();
+  }, [items]);
+
+  const handleBatchDelete = () => {
+    if (selectedRowKeys.length === 0) return;
+    Modal.confirm({
+      title: `确认删除所选 ${selectedRowKeys.length} 个知识条目？`,
+      content: '删除后不可恢复，请谨慎操作。',
+      okText: '确认删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await Promise.all(selectedRowKeys.map((id) => onDelete(String(id))));
+          message.success('批量删除已提交');
+          setSelectedRowKeys([]);
+        } catch { message.error('部分删除失败'); }
+      },
+    });
   };
 
+  // 列收敛：对齐设计稿 .kb-table（复选 / 标题+类型图标 / 知识库 / 类型 / 密级 / 更新时间 / 操作）
   const columns = [
-    { title: '知识条目ID', dataIndex: 'id', key: 'id', width: 280, ellipsis: true, render: (id: string) => id || '-' },
-    { title: '知识条目名称', dataIndex: 'title', key: 'title', ellipsis: true, width: 200, render: (text: string) => text || '-' },
-    { title: '所属知识库', dataIndex: 'kb_name', key: 'kb_name', width: 140, ellipsis: true, render: (text: string) => text || '-' },
+    { title: '标题', dataIndex: 'title', key: 'title', ellipsis: true,
+      render: (_: string, record: KnowledgeItem) => {
+        const cfg = getFileConfig(record.file_type);
+        return (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+            <span style={{ width: 26, height: 26, borderRadius: '50%', background: cfg.bg, color: '#fff', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg>
+            </span>
+            <span style={{ fontWeight: 500, color: 'var(--text-primary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{record.title || '-'}</span>
+          </div>
+        );
+      },
+    },
+    { title: '知识库', dataIndex: 'kb_name', key: 'kb_name', width: 130, ellipsis: true, render: (text: string) => text || '-' },
+    { title: '类型', dataIndex: 'file_type', key: 'file_type', width: 80,
+      render: (t: string) => {
+        const cfg = getFileConfig(t);
+        return <span style={{ display: 'inline-flex', padding: '2px 8px', borderRadius: 4, fontSize: 11, fontWeight: 500, fontFamily: 'var(--font-mono)', background: cfg.soft, color: cfg.color }}>{cfg.label}</span>;
+      },
+    },
     { title: '密级', dataIndex: 'classification', key: 'classification', width: 90,
       render: (c: string) => {
         const cls = (c || 'internal') as KnowledgeClassification;
@@ -67,28 +146,31 @@ export default function KnowledgeTable({
         return <Tag color={color}>{label}</Tag>;
       },
     },
-    { title: '文件类型', dataIndex: 'file_type', key: 'file_type', width: 80 },
-    { title: '状态', dataIndex: 'status', key: 'status', width: 100,
-      render: (s: string) => <Tag color={statusColor[s] || 'default'}>{statusLabel[s] || s}</Tag> },
-    { title: '版本', dataIndex: 'version', key: 'version', width: 60 },
-    { title: '创建者', dataIndex: 'created_by_name', key: 'created_by_name', width: 140, render: (text: string) => text || '-' },
-    { title: '最后修改人', dataIndex: 'updated_by_name', key: 'updated_by_name', width: 140, render: (text: string) => text || '-' },
-    { title: '审批人', dataIndex: 'approved_by_name', key: 'approved_by_name', width: 140, render: (text: string) => text || '-' },
-    { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 180,
-      render: (t: string) => new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) },
-    { title: '最后修改时间', dataIndex: 'updated_at', key: 'updated_at', width: 180,
-      render: (text: string) => text ? new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(text)) : '-' },
+    { title: '更新时间', key: 'updated_at', width: 120,
+      render: (_: string, record: KnowledgeItem) => {
+        const t = record.updated_at || record.created_at;
+        return t ? new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(t)) : '-';
+      },
+    },
     { title: '操作', key: 'actions', width: 240,
       render: (_: any, record: KnowledgeItem) => (
         <Space>
+          <Button type="text" size="small" icon={<EyeOutlined />} aria-label="预览" onClick={() => setPreviewItem(record)} />
           <Button type="text" size="small" icon={<DownloadOutlined />} aria-label="下载" title={record.file_type ? '下载' : '无原文件可下载'} disabled={!record.file_type} onClick={() => onDownload(record)} />
           <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => onEdit(record)} />
           <Button type="text" size="small" icon={<HistoryOutlined />} aria-label="版本历史" onClick={() => onViewVersions(record)} />
           {record.status === 'rejected' && (
-            <Button type="text" size="small" icon={<CheckCircleOutlined />} aria-label="重新提交审批" title="重新提交审批" style={{ color: '#52c41a' }} onClick={() => onResubmit(record)} />
-          )}
-          {record.status === 'rejected' && (
-            <Button type="text" size="small" icon={<RedoOutlined />} aria-label="重新上传" title="重新上传文件替换原文档" style={{ color: '#1677ff' }} onClick={() => onReupload(record)} />
+            <Dropdown
+              trigger={['click']}
+              menu={{
+                items: [
+                  { key: 'resubmit', icon: <CheckCircleOutlined style={{ color: '#52c41a' }} />, label: '重新提交审批', onClick: () => onResubmit(record) },
+                  { key: 'reupload', icon: <RedoOutlined style={{ color: '#1677ff' }} />, label: '重新上传文件替换原文档', onClick: () => onReupload(record) },
+                ],
+              }}
+            >
+              <Button type="text" size="small" icon={<RedoOutlined />} aria-label="重新提交/重新上传" title="重新提交或重新上传" style={{ color: '#1677ff' }} />
+            </Dropdown>
           )}
           <Button type="text" size="small" danger icon={<DeleteOutlined />} onClick={() => onDelete(record.id)} aria-label="删除" />
         </Space>
@@ -99,13 +181,41 @@ export default function KnowledgeTable({
   return (
     <Card>
       <Space style={{ marginBottom: 16 }} wrap>
-        <Select
-          placeholder="选择知识库筛选…"
+        {!hideBaseFilter && (
+          <Select
+            placeholder="选择知识库筛选…"
+            allowClear
+            style={{ width: 200 }}
+            value={selectedBase ?? undefined}
+            onChange={(val) => onBaseChange(val ?? null)}
+            options={bases.map((b) => ({ label: b.name, value: b.id }))}
+          />
+        )}
+        <Input
           allowClear
-          style={{ width: 200 }}
-          value={selectedBase ?? undefined}
-          onChange={(val) => onBaseChange(val ?? null)}
-          options={bases.map((b) => ({ label: b.name, value: b.id }))}
+          placeholder="搜索知识…"
+          value={searchKeyword}
+          onChange={(e) => onSearchChange(e.target.value)}
+          prefix={<SearchOutlined />}
+          style={{ width: 300 }}
+        />
+        <Select
+          placeholder="文件类型筛选…"
+          allowClear
+          style={{ width: 140 }}
+          value={typeFilter ?? undefined}
+          onChange={(val) => setTypeFilter(val ?? null)}
+          options={fileTypeOptions.map((t) => ({ label: t, value: t }))}
+        />
+        <Select
+          placeholder="密级筛选…"
+          allowClear
+          style={{ width: 140 }}
+          value={classFilter ?? undefined}
+          onChange={(val) => setClassFilter(val ?? null)}
+          options={(Object.keys(CLASSIFICATION_LABELS) as KnowledgeClassification[]).map((c) => ({
+            label: CLASSIFICATION_LABELS[c], value: c,
+          }))}
         />
         <Select
           placeholder="状态筛选…"
@@ -124,23 +234,53 @@ export default function KnowledgeTable({
             { label: '失败', value: 'failed' },
           ]}
         />
-        <Input.Search
-          placeholder="搜索知识…"
-          value={searchKeyword}
-          onChange={(e) => onSearchChange(e.target.value)}
-          prefix={<SearchOutlined />}
-          style={{ width: 300 }}
-        />
         <Button type="primary" icon={<UploadOutlined />} onClick={onUploadClick}>
           上传文档
         </Button>
-        <Button icon={<FolderOpenOutlined />} onClick={onBatchUploadClick}>
-          批量上传
-        </Button>
+        {selectedRowKeys.length > 0 && (
+          <Button danger icon={<DeleteOutlined />} onClick={handleBatchDelete}>
+            删除所选 ({selectedRowKeys.length})
+          </Button>
+        )}
       </Space>
-      <Table columns={columns} dataSource={items} rowKey="id" loading={loading}
+      <Table
+        columns={columns}
+        dataSource={visibleItems}
+        rowKey="id"
+        loading={loading}
         scroll={{ x: 'max-content' }}
-        pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }} />
+        rowSelection={{ selectedRowKeys, onChange: setSelectedRowKeys }}
+        pagination={{ pageSize: 20, showSizeChanger: true, showQuickJumper: true, showTotal: (total, range) => `共 ${total} 条，第 ${Math.ceil(range[1]/20)}/${Math.ceil(total/20)} 页`, pageSizeOptions: ['10', '20', '50'] }} />
+
+      <Modal
+        title={previewItem ? `知识条目预览：${previewItem.title}` : '预览'}
+        open={!!previewItem}
+        onCancel={() => setPreviewItem(null)}
+        footer={null}
+        width={760}
+        styles={{ body: { maxHeight: '70vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
+      >
+        {previewItem && (
+          <>
+            <div style={{ marginBottom: 12, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+              {(() => {
+              const cls = (previewItem.classification || 'internal') as KnowledgeClassification;
+              return <Tag color={CLASSIFICATION_COLORS[cls]}>{CLASSIFICATION_LABELS[cls]}</Tag>;
+            })()}
+              <Tag>{previewItem.file_type || 'text'}</Tag>
+              <Tag color="blue">v{previewItem.version}</Tag>
+              {previewItem.kb_name && <Tag color="geekblue">{previewItem.kb_name}</Tag>}
+            </div>
+            <FilePreview
+              fileUrl={knowledgeApi.getItemFileUrl(previewItem.id)}
+              fileType={previewItem.file_type}
+              fileName={previewItem.title || previewItem.id}
+              content={previewItem.content}
+              itemId={previewItem.id}
+            />
+          </>
+        )}
+      </Modal>
     </Card>
   );
 }

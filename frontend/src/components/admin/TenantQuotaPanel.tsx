@@ -12,10 +12,12 @@ interface Props {
   editable?: boolean; // 仅全局管理员可编辑配额
 }
 
-const METRICS: Array<{ key: string; label: string; tip: string; unit?: string }> = [
-  { key: 'users', label: '用户数', tip: '当前用户数 / 租户上限' },
-  { key: 'knowledge_bases', label: '知识库', tip: '当前知识库数 / 租户上限' },
-  { key: 'knowledge_items', label: '知识条目', tip: '当前知识条目数 / 租户上限' },
+const METRICS: Array<{ key: string; limitKey: string; label: string; tip: string; unit?: string; fmt?: (v: number) => string }> = [
+  { key: 'users', limitKey: 'max_users', label: '用户数', tip: '当前用户数 / 租户上限' },
+  { key: 'knowledge_bases', limitKey: 'max_knowledge_bases', label: '知识库', tip: '当前知识库数 / 租户上限' },
+  { key: 'knowledge_items', limitKey: 'max_knowledge_items', label: '知识条目', tip: '当前知识条目数 / 租户上限' },
+  { key: 'storage_mb', limitKey: 'max_storage_mb', label: '存储空间', tip: '当前存储用量 / 存储配额（MB）', fmt: (v: number) => `${v} MB` },
+  { key: 'chats', limitKey: 'max_concurrent_chats', label: '对话', tip: '当前会话数 / 并发对话配额' },
 ];
 
 /**
@@ -101,11 +103,18 @@ export default function TenantQuotaPanel({ tenantId, tenantName, editable = fals
             <Card size="small" title={m.label} extra={
               <Tooltip title={m.tip}><span style={{ fontSize: 12, color: '#999' }}>使用率</span></Tooltip>
             }>
-              {renderUsage(m.key, `max_${m.key}`, '#4B3FE3')}
+              {renderUsage(m.key, m.limitKey, '#4B3FE3')}
             </Card>
           </Col>
         ))}
       </Row>
+
+      {/* 技能 / Agent 用量（无配额上限，仅展示当前用量） */}
+      <div style={{ marginTop: 16, display: 'flex', gap: 24, flexWrap: 'wrap', fontSize: 13, color: '#5a5a6e' }}>
+        <span>技能：<strong style={{ color: '#2d3b5e' }}>{usage?.skills ?? 0}</strong> 个</span>
+        <span>Agent：<strong style={{ color: '#2d3b5e' }}>{usage?.agents ?? 0}</strong> 个</span>
+        <span>今日对话：<strong style={{ color: '#2d3b5e' }}>{usage?.chats_today ?? 0}</strong> 次</span>
+      </div>
 
       {editable && (
         <>

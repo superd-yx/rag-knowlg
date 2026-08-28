@@ -1,6 +1,7 @@
 'use client';
 import React from 'react';
-import { Drawer, Tag, Typography, Divider } from 'antd';
+import { Drawer, Tag, Typography } from 'antd';
+import { PaperClipOutlined } from '@ant-design/icons';
 
 const { Text, Paragraph } = Typography;
 
@@ -43,61 +44,84 @@ export default function SourceDrawer({ open, source, onClose }: SourceDrawerProp
       open={open}
       onClose={onClose}
       width={480}
+      bodyStyle={{ padding: 16, background: 'var(--bg-canvas, #FAFAF8)' }}
     >
       {source && (
         <div>
-          <div style={{ marginBottom: 16 }}>
-            <Text strong style={{ fontSize: 15 }}>{source.title}</Text>
-          </div>
-
-          {/* 元信息 Tag 区 */}
-          <div style={{ marginBottom: 12, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            {source.chunk_index != null && (
-              <Tag color="orange">文档片段 #{source.chunk_index + 1}</Tag>
-            )}
-            {relevancePct != null && (
-              <Tag
-                style={{
-                  color: relevancePct >= 70 ? '#1677ff' : '#66707A',
-                  background: relevancePct >= 70 ? '#E6F4FF' : '#F2F4F7',
-                  border: `1px solid ${relevancePct >= 70 ? '#91CAFF' : '#E6EBF1'}`,
-                }}
-              >
-                文档相关度: {relevancePct}%
-              </Tag>
-            )}
-            {hasLineRange && (
-              <Tag color="cyan">文档位置: 第 {source.start_line}-{source.end_line} 行</Tag>
-            )}
-            {source.source === 'qa_pair' && <Tag color="purple">问答对</Tag>}
-            {source.source === 'vector' && <Tag color="geekblue">向量检索</Tag>}
-            {source.source === 'keyword' && <Tag color="geekblue">关键词检索</Tag>}
-            {(source.source === 'document' || (source.source !== 'vector' && source.source !== 'keyword' && source.source !== 'qa_pair')) && <Tag color="geekblue">文档检索</Tag>}
-          </div>
-
-          <Divider style={{ margin: '12px 0' }} />
-
-          {/* 内容区 */}
+          {/* ===== v2 trace-doc 卡片 ===== */}
           <div style={{
-            padding: 16,
-            background: '#E6F4FF',
-            border: '1px solid #91CAFF',
-            borderRadius: 8,
-            borderLeft: '4px solid #1677ff',
+            border: '1px solid var(--border-default, #E8E6E1)',
+            borderRadius: 'var(--radius-md, 8px)',
+            padding: 'var(--space-4, 16px)',
+            background: 'var(--bg-surface, #FFFFFF)',
+            boxShadow: 'var(--shadow-sm, 0 1px 3px rgba(26,26,46,0.04))',
           }}>
-            <Text style={{ fontSize: 13, color: '#333', whiteSpace: 'pre-wrap' }}>
-              {source.content || '暂无内容'}
-            </Text>
+            {/* 文档名 */}
+            <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8, marginBottom: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-sm, 12px)', fontWeight: 500, color: 'var(--text-primary, #1A1A2E)', lineHeight: 1.4, minWidth: 0 }}>
+                <PaperClipOutlined style={{ fontSize: 13, color: 'var(--text-tertiary, #8E8E9E)', flexShrink: 0 }} />
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{source.title}</span>
+              </div>
+            </div>
+
+            {/* 元信息 Tag 区 */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
+              {source.chunk_index != null && (
+                <Tag style={{ fontSize: 11, margin: 0, background: 'var(--bg-subtle, #F0EFEB)', border: 'none', color: 'var(--text-secondary, #5A5A6E)', borderRadius: 'var(--radius-sm, 4px)' }}>
+                  片段 #{source.chunk_index + 1}
+                </Tag>
+              )}
+              {source.source === 'qa_pair' && <Tag style={{ fontSize: 11, margin: 0, background: 'var(--bg-subtle, #F0EFEB)', border: 'none', color: 'var(--text-secondary, #5A5A6E)', borderRadius: 'var(--radius-sm, 4px)' }}>问答对</Tag>}
+              {source.source === 'vector' && <Tag style={{ fontSize: 11, margin: 0, background: 'var(--bg-subtle, #F0EFEB)', border: 'none', color: 'var(--text-secondary, #5A5A6E)', borderRadius: 'var(--radius-sm, 4px)' }}>向量检索</Tag>}
+              {source.source === 'keyword' && <Tag style={{ fontSize: 11, margin: 0, background: 'var(--bg-subtle, #F0EFEB)', border: 'none', color: 'var(--text-secondary, #5A5A6E)', borderRadius: 'var(--radius-sm, 4px)' }}>关键词检索</Tag>}
+              {(source.source === 'document' || (source.source !== 'vector' && source.source !== 'keyword' && source.source !== 'qa_pair')) && <Tag style={{ fontSize: 11, margin: 0, background: 'var(--bg-subtle, #F0EFEB)', border: 'none', color: 'var(--text-secondary, #5A5A6E)', borderRadius: 'var(--radius-sm, 4px)' }}>文档检索</Tag>}
+            </div>
+
+            {/* 内容片段预览 */}
+            <div style={{
+              fontSize: 'var(--text-sm, 12px)',
+              color: 'var(--text-secondary, #5A5A6E)',
+              lineHeight: 1.5,
+              display: '-webkit-box',
+              WebkitLineClamp: 3,
+              WebkitBoxOrient: 'vertical',
+              overflow: 'hidden',
+              background: 'var(--bg-subtle, #F0EFEB)',
+              borderRadius: 'var(--radius-sm, 4px)',
+              padding: 'var(--space-2, 8px)',
+              marginBottom: 12,
+            }}>
+              <Text style={{ fontSize: 13, color: 'var(--text-secondary, #5A5A6E)' }}>{source.content || '暂无内容'}</Text>
+            </div>
+
+            {/* 相关度进度条 */}
+            {relevancePct != null && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ flex: 1, height: 4, background: 'var(--bg-subtle, #F0EFEB)', borderRadius: 'var(--radius-full, 9999px)', overflow: 'hidden' }}>
+                  <div style={{
+                    height: '100%',
+                    borderRadius: 'var(--radius-full, 9999px)',
+                    background: 'var(--accent-primary, #2D3B5E)',
+                    width: `${Math.min(relevancePct, 100)}%`,
+                    transition: 'width var(--transition-slow, 320ms)',
+                  }} />
+                </div>
+                <span style={{ fontSize: 11, fontWeight: 600, color: 'var(--accent-primary, #2D3B5E)', fontFamily: 'var(--font-mono)', minWidth: 32, textAlign: 'right' }}>
+                  {relevancePct}%
+                </span>
+              </div>
+            )}
           </div>
 
           {/* 说明区 */}
-          <div style={{ marginTop: 16, padding: 12, background: '#f6f8fa', borderRadius: 8 }}>
-            <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>
-              该片段来自知识库文档，蓝色左边框标注表示此内容为 AI 回答的引用来源。
-              {hasLineRange && <>片段位于原文档第 <Text strong>{source.start_line}</Text>-<Text strong>{source.end_line}</Text> 行。</>}
-              {relevancePct != null && <>经检索重排计算，该片段与用户问题的相关度为 <Text strong>{relevancePct}%</Text>。</>}
-            </Paragraph>
-          </div>
+          {hasLineRange && (
+            <div style={{ marginTop: 12, padding: 12, background: 'var(--bg-subtle, #F0EFEB)', borderRadius: 'var(--radius-md, 8px)' }}>
+              <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0, color: 'var(--text-secondary, #5A5A6E)' }}>
+                该片段来自知识库文档。片段位于原文档第 <Text strong>{source.start_line}</Text>-<Text strong>{source.end_line}</Text> 行。
+                {relevancePct != null && <>经检索重排计算，该片段与用户问题的相关度为 <Text strong>{relevancePct}%</Text>。</>}
+              </Paragraph>
+            </div>
+          )}
         </div>
       )}
     </Drawer>

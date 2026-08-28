@@ -1,18 +1,18 @@
 'use client';
 import React, { useState, useEffect } from 'react';
-import { Card, Row, Col, Statistic, Spin, Tabs, DatePicker, Table, Empty, Tooltip, Button, Tag, Space, Typography, message, Skeleton, Modal, Switch, Drawer, Checkbox } from 'antd';
+import { Card, Row, Col, Spin, Tabs, DatePicker, Table, Empty, Tooltip, Button, Tag, Space, Typography, message, Skeleton, Modal, Switch, Drawer, Checkbox, Progress, Pagination, Alert } from 'antd';
 const { Text } = Typography;
 import {
-  BookOutlined, MessageOutlined, UserOutlined, ClockCircleOutlined,
-  ThunderboltOutlined, RiseOutlined, CheckCircleOutlined,
-  DatabaseOutlined, AlertOutlined, TeamOutlined, InfoCircleOutlined, LikeOutlined, ReloadOutlined,
-  DownloadOutlined, FullscreenOutlined, FullscreenExitOutlined, SettingOutlined,
+  InfoCircleOutlined, ReloadOutlined,
+  DownloadOutlined, FullscreenOutlined, FullscreenExitOutlined, SettingOutlined, FileTextOutlined,
 } from '@ant-design/icons';
-import { Line, Column, Pie } from '@ant-design/charts';
+import { Line, Column, Pie, Radar, Bar, Area } from '@ant-design/charts';
 import { analyticsApi, chatApi, opsApi } from '@/services/api';
 import { AnalyticsOverview, HotQuestion } from '@/types';
 import dayjs, { Dayjs } from 'dayjs';
 import { fmtTime, nowBeijing } from '@/lib/time';
+import CustomDashboardTab from '@/components/analytics/CustomDashboardTab';
+import { useAuthStore } from '@/stores';
 
 const { RangePicker } = DatePicker;
 
@@ -38,9 +38,201 @@ const formatBytes = (bytes: number): string => {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 };
 
-const EmptyChart: React.FC = () => (
-  <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#999' }}>暂无数据</div>
+const EmptyChart: React.FC<{ text?: string }> = ({ text = '本周期暂无数据' }) => (
+  <div style={{ height: 300, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#999', flexDirection: 'column', gap: 6 }}>
+    <span>{text}</span>
+    <span style={{ fontSize: 12, color: 'var(--text-tertiary, #8E8E9E)' }}>当前所选时间范围内无统计数据</span>
+  </div>
 );
+
+/** 计算趋势变化率（末值相对期初的百分比），不足 2 个点返回 null */
+const trendDeltaPct = (arr?: number[]): number | null => {
+  if (!arr || arr.length < 2) return null;
+  const first = arr[0];
+  const last = arr[arr.length - 1];
+  if (first === 0) return null;
+  return Math.round(((last - first) / first) * 1000) / 10;
+};
+
+/**
+ * 高保真 KPI 指标卡：对齐 analytics.html 的 .kpi-stat 设计
+ * 结构 = 指标名/说明 + 数值(+单位) + 趋势变化(delta) + Sparkline
+ */
+const KpiStatCard: React.FC<{
+  title: string;
+  tip?: string;
+  value: React.ReactNode;
+  unit?: string;
+  deltaPct?: number | null;
+  deltaLabel?: string;
+  spark?: number[];
+  color: string;
+  onClick?: () => void;
+}> = ({ title, tip, value, unit, deltaPct, deltaLabel, spark, color, onClick }) => {
+  const uid = React.useId().replace(/[^a-zA-Z0-9]/g, '');
+  const up = (deltaPct ?? 0) >= 0;
+  const canSpark = spark && spark.length > 1;
+  const sparkline = canSpark ? (() => {
+    const w = 200, h = 36, pad = 3;
+    const min = Math.min(...(spark as number[]));
+    const max = Math.max(...(spark as number[]));
+    const range = (max - min) || 1;
+    const pts = (spark as number[]).map((v, i) => {
+      const x = i === ((spark as number[]).length - 1) ? w : (i / ((spark as number[]).length - 1)) * w;
+      const y = h - pad - ((v - min) / range) * (h - pad * 2);
+      return [x, y] as const;
+    });
+    const line = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+    const area = `${line} L${w},${h} L0,${h} Z`;
+    const lastPt = pts[pts.length - 1];
+    return (
+      <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" style={{ width: '100%', height: 36, display: 'block', marginTop: 10 }}>
+        <defs>
+          <linearGradient id={`kpi-${uid}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={color} stopOpacity="0.22" />
+            <stop offset="100%" stopColor={color} stopOpacity="0" />
+          </linearGradient>
+        </defs>
+        <path d={area} fill={`url(#kpi-${uid})`} />
+        <path d={line} fill="none" stroke={color} strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" />
+        <circle cx={lastPt[0]} cy={lastPt[1]} r={2.4} fill={color} />
+      </svg>
+    );
+  })() : null;
+
+  return (
+    <Card
+      style={{ boxShadow: 'var(--shadow-sm)', borderRadius: 'var(--radius-lg, 12)', cursor: onClick ? 'pointer' : 'default' }}
+      styles={{ body: { padding: '16px 18px 2px' } }}
+      onClick={onClick}
+      hoverable={!!onClick}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginBottom: 2 }}>
+        <span style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{title}</span>
+        {tip && (
+          <Tooltip title={tip}>
+            <InfoCircleOutlined style={{ color: 'var(--text-tertiary)', fontSize: 12 }} />
+          </Tooltip>
+        )}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'baseline', gap: 2 }}>
+        <span style={{ fontSize: 28, fontWeight: 700, lineHeight: 1.2, letterSpacing: '-0.02em', color: 'var(--text-primary)', fontVariantNumeric: 'tabular-nums' }}>
+          {value}
+        </span>
+        {unit && <span style={{ fontSize: 13, color: 'var(--text-tertiary)', marginLeft: 2 }}>{unit}</span>}
+      </div>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 2, minHeight: 22 }}>
+        {deltaPct != null ? (
+          <span
+            style={{
+              display: 'inline-flex', alignItems: 'center', gap: 3,
+              fontSize: 12, fontWeight: 600,
+              color: up ? 'var(--status-success)' : 'var(--status-error)',
+            }}
+          >
+            <span style={{ fontSize: 12 }}>{up ? '▲' : '▼'}</span>
+            <span>{up ? '' : ''}{(deltaPct >= 0 ? '+' : '')}{deltaPct}%</span>
+            <span style={{ color: 'var(--text-tertiary)', fontWeight: 400 }}>{deltaLabel ?? '较上月'}</span>
+          </span>
+        ) : (
+          <span style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{canSpark ? '趋势数据不足' : '暂无趋势数据'}</span>
+        )}
+      </div>
+      {sparkline}
+    </Card>
+  );
+};
+
+/**
+ * 排行列表（排名 + 名称 + 进度条 + 数量 + 分页）
+ * 对齐设计稿「热门话题/关键词/排行」列表化展示
+ */
+const RankList: React.FC<{
+  items: { name: string; value: number }[];
+  color?: string;
+  pageSize?: number;
+  suffix?: string;
+}> = ({ items, color = 'var(--accent-primary)', pageSize = 10, suffix = '' }) => {
+  const [page, setPage] = useState(1);
+  if (!items || items.length === 0) return <EmptyChart />;
+  const max = Math.max(...items.map((i) => i.value), 1);
+  const paged = items.slice((page - 1) * pageSize, page * pageSize);
+  return (
+    <div>
+      {paged.map((it, idx) => {
+        const rank = (page - 1) * pageSize + idx + 1;
+        const pct = Math.round((it.value / max) * 100);
+        return (
+          <div key={it.name} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderBottom: '1px solid var(--border-subtle, #F0EEE9)' }}>
+            <span style={{ width: 24, fontSize: 13, fontWeight: 600, color: rank <= 3 ? 'var(--accent-primary, #2D3B5E)' : 'var(--text-tertiary, #8E8E9E)' }}>{rank}</span>
+            <span title={it.name} style={{ flex: 1, minWidth: 0, fontSize: 13, color: 'var(--text-primary, #1A1A2E)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{it.name}</span>
+            <div style={{ width: 120, height: 6, background: 'var(--bg-hover, #F0EFEB)', borderRadius: 999, overflow: 'hidden' }}>
+              <div style={{ width: `${pct}%`, height: '100%', background: color, borderRadius: 999 }} />
+            </div>
+            <span style={{ width: 70, textAlign: 'right', fontSize: 12, color: 'var(--text-secondary, #5A5A6E)', fontVariantNumeric: 'tabular-nums' }}>{it.value}{suffix}</span>
+          </div>
+        );
+      })}
+      {items.length > pageSize && (
+        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 12 }}>
+          <Pagination size="small" current={page} total={items.length} pageSize={pageSize} onChange={setPage} />
+        </div>
+      )}
+    </div>
+  );
+};
+
+/** 低质量案例列表（星级 + 问题 + 说明 + 标签 + 时间），对齐设计稿低质量案例 */
+const LowQualityCases: React.FC<{ items: any[] }> = ({ items }) => {
+  if (!items || items.length === 0) return <EmptyChart />;
+  return (
+    <div>
+      {items.slice(0, 8).map((it: any, i: number) => {
+        const star = Math.max(1, Math.min(5, it.rating || 1));
+        return (
+          <div key={it.feedback_id || it.key || i} style={{ padding: '10px 0', borderBottom: '1px solid var(--border-subtle, #F0EEE9)', display: 'flex', gap: 12 }}>
+            <div style={{ flexShrink: 0, color: 'var(--status-warning)', fontSize: 12, lineHeight: '20px', letterSpacing: 1 }}>{'★'.repeat(star)}{'☆'.repeat(5 - star)}</div>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div title={it.question} style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{it.question || '(无问题)'}</div>
+              <div style={{ marginTop: 2, fontSize: 12, color: 'var(--text-secondary)', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{it.comment || it.correction || it.answer || '无反馈说明'}</div>
+              <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', gap: 6 }}>
+                <Tag color="red" style={{ marginRight: 0 }}>低质量</Tag>
+                <span style={{ fontSize: 11, color: 'var(--text-tertiary)' }}>{it.user_name || '-'} · {it.created_at ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(it.created_at)) : '-'}</span>
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
+/** 活跃用户排行列表（头像 + 部门 + 活跃度进度条），对齐设计稿活跃排行 */
+const ActiveUserRankList: React.FC<{ items: any[] }> = ({ items }) => {
+  if (!items || items.length === 0) return <EmptyChart />;
+  const max = Math.max(...items.map((i) => i.messages || 0), 1);
+  const colors = ['#2D3B5E', '#2D6A6A', '#B7791F', '#2D4A7E', '#B91C1C'];
+  return (
+    <div>
+      {items.slice(0, 10).map((it: any, i: number) => {
+        const pct = Math.round(((it.messages || 0) / max) * 100);
+        const char = (it.name || '?').charAt(0).toUpperCase();
+        return (
+          <div key={it.id || i} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '7px 0', borderBottom: '1px solid var(--border-subtle, #F0EEE9)' }}>
+            <span style={{ width: 18, fontSize: 12, fontWeight: 600, color: i < 3 ? 'var(--accent-primary, #2D3B5E)' : 'var(--text-tertiary, #8E8E9E)' }}>{i + 1}</span>
+            <span style={{ width: 26, height: 26, borderRadius: '50%', background: colors[i % colors.length], color: '#fff', fontSize: 12, fontWeight: 600, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>{char}</span>
+            <span title={it.name} style={{ flex: 1, minWidth: 0, fontSize: 13, color: 'var(--text-primary, #1A1A2E)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{it.name || '-'}</span>
+            <span style={{ fontSize: 11, color: 'var(--text-tertiary, #8E8E9E)' }}>{it.department && it.department !== '-' ? it.department : ''}</span>
+            <div style={{ width: 110, height: 6, background: 'var(--bg-hover, #F0EFEB)', borderRadius: 999, overflow: 'hidden' }}>
+              <div style={{ width: `${pct}%`, height: '100%', background: 'var(--accent-primary, #2D3B5E)', borderRadius: 999 }} />
+            </div>
+            <span style={{ width: 60, textAlign: 'right', fontSize: 12, color: 'var(--text-secondary, #5A5A6E)', fontVariantNumeric: 'tabular-nums' }}>{it.messages || 0} 条</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
 
 /** 指标下钻 Modal */
 const DrilldownModal: React.FC<{
@@ -88,7 +280,7 @@ const DrilldownModal: React.FC<{
         rowKey={(r: any) => r.id || r.date || r.category || r.username || Math.random().toString()}
         size="small"
         loading={loading}
-        pagination={data.length > 20 ? { pageSize: 20, size: 'small' } : false}
+        pagination={data.length > 20 ? { pageSize: 20, showSizeChanger: true, showQuickJumper: true, showTotal: (total, range) => `共 ${total} 条，第 ${Math.ceil(range[1]/20)}/${Math.ceil(total/20)} 页`, pageSizeOptions: ['10', '20', '50'], size: 'small' } : false}
         scroll={{ y: 400 }}
         locale={{ emptyText: <Empty description="暂无数据" /> }}
       />
@@ -106,6 +298,51 @@ const StatisticTitle: React.FC<{ title: string; tip: string }> = ({ title, tip }
   </div>
 );
 
+const WEEK_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+/** 使用时段热力图（7 × 24 网格）。设计稿「使用时段热力图」——CSS 网格着色，不依赖 Heatmap 图库 */
+const UsageHeatmap: React.FC<{ data: Array<{ weekday: number; hour: number; count: number }> }> = ({ data }) => {
+  if (!data || data.length === 0) return <EmptyChart />;
+  const byKey = new Map(data.map((d) => [`${d.weekday}-${d.hour}`, d.count]));
+  const max = Math.max(...data.map((d) => d.count), 1);
+  const pct = (c: number) => Math.max(18, Math.min(100, Math.round((c / max) * 100)));
+  const hours = Array.from({ length: 24 }, (_, h) => h);
+  return (
+    <div style={{ overflowX: 'auto' }}>
+      <div style={{ minWidth: 720 }}>
+        <div style={{ display: 'flex', marginBottom: 4, fontSize: 11, color: 'var(--text-tertiary)' }}>
+          <div style={{ width: 40 }} />
+          {hours.map((h) => (
+            <div key={h} style={{ flex: 1, textAlign: 'center' }}>{h}:00</div>
+          ))}
+        </div>
+        {WEEK_LABELS.map((label, wd) => (
+          <div key={wd} style={{ display: 'flex', alignItems: 'center', marginBottom: 3 }}>
+            <div style={{ width: 40, fontSize: 12, color: 'var(--text-secondary)', flexShrink: 0 }}>{label}</div>
+            {hours.map((h) => {
+              const c = byKey.get(`${wd}-${h}`) || 0;
+              return (
+                <Tooltip key={h} title={c > 0 ? `${label} ${h}:00 · ${c} 条` : `${label} ${h}:00 · 无消息`}>
+                  <div
+                    style={{
+                      flex: 1,
+                      height: 24,
+                      marginRight: 2,
+                      borderRadius: 3,
+                      background: c > 0 ? `rgba(45, 59, 94, ${(pct(c) / 100).toFixed(2)})` : '#F1F1EF',
+                      cursor: 'pointer',
+                    }}
+                  />
+                </Tooltip>
+              );
+            })}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+};
+
 // ==================== Tab 1: 知识库概览 ====================
 const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
   const days = rangeToDays(timeRange);
@@ -113,6 +350,8 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [knowledgeData, setKnowledgeData] = useState<any>(null);
   const [hotKnowledge, setHotKnowledge] = useState<{ name: string; value: number }[]>([]);
+  const [extraData, setExtraData] = useState<any>(null);
+  const [hitTrend, setHitTrend] = useState<number[]>([]);
   const [loading, setLoading] = useState(true);
   // 下钻状态
   const [drillOpen, setDrillOpen] = useState(false);
@@ -131,7 +370,7 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
       const d = res.data.data;
       setDrillColumns(d.columns || []);
       setDrillData(d.items || []);
-    } catch {} finally {
+    } catch { message.error('下钻数据加载失败'); } finally {
       setDrillLoading(false);
     }
   };
@@ -140,15 +379,19 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
     const load = async () => {
       setLoading(true);
       try {
-        const [ov, kn, hot] = await Promise.all([
+        const [ov, kn, hot, extra, qt] = await Promise.all([
           analyticsApi.getOverview(timeParams),
           analyticsApi.getKnowledge(timeParams),
           analyticsApi.getHotKnowledge(10),
+          analyticsApi.getExtra(timeParams),
+          analyticsApi.getQualityTrend(timeParams),
         ]);
         setOverview(ov.data.data);
         setKnowledgeData(kn.data.data);
         setHotKnowledge((hot.data.data?.items || []).map((it: any) => ({ name: it.title || '未知文档', value: it.ref_count || 0 })));
-      } catch {} finally {
+        setExtraData(extra.data?.data || null);
+        setHitTrend((qt.data.data?.items || []).map((it: any) => Math.round((it.hit_rate || 0) * 100)));
+      } catch { message.error('看板数据加载失败，请刷新重试'); } finally {
         setLoading(false);
       }
     };
@@ -183,49 +426,138 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
   const typeDistribution = (knowledgeData?.type_distribution || []).map((t: any) => ({ type: t.type || '未知', count: t.count }));
   const statusDistribution = (knowledgeData?.status_distribution || []).map((s: any) => ({ name: s.status || '未知', value: s.count }));
   const dailyNew = knowledgeData?.daily_new || [];
+  const dailyNewCounts = dailyNew.map((d: any) => d.count);
   // 修复：仅当 dailyNew 最后一条为今日时取其 count，否则今日新增为 0（避免误读昨日数据为今日）
   const todayStr = nowBeijing().format('YYYY-MM-DD');
   const todayNew = dailyNew.length > 0 && dailyNew[dailyNew.length - 1]?.date === todayStr
     ? dailyNew[dailyNew.length - 1]?.count || 0
     : 0;
+  // 近6月知识增长：按 YYYY-MM 聚合 daily_new，并计算累计（对齐设计稿柱状+累计 tag）
+  const monthlyNew = (() => {
+    const m = new Map<string, number>();
+    for (const d of dailyNew) {
+      const k = String(d.date || '').slice(0, 7);
+      if (k) m.set(k, (m.get(k) || 0) + (d.count || 0));
+    }
+    let cum = 0;
+    return [...m.entries()].map(([month, count]) => { cum += count; return { month, count, cumulative: cum }; });
+  })();
+  const monthlyCum = monthlyNew.length > 0 ? monthlyNew[monthlyNew.length - 1].cumulative : 0;
+
+  // 本月新增 / 较上月增长：取 monthlyNew 最近两月的 count（真实月环比）
+  const thisMonthNew = monthlyNew.length > 0 ? monthlyNew[monthlyNew.length - 1].count : 0;
+  const prevMonthNew = monthlyNew.length >= 2 ? monthlyNew[monthlyNew.length - 2].count : 0;
+  const monthDeltaPct = prevMonthNew > 0 ? Math.round(((thisMonthNew - prevMonthNew) / prevMonthNew) * 1000) / 10 : null;
 
   return (
     <div>
       <Row gutter={[16, 16]}>
-        <Col span={8}>
-          <Card style={{ borderLeft: '3px solid #1677ff', cursor: 'pointer' }} onClick={() => handleDrilldown('knowledge_total', '知识总量明细')}>
-            <Statistic title={<StatisticTitle title="知识总量" tip="知识库中所有知识条目总数，点击查看详情" />} value={overview?.knowledge.total_items || 0} prefix={<BookOutlined style={{ color: '#1677ff' }} />} />
-          </Card>
+        <Col span={6}>
+          <KpiStatCard
+            title="知识总量"
+            tip="知识库中所有知识条目总数，点击查看详情"
+            value={(overview?.knowledge.total_items || 0).toLocaleString()}
+            unit="条"
+            spark={dailyNewCounts}
+            deltaPct={trendDeltaPct(dailyNewCounts)}
+            deltaLabel="本周期"
+            color="var(--accent-primary)"
+            onClick={() => handleDrilldown('knowledge_total', '知识总量明细')}
+          />
         </Col>
-        <Col span={8}>
-          <Card style={{ borderLeft: '3px solid #52c41a', cursor: 'pointer' }} onClick={() => handleDrilldown('knowledge_today_new', '今日新增明细')}>
-            <Statistic title={<StatisticTitle title="今日新增" tip="今日新增的知识条目数，点击查看详情" />} value={todayNew} prefix={<RiseOutlined style={{ color: '#52c41a' }} />} />
-          </Card>
+        <Col span={6}>
+          <KpiStatCard
+            title="本月新增"
+            tip="本自然月新增的知识条目数，较上月环比，点击查看详情"
+            value={thisMonthNew.toLocaleString()}
+            unit="条"
+            spark={monthlyNew.map((m) => m.count)}
+            deltaPct={monthDeltaPct}
+            deltaLabel="较上月"
+            color="var(--status-success)"
+            onClick={() => handleDrilldown('knowledge_month_new', '本月新增明细')}
+          />
         </Col>
-        <Col span={8}>
-          <Card style={{ borderLeft: '3px solid #faad14', cursor: 'pointer' }} onClick={() => handleDrilldown('knowledge_pending_review', '待审批明细')}>
-            <Statistic title={<StatisticTitle title="待审批数" tip="处于待审批状态的电子流总数，点击查看详情" />} value={overview?.knowledge.pending_review || 0} prefix={<ClockCircleOutlined style={{ color: '#faad14' }} />} valueStyle={{ color: '#faad14' }} />
-          </Card>
+        <Col span={6}>
+          <KpiStatCard
+            title="检索命中率"
+            tip="有引用来源的 assistant 消息数 / 全部 assistant 消息数，点击查看详情"
+            value={overview?.quality?.hit_rate != null ? `${(overview.quality.hit_rate * 100).toFixed(1)}` : '--'}
+            unit={overview?.quality?.hit_rate != null ? '%' : ''}
+            spark={hitTrend}
+            deltaPct={trendDeltaPct(hitTrend)}
+            deltaLabel="本周期"
+            color="var(--accent-teal)"
+            onClick={() => handleDrilldown('knowledge_hit_rate', '检索命中率明细')}
+          />
+        </Col>
+        <Col span={6}>
+          <KpiStatCard
+            title="知识库数量"
+            tip="系统中知识库总数，点击查看详情"
+            value={(overview?.knowledge.total_bases || 0).toLocaleString()}
+            unit="个"
+            color="var(--status-info)"
+            onClick={() => handleDrilldown('knowledge_total_bases', '知识库明细')}
+          />
         </Col>
       </Row>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col span={12}>
-          <Card title="文档类型分布">
-            {typeDistribution.length > 0 ? <Pie data={typeDistribution} angleField="count" colorField="type" height={300} /> : <EmptyChart />}
+          <Card title={<StatisticTitle title="知识库条目分布" tip="各文档类型条目占比（饼图中心为条目总数）" />}>
+            {typeDistribution.length > 0
+              ? <Pie
+                  data={typeDistribution}
+                  angleField="count"
+                  colorField="type"
+                  height={300}
+                  innerRadius={0.6}
+                  statistic={{ title: false, content: { formatter: () => `${typeDistribution.reduce((s, t) => s + t.count, 0)} 条`, style: { fontSize: 18, fontWeight: 600, color: 'var(--text-primary)' } } }}
+                  label={{ text: (d: any) => `${d.type} ${((d.count / typeDistribution.reduce((s, t) => s + t.count, 0)) * 100).toFixed(1)}%` }}
+                />
+              : <EmptyChart />}
           </Card>
         </Col>
         <Col span={12}>
-          <Card title="知识状态分布">
-            {statusDistribution.length > 0 ? <Column data={statusDistribution} xField="name" yField="value" height={300} /> : <EmptyChart />}
+          <Card title={<StatisticTitle title="知识类型构成" tip="按文档类型统计的条目构成（横向条形）" />}>
+            {typeDistribution.length > 0
+              ? <Bar data={typeDistribution} xField="count" yField="type" height={300} label={{ position: 'right' }} />
+              : <EmptyChart />}
           </Card>
         </Col>
       </Row>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col span={24}>
-          <Card title="知识热度 TOP10">
-            {hotKnowledge.length > 0 ? <Column data={hotKnowledge} xField="name" yField="value" height={300} /> : <EmptyChart />}
+          <Card
+            title={<Space size={8}>
+              <span>近6月知识增长</span>
+              <Tag color="blue">累计 {monthlyCum.toLocaleString()} 条</Tag>
+            </Space>}
+          >
+            {monthlyNew.length > 0
+              ? <Column
+                  data={monthlyNew.slice(-6).map((m) => ({ month: m.month, count: m.count }))}
+                  xField="month"
+                  yField="count"
+                  height={300}
+                  label={{ position: 'top' }}
+                />
+              : <EmptyChart />}
+          </Card>
+        </Col>
+      </Row>
+
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        <Col span={12}>
+          <Card title={<StatisticTitle title="热门知识排行 TOP10" tip="被引用最多的高频知识文档 TOP10（按引用计数排序）" />}>
+            <RankList items={hotKnowledge} pageSize={10} suffix=" 次" />
+          </Card>
+        </Col>
+        <Col span={12}>
+          <Card title={<StatisticTitle title="热门检索关键词 TOP10" tip="用户提问按意图分类聚合的高频关键词 TOP10" />}>
+            <RankList items={(extraData?.search_keywords || []).map((k: any) => ({ name: k.keyword, value: k.count }))} pageSize={10} color="var(--accent-teal)" suffix=" 次" />
           </Card>
         </Col>
       </Row>
@@ -244,6 +576,7 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
   const [hotQuestions, setHotQuestions] = useState<HotQuestion[]>([]);
   const [satisfactionTrend, setSatisfactionTrend] = useState<{ date: string; value: number }[]>([]);
   const [missedQuestions, setMissedQuestions] = useState<any[]>([]);
+  const [extraData, setExtraData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   // 下钻状态
   const [drillOpen, setDrillOpen] = useState(false);
@@ -262,7 +595,7 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
       const d = res.data.data;
       setDrillColumns(d.columns || []);
       setDrillData(d.items || []);
-    } catch {} finally {
+    } catch { message.error('下钻数据加载失败'); } finally {
       setDrillLoading(false);
     }
   };
@@ -271,19 +604,21 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
     const load = async () => {
       setLoading(true);
       try {
-        const [ov, ch, hq, qt, mq] = await Promise.all([
+        const [ov, ch, hq, qt, mq, extra] = await Promise.all([
           analyticsApi.getOverview(timeParams),
           analyticsApi.getChat(timeParams),
           chatApi.getHotQuestions(),
           analyticsApi.getQualityTrend(timeParams),
           analyticsApi.getMissedQuestions(20),
+          analyticsApi.getExtra(timeParams),
         ]);
         setOverview(ov.data.data);
         setChatData(ch.data.data);
         setHotQuestions(hq.data.data?.items || []);
         setSatisfactionTrend((qt.data.data?.items || []).map((it: any) => ({ date: it.date, value: Math.round((it.satisfaction_rate || 0) * 100) })));
         setMissedQuestions((mq.data.data?.items || []).map((it: any, i: number) => ({ ...it, key: String(i + 1) })));
-      } catch {} finally {
+        setExtraData(extra.data?.data || null);
+      } catch { message.error('看板数据加载失败，请刷新重试'); } finally {
         setLoading(false);
       }
     };
@@ -317,67 +652,170 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
 
   const totalMessages = chatData?.total_messages || 0;
   const dailyAvg = days > 0 ? Math.round(totalMessages / days) : 0;
-  const avgLatency = chatData?.avg_latency_ms || 0;
-
-  const hotQuestionColumns = [
-    { title: '排名', render: (_: any, __: any, index: number) => index + 1, width: 60 },
-    { title: '问题', dataIndex: 'question', key: 'question', ellipsis: true },
-    { title: '分类', dataIndex: 'category', key: 'category', width: 120, render: (c: string) => c || '-' },
+  const dailyMsgCounts: number[] = (chatData?.daily_messages || []).map((d: any) => d.count);
+  // 对话趋势双线（总对话 vs 智能对话，对齐设计稿 C 区）
+  const chatTrendSeries = [
+    ...(chatData?.daily_messages || []).map((d: any) => ({ date: d.date, 类型: '总对话', value: d.count })),
+    ...(chatData?.daily_ai_messages || []).map((d: any) => ({ date: d.date, 类型: '智能对话', value: d.count })),
   ];
+  const chatTrendTotal = chatTrendSeries.filter((r) => r['类型'] === '总对话').reduce((s, r) => s + r.value, 0);
+  const chatTrendAi = chatTrendSeries.filter((r) => r['类型'] === '智能对话').reduce((s, r) => s + r.value, 0);
+  const chatTrendDelta = trendDeltaPct(dailyMsgCounts);
+
+  // 热门话题排行列表数据（优先 ask_count，无则按出现次数索引）
+  const hotRankItems = hotQuestions.map((h: any, i: number) => ({
+    name: h.question || '未知问题',
+    value: h.ask_count || 0,
+  }));
 
   const missedColumns = [
     { title: '排名', dataIndex: 'key', key: 'rank', width: 60 },
     { title: '未命中问题', dataIndex: 'question', key: 'question', ellipsis: true },
-    { title: '出现次数', dataIndex: 'count', key: 'count', width: 100,
+    { title: '命中率', dataIndex: 'hit_rate', key: 'hit_rate', width: 90,
+      render: (v: number) => v != null ? <span style={{ color: v >= 0.6 ? '#52c41a' : v >= 0.3 ? '#faad14' : '#ff4d4f' }}>{(v * 100).toFixed(0)}%</span> : '-' },
+    { title: '出现次数', dataIndex: 'count', key: 'count', width: 90,
       render: (v: number) => <span style={{ color: v >= 5 ? '#ff4d4f' : v >= 2 ? '#faad14' : '#52c41a' }}>{v || 1}</span> },
-    { title: '最近出现', dataIndex: 'last_seen_at', key: 'last_seen_at', width: 160,
+    { title: '来源', dataIndex: 'source', key: 'source', width: 100,
+      render: (s: string) => s ? <Tag color="blue">{s}</Tag> : '-' },
+    { title: '最近出现', dataIndex: 'last_seen_at', key: 'last_seen_at', width: 150,
       render: (t: string) => t ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(t)) : '-' },
   ];
 
   return (
     <div>
       <Row gutter={[16, 16]}>
-        <Col span={8}>
-          <Card style={{ borderLeft: '3px solid #1677ff', cursor: 'pointer' }} onClick={() => handleDrilldown('chat_total_sessions', '对话会话明细')}>
-            <Statistic title={<StatisticTitle title="对话总量" tip="累计对话会话总数，点击查看详情" />} value={overview?.chat.total_sessions || 0} prefix={<MessageOutlined style={{ color: '#1677ff' }} />} />
-          </Card>
+        <Col span={6}>
+          <KpiStatCard
+            title="对话总量"
+            tip="累计对话会话总数，点击查看详情"
+            value={(overview?.chat.total_sessions || 0).toLocaleString()}
+            unit="个"
+            spark={dailyMsgCounts}
+            deltaPct={trendDeltaPct(dailyMsgCounts)}
+            deltaLabel="本周期"
+            color="var(--accent-primary)"
+            onClick={() => handleDrilldown('chat_total_sessions', '对话会话明细')}
+          />
         </Col>
-        <Col span={8}>
-          <Card style={{ borderLeft: '3px solid #52c41a', cursor: 'pointer' }} onClick={() => handleDrilldown('chat_daily_avg', '每日消息明细')}>
-            <Statistic title={<StatisticTitle title="日均消息数" tip="时间范围内每日平均消息数，点击查看详情" />} value={dailyAvg} prefix={<ThunderboltOutlined style={{ color: '#52c41a' }} />} />
-          </Card>
+        <Col span={6}>
+          <KpiStatCard
+            title="日均消息数"
+            tip="时间范围内每日平均消息数，点击查看详情"
+            value={dailyAvg.toLocaleString()}
+            unit="条/日"
+            spark={dailyMsgCounts}
+            deltaPct={trendDeltaPct(dailyMsgCounts)}
+            deltaLabel="本周期"
+            color="var(--status-success)"
+            onClick={() => handleDrilldown('chat_daily_avg', '每日消息明细')}
+          />
         </Col>
-        <Col span={8}>
-          <Card style={{ borderLeft: '3px solid #faad14', cursor: 'pointer' }} onClick={() => handleDrilldown('chat_avg_latency', '响应耗时明细')}>
-            <Statistic title={<StatisticTitle title="平均响应时间" tip="assistant 消息平均生成耗时，点击查看详情" />} value={avgLatency ? `${avgLatency}ms` : '--'} prefix={<ClockCircleOutlined style={{ color: '#faad14' }} />} />
+        <Col span={6}>
+          <KpiStatCard
+            title="平均轮次"
+            tip="平均每会话消息数（总消息 / 会话数），点击查看详情"
+            value={overview?.chat.avg_rounds != null ? overview.chat.avg_rounds : '--'}
+            unit={overview?.chat.avg_rounds != null ? '轮' : ''}
+            spark={dailyMsgCounts}
+            deltaPct={trendDeltaPct(dailyMsgCounts)}
+            deltaLabel="本周期"
+            color="var(--accent-teal)"
+            onClick={() => handleDrilldown('chat_avg_rounds', '会话轮次明细')}
+          />
+        </Col>
+        <Col span={6}>
+          <KpiStatCard
+            title="满意度"
+            tip="有评分反馈的平均分（0-5 分制），点击查看详情"
+            value={overview?.chat.avg_rating != null ? overview.chat.avg_rating.toFixed(1) : '--'}
+            unit={overview?.chat.avg_rating != null ? '/5.0' : ''}
+            spark={satisfactionTrend.map((x: any) => x.value)}
+            deltaPct={trendDeltaPct(satisfactionTrend.map((x: any) => x.value))}
+            deltaLabel="本周期"
+            color="var(--status-success)"
+            onClick={() => handleDrilldown('chat_satisfaction', '满意度明细')}
+          />
+        </Col>
+      </Row>
+
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        <Col span={24}>
+          <Card
+            title={
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span>对话趋势</span>
+                <span style={{ fontSize: 12, color: 'var(--text-tertiary)', fontWeight: 400 }}>近 {days} 天 · 总对话 vs 智能对话</span>
+                <Tag color="success" style={{ marginLeft: 'auto', fontWeight: 600 }}>
+                  日均 {chatTrendDelta >= 0 ? '+' : ''}{chatTrendDelta}%
+                </Tag>
+              </div>
+            }
+            extra={
+              <Space size={16} style={{ fontSize: 13 }}>
+                <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: '#2D3B5E', marginRight: 6 }} />总对话 <b>{chatTrendTotal.toLocaleString()}</b></span>
+                <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: '#2D6A6A', marginRight: 6 }} />智能对话 <b>{chatTrendAi.toLocaleString()}</b></span>
+              </Space>
+            }
+          >
+            {chatTrendSeries.some((r) => r.value > 0)
+              ? <Area data={chatTrendSeries} xField="date" yField="value" seriesField="类型" height={300} scale={{ color: { range: ['#2D3B5E', '#2D6A6A'] } }} shapeField="smooth" />
+              : <EmptyChart />}
           </Card>
         </Col>
       </Row>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col span={24}>
-          <Card title="满意度趋势">
-            {satisfactionTrend.length > 0 ? <Line data={satisfactionTrend} xField="date" yField="value" height={300} smooth /> : <EmptyChart />}
+          <Card title={<StatisticTitle title="满意度趋势" tip="近 7 天有评分反馈的平均分（0-5 分制），数据点为每日均值" />}>
+            {satisfactionTrend.length > 0 ? (
+              <Line
+                data={satisfactionTrend}
+                xField="date"
+                yField="value"
+                height={300}
+                smooth
+                point={{ shapeField: 'circle', sizeField: 4 }}
+                label={{ text: 'value', style: { fontSize: 10, fill: 'var(--text-secondary)' }, transform: [{ type: 'overlapDodgeY' }] }}
+                scale={{ y: { domainMin: 0, domainMax: 100 } }}
+              />
+            ) : <EmptyChart />}
           </Card>
         </Col>
       </Row>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col span={12}>
-          <Card title="热门问题 TOP20">
-            <Table
-              dataSource={hotQuestions.slice(0, 20)}
-              columns={hotQuestionColumns}
-              rowKey="id"
-              size="small"
-              pagination={false}
-              scroll={{ y: 400 }}
-              locale={{ emptyText: <Empty description="暂无数据" /> }}
-            />
+          <Card title={<StatisticTitle title="对话来源分布" tip="按渠道维度统计：智能助手 / 技能调用 / Agent 执行 / 文件问答 / 其他" />}>
+            {(extraData?.conversation_source || []).filter((s: any) => s.value > 0).length > 0
+              ? <Pie
+                  data={(extraData?.conversation_source || []).filter((s: any) => s.value > 0)}
+                  angleField="value"
+                  colorField="name"
+                  height={300}
+                  innerRadius={0.6}
+                  statistic={{ title: false, content: { formatter: () => `${(extraData.conversation_source || []).reduce((s: number, x: any) => s + (x.value || 0), 0)} 条`, style: { fontSize: 18, fontWeight: 600, color: 'var(--text-primary)' } } }}
+                  label={{ text: (d: any) => `${d.name} ${((d.value / (extraData.conversation_source || []).reduce((s: number, x: any) => s + (x.value || 0), 0)) * 100).toFixed(1)}%` }}
+                />
+              : <EmptyChart />}
           </Card>
         </Col>
         <Col span={12}>
-          <Card title="未命中问题 TOP20">
+          <Card title={<StatisticTitle title="对话时长分布" tip="按会话起止时间（created_at→updated_at）统计时长分桶" />}>
+            {(extraData?.conversation_duration || []).length > 0
+              ? <Column data={extraData.conversation_duration} xField="name" yField="count" height={300} label={{ position: 'top' }} />
+              : <EmptyChart />}
+          </Card>
+        </Col>
+      </Row>
+
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        <Col span={12}>
+          <Card title={<StatisticTitle title="热门话题 TOP10" tip="按提问频次聚合的热门话题排行，点击查看分类" />}>
+            <RankList items={hotRankItems} pageSize={10} suffix=" 次" />
+          </Card>
+        </Col>
+        <Col span={12}>
+          <Card title={<span>未命中问题 TOP20 <Tag color="blue" style={{ fontWeight: 600 }}>共 {missedQuestions.length} 条</Tag></span>}>
             <Table
               dataSource={missedQuestions}
               columns={missedColumns}
@@ -406,6 +844,7 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
   const [lowQualityDist, setLowQualityDist] = useState<{ type: string; count: number }[]>([]);
   const [ttftTop, setTtftTop] = useState<any[]>([]);
   const [negativeFeedback, setNegativeFeedback] = useState<any[]>([]);
+  const [extraData, setExtraData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   // 下钻状态
   const [drillOpen, setDrillOpen] = useState(false);
@@ -424,7 +863,7 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
       const d = res.data.data;
       setDrillColumns(d.columns || []);
       setDrillData(d.items || []);
-    } catch {} finally {
+    } catch { message.error('下钻数据加载失败'); } finally {
       setDrillLoading(false);
     }
   };
@@ -433,13 +872,14 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
     const load = async () => {
       setLoading(true);
       try {
-        const [ov, ql, qt, lq, tt, nf] = await Promise.all([
+        const [ov, ql, qt, lq, tt, nf, extra] = await Promise.all([
           analyticsApi.getOverview(timeParams),
           analyticsApi.getQuality(timeParams),
           analyticsApi.getQualityTrend(timeParams),
           analyticsApi.getLowQualityDist(timeParams),
           analyticsApi.getTtftTop(20),
           analyticsApi.getNegativeFeedback(100),
+          analyticsApi.getExtra(timeParams),
         ]);
         setOverview(ov.data.data);
         setQualityData(ql.data.data);
@@ -447,7 +887,8 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
         setLowQualityDist((lq.data.data?.items || []).map((it: any) => ({ type: `${it.rating}星`, count: it.count })));
         setTtftTop((tt.data.data?.items || []).map((it: any, i: number) => ({ ...it, key: String(i + 1) })));
         setNegativeFeedback((nf.data.data?.items || []).map((it: any, i: number) => ({ ...it, key: String(i + 1) })));
-      } catch {} finally {
+        setExtraData(extra.data?.data || null);
+      } catch { message.error('看板数据加载失败，请刷新重试'); } finally {
         setLoading(false);
       }
     };
@@ -458,6 +899,32 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
   // 双趋势图共用一次 qualityTrend fetch
   const hitTrend = qualityTrend.map((it: any) => ({ date: it.date, value: Math.round((it.hit_rate || 0) * 100) }));
   const satisfactionTrend = qualityTrend.map((it: any) => ({ date: it.date, value: Math.round((it.satisfaction_rate || 0) * 100) }));
+  // 质量三线趋势（准确率/采纳率/幻觉率，设计稿 C 区）
+  const qualityTrendSeries = [
+    ...qualityTrend.map((it: any) => ({ date: it.date, 指标: '检索准确率', value: Math.round((it.hit_rate || 0) * 100) })),
+    ...qualityTrend.map((it: any) => ({ date: it.date, 指标: '回答采纳率', value: Math.round(((it.adoption_rate ?? it.hit_rate) || 0) * 100) })),
+    ...qualityTrend.map((it: any) => ({ date: it.date, 指标: '幻觉率', value: Math.round((it.hallucination_rate || 0) * 100) })),
+  ];
+  const qualityTrendAvg = (key: string) => {
+    const vals = qualityTrend.map((it: any) => it[key] != null ? it[key] * 100 : null).filter((v: any) => v != null) as number[];
+    return vals.length ? Math.round(vals.reduce((s, v) => s + v, 0) / vals.length) : 0;
+  };
+  const qTavgAccuracy = qualityTrendAvg('hit_rate');
+  const qTavgAdoption = qualityTrendAvg('adoption_rate');
+  const qTavgHallucination = qualityTrendAvg('hallucination_rate');
+
+  // 质量能力雷达图（5 维统一为 0-100）：优先使用后端 quality_radar（准确性/完整性/相关性/时效性/可读性），
+  // 后端未返回时回退到既有可解释映射
+  const q = overview?.quality;
+  const radarData = (q?.quality_radar && q.quality_radar.length === 5)
+    ? q.quality_radar.map((r: any) => ({ dim: r.dim, value: Math.round(r.value || 0) }))
+    : [
+        { dim: '检索命中', value: q?.hit_rate != null ? Math.round(q.hit_rate * 100) : 0 },
+        { dim: '回答采纳', value: q?.adoption_rate != null ? Math.round(q.adoption_rate * 100) : 0 },
+        { dim: '溯源覆盖', value: q?.coverage_rate != null ? Math.round(q.coverage_rate * 100) : 0 },
+        { dim: '回答准确', value: q?.accuracy_rate != null ? Math.round(q.accuracy_rate * 100) : 0 },
+        { dim: '满意度', value: q?.satisfaction_score != null ? Math.min(100, Math.round(q.satisfaction_score / 5 * 100)) : 0 },
+      ];
 
   const ratingDistribution = (qualityData?.rating_distribution || []).map((r: any) => ({
     type: `${r.rating}星`,
@@ -525,8 +992,8 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
     { title: '反馈类型', key: 'feedback_type', width: 120,
       render: (_: any, r: any) => {
         const tags: any[] = [];
-        if (r.is_helpful === false) tags.push(<Tag key="d" color="red">点踩</Tag>);
-        if (r.comment) tags.push(<Tag key="c" color="orange">意见</Tag>);
+        if (r.is_helpful === false) tags.push(<Tag key="d" color="#B91C1C">点踩</Tag>);
+        if (r.comment) tags.push(<Tag key="c" color="#B7791F">意见</Tag>);
         if (r.correction) tags.push(<Tag key="cr" color="purple">纠正</Tag>);
         return tags.length > 0 ? <Space size={4} wrap>{tags}</Space> : '-';
       } },
@@ -540,74 +1007,126 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
     <div>
       <Row gutter={[16, 16]}>
         <Col xs={24} sm={12} md={8} lg={6} xl={6}>
-          <Card style={{ borderLeft: '3px solid #13c2c2', cursor: 'pointer' }} onClick={() => handleDrilldown('quality_hit_rate', '检索命中率明细')}>
-            <Statistic
-              title={<StatisticTitle title="检索命中率" tip="有引用来源的 assistant 消息数 / 全部 assistant 消息数，点击查看详情" />}
-              value={overview?.quality?.hit_rate != null ? `${(overview.quality.hit_rate * 100).toFixed(1)}%` : '--'}
-              prefix={<RiseOutlined style={{ color: '#13c2c2' }} />}
-            />
-          </Card>
+          <KpiStatCard
+            title="检索准确率"
+            tip="有引用来源的 assistant 消息数 / 全部 assistant 消息数，点击查看详情"
+            value={overview?.quality?.accuracy_rate != null ? `${(overview.quality.accuracy_rate * 100).toFixed(1)}` : '--'}
+            unit={overview?.quality?.accuracy_rate != null ? '%' : ''}
+            spark={qualityTrend.map((it: any) => Math.round((it.hit_rate || 0) * 100))}
+            deltaPct={trendDeltaPct(qualityTrend.map((it: any) => Math.round((it.hit_rate || 0) * 100)))}
+            deltaLabel="较上月"
+            color="var(--accent-teal)"
+            onClick={() => handleDrilldown('quality_hit_rate', '检索准确率明细')}
+          />
         </Col>
         <Col xs={24} sm={12} md={8} lg={6} xl={6}>
-          <Card style={{ borderLeft: '3px solid #eb2f96', cursor: 'pointer' }} onClick={() => handleDrilldown('quality_accuracy', '准确率明细')}>
-            <Statistic
-              title={<StatisticTitle title="准确率" tip="有帮助反馈数 / 全部反馈数，点击查看详情" />}
-              value={overview?.quality?.accuracy_rate != null ? `${(overview.quality.accuracy_rate * 100).toFixed(1)}%` : '--'}
-              prefix={<CheckCircleOutlined style={{ color: '#eb2f96' }} />}
-            />
-          </Card>
+          <KpiStatCard
+            title="回答采纳率"
+            tip="有帮助反馈数 / 全部反馈数，点击查看详情"
+            value={overview?.quality?.adoption_rate != null ? `${(overview.quality.adoption_rate * 100).toFixed(1)}` : '--'}
+            unit={overview?.quality?.adoption_rate != null ? '%' : ''}
+            spark={qualityTrend.map((it: any) => Math.round(((it.adoption_rate ?? it.hit_rate) || 0) * 100))}
+            deltaPct={trendDeltaPct(qualityTrend.map((it: any) => Math.round(((it.adoption_rate ?? it.hit_rate) || 0) * 100)))}
+            deltaLabel="较上月"
+            color="var(--status-success)"
+            onClick={() => handleDrilldown('quality_adoption', '采纳率明细')}
+          />
         </Col>
         <Col xs={24} sm={12} md={8} lg={6} xl={6}>
-          <Card style={{ borderLeft: '3px solid #52c41a', cursor: 'pointer' }} onClick={() => handleDrilldown('quality_satisfaction', '满意度明细')}>
-            <Statistic
-              title={<StatisticTitle title="满意度" tip="点赞或评分>=4 的反馈数 / 全部反馈数，点击查看详情" />}
-              value={overview?.quality?.satisfaction_rate != null ? `${(overview.quality.satisfaction_rate * 100).toFixed(1)}%` : '--'}
-              prefix={<LikeOutlined style={{ color: '#52c41a' }} />}
-            />
-          </Card>
+          <KpiStatCard
+            title="溯源覆盖率"
+            tip="有引用来源的 assistant 消息占比，点击查看详情"
+            value={overview?.quality?.coverage_rate != null ? `${(overview.quality.coverage_rate * 100).toFixed(1)}` : '--'}
+            unit={overview?.quality?.coverage_rate != null ? '%' : ''}
+            spark={qualityTrend.map((it: any) => Math.round((it.hit_rate || 0) * 100))}
+            deltaPct={trendDeltaPct(qualityTrend.map((it: any) => Math.round((it.hit_rate || 0) * 100)))}
+            deltaLabel="较上月"
+            color="var(--status-info)"
+            onClick={() => handleDrilldown('quality_coverage', '溯源覆盖率明细')}
+          />
         </Col>
         <Col xs={24} sm={12} md={8} lg={6} xl={6}>
-          <Card style={{ borderLeft: '3px solid #fa8c16', cursor: 'pointer' }} onClick={() => handleDrilldown('quality_avg_latency', '回复耗时明细')}>
-            <Statistic
-              title={<StatisticTitle title="平均回复耗时" tip="assistant 消息平均生成耗时，点击查看详情" />}
-              value={overview?.quality?.avg_latency_ms != null ? `${overview.quality.avg_latency_ms}ms` : '--'}
-              prefix={<ThunderboltOutlined style={{ color: '#fa8c16' }} />}
-            />
+          <KpiStatCard
+            title="幻觉率"
+            tip="LLM 输出缺乏来源命中的占比（1 - 检索命中率近似）"
+            value={overview?.quality?.hallucination_rate != null ? `${(overview.quality.hallucination_rate * 100).toFixed(1)}` : '--'}
+            unit={overview?.quality?.hallucination_rate != null ? '%' : ''}
+            spark={qualityTrend.map((it: any) => Math.round((it.hallucination_rate || 0) * 100))}
+            deltaPct={trendDeltaPct(qualityTrend.map((it: any) => Math.round((it.hallucination_rate || 0) * 100)))}
+            deltaLabel="较上月"
+            color="var(--status-error)"
+          />
+        </Col>
+      </Row>
+
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        <Col span={12}>
+          <Card title="质量能力雷达图（5 维）">
+            <Radar data={radarData} xField="dim" yField="value" height={300} area={{ style: { fillOpacity: 0.1 } }} />
           </Card>
         </Col>
-        <Col xs={24} sm={12} md={8} lg={6} xl={6}>
-          <Card style={{ borderLeft: '3px solid #1677ff', cursor: 'pointer' }} onClick={() => handleDrilldown('quality_avg_ttft', '首token耗时明细')}>
-            <Statistic
-              title={<StatisticTitle title="平均首token耗时" tip="assistant 消息从请求到首 token 输出的平均耗时，点击查看详情" />}
-              value={overview?.quality?.avg_ttft_ms != null ? `${overview.quality.avg_ttft_ms}ms` : '--'}
-              prefix={<ClockCircleOutlined style={{ color: '#1677ff' }} />}
-            />
+        <Col span={12}>
+          <Card
+            title={
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span>质量趋势</span>
+                <Tag color="success" style={{ marginLeft: 'auto', fontWeight: 600 }}>整体向好</Tag>
+              </div>
+            }
+            extra={
+              <Space size={14} style={{ fontSize: 13 }}>
+                <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: '#2D3B5E', marginRight: 5 }} />准确率 <b>{qTavgAccuracy}%</b></span>
+                <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: '#2D6A6A', marginRight: 5 }} />采纳率 <b>{qTavgAdoption}%</b></span>
+                <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: '#B91C1C', marginRight: 5 }} />幻觉率 <b>{qTavgHallucination}%</b></span>
+              </Space>
+            }
+          >
+            {qualityTrendSeries.some((r: any) => r.value > 0)
+              ? <Area data={qualityTrendSeries} xField="date" yField="value" seriesField="指标" height={300} scale={{ color: { range: ['#2D3B5E', '#2D6A6A', '#B91C1C'] } }} shapeField="smooth" />
+              : <EmptyChart />}
           </Card>
         </Col>
       </Row>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col span={12}>
-          <Card title="检索命中率趋势">
-            {hitTrend.length > 0 ? <Line data={hitTrend} xField="date" yField="value" height={300} smooth /> : <EmptyChart />}
-          </Card>
-        </Col>
-        <Col span={12}>
-          <Card title="满意度趋势">
-            {satisfactionTrend.length > 0 ? <Line data={satisfactionTrend} xField="date" yField="value" height={300} smooth /> : <EmptyChart />}
-          </Card>
-        </Col>
-      </Row>
-
-      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
-        <Col span={12}>
-          <Card title="低质量分布">
-            {lowQualityDist.length > 0 ? <Pie data={lowQualityDist} angleField="count" colorField="type" height={300} /> : <EmptyChart />}
+          <Card title="低质量案例">
+            <LowQualityCases items={negativeFeedback} />
           </Card>
         </Col>
         <Col span={12}>
           <Card title="反馈评分分布">
             {ratingDistribution.length > 0 ? <Pie data={ratingDistribution} angleField="count" colorField="type" height={300} /> : <EmptyChart />}
+          </Card>
+        </Col>
+      </Row>
+
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        <Col span={24}>
+          <Card title={<StatisticTitle title="知识库质量排名 TOP10" tip="依据来源命中的知识库，按质量分/检索率/采纳率排序" />}>
+            {(extraData?.kb_quality_rank || []).length > 0 ? (
+              <Table
+                dataSource={(extraData.kb_quality_rank || []).map((r: any, i: number) => ({ ...r, key: String(i + 1) }))}
+                rowKey="key"
+                size="small"
+                pagination={{ pageSize: 10, showSizeChanger: true, showQuickJumper: true, showTotal: (total: number) => `共 ${total} 条` }}
+                scroll={{ y: 340 }}
+                locale={{ emptyText: <Empty description="暂无数据" /> }}
+                columns={[
+                  { title: '排名', dataIndex: 'key', key: 'rank', width: 60 },
+                  { title: '知识库', dataIndex: 'kb_name', key: 'kb_name', ellipsis: true },
+                  { title: '质量分', dataIndex: 'quality_score', key: 'quality_score', width: 90,
+                    render: (v: number) => v != null ? <b style={{ color: v >= 80 ? '#52c41a' : v >= 60 ? '#faad14' : '#ff4d4f' }}>{v}</b> : '-' },
+                  { title: '检索率', dataIndex: 'retrieval_rate', key: 'retrieval_rate', width: 90,
+                    render: (v: number) => v != null ? `${v}%` : '-' },
+                  { title: '采纳率', dataIndex: 'adoption_rate', key: 'adoption_rate', width: 90,
+                    render: (v: number) => v != null ? `${v}%` : '-' },
+                  { title: '命中条目数', dataIndex: 'items', key: 'items', width: 100 },
+                ]}
+              />
+            ) : (
+              <EmptyChart />
+            )}
           </Card>
         </Col>
       </Row>
@@ -636,7 +1155,7 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
               columns={negativeFeedbackColumns}
               rowKey="key"
               size="small"
-              pagination={{ pageSize: 10, showSizeChanger: false, size: 'small' }}
+              pagination={{ pageSize: 10, showSizeChanger: true, showQuickJumper: true, showTotal: (total, range) => `共 ${total} 条，第 ${Math.ceil(range[1]/10)}/${Math.ceil(total/10)} 页`, pageSizeOptions: ['10', '20', '50'], size: 'small' }}
               scroll={{ x: 'max-content', y: 400 }}
               locale={{ emptyText: <Empty description="暂无点踩反馈意见" /> }}
             />
@@ -656,6 +1175,8 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [usersData, setUsersData] = useState<any>(null);
   const [newUsersCount, setNewUsersCount] = useState(0);
+  const [newUserTrendArr, setNewUserTrendArr] = useState<number[]>([]);
+  const [extraData, setExtraData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   // 下钻状态
   const [drillOpen, setDrillOpen] = useState(false);
@@ -674,7 +1195,7 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
       const d = res.data.data;
       setDrillColumns(d.columns || []);
       setDrillData(d.items || []);
-    } catch {} finally {
+    } catch { message.error('下钻数据加载失败'); } finally {
       setDrillLoading(false);
     }
   };
@@ -683,15 +1204,19 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
     const load = async () => {
       setLoading(true);
       try {
-        const [ov, us, nut] = await Promise.all([
+        const [ov, us, nut, extra] = await Promise.all([
           analyticsApi.getOverview(timeParams),
           analyticsApi.getUsers(timeParams),
           analyticsApi.getNewUserTrend(timeParams),
+          analyticsApi.getExtra(timeParams),
         ]);
         setOverview(ov.data.data);
         setUsersData(us.data.data);
-        setNewUsersCount((nut.data.data?.items || []).reduce((sum: number, it: any) => sum + (it.count || 0), 0));
-      } catch {} finally {
+        const nutItems = nut.data.data?.items || [];
+        setNewUserTrendArr(nutItems.map((it: any) => it.count || 0));
+        setNewUsersCount(nutItems.reduce((sum: number, it: any) => sum + (it.count || 0), 0));
+        setExtraData(extra.data?.data || null);
+      } catch { message.error('看板数据加载失败，请刷新重试'); } finally {
         setLoading(false);
       }
     };
@@ -728,53 +1253,129 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
     value: r.count,
   }));
 
-  const deptActivity = (usersData?.dept_activity || []).map((d: any) => ({
-    name: d.department,
-    value: d.user_count,
-  }));
-
-  const retentionTrend = (usersData?.retention_trend || []).map((r: any) => ({
-    date: r.week,
-    value: r.retention_rate ? Math.round(r.retention_rate * 100) : 0,
-  }));
+  // DAU/MAU 活跃趋势（双折线，设计稿 C 区）
+  const activeTrend = (usersData?.active_trend || []).map((d: any) => ({ date: d.date, dau: d.dau || 0, mau: d.mau || 0 }));
+  const dauSeries = activeTrend.map((d) => d.dau);
+  const activeTrendSeries = [
+    ...activeTrend.map((d: any) => ({ date: d.date, 类型: 'DAU', value: d.dau })),
+    ...activeTrend.map((d: any) => ({ date: d.date, 类型: 'MAU', value: d.mau })),
+  ];
 
   return (
     <div>
       <Row gutter={[16, 16]}>
-        <Col span={8}>
-          <Card style={{ borderLeft: '3px solid #1677ff', cursor: 'pointer' }} onClick={() => handleDrilldown('users_active', '活跃用户明细')}>
-            <Statistic title={<StatisticTitle title="活跃用户" tip="时间范围内有对话的用户数，点击查看详情" />} value={usersData?.active_users || 0} prefix={<TeamOutlined style={{ color: '#1677ff' }} />} />
-          </Card>
+        <Col span={6}>
+          <KpiStatCard
+            title="用户总数"
+            tip="系统注册用户总数，点击查看详情"
+            value={(overview?.users.total_users || 0).toLocaleString()}
+            unit="人"
+            color="var(--accent-primary)"
+            onClick={() => handleDrilldown('users_total', '用户总数明细')}
+          />
         </Col>
-        <Col span={8}>
-          <Card style={{ borderLeft: '3px solid #52c41a', cursor: 'pointer' }} onClick={() => handleDrilldown('users_new', '新增用户明细')}>
-            <Statistic title={<StatisticTitle title="新增用户" tip="时间范围内新增的用户数，点击查看详情" />} value={newUsersCount} prefix={<UserOutlined style={{ color: '#52c41a' }} />} />
-          </Card>
+        <Col span={6}>
+          <KpiStatCard
+            title="日活 DAU"
+            tip="每日活跃用户数（截至当前 1 天窗口去重）"
+            value={overview?.users.dau != null ? overview.users.dau.toLocaleString() : '--'}
+            unit={overview?.users.dau != null ? '人' : ''}
+            spark={dauSeries}
+            deltaPct={trendDeltaPct(dauSeries)}
+            deltaLabel="较昨日"
+            color="var(--accent-primary)"
+          />
         </Col>
-        <Col span={8}>
-          <Card style={{ borderLeft: '3px solid #722ed1', cursor: 'pointer' }} onClick={() => handleDrilldown('users_total', '用户总数明细')}>
-            <Statistic title={<StatisticTitle title="用户总数" tip="系统注册用户总数，点击查看详情" />} value={overview?.users.total_users || 0} prefix={<UserOutlined style={{ color: '#722ed1' }} />} />
-          </Card>
+        <Col span={6}>
+          <KpiStatCard
+            title="周活 WAU"
+            tip="每周活跃用户数（截至当前 7 天窗口去重）"
+            value={overview?.users.wau != null ? overview.users.wau.toLocaleString() : '--'}
+            unit={overview?.users.wau != null ? '人' : ''}
+            color="var(--status-success)"
+          />
+        </Col>
+        <Col span={6}>
+          <KpiStatCard
+            title="月活 MAU"
+            tip="每月活跃用户数（截至当前 30 天窗口去重）"
+            value={overview?.users.mau != null ? overview.users.mau.toLocaleString() : '--'}
+            unit={overview?.users.mau != null ? '人' : ''}
+            color="var(--accent-teal)"
+          />
         </Col>
       </Row>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col span={12}>
           <Card title="用户角色分布">
-            {roleDistribution.length > 0 ? <Column data={roleDistribution} xField="name" yField="value" height={300} /> : <EmptyChart />}
+            {roleDistribution.length > 0 ? (
+              <Pie
+                data={roleDistribution}
+                angleField="value"
+                colorField="name"
+                height={300}
+                innerRadius={0.6}
+                statistic={{ title: false, content: { formatter: () => `${roleDistribution.reduce((s, r) => s + r.value, 0)} 人`, style: { fontSize: 18, fontWeight: 600, color: 'var(--text-primary)' } } }}
+                label={{ text: (d: any) => `${d.name} ${((d.value / roleDistribution.reduce((s, r) => s + r.value, 0)) * 100).toFixed(1)}%` }}
+              />
+            ) : <EmptyChart />}
           </Card>
         </Col>
         <Col span={12}>
-          <Card title={<StatisticTitle title="部门活跃度排行" tip="按部门统计活跃用户数和消息数" />}>
-            {deptActivity.length > 0 ? <Column data={deptActivity} xField="name" yField="value" height={300} /> : <EmptyChart />}
+          <Card
+            title={<div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><span>活跃趋势</span><span style={{ fontSize: 12, color: 'var(--text-tertiary)', fontWeight: 400 }}>近 {days} 天 DAU vs MAU</span></div>}
+            extra={
+              <Space size={14} style={{ fontSize: 13 }}>
+                <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: '#2D3B5E', marginRight: 5 }} />DAU <b>{activeTrend.reduce((s, d) => s + d.dau, 0).toLocaleString()}</b></span>
+                <span><span style={{ display: 'inline-block', width: 8, height: 8, borderRadius: '50%', background: '#2D6A6A', marginRight: 5 }} />MAU <b>{activeTrend.reduce((s, d) => s + d.mau, 0).toLocaleString()}</b></span>
+              </Space>
+            }
+          >
+            {activeTrendSeries.some((r: any) => r.value > 0)
+              ? <Area data={activeTrendSeries} xField="date" yField="value" seriesField="类型" height={300} scale={{ color: { range: ['#2D3B5E', '#2D6A6A'] } }} shapeField="smooth" />
+              : <EmptyChart />}
+          </Card>
+        </Col>
+      </Row>
+
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        <Col span={12}>
+          <Card title={<StatisticTitle title="活跃用户排行 TOP10" tip="按消息量统计的最活跃用户（头像+活跃度进度条）" />}>
+            <ActiveUserRankList items={extraData?.active_users || []} />
+          </Card>
+        </Col>
+        <Col span={12}>
+          <Card title={<StatisticTitle title="使用时段热力图" tip="周一~周日 × 0~23 点 的对话消息量分布" />}>
+            <UsageHeatmap data={extraData?.activity_heatmap || []} />
           </Card>
         </Col>
       </Row>
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col span={24}>
-          <Card title={<StatisticTitle title="用户留存率趋势" tip="每周末活跃用户中下一周仍活跃的比例" />}>
-            {retentionTrend.length > 0 ? <Line data={retentionTrend} xField="date" yField="value" height={300} smooth /> : <EmptyChart />}
+          <Card title={<StatisticTitle title="活跃用户排名 TOP10" tip="按消息量统计最活跃的用户排行（含部门与活跃度）" />}>
+            {(extraData?.active_users || []).length > 0 ? (
+              <Table
+                dataSource={(extraData.active_users || []).map((r: any, i: number) => ({ ...r, key: String(i + 1) }))}
+                rowKey="key"
+                size="small"
+                pagination={{ pageSize: 10, showSizeChanger: true, showQuickJumper: true, showTotal: (total: number) => `共 ${total} 条` }}
+                scroll={{ y: 340 }}
+                locale={{ emptyText: <Empty description="暂无数据" /> }}
+                columns={[
+                  { title: '排名', dataIndex: 'key', key: 'rank', width: 60 },
+                  { title: '用户', dataIndex: 'name', key: 'name', ellipsis: true },
+                  { title: '部门', dataIndex: 'department', key: 'department', width: 120, render: (v: string) => v || '-' },
+                  { title: '会话数', dataIndex: 'sessions', key: 'sessions', width: 100 },
+                  { title: '消息数', dataIndex: 'messages', key: 'messages', width: 100, sorter: (a: any, b: any) => b.messages - a.messages },
+                  { title: '活跃度', dataIndex: 'activity', key: 'activity', width: 140,
+                    render: (v: number) => v != null ? <Progress percent={v} size="small" /> : '-' },
+                ]}
+              />
+            ) : (
+              <EmptyChart />
+            )}
           </Card>
         </Col>
       </Row>
@@ -795,20 +1396,34 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> =
     storage_usage_rate: number | null;
     api_call_trend: Array<{ timestamp: string; count: number }>;
   } | null>(null);
+  const [resourceMetrics, setResourceMetrics] = useState<{
+    cpu_trend: Array<{ value: number }>;
+    memory_trend: Array<{ value: number }>;
+    disk_trend: Array<{ value: number }>;
+    network_trend: Array<{ value: number }>;
+  } | null>(null);
+  const [opsDist, setOpsDist] = useState<{
+    service_dist: Array<{ service: string; count: number }>;
+    error_types: Array<{ type: string; count: number }>;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     const load = async () => {
       setLoading(true);
       try {
-        // 平均延迟走 overview；其余 4 个指标走 ops 系统监控端点
-        const [ov, sys] = await Promise.all([
+        // 平均延迟走 overview；其余指标走 ops 系统监控端点
+        const [ov, sys, res, dist] = await Promise.all([
           analyticsApi.getOverview(timeParams),
           opsApi.getSystemMetrics({ hours }),
+          opsApi.getResourceMetrics({ hours }),
+          analyticsApi.getOpsDist(),
         ]);
         setOverview(ov.data.data);
         setSystemMetrics(sys.data?.data || null);
-      } catch {} finally {
+        setResourceMetrics(res.data?.data || null);
+        setOpsDist(dist.data?.data || null);
+      } catch { message.error('看板数据加载失败，请刷新重试'); } finally {
         setLoading(false);
       }
     };
@@ -838,47 +1453,52 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> =
     time: fmtTime(p.timestamp, 'MM-DD HH:mm'),
     count: Number(p.count.toFixed(2)),
   }));
+  // 系统指标 KPI 派生：API 调用量 / 平均响应 / 可用性
+  const apiTotal = Math.round((systemMetrics?.api_call_trend || []).reduce((s, p) => s + Number(p.count || 0), 0));
+  const apiSpark = (systemMetrics?.api_call_trend || []).map((p) => Number(p.count || 0));
+  const availability = systemMetrics?.error_rate != null ? Math.round((1 - systemMetrics.error_rate) * 10000) / 100 : null;
 
   return (
     <div>
       <Row gutter={[16, 16]}>
         <Col span={6}>
-          <Card style={{ borderLeft: '3px solid #1677ff' }}>
-            <Statistic
-              title={<StatisticTitle title="平均延迟" tip="assistant 消息平均生成耗时" />}
-              value={overview?.quality?.avg_latency_ms != null ? `${overview.quality.avg_latency_ms}ms` : '--'}
-              prefix={<ThunderboltOutlined style={{ color: '#1677ff' }} />}
-            />
-          </Card>
+          <KpiStatCard
+            title="API 调用量"
+            tip={`HTTP 请求速率（最近 ${hours} 小时）累计`}
+            value={apiTotal.toLocaleString()}
+            unit="次"
+            spark={apiSpark}
+            deltaPct={trendDeltaPct(apiSpark)}
+            deltaLabel="本周期"
+            color="var(--accent-primary)"
+          />
         </Col>
         <Col span={6}>
-          <Card style={{ borderLeft: '3px solid #ff4d4f' }}>
-            <Statistic
-              title={<StatisticTitle title="错误率" tip="5xx 错误占比（5 分钟瞬时速率）" />}
-              value={systemMetrics?.error_rate != null ? `${(systemMetrics.error_rate * 100).toFixed(2)}%` : '--'}
-              prefix={<AlertOutlined style={{ color: '#ff4d4f' }} />}
-              valueStyle={{ color: '#ff4d4f' }}
-            />
-          </Card>
+          <KpiStatCard
+            title="平均响应"
+            tip="assistant 消息平均生成耗时"
+            value={overview?.quality?.avg_latency_ms != null ? overview.quality.avg_latency_ms : '--'}
+            unit={overview?.quality?.avg_latency_ms != null ? 'ms' : ''}
+            color="var(--status-success)"
+          />
         </Col>
         <Col span={6}>
-          <Card style={{ borderLeft: '3px solid #52c41a' }}>
-            <Statistic
-              title={<StatisticTitle title="存储使用量" tip="PostgreSQL 数据库存储大小" />}
-              value={systemMetrics?.storage_usage_bytes != null ? formatBytes(systemMetrics.storage_usage_bytes) : '--'}
-              prefix={<DatabaseOutlined style={{ color: '#52c41a' }} />}
-            />
-          </Card>
+          <KpiStatCard
+            title="可用性"
+            tip="1 - 错误率（5 分钟瞬时速率）"
+            value={availability != null ? `${availability.toFixed(2)}` : '--'}
+            unit={availability != null ? '%' : ''}
+            color="var(--accent-teal)"
+          />
         </Col>
         <Col span={6}>
-          <Card style={{ borderLeft: '3px solid #722ed1' }}>
-            <Statistic
-              title={<StatisticTitle title="存储使用率" tip="宿主机文件系统使用率（过滤 tmpfs/overlay）" />}
-              value={systemMetrics?.storage_usage_rate != null ? `${(systemMetrics.storage_usage_rate * 100).toFixed(2)}%` : '--'}
-              prefix={<DatabaseOutlined style={{ color: '#722ed1' }} />}
-              valueStyle={{ color: '#722ed1' }}
-            />
-          </Card>
+          <KpiStatCard
+            title="错误率"
+            tip="5xx 错误占比（5 分钟瞬时速率）"
+            value={systemMetrics?.error_rate != null ? `${(systemMetrics.error_rate * 100).toFixed(2)}` : '--'}
+            unit={systemMetrics?.error_rate != null ? '%' : ''}
+            color="var(--status-error)"
+          />
         </Col>
       </Row>
 
@@ -900,20 +1520,120 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> =
           </Card>
         </Col>
       </Row>
+
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        <Col span={12}>
+          <Card title={<StatisticTitle title="服务调用分布" tip={'按请求路径聚合的调用量 TOP10（5 分钟速率，来自 Prometheus）'} />}>
+            {(opsDist?.service_dist || []).length > 0 ? (
+              <Column
+                data={(opsDist?.service_dist || []).map((r) => ({ service: r.service, count: r.count }))}
+                xField="service"
+                yField="count"
+                height={300}
+                label={{ position: 'top' }}
+                xAxis={{ label: { autoRotate: true, autoHide: true } }}
+              />
+            ) : (
+              <EmptyChart />
+            )}
+          </Card>
+        </Col>
+        <Col span={12}>
+          <Card title={<StatisticTitle title="错误类型分布" tip={'按业务归因分类（超时/参数校验失败/权限不足/服务不可用/其他，5 分钟速率）'} />}>
+            {(opsDist?.error_types || []).length > 0 ? (
+              <Bar
+                data={(opsDist?.error_types || []).map((r) => ({ type: r.type, count: r.count }))}
+                xField="count"
+                yField="type"
+                height={300}
+                label={{ position: 'right' }}
+                colorField={(d: any) =>
+                  ['超时', '服务不可用'].includes(String(d.type)) ? 'var(--status-error, #ff4d4f)'
+                  : String(d.type) === '参数校验失败' ? 'var(--status-warning, #faad14)'
+                  : String(d.type) === '权限不足' ? 'var(--status-info, #2D4A7E)'
+                  : 'var(--text-tertiary, #8E8E9E)'
+                }
+              />
+            ) : (
+              <EmptyChart />
+            )}
+          </Card>
+        </Col>
+      </Row>
+
+      <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
+        <Col span={24}>
+          <Card title={<StatisticTitle title="资源使用率" tip={'CPU / 内存 / 磁盘 / 网络 最近 ' + hours + ' 小时末点值（来自 /ops/monitoring/resources）'} />}>
+            <ResourceUsage resourceMetrics={resourceMetrics} />
+          </Card>
+        </Col>
+      </Row>
     </div>
+  );
+};
+
+// ==================== Tab 5.5: 资源使用率 ====================
+const ResourceUsage: React.FC<{ resourceMetrics: Record<string, Array<{ value: number }>> | null }> = ({ resourceMetrics }) => {
+  const last = (k: string): number | null => {
+    const arr = resourceMetrics?.[k];
+    if (!arr || arr.length === 0) return null;
+    return arr[arr.length - 1]?.value ?? null;
+  };
+  const cpu = last('cpu_trend');
+  const mem = last('memory_trend');
+  const disk = last('disk_trend');
+  const net = last('network_trend');
+  // disk_trend 为 0~1 比例 → 直接转百分数；cpu 为容器 CPU 秒速率 → 单核占比近似（上限 100%）
+  const cpuPct = cpu != null ? Math.min(100, Math.round(cpu * 100)) : null;
+  const diskPct = disk != null ? Math.min(100, Math.round(disk * 100)) : null;
+  const items = [
+    { label: 'CPU 使用率', pct: cpuPct },
+    { label: '磁盘使用率', pct: diskPct },
+    { label: '内存用量', pct: null, raw: mem != null ? formatBytes(mem) : null },
+    { label: '网络吞吐', pct: null, raw: net != null ? `${formatBytes(net)}/s` : null },
+  ];
+  return (
+    <Row gutter={16}>
+      {items.map((it) => {
+        const pct = it.pct;
+        const status = pct == null ? undefined : pct > 70 ? 'exception' : pct > 50 ? 'active' : 'success';
+        return (
+          <Col span={6} key={it.label}>
+            <div style={{ background: 'var(--accent-primary-soft, #F3F5F9)', borderRadius: 8, padding: '12px 16px' }}>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>{it.label}</div>
+              {pct != null
+                ? <Progress percent={pct} size="small" status={status} />
+                : it.raw != null
+                  ? <div style={{ fontSize: 18, fontWeight: 600 }}>{it.raw}</div>
+                  : <div style={{ color: '#999', fontSize: 13 }}>暂无数据</div>}
+            </div>
+          </Col>
+        );
+      })}
+    </Row>
   );
 };
 
 // ==================== 主页面 ====================
 export default function AnalyticsPage() {
+  const authUser = useAuthStore((s) => s.user);
+  // 非超管且无租户：后端 analytics 查询返回空集，给出明确提示而非"静默无数据"
+  const noTenantScope = !!authUser && authUser.role !== 'super_admin' && !authUser.tenant_id;
   const [timeRange, setTimeRange] = useState<TimeRange>([dayjs().subtract(6, 'day'), dayjs()]);
   const [refreshKey, setRefreshKey] = useState(0);
   const [lastUpdate, setLastUpdate] = useState<Dayjs>(dayjs());
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [activeTabKey, setActiveTabKey] = useState('knowledge');
+  const [activeTabKey, setActiveTabKey] = useState(() => {
+    // 支持 ?tab=xxx 直达指定页签（如运维面板跳转 ?tab=custom）
+    if (typeof window !== 'undefined') {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t && ['knowledge', 'chat', 'quality', 'user', 'system', 'custom'].includes(t)) return t;
+    }
+    return 'knowledge';
+  });
   const fullscreenRef = React.useRef<HTMLDivElement>(null);
   // tabKeys 必须在使用它的 useState 初始化器之前声明，避免 TDZ 错误
-  const tabKeys = ['knowledge', 'chat', 'quality', 'user', 'system'];
+  const tabKeys = ['knowledge', 'chat', 'quality', 'user', 'system', 'custom'];
   // 可定制看板
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [visibleTabs, setVisibleTabs] = useState<string[]>(() => {
@@ -993,27 +1713,69 @@ export default function AnalyticsPage() {
     setLastUpdate(dayjs());
   };
 
-  // 导出 Excel
-  const [exporting, setExporting] = useState(false);
-  const handleExport = async () => {
-    setExporting(true);
+  // v2 运营周报导出抽屉
+  const [reportOpen, setReportOpen] = useState(false);
+  const [reportType, setReportType] = useState('weekly');
+  const [reportFormat, setReportFormat] = useState('docx');
+  const [reportGenerating, setReportGenerating] = useState(false);
+  const [reports, setReports] = useState<any[]>([]);
+  // v2 增强：数据范围多选 / 模板选择 / 包含内容勾选
+  const [reportScope, setReportScope] = useState<string[]>(['knowledge', 'chat', 'quality', 'user', 'system']);
+  const [reportTemplate, setReportTemplate] = useState('standard');
+  const [reportInclude, setReportInclude] = useState<string[]>(['kpi', 'charts', 'top', 'detail']);
+
+  const loadReports = async () => {
     try {
-      const res = await analyticsApi.exportData({
+      const res = await analyticsApi.listReports({ page: 1, page_size: 10 });
+      setReports(res.data?.data?.items || []);
+    } catch { /* 静默 */ }
+  };
+
+  const openReportDrawer = () => {
+    setReportOpen(true);
+    loadReports();
+  };
+
+  const handleGenerateReport = async () => {
+    setReportGenerating(true);
+    try {
+      const res = await analyticsApi.generateReport({
+        report_type: reportType,
         start_date: timeRange[0].format('YYYY-MM-DD'),
         end_date: timeRange[1].format('YYYY-MM-DD'),
+        format: reportFormat,
+        template_name: reportTemplate,
+        scope: reportScope.join(','),
+        include: reportInclude.join(','),
       });
-      const blob = new Blob([res.data], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      message.success('周报生成任务已提交，正在生成...');
+      // 轮询状态
+      const rid = res.data?.data?.report_id;
+      if (rid) {
+        setTimeout(async () => {
+          await loadReports();
+          message.success('周报已生成，可下载');
+        }, 3000);
+      }
+    } catch {
+      message.error('周报生成失败');
+    } finally {
+      setReportGenerating(false);
+    }
+  };
+
+  const handleDownloadReport = async (reportId: string, format: string) => {
+    try {
+      const res = await analyticsApi.downloadReport(reportId);
+      const blob = new Blob([res.data]);
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `analytics_${timeRange[0].format('YYYYMMDD')}_${timeRange[1].format('YYYYMMDD')}.xlsx`;
+      a.download = `weekly_report_${reportId.slice(0, 8)}.${format}`;
       a.click();
       window.URL.revokeObjectURL(url);
-      message.success('导出成功');
     } catch {
-      message.error('导出失败');
-    } finally {
-      setExporting(false);
+      message.error('下载失败');
     }
   };
 
@@ -1027,11 +1789,12 @@ export default function AnalyticsPage() {
   }, []);
 
   const items = [
-    { key: 'knowledge', label: '知识库概览', children: <KnowledgeOverviewTab timeRange={timeRange} refreshKey={refreshKey} /> },
+    { key: 'knowledge', label: '知识分析', children: <KnowledgeOverviewTab timeRange={timeRange} refreshKey={refreshKey} /> },
     { key: 'chat', label: '对话分析', children: <ChatAnalysisTab timeRange={timeRange} refreshKey={refreshKey} /> },
-    { key: 'quality', label: '质量分析', children: <QualityAnalysisTab timeRange={timeRange} refreshKey={refreshKey} /> },
-    { key: 'user', label: '用户分析', children: <UserAnalysisTab timeRange={timeRange} refreshKey={refreshKey} /> },
-    { key: 'system', label: '系统监控', children: <SystemMonitorTab timeRange={timeRange} refreshKey={refreshKey} /> },
+    { key: 'quality', label: '质量评估', children: <QualityAnalysisTab timeRange={timeRange} refreshKey={refreshKey} /> },
+    { key: 'user', label: '用户活跃', children: <UserAnalysisTab timeRange={timeRange} refreshKey={refreshKey} /> },
+    { key: 'system', label: '系统指标', children: <SystemMonitorTab timeRange={timeRange} refreshKey={refreshKey} /> },
+    { key: 'custom', label: '自定义看板', children: <CustomDashboardTab timeRange={timeRange} refreshKey={refreshKey} /> },
   ];
 
   // 时段对比
@@ -1124,13 +1887,21 @@ export default function AnalyticsPage() {
   return (
     <div ref={fullscreenRef} style={isFullscreen ? { background: '#0a0e27', minHeight: '100vh', padding: 24 } : {}}>
       {!isFullscreen && (
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 16, flexWrap: 'nowrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0, whiteSpace: 'nowrap' }}>
             <h1 style={{ fontSize: 20, fontWeight: 600, margin: 0 }}>数据看板</h1>
             <Tooltip title={refreshTip}>
               <Button icon={<ReloadOutlined />} onClick={handleRefresh} size="small">刷新</Button>
             </Tooltip>
-            <Button icon={<DownloadOutlined />} onClick={handleExport} size="small" loading={exporting}>导出Excel</Button>
+            <Button
+              icon={<FileTextOutlined />}
+              onClick={openReportDrawer}
+              size="small"
+              type="primary"
+              ghost
+            >
+              生成周报
+            </Button>
             <Switch
               checked={compareMode}
               onChange={setCompareMode}
@@ -1165,7 +1936,7 @@ export default function AnalyticsPage() {
               自定义
             </Button>
           </div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 1, minWidth: 0, whiteSpace: 'nowrap' }}>
             {compareMode && (
               <>
                 <Text type="secondary" style={{ fontSize: 12 }}>时段B:</Text>
@@ -1178,6 +1949,7 @@ export default function AnalyticsPage() {
                   }}
                   size="small"
                   allowClear={false}
+                  style={{ width: 218 }}
                 />
               </>
             )}
@@ -1191,7 +1963,8 @@ export default function AnalyticsPage() {
               }}
               presets={datePresets}
               allowClear={false}
-              size={compareMode ? 'small' : 'middle'}
+              size="small"
+              style={{ width: 230 }}
             />
           </div>
         </div>
@@ -1217,6 +1990,15 @@ export default function AnalyticsPage() {
             退出大屏
           </Button>
         </div>
+      )}
+      {noTenantScope && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="当前账号未关联租户"
+          description="数据看板按租户隔离，未关联租户的账号看不到统计数据。请联系管理员为账号配置租户，或以超管账号查看全局数据。"
+        />
       )}
       <Tabs
         activeKey={isFullscreen ? activeTabKey : undefined}
@@ -1287,6 +2069,7 @@ export default function AnalyticsPage() {
                 quality: '质量分析',
                 user: '用户分析',
                 system: '系统监控',
+                custom: '自定义看板',
               };
               return (
                 <Checkbox key={k} value={k}>{labels[k] || k}</Checkbox>
@@ -1295,6 +2078,171 @@ export default function AnalyticsPage() {
           </Space>
         </Checkbox.Group>
       </Modal>
+
+      {/* v2 运营周报导出抽屉 */}
+      <Drawer
+        title="运营周报生成"
+        open={reportOpen}
+        onClose={() => setReportOpen(false)}
+        width={480}
+      >
+        <Space direction="vertical" size={16} style={{ width: '100%' }}>
+          <div>
+            <Text strong>报表周期</Text>
+            <div style={{ marginTop: 8 }}>
+              <Space>
+                {['daily', 'weekly', 'monthly'].map((t) => (
+                  <Tag
+                    key={t}
+                    color={reportType === t ? 'blue' : 'default'}
+                    style={{ cursor: 'pointer', padding: '4px 12px' }}
+                    onClick={() => setReportType(t)}
+                  >
+                    {t === 'daily' ? '日报' : t === 'weekly' ? '周报' : '月报'}
+                  </Tag>
+                ))}
+              </Space>
+            </div>
+          </div>
+          <div>
+            <Text strong>时间范围</Text>
+            <div style={{ marginTop: 8 }}>
+              <Text type="secondary">
+                {timeRange[0].format('YYYY-MM-DD')} ~ {timeRange[1].format('YYYY-MM-DD')}
+              </Text>
+            </div>
+          </div>
+          <div>
+            <Text strong>导出格式</Text>
+            <div style={{ marginTop: 8 }}>
+              <Space wrap>
+                {[
+                  { v: 'docx', label: 'Word (.docx)' },
+                  { v: 'pptx', label: 'PowerPoint (.pptx)' },
+                  { v: 'pdf', label: 'PDF (.pdf)' },
+                  { v: 'xlsx', label: 'Excel (.xlsx)' },
+                  { v: 'png', label: '图片 (.png)' },
+                ].map((f) => (
+                  <Tag
+                    key={f.v}
+                    color={reportFormat === f.v ? 'blue' : 'default'}
+                    style={{ cursor: 'pointer', padding: '4px 12px' }}
+                    onClick={() => setReportFormat(f.v)}
+                  >
+                    {f.label}
+                  </Tag>
+                ))}
+              </Space>
+            </div>
+          </div>
+          <div>
+            <Text strong>数据范围（多选）</Text>
+            <div style={{ marginTop: 8 }}>
+              <Checkbox.Group
+                value={reportScope}
+                onChange={(vals) => setReportScope(vals as string[])}
+                options={[
+                  { label: '知识库', value: 'knowledge' },
+                  { label: '对话', value: 'chat' },
+                  { label: '质量', value: 'quality' },
+                  { label: '用户', value: 'user' },
+                  { label: '系统', value: 'system' },
+                ]}
+              />
+            </div>
+          </div>
+          <div>
+            <Text strong>报表模板</Text>
+            <div style={{ marginTop: 8 }}>
+              <Space>
+                {[
+                  { v: 'simple', label: '简洁版' },
+                  { v: 'standard', label: '标准版' },
+                ].map((t) => (
+                  <Tag
+                    key={t.v}
+                    color={reportTemplate === t.v ? 'blue' : 'default'}
+                    style={{ cursor: 'pointer', padding: '4px 12px' }}
+                    onClick={() => setReportTemplate(t.v)}
+                  >
+                    {t.label}
+                  </Tag>
+                ))}
+              </Space>
+              <div style={{ marginTop: 6 }}>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  {reportTemplate === 'simple'
+                    ? '仅包含 知识分析 / 对话分析 / 质量评估 / 用户活跃 的主要指标'
+                    : '包含 知识分析 / 对话分析 / 质量评估 / 用户活跃 / 系统指标 的主要指标与列表数据'}
+                </Text>
+              </div>
+            </div>
+          </div>
+          <div>
+            <Text strong>包含内容</Text>
+            <div style={{ marginTop: 8 }}>
+              <Checkbox.Group
+                value={reportInclude}
+                onChange={(vals) => setReportInclude(vals as string[])}
+                options={[
+                  { label: 'KPI 摘要', value: 'kpi' },
+                  { label: '趋势图表', value: 'charts' },
+                  { label: 'TOP 排行', value: 'top' },
+                  { label: '明细数据', value: 'detail' },
+                ]}
+              />
+            </div>
+          </div>
+          <Button
+            type="primary"
+            icon={<FileTextOutlined />}
+            onClick={handleGenerateReport}
+            loading={reportGenerating}
+            block
+          >
+            生成周报
+          </Button>
+
+          <div>
+            <Text strong>历史周报</Text>
+            <div style={{ marginTop: 8, maxHeight: 320, overflowY: 'auto' }}>
+              {reports.length === 0 ? (
+                <Empty description="暂无周报记录" image={Empty.PRESENTED_IMAGE_SIMPLE} />
+              ) : (
+                reports.map((r: any) => (
+                  <Card key={r.id} size="small" style={{ marginBottom: 8 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div>
+                        <Text style={{ fontSize: 13 }}>
+                          {r.report_type === 'weekly' ? '周报' : r.report_type} · {r.format?.toUpperCase()}
+                        </Text>
+                        <br />
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          {r.period_start?.slice(0, 10)} ~ {r.period_end?.slice(0, 10)}
+                        </Text>
+                      </div>
+                      <Space>
+                        <Tag color={r.status === 'success' ? 'green' : r.status === 'failed' ? 'red' : 'blue'}>
+                          {r.status === 'success' ? '已完成' : r.status === 'failed' ? '失败' : '生成中'}
+                        </Tag>
+                        {r.status === 'success' && (
+                          <Button
+                            size="small"
+                            icon={<DownloadOutlined />}
+                            onClick={() => handleDownloadReport(r.id, r.format)}
+                          >
+                            下载
+                          </Button>
+                        )}
+                      </Space>
+                    </div>
+                  </Card>
+                ))
+              )}
+            </div>
+          </div>
+        </Space>
+      </Drawer>
     </div>
   );
 }

@@ -8,6 +8,7 @@
     <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap"></noscript>
   <link rel="stylesheet" href="design-system.css">
   <link rel="stylesheet" href="components.css">
+  <link rel="stylesheet" href="design-enhance.css">
   <style>
     /* ===== 页面级样式：数据看板 ===== */
 
@@ -338,9 +339,1048 @@
     /* 大屏模式按钮图标对齐 */
     .btn-ghost svg { width: 15px; height: 15px; }
 
+    /* ---- 折线图 ---- */
+    .line-chart { width: 100%; height: 240px; display: block; }
+    .line-chart .grid-line { stroke: var(--border-subtle); stroke-width: 1; }
+    .line-chart .axis-label { fill: var(--text-tertiary); font-size: 10px; font-family: var(--font-mono); }
+    .line-legend { display: flex; gap: var(--space-5); margin-top: var(--space-4); flex-wrap: wrap; }
+    .line-legend-item { display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-sm); color: var(--text-secondary); font-weight: var(--font-medium); }
+    .line-legend-item .line-legend-dot { width: 14px; height: 3px; border-radius: 2px; }
+    .line-legend-item .line-legend-val { color: var(--text-primary); font-family: var(--font-mono); font-weight: var(--font-semibold); margin-left: var(--space-1); }
+
+    /* ---- 雷达图 ---- */
+    .radar-wrap { display: flex; align-items: center; gap: var(--space-6); flex-wrap: wrap; }
+    .radar-chart { width: 220px; height: 220px; flex-shrink: 0; }
+    .radar-grid { fill: none; stroke: var(--border-subtle); stroke-width: 1; }
+    .radar-axis { stroke: var(--border-subtle); stroke-width: 1; stroke-dasharray: 2 3; }
+    .radar-data { fill: rgba(45,106,106,0.16); stroke: var(--accent-teal); stroke-width: 1.8; stroke-linejoin: round; }
+    .radar-dot { fill: var(--accent-teal); }
+    .radar-axis-label { fill: var(--text-secondary); font-size: 11px; font-weight: var(--font-semibold); font-family: var(--font-body); }
+    .radar-legend { display: flex; flex-direction: column; gap: var(--space-3); flex: 1; min-width: 150px; }
+    .radar-legend-item { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
+    .radar-legend-name { font-size: var(--text-sm); color: var(--text-secondary); font-weight: var(--font-medium); }
+    .radar-legend-score { font-size: var(--text-sm); color: var(--text-primary); font-family: var(--font-mono); font-weight: var(--font-semibold); }
+
+    /* ---- 热力图 ---- */
+    .heatmap { display: grid; grid-template-columns: 24px repeat(24, 1fr); gap: 2px; }
+    .heatmap-label-y { font-size: var(--text-xs); color: var(--text-tertiary); display: flex; align-items: center; justify-content: center; }
+    .heatmap-axis-x { font-size: var(--text-xs); color: var(--text-tertiary); text-align: center; font-family: var(--font-mono); padding: 2px 0; }
+    .heatmap-cell { height: 16px; border-radius: 2px; transition: transform var(--transition-fast); }
+    .heatmap-cell:hover { transform: scale(1.3); }
+    .heatmap-legend { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-4); font-size: var(--text-xs); color: var(--text-tertiary); }
+    .heatmap-legend-scale { display: flex; gap: 2px; }
+    .heatmap-legend-scale span { width: 14px; height: 14px; border-radius: 2px; }
+
+    /* ---- 案例列表 ---- */
+    .case-list { display: flex; flex-direction: column; gap: var(--space-3); }
+    .case-item { display: flex; align-items: center; gap: var(--space-4); padding: var(--space-3) var(--space-4); border: 1px solid var(--border-subtle); border-radius: var(--radius-md); transition: all var(--transition-fast); }
+    .case-item:hover { border-color: var(--border-default); background: var(--bg-hover); }
+    .case-summary { flex: 1; min-width: 0; }
+    .case-title { font-size: var(--text-sm); color: var(--text-primary); font-weight: var(--font-medium); }
+    .case-desc { font-size: var(--text-xs); color: var(--text-tertiary); margin-top: 2px; }
+    .case-score { font-family: var(--font-mono); font-size: var(--text-lg); font-weight: var(--font-semibold); flex-shrink: 0; }
+    .case-score.low { color: var(--status-error); }
+    .case-score.mid { color: var(--status-warning); }
+
+    /* ---- 资源进度条 ---- */
+    .resource-list { display: flex; flex-direction: column; gap: var(--space-5); }
+    .resource-item { display: flex; flex-direction: column; gap: var(--space-2); }
+    .resource-head { display: flex; align-items: center; justify-content: space-between; }
+    .resource-name { font-size: var(--text-sm); color: var(--text-primary); font-weight: var(--font-medium); }
+    .resource-value { font-size: var(--text-sm); font-family: var(--font-mono); font-weight: var(--font-semibold); }
+    .resource-track { height: 10px; background: var(--bg-subtle); border-radius: var(--radius-full); overflow: hidden; }
+    .resource-fill { height: 100%; border-radius: var(--radius-full); transition: width var(--transition-slow); }
+
+    /* ---- 表格容器 ---- */
+    .table-wrap { overflow-x: auto; }
+    .rank-cell { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: var(--radius-sm); background: var(--bg-subtle); color: var(--text-tertiary); font-size: var(--text-xs); font-weight: var(--font-semibold); font-family: var(--font-mono); }
+    .rank-cell.top1 { background: var(--accent-primary); color: var(--text-inverse); }
+    .rank-cell.top2 { background: var(--accent-teal); color: var(--text-inverse); }
+    .rank-cell.top3 { background: var(--accent-gold); color: var(--text-inverse); }
+    .score-badge { font-family: var(--font-mono); font-weight: var(--font-semibold); font-size: var(--text-sm); }
+    .score-badge.high { color: var(--status-success); }
+    .score-badge.mid { color: var(--status-warning); }
+    .score-badge.low { color: var(--status-error); }
+
+    /* ---- Tab 面板切换 ---- */
+    .tab-panel { animation: fadeIn 0.25s ease both; }
+
     /* 响应式：窄屏图表单列 */
     @media (max-width: 1100px) {
       .chart-grid { grid-template-columns: 1fr; }
+      .radar-wrap { justify-content: center; }
+    }
+
+    /* ===== 自定义看板 Tab ===== */
+    .custom-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: var(--space-4);
+      flex-wrap: wrap;
+      margin-bottom: var(--space-6);
+    }
+    .custom-title {
+      font-family: var(--font-display);
+      font-size: var(--text-2xl);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      margin: 0;
+      line-height: 1.2;
+    }
+    .custom-subtitle {
+      font-size: var(--text-md);
+      color: var(--text-tertiary);
+      margin-top: var(--space-1);
+      font-weight: var(--font-normal);
+    }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: var(--space-4);
+    }
+    .section-title {
+      font-family: var(--font-display);
+      font-size: var(--text-lg);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      margin: 0;
+    }
+
+    /* 预设看板卡片 */
+    .preset-card {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+      padding: var(--space-5);
+    }
+    .preset-thumb {
+      width: 160px;
+      height: 100px;
+      margin-inline: auto;
+      border-radius: var(--radius-md);
+      background: var(--bg-subtle);
+      padding: var(--space-2);
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      grid-template-rows: 1fr 1fr;
+      gap: 4px;
+    }
+    .preset-thumb-block {
+      border-radius: var(--radius-sm);
+      background: var(--accent-primary-soft);
+    }
+    .preset-thumb-block.alt-2 { background: var(--status-success-bg); }
+    .preset-thumb-block.alt-3 { background: var(--status-warning-bg); }
+    .preset-thumb-block.alt-4 { background: var(--status-info-bg); }
+    .preset-thumb-chart {
+      grid-column: 1 / -1;
+      grid-row: 2 / 3;
+      border-radius: var(--radius-sm);
+      background: linear-gradient(to top, var(--accent-teal) 0%, rgba(45,106,106,0.18) 100%);
+    }
+    .preset-name {
+      font-family: var(--font-display);
+      font-size: var(--text-lg);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+    .preset-desc {
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      line-height: 1.5;
+      margin: 0;
+    }
+    .preset-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: var(--space-1);
+    }
+    .preset-foot {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      margin-top: auto;
+      padding-top: var(--space-1);
+    }
+
+    /* 我的看板 */
+    .my-board-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: var(--card-gap);
+    }
+    .my-board-card {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-4);
+      padding: var(--space-5);
+    }
+    .board-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+    }
+    .board-name {
+      font-family: var(--font-display);
+      font-size: var(--text-md);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+    .board-time {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      font-family: var(--font-mono);
+      white-space: nowrap;
+    }
+    .mini-kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: var(--space-2);
+    }
+    .mini-kpi {
+      background: var(--bg-subtle);
+      border-radius: var(--radius-md);
+      padding: var(--space-3);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      border-left: 3px solid var(--accent-primary);
+    }
+    .mini-kpi.accent-teal { border-left-color: var(--accent-teal); }
+    .mini-kpi.accent-gold { border-left-color: var(--accent-gold); }
+    .mini-kpi.accent-success { border-left-color: var(--status-success); }
+    .mini-kpi-num {
+      font-family: var(--font-display);
+      font-size: var(--text-xl);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      line-height: 1;
+    }
+    .mini-kpi-label {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      font-weight: var(--font-medium);
+    }
+    .mini-bar-chart {
+      display: flex;
+      align-items: flex-end;
+      gap: 4px;
+      height: 48px;
+      padding: var(--space-2);
+      background: var(--bg-subtle);
+      border-radius: var(--radius-md);
+    }
+    .mini-bar {
+      flex: 1;
+      background: linear-gradient(to top, var(--accent-primary) 0%, var(--accent-primary-hover) 100%);
+      border-radius: 3px 3px 0 0;
+    }
+    .board-foot {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      padding-top: var(--space-3);
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    /* 看板编辑器组件库 */
+    .editor-comp-list {
+      display: flex;
+      gap: var(--space-3);
+      overflow-x: auto;
+      padding-bottom: var(--space-2);
+    }
+    .editor-comp {
+      flex: 0 0 168px;
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+      padding: var(--space-4);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      background: var(--bg-subtle);
+      transition: all var(--transition-fast);
+    }
+    .editor-comp:hover {
+      border-color: var(--border-default);
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-sm);
+    }
+    .editor-comp-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: var(--radius-md);
+      background: var(--accent-primary-soft);
+      color: var(--accent-primary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .editor-comp-icon svg { width: 18px; height: 18px; }
+    .editor-comp-name {
+      font-size: var(--text-sm);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+    .editor-comp-desc {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      line-height: 1.4;
+    }
+
+    /* 响应式：自定义看板窄屏单列 */
+    @media (max-width: 1100px) {
+      .preset-grid { grid-template-columns: 1fr; }
+      .my-board-grid { grid-template-columns: 1fr; }
+    }
+
+    /* ============================================================
+       Feature 1: 日期范围选择器栏
+       ============================================================ */
+    .date-range-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-4);
+      margin-bottom: var(--space-4);
+      flex-wrap: wrap;
+    }
+    .date-range-bar-left {
+      display: flex;
+      align-items: center;
+      gap: var(--space-4);
+      flex-wrap: wrap;
+    }
+    .date-range-display {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+      font-family: var(--font-mono);
+      white-space: nowrap;
+    }
+    .range-btn-group {
+      display: flex;
+      gap: 4px;
+      background: var(--bg-subtle);
+      padding: 4px;
+      border-radius: var(--radius-md);
+    }
+    .range-btn {
+      padding: 6px 16px;
+      font-size: var(--text-base);
+      border: none;
+      background: transparent;
+      border-radius: var(--radius-md);
+      cursor: pointer;
+      color: var(--text-secondary);
+      transition: all var(--transition-fast);
+      white-space: nowrap;
+    }
+    .range-btn:hover { color: var(--text-primary); }
+    .range-btn.active {
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-sm);
+      color: var(--accent-primary);
+      font-weight: var(--font-semibold);
+    }
+    .date-range-bar-right {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+    }
+    .btn-report-primary {
+      background: var(--accent-primary);
+      color: var(--text-inverse);
+      padding: 8px 20px;
+      border-radius: var(--radius-md);
+      font-size: var(--text-base);
+      font-weight: var(--font-semibold);
+      border: none;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+      transition: background var(--transition-fast);
+    }
+    .btn-report-primary:hover { background: var(--accent-primary-hover); }
+    .btn-custom-board {
+      border: 1px solid var(--border-default);
+      color: var(--text-secondary);
+      background: transparent;
+      padding: 8px 16px;
+      border-radius: var(--radius-md);
+      font-size: var(--text-base);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+    }
+    .btn-custom-board:hover { border-color: var(--border-strong); color: var(--text-primary); }
+
+    /* ============================================================
+       Feature 2: KPI 卡片可点击 + 下钻弹窗
+       ============================================================ */
+    .stat-card.kpi-stat {
+      cursor: pointer;
+      transition: box-shadow var(--transition-fast), transform var(--transition-fast);
+    }
+    .stat-card.kpi-stat:hover {
+      box-shadow: var(--shadow-md);
+      transform: translateY(-1px);
+    }
+
+    .kpi-drilldown-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(26, 26, 46, 0.4);
+      backdrop-filter: blur(2px);
+      -webkit-backdrop-filter: blur(2px);
+      z-index: 200;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .kpi-drilldown-modal {
+      background: var(--bg-surface);
+      border-radius: var(--radius-xl);
+      box-shadow: var(--shadow-xl);
+      width: 720px;
+      max-width: 92vw;
+      max-height: 80vh;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .drilldown-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: var(--space-5) var(--space-6);
+      border-bottom: 1px solid var(--border-default);
+    }
+    .drilldown-header h3 {
+      font-family: var(--font-display);
+      font-size: var(--text-xl);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      margin: 0;
+    }
+    .drilldown-close {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-full);
+      border: none;
+      background: transparent;
+      font-size: 20px;
+      color: var(--text-tertiary);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background var(--transition-fast);
+      line-height: 1;
+    }
+    .drilldown-close:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .drilldown-summary {
+      display: flex;
+      gap: 12px;
+      padding: var(--space-4) var(--space-6);
+    }
+    .mini-kpi {
+      flex: 1;
+      background: var(--bg-subtle);
+      border-radius: var(--radius-md);
+      padding: var(--space-3);
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-1);
+    }
+    .mini-label {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+    }
+    .mini-value {
+      font-family: var(--font-display);
+      font-size: var(--text-xl);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+    .drilldown-table {
+      flex: 1;
+      overflow: auto;
+      padding: 0 var(--space-6);
+    }
+    .drilldown-table table {
+      width: 100%;
+      font-size: var(--text-base);
+      border-collapse: collapse;
+    }
+    .drilldown-table th {
+      text-align: left;
+      padding: 8px 12px;
+      color: var(--text-tertiary);
+      font-weight: var(--font-semibold);
+      border-bottom: 1px solid var(--border-default);
+      position: sticky;
+      top: 0;
+      background: var(--bg-surface);
+    }
+    .drilldown-table td {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+    }
+    .drilldown-table tbody tr:hover td { background: var(--bg-hover); }
+    .drilldown-footer {
+      border-top: 1px solid var(--border-default);
+      padding: var(--space-2) var(--space-6);
+    }
+
+    /* ============================================================
+       Feature 3: 周报导出抽屉
+       ============================================================ */
+    .report-drawer-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(26, 26, 46, 0.3);
+      z-index: 200;
+      transition: opacity 0.2s ease;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .report-drawer-overlay.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .report-drawer {
+      position: fixed;
+      right: 0;
+      top: 0;
+      bottom: 0;
+      width: 480px;
+      max-width: 92vw;
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-xl);
+      z-index: 201;
+      transform: translateX(100%);
+      transition: transform 0.3s ease;
+      display: flex;
+      flex-direction: column;
+    }
+    .report-drawer.open { transform: translateX(0); }
+    .drawer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: var(--space-5) var(--space-6);
+      border-bottom: 1px solid var(--border-default);
+    }
+    .drawer-header h3 {
+      font-family: var(--font-display);
+      font-size: var(--text-xl);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      margin: 0;
+    }
+    .drawer-close {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-full);
+      border: none;
+      background: transparent;
+      font-size: 20px;
+      color: var(--text-tertiary);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: background var(--transition-fast);
+      line-height: 1;
+    }
+    .drawer-close:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: var(--space-6);
+    }
+    .form-section { margin-bottom: var(--space-5); }
+    .form-label {
+      font-size: var(--text-base);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      margin-bottom: var(--space-2);
+      display: block;
+    }
+    .period-tabs {
+      display: flex;
+      gap: 4px;
+      background: var(--bg-subtle);
+      padding: 4px;
+      border-radius: var(--radius-md);
+    }
+    .period-tab {
+      padding: 6px 16px;
+      font-size: var(--text-base);
+      border: none;
+      background: transparent;
+      border-radius: var(--radius-md);
+      cursor: pointer;
+      color: var(--text-secondary);
+      transition: all var(--transition-fast);
+    }
+    .period-tab:hover { color: var(--text-primary); }
+    .period-tab.active {
+      background: var(--bg-surface);
+      box-shadow: var(--shadow-sm);
+      color: var(--accent-primary);
+      font-weight: var(--font-semibold);
+    }
+    .date-range {
+      display: flex;
+      align-items: center;
+    }
+    .date-input {
+      width: 130px;
+      height: 36px;
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      padding: 0 12px;
+      font-size: var(--text-base);
+      color: var(--text-primary);
+      background: var(--bg-surface);
+      outline: none;
+      transition: border-color var(--transition-fast);
+    }
+    .date-input:focus { border-color: var(--border-focus); }
+    .date-sep {
+      font-size: var(--text-base);
+      color: var(--text-tertiary);
+      margin: 0 var(--space-2);
+    }
+    .scope-tags {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .scope-tag {
+      padding: 4px 12px;
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-full);
+      font-size: var(--text-sm);
+      cursor: pointer;
+      color: var(--text-secondary);
+      background: var(--bg-surface);
+      transition: all var(--transition-fast);
+      user-select: none;
+    }
+    .scope-tag:hover { border-color: var(--border-strong); }
+    .scope-tag.active {
+      background: var(--accent-primary);
+      border-color: var(--accent-primary);
+      color: var(--text-inverse);
+    }
+    .template-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .template-card {
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      padding: 12px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      transition: all var(--transition-fast);
+    }
+    .template-card:hover { border-color: var(--border-strong); }
+    .template-card.selected {
+      border-color: var(--accent-primary);
+      background: rgba(45, 59, 94, 0.04);
+    }
+    .template-card input[type="radio"] { display: none; }
+    .template-info { display: flex; flex-direction: column; gap: 2px; }
+    .template-name {
+      font-size: var(--text-base);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+    .template-desc {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+    }
+    .format-list {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .format-option {
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      padding: 10px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      transition: all var(--transition-fast);
+    }
+    .format-option:hover { border-color: var(--border-strong); }
+    .format-option.selected {
+      border-color: var(--accent-primary);
+      background: rgba(45, 59, 94, 0.04);
+    }
+    .format-option input[type="radio"] { display: none; }
+    .format-icon { font-size: 20px; line-height: 1; }
+    .format-info { display: flex; flex-direction: column; gap: 1px; }
+    .format-name {
+      font-size: var(--text-base);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+    .format-hint {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+    }
+    .content-checks {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .check-item {
+      font-size: var(--text-base);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text-secondary);
+    }
+    .check-item input[type="checkbox"] { cursor: pointer; }
+    .history-collapse summary {
+      font-size: var(--text-base);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      cursor: pointer;
+      padding: var(--space-2) 0;
+      user-select: none;
+    }
+    .history-table {
+      width: 100%;
+      font-size: var(--text-sm);
+      border-collapse: collapse;
+      margin-top: var(--space-2);
+    }
+    .history-table th {
+      text-align: left;
+      padding: 6px 8px;
+      color: var(--text-tertiary);
+      font-weight: var(--font-semibold);
+      border-bottom: 1px solid var(--border-default);
+    }
+    .history-table td {
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+    }
+    .dl-btn {
+      padding: 2px 8px;
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-sm);
+      font-size: var(--text-sm);
+      cursor: pointer;
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      transition: all var(--transition-fast);
+    }
+    .dl-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+    .drawer-footer {
+      display: flex;
+      gap: 12px;
+      padding: var(--space-4) var(--space-6);
+      border-top: 1px solid var(--border-default);
+    }
+    .drawer-footer .btn-primary {
+      background: var(--accent-primary);
+      color: var(--text-inverse);
+      padding: 8px 24px;
+      border-radius: var(--radius-md);
+      font-size: var(--text-base);
+      font-weight: var(--font-semibold);
+      border: none;
+      cursor: pointer;
+      transition: background var(--transition-fast);
+    }
+    .drawer-footer .btn-primary:hover { background: var(--accent-primary-hover); }
+    .drawer-footer .btn-primary:disabled { opacity: 0.6; cursor: not-allowed; }
+    .drawer-footer .btn-ghost {
+      border: 1px solid var(--border-default);
+      color: var(--text-secondary);
+      background: transparent;
+      padding: 8px 24px;
+      border-radius: var(--radius-md);
+      font-size: var(--text-base);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+    }
+    .drawer-footer .btn-ghost:hover { border-color: var(--border-strong); color: var(--text-primary); }
+
+    /* 响应式：窄屏适配 */
+    @media (max-width: 768px) {
+      .date-range-bar { flex-direction: column; align-items: flex-start; }
+      .format-list { grid-template-columns: 1fr; }
+      .report-drawer { width: 100vw; }
+    }
+
+    /* ============================================================
+       新增数据区块：热门知识 / 满意度趋势 / 未命中问题 /
+       TTFT 排行 / 负面反馈 / 活跃用户排行 / 错误类型分布
+       ============================================================ */
+
+    /* ---- 区块标题右侧药丸标签 ---- */
+    .sec-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 10px;
+      border-radius: var(--radius-full);
+      background: var(--accent-teal);
+      color: var(--text-inverse);
+      font-size: var(--text-xs);
+      font-weight: var(--font-semibold);
+      line-height: 1.4;
+      white-space: nowrap;
+    }
+    .sec-pill.badge-count {
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-weight: var(--font-medium);
+    }
+
+    /* ---- 热门知识排行 ---- */
+    .hot-list { display: flex; flex-direction: column; }
+    .hot-item {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      padding: var(--space-2) var(--space-3);
+      border-radius: var(--radius-md);
+      transition: background var(--transition-fast);
+    }
+    .hot-item:hover { background: var(--bg-hover); }
+    .hot-rank {
+      width: 22px;
+      flex-shrink: 0;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      font-weight: var(--font-semibold);
+      color: var(--text-tertiary);
+    }
+    .hot-rank.top { color: #B7791F; font-weight: var(--font-bold); }
+    .hot-title {
+      font-size: var(--text-base);
+      color: var(--text-primary);
+      font-weight: var(--font-medium);
+      width: 210px;
+      flex-shrink: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .hot-bar {
+      flex: 1;
+      height: 6px;
+      background: var(--bg-subtle);
+      border-radius: 3px;
+      overflow: hidden;
+    }
+    .hot-bar-fill {
+      height: 100%;
+      background: var(--accent-teal);
+      border-radius: 3px;
+    }
+    .hot-count {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+      font-family: var(--font-mono);
+      font-weight: var(--font-medium);
+      width: 56px;
+      text-align: right;
+      flex-shrink: 0;
+    }
+
+    /* ---- 满意度趋势折线图 ---- */
+    .line-chart-sm { width: 100%; height: 180px; display: block; }
+    .line-chart-sm .grid-line { stroke: var(--border-subtle); stroke-width: 1; }
+    .line-chart-sm .axis-label { fill: var(--text-tertiary); font-size: 10px; font-family: var(--font-mono); }
+    .line-dot-label {
+      fill: var(--text-secondary);
+      font-size: 10px;
+      font-family: var(--font-mono);
+      font-weight: var(--font-medium);
+      text-anchor: middle;
+    }
+
+    /* ---- 未命中问题表格 ---- */
+    .rate-cell {
+      font-family: var(--font-mono);
+      font-weight: var(--font-semibold);
+    }
+    .rate-cell.low { color: #B91C1C; }
+    .rate-cell.mid { color: #B7791F; }
+
+    /* ---- TTFT 排行 ---- */
+    .ttft-cell {
+      font-family: var(--font-mono);
+      font-weight: var(--font-semibold);
+    }
+    .ttft-cell.fast { color: var(--status-success); }
+    .ttft-cell.normal { color: var(--text-secondary); }
+    .ttft-cell.slow { color: var(--status-warning); }
+
+    /* ---- 负面反馈 ---- */
+    .feedback-list { display: flex; flex-direction: column; gap: var(--space-3); }
+    .feedback-card {
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: var(--space-4);
+      background: var(--bg-surface);
+      transition: border-color var(--transition-fast);
+    }
+    .feedback-card:hover { border-color: var(--border-default); }
+    .feedback-stars {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      margin-bottom: var(--space-2);
+    }
+    .feedback-stars svg { width: 14px; height: 14px; }
+    .feedback-question {
+      font-size: var(--text-base);
+      color: var(--text-primary);
+      font-weight: var(--font-medium);
+    }
+    .feedback-comment {
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      margin-top: 4px;
+      line-height: 1.5;
+    }
+    .feedback-time {
+      font-size: var(--text-xs);
+      color: var(--text-tertiary);
+      margin-top: var(--space-2);
+      font-family: var(--font-mono);
+    }
+
+    /* ---- 活跃用户排行 ---- */
+    .user-rank-list { display: flex; flex-direction: column; }
+    .user-rank-item {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      padding: var(--space-2) var(--space-3);
+      border-radius: var(--radius-md);
+      transition: background var(--transition-fast);
+    }
+    .user-rank-item:hover { background: var(--bg-hover); }
+    .user-rank-no {
+      width: 22px;
+      flex-shrink: 0;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      font-weight: var(--font-semibold);
+      color: var(--text-tertiary);
+    }
+    .user-rank-no.top { color: #B7791F; font-weight: var(--font-bold); }
+    .user-avatar {
+      width: 28px;
+      height: 28px;
+      border-radius: var(--radius-full);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #fff;
+      font-size: var(--text-sm);
+      font-weight: var(--font-semibold);
+      flex-shrink: 0;
+    }
+    .user-info {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+      flex: 1;
+    }
+    .user-name {
+      font-size: var(--text-base);
+      color: var(--text-primary);
+      font-weight: var(--font-medium);
+    }
+    .user-dept { font-size: var(--text-sm); color: var(--text-tertiary); }
+    .user-bar {
+      flex: 1;
+      height: 6px;
+      background: var(--bg-subtle);
+      border-radius: var(--radius-full);
+      overflow: hidden;
+      min-width: 80px;
+    }
+    .user-bar-fill {
+      height: 100%;
+      background: var(--accent-primary);
+      border-radius: var(--radius-full);
+    }
+    .user-count {
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-weight: var(--font-medium);
+      width: 40px;
+      text-align: right;
+      flex-shrink: 0;
+    }
+
+    /* ---- 错误类型分布 ---- */
+    .err-list { display: flex; flex-direction: column; gap: var(--space-4); }
+    .err-item { display: flex; align-items: center; gap: var(--space-4); }
+    .err-label {
+      font-size: var(--text-base);
+      color: var(--text-primary);
+      font-weight: var(--font-medium);
+      width: 120px;
+      flex-shrink: 0;
+    }
+    .err-bar {
+      flex: 1;
+      height: 24px;
+      background: var(--bg-subtle);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .err-bar-fill {
+      height: 100%;
+      border-radius: 4px;
+      transition: width var(--transition-slow);
+    }
+    .err-count {
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      color: var(--text-primary);
+      font-weight: var(--font-semibold);
+      width: 48px;
+      text-align: right;
+      flex-shrink: 0;
+    }
+    .err-pct {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+      font-family: var(--font-mono);
+      width: 52px;
+      text-align: right;
+      flex-shrink: 0;
     }
   </style>
 </head>
@@ -351,6 +1391,10 @@
       <div class="sidebar-brand">
         <div class="sidebar-brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></div>
         <span class="sidebar-brand-text">企业智能助手</span>
+
+        <button class="sidebar-collapse-btn" type="button" title="折叠/展开侧边栏" aria-label="折叠侧边栏">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
       </div>
       <nav class="sidebar-nav">
         <div class="sidebar-group">
@@ -414,6 +1458,10 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
             <span class="icon-btn-badge"></span>
           </button>
+
+          <button class="theme-toggle-btn" id="themeToggleBtn" type="button" title="切换深色/浅色模式" aria-label="切换主题">
+            <svg id="themeToggleIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
           <!-- 用户头像 -->
           <div class="user-avatar">
             <div class="user-avatar-img">林</div>
@@ -440,15 +1488,16 @@
 
         <!-- Tab 栏 -->
         <div class="tabs">
-          <div class="tab-item active">知识分析</div>
-          <div class="tab-item">对话分析</div>
-          <div class="tab-item">质量评估</div>
-          <div class="tab-item">用户活跃</div>
-          <div class="tab-item">系统指标</div>
+          <div class="tab-item active" data-tab="knowledge">知识分析</div>
+          <div class="tab-item" data-tab="chat">对话分析</div>
+          <div class="tab-item" data-tab="quality">质量评估</div>
+          <div class="tab-item" data-tab="user">用户活跃</div>
+          <div class="tab-item" data-tab="system">系统指标</div>
+          <div class="tab-item" data-tab="custom">自定义看板</div>
         </div>
 
         <!-- ===== Tab 1: 知识分析（当前显示） ===== -->
-        <div class="tab-panel">
+        <div class="tab-panel" data-panel="knowledge">
           <!-- KPI 卡片行 -->
           <div class="grid grid-4">
             <!-- KPI 1: 知识总量 -->
@@ -735,45 +1784,2132 @@
                   <span class="keyword-count">180</span>
                 </div>
               </div>
+              <div class="pagination">
+                <div class="pagination-info">共 <strong>200</strong> 条记录，第 <strong>1</strong> / <strong>20</strong> 页</div>
+                <div class="pagination-controls">
+                  <select class="page-size-select">
+                    <option value="10" selected>10 条/页</option>
+                    <option value="20">20 条/页</option>
+                    <option value="50">50 条/页</option>
+                  </select>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+                  <button class="page-btn active">1</button>
+                  <button class="page-btn">2</button>
+                  <button class="page-btn">3</button>
+                  <button class="page-btn">4</button>
+                  <button class="page-btn">5</button>
+                  <span class="page-ellipsis">…</span>
+                  <button class="page-btn">20</button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+                  <div class="page-jumper">跳至<input type="text" value="1">页</div>
+                </div>
+              </div>
             </div>
 
           </div>
+
+          <!-- 新增：热门知识排行 -->
+          <div class="card chart-card">
+            <div class="chart-head">
+              <div>
+                <div class="chart-title">热门知识排行</div>
+                <div class="chart-sub">按被引用次数排序</div>
+              </div>
+              <span class="sec-pill">TOP 10</span>
+            </div>
+            <div class="hot-list">
+              <div class="hot-item">
+                <span class="hot-rank top">1</span>
+                <span class="hot-title">产品质量标准规范</span>
+                <div class="hot-bar"><div class="hot-bar-fill" style="width: 100%"></div></div>
+                <span class="hot-count">892</span>
+              </div>
+              <div class="hot-item">
+                <span class="hot-rank top">2</span>
+                <span class="hot-title">客户服务流程手册</span>
+                <div class="hot-bar"><div class="hot-bar-fill" style="width: 82.3%"></div></div>
+                <span class="hot-count">734</span>
+              </div>
+              <div class="hot-item">
+                <span class="hot-rank top">3</span>
+                <span class="hot-title">信息安全管理制度</span>
+                <div class="hot-bar"><div class="hot-bar-fill" style="width: 68.6%"></div></div>
+                <span class="hot-count">612</span>
+              </div>
+              <div class="hot-item">
+                <span class="hot-rank">4</span>
+                <span class="hot-title">供应商评估标准</span>
+                <div class="hot-bar"><div class="hot-bar-fill" style="width: 58.6%"></div></div>
+                <span class="hot-count">523</span>
+              </div>
+              <div class="hot-item">
+                <span class="hot-rank">5</span>
+                <span class="hot-title">新员工入职指南</span>
+                <div class="hot-bar"><div class="hot-bar-fill" style="width: 53.6%"></div></div>
+                <span class="hot-count">478</span>
+              </div>
+              <div class="hot-item">
+                <span class="hot-rank">6</span>
+                <span class="hot-title">数据分析报告模板</span>
+                <div class="hot-bar"><div class="hot-bar-fill" style="width: 45%"></div></div>
+                <span class="hot-count">401</span>
+              </div>
+              <div class="hot-item">
+                <span class="hot-rank">7</span>
+                <span class="hot-title">消防安全管理规定</span>
+                <div class="hot-bar"><div class="hot-bar-fill" style="width: 39.9%"></div></div>
+                <span class="hot-count">356</span>
+              </div>
+              <div class="hot-item">
+                <span class="hot-rank">8</span>
+                <span class="hot-title">知识产权保护办法</span>
+                <div class="hot-bar"><div class="hot-bar-fill" style="width: 32.4%"></div></div>
+                <span class="hot-count">289</span>
+              </div>
+              <div class="hot-item">
+                <span class="hot-rank">9</span>
+                <span class="hot-title">设备维护操作规程</span>
+                <div class="hot-bar"><div class="hot-bar-fill" style="width: 26.2%"></div></div>
+                <span class="hot-count">234</span>
+              </div>
+              <div class="hot-item">
+                <span class="hot-rank">10</span>
+                <span class="hot-title">员工行为准则</span>
+                <div class="hot-bar"><div class="hot-bar-fill" style="width: 20%"></div></div>
+                <span class="hot-count">178</span>
+              </div>
+            </div>
+          </div>
+
         </div>
 
-        <!--
-          ===== Tab 2: 对话分析 =====
-          设计意图：
-          - KPI 行：对话总会话数、日均会话、平均轮次、首Token延迟(ms)
-          - 图表区：会话量趋势折线图、按部门会话分布、对话满意度分布(饼图)、热门意图TOP10
-          - 用于衡量智能对话使用规模与体验质量
-        -->
+        <!-- ===== Tab 2: 对话分析 ===== -->
+        <div class="tab-panel" data-panel="chat" style="display:none">
+          <!-- KPI 卡片行 -->
+          <div class="grid grid-4">
+            <!-- KPI 1: 总对话数 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">总对话数</div>
+              <div class="stat-card-value">45,680<span class="unit">次</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                同比 +12.3%
+              </div>
+            </div>
+            <!-- KPI 2: 日均对话 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">日均对话</div>
+              <div class="stat-card-value">1,482<span class="unit">次</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                同比 +8.7%
+              </div>
+            </div>
+            <!-- KPI 3: 平均轮次 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">平均轮次</div>
+              <div class="stat-card-value">3.2<span class="unit">轮</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                同比 +0.3
+              </div>
+            </div>
+            <!-- KPI 4: 满意度 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">满意度</div>
+              <div class="stat-card-value">4.6<span class="unit">/5.0</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                同比 +2.1%
+              </div>
+            </div>
+          </div>
 
-        <!--
-          ===== Tab 3: 质量评估 =====
-          设计意图：
-          - KPI 行：检索准确率、引用覆盖率、幻觉率(反向)、人工标注通过率
-          - 图表区：检索质量趋势、知识库质量评分雷达、低质知识清单表格、未命中Query列表
-          - 用于驱动知识资产治理与召回优化
-        -->
+          <!-- 图表区域 2×2 -->
+          <div class="chart-grid">
+            <!-- 图表 1：对话趋势折线图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">对话趋势</div>
+                  <div class="chart-sub">近 30 天 · 总对话 vs 智能对话</div>
+                </div>
+                <span class="tag tag-success">日均 +8.7%</span>
+              </div>
+              <svg class="line-chart" viewBox="0 0 600 240" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="chatFillTotal" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2D3B5E" stop-opacity="0.18"/><stop offset="100%" stop-color="#2D3B5E" stop-opacity="0"/></linearGradient>
+          <linearGradient id="chatFillAI" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2D6A6A" stop-opacity="0.18"/><stop offset="100%" stop-color="#2D6A6A" stop-opacity="0"/></linearGradient>
+        </defs>
+        <line class="grid-line" x1="40" y1="20" x2="580" y2="20"/>
+        <line class="grid-line" x1="40" y1="68" x2="580" y2="68"/>
+        <line class="grid-line" x1="40" y1="115" x2="580" y2="115"/>
+        <line class="grid-line" x1="40" y1="162" x2="580" y2="162"/>
+        <line class="grid-line" x1="40" y1="210" x2="580" y2="210"/>
+        <text class="axis-label" x="34" y="23" text-anchor="end">1.8k</text>
+        <text class="axis-label" x="34" y="118" text-anchor="end">1.5k</text>
+        <text class="axis-label" x="34" y="213" text-anchor="end">1.2k</text>
+        <text class="axis-label" x="40" y="230" text-anchor="middle">8/1</text>
+        <text class="axis-label" x="130" y="230" text-anchor="middle">8/5</text>
+        <text class="axis-label" x="220" y="230" text-anchor="middle">8/10</text>
+        <text class="axis-label" x="310" y="230" text-anchor="middle">8/15</text>
+        <text class="axis-label" x="400" y="230" text-anchor="middle">8/20</text>
+        <text class="axis-label" x="490" y="230" text-anchor="middle">8/25</text>
+        <text class="axis-label" x="580" y="230" text-anchor="middle">8/30</text>
+        <path fill="url(#chatFillTotal)" d="M 40,153 L 59,126 L 77,180 L 96,92 L 114,138 L 133,115 L 152,164 L 170,85 L 189,134 L 208,104 L 226,149 L 245,88 L 263,115 L 282,62 L 301,130 L 319,81 L 338,107 L 357,50 L 375,100 L 394,73 L 412,123 L 431,54 L 450,88 L 468,39 L 487,81 L 506,62 L 524,104 L 543,35 L 561,77 L 580,50 L 580,210 L 40,210 Z"/>
+        <polyline fill="none" stroke="#2D3B5E" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="40,153 59,126 77,180 96,92 114,138 133,115 152,164 170,85 189,134 208,104 226,149 245,88 263,115 282,62 301,130 319,81 338,107 357,50 375,100 394,73 412,123 431,54 450,88 468,39 487,81 506,62 524,104 543,35 561,77 580,50"/>
+        <circle cx="580" cy="50" r="2.6" fill="#2D3B5E"/>
+        <path fill="url(#chatFillAI)" d="M 40,177 L 59,148 L 77,191 L 96,129 L 114,162 L 133,134 L 152,172 L 170,120 L 189,153 L 208,124 L 226,162 L 245,115 L 263,144 L 282,86 L 301,139 L 319,110 L 338,134 L 357,77 L 375,120 L 394,101 L 412,144 L 431,82 L 450,115 L 468,58 L 487,101 L 506,86 L 524,129 L 543,63 L 561,96 L 580,77 L 580,210 L 40,210 Z"/>
+        <polyline fill="none" stroke="#2D6A6A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="40,177 59,148 77,191 96,129 114,162 133,134 152,172 170,120 189,153 208,124 226,162 245,115 263,144 282,86 301,139 319,110 338,134 357,77 375,120 394,101 412,144 431,82 450,115 468,58 487,101 506,86 524,129 543,63 561,96 580,77"/>
+        <circle cx="580" cy="77" r="2.6" fill="#2D6A6A"/>
+      </svg>
+              <div class="line-legend">
+                <div class="line-legend-item"><span class="line-legend-dot" style="background:#2D3B5E"></span>总对话<span class="line-legend-val">1,720</span></div>
+                <div class="line-legend-item"><span class="line-legend-dot" style="background:#2D6A6A"></span>智能对话<span class="line-legend-val">830</span></div>
+              </div>
+            </div>
 
-        <!--
-          ===== Tab 4: 用户活跃 =====
-          设计意图：
-          - KPI 行：活跃用户数(DAU/MAU)、人均会话、留存率、新增用户
-          - 图表区：DAU/MAU趋势双折线、部门活跃热力、时段活跃分布(柱状)、用户分层(新/活/沉)
-          - 用于刻画用户使用画像与生命周期
-        -->
+            <!-- 图表 2：对话来源饼图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">对话来源分布</div>
+                  <div class="chart-sub">按渠道维度统计 · 共 45,680 次</div>
+                </div>
+              </div>
+              <div class="pie-wrap">
+                <div class="pie-chart" style="background:conic-gradient(#2D3B5E 0 45%,#2D6A6A 45% 70%,#B7791F 70% 85%,#2D4A7E 85% 95%,#8E8E9E 95% 100%)">
+                  <div class="pie-center">
+                    <div class="pie-center-num">45,680</div>
+                    <div class="pie-center-label">总对话</div>
+                  </div>
+                </div>
+                <div class="pie-legend">
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#2D3B5E"></span>
+                    <span class="pie-legend-name">智能助手</span>
+                    <span class="pie-legend-count">20,556</span>
+                    <span class="pie-legend-pct">45%</span>
+                  </div>
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#2D6A6A"></span>
+                    <span class="pie-legend-name">技能调用</span>
+                    <span class="pie-legend-count">11,420</span>
+                    <span class="pie-legend-pct">25%</span>
+                  </div>
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#B7791F"></span>
+                    <span class="pie-legend-name">Agent执行</span>
+                    <span class="pie-legend-count">6,852</span>
+                    <span class="pie-legend-pct">15%</span>
+                  </div>
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#2D4A7E"></span>
+                    <span class="pie-legend-name">API调用</span>
+                    <span class="pie-legend-count">4,568</span>
+                    <span class="pie-legend-pct">10%</span>
+                  </div>
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#8E8E9E"></span>
+                    <span class="pie-legend-name">其他</span>
+                    <span class="pie-legend-count">2,284</span>
+                    <span class="pie-legend-pct">5%</span>
+                  </div>
+                </div>
+              </div>
+            </div>
 
-        <!--
-          ===== Tab 5: 系统指标 =====
-          设计意图：
-          - KPI 行：接口QPS、平均响应时延、服务可用性、错误率
-          - 图表区：QPS趋势、响应时延分位(P50/P95/P99)、错误率趋势、资源占用率(GPU/内存)
-          - 用于运维监控与容量规划
-        -->
+            <!-- 图表 3：热门话题 TOP 10 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">热门话题 TOP 10</div>
+                  <div class="chart-sub">2026年8月 · 累计 18,810 次对话</div>
+                </div>
+              </div>
+              <div class="keyword-list">
+                <div class="keyword-item">
+                  <span class="keyword-rank">1</span>
+                  <span class="keyword-text">产品质量标准</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width:100%"></div></div>
+                  <span class="keyword-count">4,520</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">2</span>
+                  <span class="keyword-text">客户服务流程</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width:86.1%"></div></div>
+                  <span class="keyword-count">3,890</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">3</span>
+                  <span class="keyword-text">安全管理规范</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width:59.1%"></div></div>
+                  <span class="keyword-count">2,670</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">4</span>
+                  <span class="keyword-text">供应商管理</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width:40.7%"></div></div>
+                  <span class="keyword-count">1,840</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">5</span>
+                  <span class="keyword-text">合同审批</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width:34.5%"></div></div>
+                  <span class="keyword-count">1,560</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">6</span>
+                  <span class="keyword-text">新员工入职</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width:27.2%"></div></div>
+                  <span class="keyword-count">1,230</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">7</span>
+                  <span class="keyword-text">数据分析</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width:21.7%"></div></div>
+                  <span class="keyword-count">980</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">8</span>
+                  <span class="keyword-text">报告生成</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width:19.0%"></div></div>
+                  <span class="keyword-count">860</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">9</span>
+                  <span class="keyword-text">系统配置</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width:12.0%"></div></div>
+                  <span class="keyword-count">540</span>
+                </div>
+                <div class="keyword-item">
+                  <span class="keyword-rank">10</span>
+                  <span class="keyword-text">其他</span>
+                  <div class="keyword-bar"><div class="keyword-fill" style="width:9.3%"></div></div>
+                  <span class="keyword-count">420</span>
+                </div>
+              </div>
+              <div class="pagination">
+                <div class="pagination-info">共 <strong>67</strong> 条记录，第 <strong>1</strong> / <strong>7</strong> 页</div>
+                <div class="pagination-controls">
+                  <select class="page-size-select">
+                    <option value="10" selected>10 条/页</option>
+                    <option value="20">20 条/页</option>
+                    <option value="50">50 条/页</option>
+                  </select>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+                  <button class="page-btn active">1</button>
+                  <button class="page-btn">2</button>
+                  <button class="page-btn">3</button>
+                  <button class="page-btn">4</button>
+                  <button class="page-btn">5</button>
+                  <button class="page-btn">6</button>
+                  <button class="page-btn">7</button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+                  <div class="page-jumper">跳至<input type="text" value="1">页</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 图表 4：对话时长分布柱状图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">对话时长分布</div>
+                  <div class="chart-sub">按时长区间统计 · 共 45,680 次</div>
+                </div>
+              </div>
+              <div class="bar-chart">
+                <div class="bar-chart-area">
+                  <div class="bar-col">
+                    <span class="bar-value">12,790</span>
+                    <div class="bar is-current" style="height:100%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">10,050</span>
+                    <div class="bar" style="height:79%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">8,222</span>
+                    <div class="bar" style="height:64%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">6,852</span>
+                    <div class="bar" style="height:54%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">4,568</span>
+                    <div class="bar" style="height:36%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">3,198</span>
+                    <div class="bar" style="height:25%"></div>
+                  </div>
+                </div>
+                <div class="bar-chart-labels">
+                  <span>&lt;30s</span><span>30-60s</span><span>1-2min</span><span>2-5min</span><span>5-10min</span><span>&gt;10min</span>
+                </div>
+              </div>
+              <div class="chart-foot-note">短对话（&lt;60s）占比 50%，集中在快速问答场景；长对话（&gt;5min）占比 17%，多为复杂任务编排。</div>
+            </div>
+          </div>
+
+          <!-- 新增：满意度趋势 -->
+          <div class="card chart-card">
+            <div class="chart-head">
+              <div>
+                <div class="chart-title">满意度趋势</div>
+                <div class="chart-sub">近 7 天 · 平均评分（满分 5.0）</div>
+              </div>
+            </div>
+            <svg class="line-chart-sm" viewBox="0 0 600 180" preserveAspectRatio="none">
+              <defs>
+                <linearGradient id="satFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2D3B5E" stop-opacity="0.12"/><stop offset="100%" stop-color="#2D3B5E" stop-opacity="0"/></linearGradient>
+              </defs>
+              <line class="grid-line" x1="40" y1="20" x2="580" y2="20"/>
+              <line class="grid-line" x1="40" y1="52.5" x2="580" y2="52.5"/>
+              <line class="grid-line" x1="40" y1="85" x2="580" y2="85"/>
+              <line class="grid-line" x1="40" y1="117.5" x2="580" y2="117.5"/>
+              <line class="grid-line" x1="40" y1="150" x2="580" y2="150"/>
+              <text class="axis-label" x="34" y="23" text-anchor="end">5.0</text>
+              <text class="axis-label" x="34" y="55.5" text-anchor="end">4.5</text>
+              <text class="axis-label" x="34" y="88" text-anchor="end">4.0</text>
+              <text class="axis-label" x="34" y="120.5" text-anchor="end">3.5</text>
+              <text class="axis-label" x="34" y="153" text-anchor="end">3.0</text>
+              <text class="axis-label" x="40" y="170" text-anchor="middle">08-17</text>
+              <text class="axis-label" x="130" y="170" text-anchor="middle">08-18</text>
+              <text class="axis-label" x="220" y="170" text-anchor="middle">08-19</text>
+              <text class="axis-label" x="310" y="170" text-anchor="middle">08-20</text>
+              <text class="axis-label" x="400" y="170" text-anchor="middle">08-21</text>
+              <text class="axis-label" x="490" y="170" text-anchor="middle">08-22</text>
+              <text class="axis-label" x="580" y="170" text-anchor="middle">08-23</text>
+              <path fill="url(#satFill)" d="M 40,72 L 130,59 L 220,65.5 L 310,52.5 L 400,46 L 490,59 L 580,39.5 L 580,150 L 40,150 Z"/>
+              <polyline fill="none" stroke="#2D3B5E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="40,72 130,59 220,65.5 310,52.5 400,46 490,59 580,39.5"/>
+              <circle cx="40" cy="72" r="3" fill="#2D3B5E" stroke="#fff" stroke-width="1.5"/>
+              <text class="line-dot-label" x="40" y="62">4.2</text>
+              <circle cx="130" cy="59" r="3" fill="#2D3B5E" stroke="#fff" stroke-width="1.5"/>
+              <text class="line-dot-label" x="130" y="49">4.4</text>
+              <circle cx="220" cy="65.5" r="3" fill="#2D3B5E" stroke="#fff" stroke-width="1.5"/>
+              <text class="line-dot-label" x="220" y="55.5">4.3</text>
+              <circle cx="310" cy="52.5" r="3" fill="#2D3B5E" stroke="#fff" stroke-width="1.5"/>
+              <text class="line-dot-label" x="310" y="42.5">4.5</text>
+              <circle cx="400" cy="46" r="3" fill="#2D3B5E" stroke="#fff" stroke-width="1.5"/>
+              <text class="line-dot-label" x="400" y="36">4.6</text>
+              <circle cx="490" cy="59" r="3" fill="#2D3B5E" stroke="#fff" stroke-width="1.5"/>
+              <text class="line-dot-label" x="490" y="49">4.4</text>
+              <circle cx="580" cy="39.5" r="3" fill="#2D3B5E" stroke="#fff" stroke-width="1.5"/>
+              <text class="line-dot-label" x="580" y="29.5">4.7</text>
+            </svg>
+          </div>
+
+          <!-- 新增：未命中问题 -->
+          <div class="card chart-card">
+            <div class="chart-head">
+              <div>
+                <div class="chart-title">未命中问题</div>
+                <div class="chart-sub">检索未能命中知识库的高频问题</div>
+              </div>
+              <span class="sec-pill badge-count">共 67 条</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>问题</th>
+                    <th>命中率</th>
+                    <th>出现次数</th>
+                    <th>来源</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>如何重置密码？</td>
+                    <td><span class="rate-cell low">12%</span></td>
+                    <td>89</td>
+                    <td>对话记录</td>
+                  </tr>
+                  <tr>
+                    <td>公司邮箱怎么配置？</td>
+                    <td><span class="rate-cell mid">18%</span></td>
+                    <td>67</td>
+                    <td>搜索记录</td>
+                  </tr>
+                  <tr>
+                    <td>报销单填错了怎么办？</td>
+                    <td><span class="rate-cell mid">15%</span></td>
+                    <td>54</td>
+                    <td>对话记录</td>
+                  </tr>
+                  <tr>
+                    <td>会议室如何预约？</td>
+                    <td><span class="rate-cell mid">22%</span></td>
+                    <td>43</td>
+                    <td>搜索记录</td>
+                  </tr>
+                  <tr>
+                    <td>VPN 无法连接怎么办？</td>
+                    <td><span class="rate-cell low">9%</span></td>
+                    <td>38</td>
+                    <td>对话记录</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+        </div>
+
+        <!-- ===== Tab 3: 质量评估 ===== -->
+        <div class="tab-panel" data-panel="quality" style="display:none">
+          <!-- KPI 卡片行 -->
+          <div class="grid grid-4">
+            <!-- KPI 1: 检索准确率 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">检索准确率</div>
+              <div class="stat-card-value">87.6<span class="unit">%</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                同比 +2.1%
+              </div>
+            </div>
+            <!-- KPI 2: 回答采纳率 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">回答采纳率</div>
+              <div class="stat-card-value">92.3<span class="unit">%</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                同比 +1.5%
+              </div>
+            </div>
+            <!-- KPI 3: 溯源覆盖率 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">溯源覆盖率</div>
+              <div class="stat-card-value">96.8<span class="unit">%</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                同比 +0.8%
+              </div>
+            </div>
+            <!-- KPI 4: 幻觉率 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">幻觉率</div>
+              <div class="stat-card-value">1.2<span class="unit">%</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 17 13.5 8.5 8.5 13.5 2 7"/><polyline points="16 17 22 17 22 11"/></svg>
+                同比 -0.3%
+              </div>
+            </div>
+          </div>
+
+          <!-- 图表区域 2×2 -->
+          <div class="chart-grid">
+            <!-- 图表 1：质量趋势折线图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">质量趋势</div>
+                  <div class="chart-sub">近 30 天 · 准确率 / 采纳率 / 幻觉率</div>
+                </div>
+                <span class="tag tag-success">整体向好</span>
+              </div>
+              <svg class="line-chart" viewBox="0 0 600 240" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="qAcc" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2D6A4F" stop-opacity="0.18"/><stop offset="100%" stop-color="#2D6A4F" stop-opacity="0"/></linearGradient>
+          <linearGradient id="qAdopt" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2D4A7E" stop-opacity="0.18"/><stop offset="100%" stop-color="#2D4A7E" stop-opacity="0"/></linearGradient>
+          <linearGradient id="qHallu" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#B91C1C" stop-opacity="0.18"/><stop offset="100%" stop-color="#B91C1C" stop-opacity="0"/></linearGradient>
+        </defs>
+        <line class="grid-line" x1="40" y1="20" x2="580" y2="20"/>
+        <line class="grid-line" x1="40" y1="68" x2="580" y2="68"/>
+        <line class="grid-line" x1="40" y1="115" x2="580" y2="115"/>
+        <line class="grid-line" x1="40" y1="162" x2="580" y2="162"/>
+        <line class="grid-line" x1="40" y1="210" x2="580" y2="210"/>
+        <text class="axis-label" x="34" y="23" text-anchor="end">100</text>
+        <text class="axis-label" x="34" y="71" text-anchor="end">75</text>
+        <text class="axis-label" x="34" y="118" text-anchor="end">50</text>
+        <text class="axis-label" x="34" y="165" text-anchor="end">25</text>
+        <text class="axis-label" x="34" y="213" text-anchor="end">0</text>
+        <text class="axis-label" x="40" y="230" text-anchor="middle">8/1</text>
+        <text class="axis-label" x="130" y="230" text-anchor="middle">8/5</text>
+        <text class="axis-label" x="220" y="230" text-anchor="middle">8/10</text>
+        <text class="axis-label" x="310" y="230" text-anchor="middle">8/15</text>
+        <text class="axis-label" x="400" y="230" text-anchor="middle">8/20</text>
+        <text class="axis-label" x="490" y="230" text-anchor="middle">8/25</text>
+        <text class="axis-label" x="580" y="230" text-anchor="middle">8/30</text>
+        <path fill="url(#qAcc)" d="M 40,202 L 59,180 L 77,168 L 96,191 L 114,161 L 133,142 L 152,164 L 170,130 L 189,149 L 208,119 L 226,138 L 245,107 L 263,126 L 282,96 L 301,115 L 319,88 L 338,104 L 357,77 L 375,92 L 394,73 L 412,96 L 431,66 L 450,85 L 468,62 L 487,77 L 506,54 L 524,73 L 543,58 L 561,69 L 580,73 L 580,210 L 40,210 Z"/>
+        <polyline fill="none" stroke="#2D6A4F" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="40,202 59,180 77,168 96,191 114,161 133,142 152,164 170,130 189,149 208,119 226,138 245,107 263,126 282,96 301,115 319,88 338,104 357,77 375,92 394,73 412,96 431,66 450,85 468,62 487,77 506,54 524,73 543,58 561,69 580,73"/>
+        <circle cx="580" cy="73" r="2.6" fill="#2D6A4F"/>
+        <path fill="url(#qAdopt)" d="M 40,189 L 59,164 L 77,151 L 96,176 L 114,142 L 133,126 L 152,151 L 170,113 L 189,134 L 208,100 L 226,121 L 245,92 L 263,113 L 282,83 L 301,104 L 319,75 L 338,92 L 357,62 L 375,79 L 394,58 L 412,83 L 431,50 L 450,71 L 468,45 L 487,62 L 506,41 L 524,62 L 543,50 L 561,66 L 580,71 L 580,210 L 40,210 Z"/>
+        <polyline fill="none" stroke="#2D4A7E" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="40,189 59,164 77,151 96,176 114,142 133,126 152,151 170,113 189,134 208,100 226,121 245,92 263,113 282,83 301,104 319,75 338,92 357,62 375,79 394,58 412,83 431,50 450,71 468,45 487,62 506,41 524,62 543,50 561,66 580,71"/>
+        <circle cx="580" cy="71" r="2.6" fill="#2D4A7E"/>
+        <path fill="url(#qHallu)" d="M 40,41 L 59,62 L 77,83 L 96,62 L 114,104 L 133,83 L 152,126 L 170,104 L 189,147 L 208,126 L 226,168 L 245,147 L 263,126 L 282,168 L 301,147 L 319,168 L 338,189 L 357,168 L 375,147 L 394,189 L 412,168 L 431,126 L 450,147 L 468,168 L 487,147 L 506,126 L 524,147 L 543,168 L 561,147 L 580,126 L 580,210 L 40,210 Z"/>
+        <polyline fill="none" stroke="#B91C1C" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="40,41 59,62 77,83 96,62 114,104 133,83 152,126 170,104 189,147 208,126 226,168 245,147 263,126 282,168 301,147 319,168 338,189 357,168 375,147 394,189 412,168 431,126 450,147 468,168 487,147 506,126 524,147 543,168 561,147 580,126"/>
+        <circle cx="580" cy="126" r="2.6" fill="#B91C1C"/>
+      </svg>
+              <div class="line-legend">
+                <div class="line-legend-item"><span class="line-legend-dot" style="background:#2D6A4F"></span>准确率<span class="line-legend-val">87.6%</span></div>
+                <div class="line-legend-item"><span class="line-legend-dot" style="background:#2D4A7E"></span>采纳率<span class="line-legend-val">92.3%</span></div>
+                <div class="line-legend-item"><span class="line-legend-dot" style="background:#B91C1C"></span>幻觉率<span class="line-legend-val">1.2%</span></div>
+              </div>
+            </div>
+
+            <!-- 图表 2：质量分布雷达图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">质量分布雷达</div>
+                  <div class="chart-sub">五维评分 · 准确性 / 完整性 / 相关性 / 时效性 / 可读性</div>
+                </div>
+              </div>
+              <div class="radar-wrap">
+                <svg class="radar-chart" viewBox="0 0 220 220">
+                  <polygon class="radar-grid" points="110,89 130,103 122,127 98,127 90,103"/>
+                  <polygon class="radar-grid" points="110,68 150,97 135,144 85,144 70,97"/>
+                  <polygon class="radar-grid" points="110,46 171,90 147,162 73,162 49,90"/>
+                  <polygon class="radar-grid" points="110,25 191,84 160,179 60,179 29,84"/>
+                  <line class="radar-axis" x1="110" y1="110" x2="110" y2="25"/>
+                  <line class="radar-axis" x1="110" y1="110" x2="191" y2="84"/>
+                  <line class="radar-axis" x1="110" y1="110" x2="160" y2="179"/>
+                  <line class="radar-axis" x1="110" y1="110" x2="60" y2="179"/>
+                  <line class="radar-axis" x1="110" y1="110" x2="29" y2="84"/>
+                  <polygon class="radar-data" points="110,35 176,88 155,172 71,164 41,88"/>
+                  <circle class="radar-dot" cx="110" cy="35" r="3"/>
+                  <circle class="radar-dot" cx="176" cy="88" r="3"/>
+                  <circle class="radar-dot" cx="155" cy="172" r="3"/>
+                  <circle class="radar-dot" cx="71" cy="164" r="3"/>
+                  <circle class="radar-dot" cx="41" cy="88" r="3"/>
+                  <text class="radar-axis-label" x="110" y="16" text-anchor="middle">准确性</text>
+                  <text class="radar-axis-label" x="200" y="86" text-anchor="start">完整性</text>
+                  <text class="radar-axis-label" x="162" y="195" text-anchor="middle">相关性</text>
+                  <text class="radar-axis-label" x="58" y="195" text-anchor="middle">时效性</text>
+                  <text class="radar-axis-label" x="20" y="86" text-anchor="end">可读性</text>
+                </svg>
+                <div class="radar-legend">
+                  <div class="radar-legend-item"><span class="radar-legend-name">准确性</span><span class="radar-legend-score">88</span></div>
+                  <div class="radar-legend-item"><span class="radar-legend-name">完整性</span><span class="radar-legend-score">82</span></div>
+                  <div class="radar-legend-item"><span class="radar-legend-name">相关性</span><span class="radar-legend-score">90</span></div>
+                  <div class="radar-legend-item"><span class="radar-legend-name">时效性</span><span class="radar-legend-score">78</span></div>
+                  <div class="radar-legend-item"><span class="radar-legend-name">可读性</span><span class="radar-legend-score">85</span></div>
+                </div>
+              </div>
+              <div class="chart-foot-note">综合质量评分 84.6 分，相关性与准确性表现优异，时效性为短板需重点优化。</div>
+            </div>
+
+            <!-- 图表 3：低质量案例列表 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">低质量案例</div>
+                  <div class="chart-sub">近 7 天 · 质量分低于 60 的回答</div>
+                </div>
+                <span class="tag tag-error">5 条待处理</span>
+              </div>
+              <div class="case-list">
+                <div class="case-item">
+                  <div class="case-summary">
+                    <div class="case-title">回答内容存在事实错误</div>
+                    <div class="case-desc">2026-08-20 · 产品知识库 · 用户：张伟</div>
+                  </div>
+                  <span class="tag tag-error">幻觉</span>
+                  <span class="case-score low">35</span>
+                </div>
+                <div class="case-item">
+                  <div class="case-summary">
+                    <div class="case-title">检索结果与问题无关</div>
+                    <div class="case-desc">2026-08-19 · 技术文档库 · 用户：李娜</div>
+                  </div>
+                  <span class="tag tag-warning">检索偏差</span>
+                  <span class="case-score low">38</span>
+                </div>
+                <div class="case-item">
+                  <div class="case-summary">
+                    <div class="case-title">回答与知识库内容不符</div>
+                    <div class="case-desc">2026-08-18 · 规章制度库 · 用户：王强</div>
+                  </div>
+                  <span class="tag tag-warning">溯源缺失</span>
+                  <span class="case-score low">42</span>
+                </div>
+                <div class="case-item">
+                  <div class="case-summary">
+                    <div class="case-title">回答不完整，遗漏关键步骤</div>
+                    <div class="case-desc">2026-08-17 · 客户服务库 · 用户：陈静</div>
+                  </div>
+                  <span class="tag tag-warning">完整性不足</span>
+                  <span class="case-score mid">51</span>
+                </div>
+                <div class="case-item">
+                  <div class="case-summary">
+                    <div class="case-title">引用来源已过期</div>
+                    <div class="case-desc">2026-08-16 · 人力资源库 · 用户：刘洋</div>
+                  </div>
+                  <span class="tag tag-default">时效性问题</span>
+                  <span class="case-score mid">55</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 图表 4：知识库质量排名表格 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">知识库质量排名</div>
+                  <div class="chart-sub">按综合质量分排序 · 共 45 个知识库</div>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>排名</th>
+                      <th>知识库</th>
+                      <th>质量分</th>
+                      <th>检索率</th>
+                      <th>采纳率</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><span class="rank-cell top1">1</span></td>
+                      <td>产品知识库</td>
+                      <td><span class="score-badge high">92</span></td>
+                      <td>89%</td>
+                      <td>94%</td>
+                    </tr>
+                    <tr>
+                      <td><span class="rank-cell top2">2</span></td>
+                      <td>技术文档库</td>
+                      <td><span class="score-badge high">88</span></td>
+                      <td>85%</td>
+                      <td>91%</td>
+                    </tr>
+                    <tr>
+                      <td><span class="rank-cell top3">3</span></td>
+                      <td>规章制度库</td>
+                      <td><span class="score-badge high">85</span></td>
+                      <td>82%</td>
+                      <td>88%</td>
+                    </tr>
+                    <tr>
+                      <td><span class="rank-cell">4</span></td>
+                      <td>客户服务库</td>
+                      <td><span class="score-badge mid">79</span></td>
+                      <td>76%</td>
+                      <td>83%</td>
+                    </tr>
+                    <tr>
+                      <td><span class="rank-cell">5</span></td>
+                      <td>人力资源库</td>
+                      <td><span class="score-badge mid">73</span></td>
+                      <td>71%</td>
+                      <td>78%</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="chart-foot-note">质量分 = 检索准确率×40% + 采纳率×30% + 溯源覆盖率×20% + 时效性×10%。</div>
+              <div class="pagination">
+                <div class="pagination-info">共 <strong>34</strong> 条记录，第 <strong>1</strong> / <strong>4</strong> 页</div>
+                <div class="pagination-controls">
+                  <select class="page-size-select">
+                    <option value="10" selected>10 条/页</option>
+                    <option value="20">20 条/页</option>
+                    <option value="50">50 条/页</option>
+                  </select>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+                  <button class="page-btn active">1</button>
+                  <button class="page-btn">2</button>
+                  <button class="page-btn">3</button>
+                  <button class="page-btn">4</button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+                  <div class="page-jumper">跳至<input type="text" value="1">页</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 新增：TTFT TOP 10 -->
+          <div class="card chart-card">
+            <div class="chart-head">
+              <div>
+                <div class="chart-title">TTFT TOP 10</div>
+                <div class="chart-sub">首字响应时间排行</div>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>排名</th>
+                    <th>问题</th>
+                    <th>平均TTFT</th>
+                    <th>最长TTFT</th>
+                    <th>样本数</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><span class="rank-cell top1">1</span></td>
+                    <td>知识库有哪些分类？</td>
+                    <td><span class="ttft-cell fast">0.8s</span></td>
+                    <td>2.1s</td>
+                    <td>1,234</td>
+                  </tr>
+                  <tr>
+                    <td><span class="rank-cell top2">2</span></td>
+                    <td>如何发布技能？</td>
+                    <td><span class="ttft-cell normal">1.2s</span></td>
+                    <td>3.4s</td>
+                    <td>987</td>
+                  </tr>
+                  <tr>
+                    <td><span class="rank-cell top3">3</span></td>
+                    <td>Agent 如何配置数据源？</td>
+                    <td><span class="ttft-cell normal">1.5s</span></td>
+                    <td>4.2s</td>
+                    <td>876</td>
+                  </tr>
+                  <tr>
+                    <td><span class="rank-cell">4</span></td>
+                    <td>审批流程怎么走？</td>
+                    <td><span class="ttft-cell normal">1.8s</span></td>
+                    <td>5.0s</td>
+                    <td>765</td>
+                  </tr>
+                  <tr>
+                    <td><span class="rank-cell">5</span></td>
+                    <td>如何导入知识条目？</td>
+                    <td><span class="ttft-cell slow">2.1s</span></td>
+                    <td>6.3s</td>
+                    <td>654</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- 新增：负面反馈 -->
+          <div class="card chart-card">
+            <div class="chart-head">
+              <div>
+                <div class="chart-title">负面反馈</div>
+                <div class="chart-sub">近 7 天低分评价</div>
+              </div>
+              <span class="sec-pill badge-count">12</span>
+            </div>
+            <div class="feedback-list">
+              <div class="feedback-card">
+                <div class="feedback-stars">
+                  <svg viewBox="0 0 24 24" fill="#B7791F"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                </div>
+                <div class="feedback-question">回答不够准确</div>
+                <div class="feedback-comment">AI 推荐的文档与问题不匹配，希望改进检索效果</div>
+                <div class="feedback-time">2小时前</div>
+              </div>
+              <div class="feedback-card">
+                <div class="feedback-stars">
+                  <svg viewBox="0 0 24 24" fill="#B7791F"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#B7791F"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                </div>
+                <div class="feedback-question">回答速度慢</div>
+                <div class="feedback-comment">首字响应时间太长，等待了 8 秒</div>
+                <div class="feedback-time">5小时前</div>
+              </div>
+              <div class="feedback-card">
+                <div class="feedback-stars">
+                  <svg viewBox="0 0 24 24" fill="#B7791F"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#B7791F"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                </div>
+                <div class="feedback-question">知识覆盖不全</div>
+                <div class="feedback-comment">查不到最新的供应商名单</div>
+                <div class="feedback-time">1天前</div>
+              </div>
+              <div class="feedback-card">
+                <div class="feedback-stars">
+                  <svg viewBox="0 0 24 24" fill="#B7791F"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                  <svg viewBox="0 0 24 24" fill="#DEDCD6"><path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"/></svg>
+                </div>
+                <div class="feedback-question">界面操作复杂</div>
+                <div class="feedback-comment">不知道如何上传文档并开始对话</div>
+                <div class="feedback-time">2天前</div>
+              </div>
+            </div>
+          </div>
+
+        </div>
+
+        <!-- ===== Tab 4: 用户活跃 ===== -->
+        <div class="tab-panel" data-panel="user" style="display:none">
+          <!-- KPI 卡片行 -->
+          <div class="grid grid-4">
+            <!-- KPI 1: 总用户数 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">总用户数</div>
+              <div class="stat-card-value">128<span class="unit">人</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                较上月 +3
+              </div>
+            </div>
+            <!-- KPI 2: 日活用户 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">日活用户</div>
+              <div class="stat-card-value">42<span class="unit">人</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                较昨日 +5
+              </div>
+            </div>
+            <!-- KPI 3: 周活用户 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">周活用户</div>
+              <div class="stat-card-value">89<span class="unit">人</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                较上周 +8
+              </div>
+            </div>
+            <!-- KPI 4: 月活用户 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">月活用户</div>
+              <div class="stat-card-value">98<span class="unit">人</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                较上月 +4
+              </div>
+            </div>
+          </div>
+
+          <!-- 图表区域 2×2 -->
+          <div class="chart-grid">
+            <!-- 图表 1：活跃趋势折线图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">活跃趋势</div>
+                  <div class="chart-sub">近 30 天 · DAU / MAU</div>
+                </div>
+                <span class="tag tag-success">DAU +13.3%</span>
+              </div>
+              <svg class="line-chart" viewBox="0 0 600 240" preserveAspectRatio="none">
+        <defs>
+          <linearGradient id="dauLine" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2D3B5E" stop-opacity="0.18"/><stop offset="100%" stop-color="#2D3B5E" stop-opacity="0"/></linearGradient>
+          <linearGradient id="mauLine" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#B7791F" stop-opacity="0.18"/><stop offset="100%" stop-color="#B7791F" stop-opacity="0"/></linearGradient>
+        </defs>
+        <line class="grid-line" x1="40" y1="20" x2="580" y2="20"/>
+        <line class="grid-line" x1="40" y1="68" x2="580" y2="68"/>
+        <line class="grid-line" x1="40" y1="115" x2="580" y2="115"/>
+        <line class="grid-line" x1="40" y1="162" x2="580" y2="162"/>
+        <line class="grid-line" x1="40" y1="210" x2="580" y2="210"/>
+        <text class="axis-label" x="34" y="23" text-anchor="end">100</text>
+        <text class="axis-label" x="34" y="71" text-anchor="end">75</text>
+        <text class="axis-label" x="34" y="118" text-anchor="end">50</text>
+        <text class="axis-label" x="34" y="165" text-anchor="end">25</text>
+        <text class="axis-label" x="34" y="213" text-anchor="end">0</text>
+        <text class="axis-label" x="40" y="230" text-anchor="middle">8/1</text>
+        <text class="axis-label" x="130" y="230" text-anchor="middle">8/5</text>
+        <text class="axis-label" x="220" y="230" text-anchor="middle">8/10</text>
+        <text class="axis-label" x="310" y="230" text-anchor="middle">8/15</text>
+        <text class="axis-label" x="400" y="230" text-anchor="middle">8/20</text>
+        <text class="axis-label" x="490" y="230" text-anchor="middle">8/25</text>
+        <text class="axis-label" x="580" y="230" text-anchor="middle">8/30</text>
+        <path fill="url(#dauLine)" d="M 40,168 L 59,136 L 77,189 L 96,104 L 114,157 L 133,126 L 152,178 L 170,94 L 189,147 L 208,115 L 226,168 L 245,83 L 263,136 L 282,73 L 301,126 L 319,83 L 338,115 L 357,62 L 375,104 L 394,52 L 412,94 L 431,41 L 450,83 L 468,62 L 487,73 L 506,52 L 524,83 L 543,41 L 561,62 L 580,62 L 580,210 L 40,210 Z"/>
+        <polyline fill="none" stroke="#2D3B5E" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="40,168 59,136 77,189 96,104 114,157 133,126 152,178 170,94 189,147 208,115 226,168 245,83 263,136 282,73 301,126 319,83 338,115 357,62 375,104 394,52 412,94 431,41 450,83 468,62 487,73 506,52 524,83 543,41 561,62 580,62"/>
+        <circle cx="580" cy="62" r="2.6" fill="#2D3B5E"/>
+        <path fill="url(#mauLine)" d="M 40,183 L 59,169 L 77,156 L 96,142 L 114,156 L 133,129 L 152,142 L 170,115 L 189,129 L 208,115 L 226,129 L 245,101 L 263,115 L 282,88 L 301,101 L 319,74 L 338,88 L 357,74 L 375,88 L 394,61 L 412,74 L 431,61 L 450,74 L 468,47 L 487,61 L 506,47 L 524,61 L 543,47 L 561,47 L 580,47 L 580,210 L 40,210 Z"/>
+        <polyline fill="none" stroke="#B7791F" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="40,183 59,169 77,156 96,142 114,156 133,129 152,142 170,115 189,129 208,115 226,129 245,101 263,115 282,88 301,101 319,74 338,88 357,74 375,88 394,61 412,74 431,61 450,74 468,47 487,61 506,47 524,61 543,47 561,47 580,47"/>
+        <circle cx="580" cy="47" r="2.6" fill="#B7791F"/>
+      </svg>
+              <div class="line-legend">
+                <div class="line-legend-item"><span class="line-legend-dot" style="background:#2D3B5E"></span>DAU<span class="line-legend-val">42</span></div>
+                <div class="line-legend-item"><span class="line-legend-dot" style="background:#B7791F"></span>MAU<span class="line-legend-val">98</span></div>
+              </div>
+            </div>
+
+            <!-- 图表 2：用户角色分布饼图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">用户角色分布</div>
+                  <div class="chart-sub">按角色维度统计 · 共 128 人</div>
+                </div>
+              </div>
+              <div class="pie-wrap">
+                <div class="pie-chart" style="background:conic-gradient(#2D3B5E 0 3%,#2D6A6A 3% 18%,#B7791F 18% 30%,#2D4A7E 30% 100%)">
+                  <div class="pie-center">
+                    <div class="pie-center-num">128</div>
+                    <div class="pie-center-label">总用户</div>
+                  </div>
+                </div>
+                <div class="pie-legend">
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#2D3B5E"></span>
+                    <span class="pie-legend-name">超级管理员</span>
+                    <span class="pie-legend-count">4</span>
+                    <span class="pie-legend-pct">3%</span>
+                  </div>
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#2D6A6A"></span>
+                    <span class="pie-legend-name">知识管理员</span>
+                    <span class="pie-legend-count">19</span>
+                    <span class="pie-legend-pct">15%</span>
+                  </div>
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#B7791F"></span>
+                    <span class="pie-legend-name">审核员</span>
+                    <span class="pie-legend-count">15</span>
+                    <span class="pie-legend-pct">12%</span>
+                  </div>
+                  <div class="pie-legend-item">
+                    <span class="pie-legend-dot" style="background:#2D4A7E"></span>
+                    <span class="pie-legend-name">普通用户</span>
+                    <span class="pie-legend-count">90</span>
+                    <span class="pie-legend-pct">70%</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 图表 3：活跃用户排名表格 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">活跃用户排名</div>
+                  <div class="chart-sub">本月对话数 TOP 8</div>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>排名</th>
+                      <th>用户</th>
+                      <th>部门</th>
+                      <th>对话数</th>
+                      <th>活跃度</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><span class="rank-cell top1">1</span></td>
+                      <td>林晓东</td>
+                      <td>技术研发部</td>
+                      <td>1,240</td>
+                      <td><span class="score-badge high">95%</span></td>
+                    </tr>
+                    <tr>
+                      <td><span class="rank-cell top2">2</span></td>
+                      <td>张伟</td>
+                      <td>质量管理部</td>
+                      <td>980</td>
+                      <td><span class="score-badge high">88%</span></td>
+                    </tr>
+                    <tr>
+                      <td><span class="rank-cell top3">3</span></td>
+                      <td>李娜</td>
+                      <td>客户服务部</td>
+                      <td>856</td>
+                      <td><span class="score-badge high">82%</span></td>
+                    </tr>
+                    <tr>
+                      <td><span class="rank-cell">4</span></td>
+                      <td>王强</td>
+                      <td>供应链管理部</td>
+                      <td>720</td>
+                      <td><span class="score-badge mid">75%</span></td>
+                    </tr>
+                    <tr>
+                      <td><span class="rank-cell">5</span></td>
+                      <td>陈静</td>
+                      <td>人力资源部</td>
+                      <td>650</td>
+                      <td><span class="score-badge mid">70%</span></td>
+                    </tr>
+                    <tr>
+                      <td><span class="rank-cell">6</span></td>
+                      <td>刘洋</td>
+                      <td>财务部</td>
+                      <td>520</td>
+                      <td><span class="score-badge mid">62%</span></td>
+                    </tr>
+                    <tr>
+                      <td><span class="rank-cell">7</span></td>
+                      <td>赵磊</td>
+                      <td>市场部</td>
+                      <td>430</td>
+                      <td><span class="score-badge low">55%</span></td>
+                    </tr>
+                    <tr>
+                      <td><span class="rank-cell">8</span></td>
+                      <td>孙莉</td>
+                      <td>行政部</td>
+                      <td>380</td>
+                      <td><span class="score-badge low">48%</span></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="pagination">
+                <div class="pagination-info">共 <strong>156</strong> 条记录，第 <strong>1</strong> / <strong>16</strong> 页</div>
+                <div class="pagination-controls">
+                  <select class="page-size-select">
+                    <option value="10" selected>10 条/页</option>
+                    <option value="20">20 条/页</option>
+                    <option value="50">50 条/页</option>
+                  </select>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+                  <button class="page-btn active">1</button>
+                  <button class="page-btn">2</button>
+                  <button class="page-btn">3</button>
+                  <button class="page-btn">4</button>
+                  <button class="page-btn">5</button>
+                  <span class="page-ellipsis">…</span>
+                  <button class="page-btn">16</button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+                  <div class="page-jumper">跳至<input type="text" value="1">页</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 图表 4：使用时段热力图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">使用时段热力图</div>
+                  <div class="chart-sub">近 7 天 × 24 小时 · 颜色深浅表示活跃度</div>
+                </div>
+              </div>
+              <div class="heatmap">
+      <span class="heatmap-label-y"></span>
+      <span class="heatmap-axis-x">00</span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x">03</span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x">06</span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x">09</span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x">12</span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x">15</span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x">18</span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x">21</span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-axis-x"></span>
+      <span class="heatmap-label-y">一</span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="一 00:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="一 01:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="一 02:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="一 03:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="一 04:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="一 05:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="一 06:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="一 07:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="一 08:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="一 09:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="一 10:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="一 11:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="一 12:00"></span>
+      <span class="heatmap-cell" style="background:#5A9E92" title="一 13:00"></span>
+      <span class="heatmap-cell" style="background:#5A9E92" title="一 14:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="一 15:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="一 16:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="一 17:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="一 18:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="一 19:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="一 20:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="一 21:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="一 22:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="一 23:00"></span>
+      <span class="heatmap-label-y">二</span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="二 00:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="二 01:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="二 02:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="二 03:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="二 04:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="二 05:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="二 06:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="二 07:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="二 08:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="二 09:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="二 10:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="二 11:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="二 12:00"></span>
+      <span class="heatmap-cell" style="background:#5A9E92" title="二 13:00"></span>
+      <span class="heatmap-cell" style="background:#5A9E92" title="二 14:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="二 15:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="二 16:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="二 17:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="二 18:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="二 19:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="二 20:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="二 21:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="二 22:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="二 23:00"></span>
+      <span class="heatmap-label-y">三</span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="三 00:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="三 01:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="三 02:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="三 03:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="三 04:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="三 05:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="三 06:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="三 07:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="三 08:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="三 09:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="三 10:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="三 11:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="三 12:00"></span>
+      <span class="heatmap-cell" style="background:#5A9E92" title="三 13:00"></span>
+      <span class="heatmap-cell" style="background:#5A9E92" title="三 14:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="三 15:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="三 16:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="三 17:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="三 18:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="三 19:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="三 20:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="三 21:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="三 22:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="三 23:00"></span>
+      <span class="heatmap-label-y">四</span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="四 00:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="四 01:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="四 02:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="四 03:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="四 04:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="四 05:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="四 06:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="四 07:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="四 08:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="四 09:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="四 10:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="四 11:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="四 12:00"></span>
+      <span class="heatmap-cell" style="background:#5A9E92" title="四 13:00"></span>
+      <span class="heatmap-cell" style="background:#5A9E92" title="四 14:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="四 15:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="四 16:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="四 17:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="四 18:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="四 19:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="四 20:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="四 21:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="四 22:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="四 23:00"></span>
+      <span class="heatmap-label-y">五</span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="五 00:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="五 01:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="五 02:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="五 03:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="五 04:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="五 05:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="五 06:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="五 07:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="五 08:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="五 09:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="五 10:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="五 11:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="五 12:00"></span>
+      <span class="heatmap-cell" style="background:#5A9E92" title="五 13:00"></span>
+      <span class="heatmap-cell" style="background:#5A9E92" title="五 14:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="五 15:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="五 16:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="五 17:00"></span>
+      <span class="heatmap-cell" style="background:#2D6A6A" title="五 18:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="五 19:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="五 20:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="五 21:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="五 22:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="五 23:00"></span>
+      <span class="heatmap-label-y">六</span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="六 00:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="六 01:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="六 02:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="六 03:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="六 04:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="六 05:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="六 06:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="六 07:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="六 08:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="六 09:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="六 10:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="六 11:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="六 12:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="六 13:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="六 14:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="六 15:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="六 16:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="六 17:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="六 18:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="六 19:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="六 20:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="六 21:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="六 22:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="六 23:00"></span>
+      <span class="heatmap-label-y">日</span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="日 00:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="日 01:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="日 02:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="日 03:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="日 04:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="日 05:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="日 06:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="日 07:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="日 08:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="日 09:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="日 10:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="日 11:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="日 12:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="日 13:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="日 14:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="日 15:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="日 16:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="日 17:00"></span>
+      <span class="heatmap-cell" style="background:#9CC9C0" title="日 18:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="日 19:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="日 20:00"></span>
+      <span class="heatmap-cell" style="background:#D6E8E8" title="日 21:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="日 22:00"></span>
+      <span class="heatmap-cell" style="background:#EEF1ED" title="日 23:00"></span>
+      </div>
+              <div class="heatmap-legend">
+                <span>低</span>
+                <span class="heatmap-legend-scale">
+                  <span style="background:#EEF1ED"></span>
+                  <span style="background:#D6E8E8"></span>
+                  <span style="background:#9CC9C0"></span>
+                  <span style="background:#5A9E92"></span>
+                  <span style="background:#2D6A6A"></span>
+                </span>
+                <span>高</span>
+                <span style="margin-left:auto">高峰时段：工作日 10-12 时、15-18 时</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 新增：活跃用户排行 -->
+          <div class="card chart-card">
+            <div class="chart-head">
+              <div>
+                <div class="chart-title">活跃用户排行</div>
+                <div class="chart-sub">近 30 天 · 按对话次数排序</div>
+              </div>
+              <span class="sec-pill">TOP 10</span>
+            </div>
+            <div class="user-rank-list">
+              <div class="user-rank-item">
+                <span class="user-rank-no top">1</span>
+                <span class="user-avatar" style="background:#2D3B5E">张</span>
+                <span class="user-info">
+                  <span class="user-name">张明</span>
+                  <span class="user-dept">技术研发部</span>
+                </span>
+                <div class="user-bar"><div class="user-bar-fill" style="width: 100%"></div></div>
+                <span class="user-count">245</span>
+              </div>
+              <div class="user-rank-item">
+                <span class="user-rank-no top">2</span>
+                <span class="user-avatar" style="background:#2D6A6A">李</span>
+                <span class="user-info">
+                  <span class="user-name">李芳</span>
+                  <span class="user-dept">产品运营部</span>
+                </span>
+                <div class="user-bar"><div class="user-bar-fill" style="width: 80.8%"></div></div>
+                <span class="user-count">198</span>
+              </div>
+              <div class="user-rank-item">
+                <span class="user-rank-no top">3</span>
+                <span class="user-avatar" style="background:#B7791F">王</span>
+                <span class="user-info">
+                  <span class="user-name">王强</span>
+                  <span class="user-dept">客户服务部</span>
+                </span>
+                <div class="user-bar"><div class="user-bar-fill" style="width: 71.8%"></div></div>
+                <span class="user-count">176</span>
+              </div>
+              <div class="user-rank-item">
+                <span class="user-rank-no">4</span>
+                <span class="user-avatar" style="background:#2D6A4F">赵</span>
+                <span class="user-info">
+                  <span class="user-name">赵敏</span>
+                  <span class="user-dept">人力资源部</span>
+                </span>
+                <div class="user-bar"><div class="user-bar-fill" style="width: 62.9%"></div></div>
+                <span class="user-count">154</span>
+              </div>
+              <div class="user-rank-item">
+                <span class="user-rank-no">5</span>
+                <span class="user-avatar" style="background:#2D4A7E">陈</span>
+                <span class="user-info">
+                  <span class="user-name">陈杰</span>
+                  <span class="user-dept">财务部</span>
+                </span>
+                <div class="user-bar"><div class="user-bar-fill" style="width: 53.9%"></div></div>
+                <span class="user-count">132</span>
+              </div>
+              <div class="user-rank-item">
+                <span class="user-rank-no">6</span>
+                <span class="user-avatar" style="background:#5A5A6E">刘</span>
+                <span class="user-info">
+                  <span class="user-name">刘洋</span>
+                  <span class="user-dept">市场部</span>
+                </span>
+                <div class="user-bar"><div class="user-bar-fill" style="width: 48.2%"></div></div>
+                <span class="user-count">118</span>
+              </div>
+              <div class="user-rank-item">
+                <span class="user-rank-no">7</span>
+                <span class="user-avatar" style="background:#2D3B5E">孙</span>
+                <span class="user-info">
+                  <span class="user-name">孙丽</span>
+                  <span class="user-dept">法务部</span>
+                </span>
+                <div class="user-bar"><div class="user-bar-fill" style="width: 39.2%"></div></div>
+                <span class="user-count">96</span>
+              </div>
+              <div class="user-rank-item">
+                <span class="user-rank-no">8</span>
+                <span class="user-avatar" style="background:#2D6A6A">周</span>
+                <span class="user-info">
+                  <span class="user-name">周涛</span>
+                  <span class="user-dept">供应链部</span>
+                </span>
+                <div class="user-bar"><div class="user-bar-fill" style="width: 34.7%"></div></div>
+                <span class="user-count">85</span>
+              </div>
+            </div>
+          </div>
+
+        </div>
+
+        <!-- ===== Tab 5: 系统指标 ===== -->
+        <div class="tab-panel" data-panel="system" style="display:none">
+          <!-- KPI 卡片行 -->
+          <div class="grid grid-4">
+            <!-- KPI 1: API 调用量 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">API 调用量</div>
+              <div class="stat-card-value">1.2<span class="unit">M</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+                同比 +15.2%
+              </div>
+            </div>
+            <!-- KPI 2: 平均响应 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">平均响应</div>
+              <div class="stat-card-value">127<span class="unit">ms</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 17 13.5 8.5 8.5 13.5 2 7"/><polyline points="16 17 22 17 22 11"/></svg>
+                同比 -8ms
+              </div>
+            </div>
+            <!-- KPI 3: 可用性 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">可用性</div>
+              <div class="stat-card-value">99.98<span class="unit">%</span></div>
+              <div class="stat-card-delta flat">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+                同比 0%
+              </div>
+            </div>
+            <!-- KPI 4: 错误率 -->
+            <div class="stat-card kpi-stat">
+              <div class="stat-card-label">错误率</div>
+              <div class="stat-card-value">0.03<span class="unit">%</span></div>
+              <div class="stat-card-delta up">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 17 13.5 8.5 8.5 13.5 2 7"/><polyline points="16 17 22 17 22 11"/></svg>
+                同比 -0.01%
+              </div>
+            </div>
+          </div>
+
+          <!-- 图表区域 2×2 -->
+          <div class="chart-grid">
+            <!-- 图表 1：响应时间趋势折线图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">响应时间趋势</div>
+                  <div class="chart-sub">近 30 天 · 平均响应时延</div>
+                </div>
+                <span class="tag tag-success">持续优化</span>
+              </div>
+              <svg class="line-chart" viewBox="0 0 600 240" preserveAspectRatio="none">
+      <defs>
+        <linearGradient id="respLine" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2D6A6A" stop-opacity="0.18"/><stop offset="100%" stop-color="#2D6A6A" stop-opacity="0"/></linearGradient>
+      </defs>
+      <line class="grid-line" x1="40" y1="20" x2="580" y2="20"/>
+        <line class="grid-line" x1="40" y1="68" x2="580" y2="68"/>
+        <line class="grid-line" x1="40" y1="115" x2="580" y2="115"/>
+        <line class="grid-line" x1="40" y1="162" x2="580" y2="162"/>
+        <line class="grid-line" x1="40" y1="210" x2="580" y2="210"/>
+      <text class="axis-label" x="34" y="23" text-anchor="end">160ms</text>
+        <text class="axis-label" x="34" y="118" text-anchor="end">140ms</text>
+        <text class="axis-label" x="34" y="213" text-anchor="end">120ms</text>
+      <text class="axis-label" x="40" y="230" text-anchor="middle">8/1</text>
+        <text class="axis-label" x="130" y="230" text-anchor="middle">8/5</text>
+        <text class="axis-label" x="220" y="230" text-anchor="middle">8/10</text>
+        <text class="axis-label" x="310" y="230" text-anchor="middle">8/15</text>
+        <text class="axis-label" x="400" y="230" text-anchor="middle">8/20</text>
+        <text class="axis-label" x="490" y="230" text-anchor="middle">8/25</text>
+        <text class="axis-label" x="580" y="230" text-anchor="middle">8/30</text>
+      <path fill="url(#respLine)" d="M 40,37 L 59,54 L 77,71 L 96,83 L 114,62 L 133,96 L 152,113 L 170,104 L 189,126 L 208,113 L 226,138 L 245,147 L 263,155 L 282,138 L 301,164 L 319,147 L 338,172 L 357,155 L 375,180 L 394,164 L 412,189 L 431,172 L 450,164 L 468,180 L 487,155 L 506,172 L 524,164 L 543,180 L 561,168 L 580,159 L 580,210 L 40,210 Z"/>
+        <polyline fill="none" stroke="#2D6A6A" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" points="40,37 59,54 77,71 96,83 114,62 133,96 152,113 170,104 189,126 208,113 226,138 245,147 263,155 282,138 301,164 319,147 338,172 357,155 375,180 394,164 412,189 431,172 450,164 468,180 487,155 506,172 524,164 543,180 561,168 580,159"/>
+        <circle cx="580" cy="159" r="2.6" fill="#2D6A6A"/>
+      </svg>
+              <div class="line-legend">
+                <div class="line-legend-item"><span class="line-legend-dot" style="background:#2D6A6A"></span>平均响应<span class="line-legend-val">127ms</span></div>
+              </div>
+            </div>
+
+            <!-- 图表 2：服务调用分布柱状图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">服务调用分布</div>
+                  <div class="chart-sub">各服务模块调用量（近 30 天）</div>
+                </div>
+              </div>
+              <div class="bar-chart">
+                <div class="bar-chart-area">
+                  <div class="bar-col">
+                    <span class="bar-value">420k</span>
+                    <div class="bar" style="height: 100%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">310k</span>
+                    <div class="bar" style="height: 74%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">180k</span>
+                    <div class="bar" style="height: 43%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">150k</span>
+                    <div class="bar" style="height: 36%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">95k</span>
+                    <div class="bar" style="height: 23%"></div>
+                  </div>
+                  <div class="bar-col">
+                    <span class="bar-value">65k</span>
+                    <div class="bar" style="height: 15%"></div>
+                  </div>
+                </div>
+                <div class="bar-chart-labels">
+                  <span>对话引擎</span>
+                  <span>检索引擎</span>
+                  <span>知识入库</span>
+                  <span>向量库</span>
+                  <span>技能执行</span>
+                  <span>Agent调度</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 图表 3：错误类型分布水平条形图 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">错误类型分布</div>
+                  <div class="chart-sub">近 30 天 · 按错误类型统计</div>
+                </div>
+              </div>
+              <div class="hbar-list">
+                <div class="hbar-item">
+                  <div class="hbar-info">
+                    <span class="hbar-name">超时错误</span>
+                    <span class="hbar-meta">156次 · <span class="hbar-pct">42%</span></span>
+                  </div>
+                  <div class="hbar-track"><div class="hbar-fill" style="width: 42%; background:#B91C1C"></div></div>
+                </div>
+                <div class="hbar-item">
+                  <div class="hbar-info">
+                    <span class="hbar-name">参数校验失败</span>
+                    <span class="hbar-meta">98次 · <span class="hbar-pct">26%</span></span>
+                  </div>
+                  <div class="hbar-track"><div class="hbar-fill" style="width: 26%; background:#B7791F"></div></div>
+                </div>
+                <div class="hbar-item">
+                  <div class="hbar-info">
+                    <span class="hbar-name">权限不足</span>
+                    <span class="hbar-meta">67次 · <span class="hbar-pct">18%</span></span>
+                  </div>
+                  <div class="hbar-track"><div class="hbar-fill" style="width: 18%; background:#2D3B5E"></div></div>
+                </div>
+                <div class="hbar-item">
+                  <div class="hbar-info">
+                    <span class="hbar-name">服务不可用</span>
+                    <span class="hbar-meta">34次 · <span class="hbar-pct">9%</span></span>
+                  </div>
+                  <div class="hbar-track"><div class="hbar-fill" style="width: 9%; background:#2D4A7E"></div></div>
+                </div>
+                <div class="hbar-item">
+                  <div class="hbar-info">
+                    <span class="hbar-name">其他</span>
+                    <span class="hbar-meta">18次 · <span class="hbar-pct">5%</span></span>
+                  </div>
+                  <div class="hbar-track"><div class="hbar-fill" style="width: 5%; background:#8E8E9E"></div></div>
+                </div>
+              </div>
+              <div class="pagination">
+                <div class="pagination-info">共 <strong>89</strong> 条记录，第 <strong>1</strong> / <strong>9</strong> 页</div>
+                <div class="pagination-controls">
+                  <select class="page-size-select">
+                    <option value="10" selected>10 条/页</option>
+                    <option value="20">20 条/页</option>
+                    <option value="50">50 条/页</option>
+                  </select>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+                  <button class="page-btn active">1</button>
+                  <button class="page-btn">2</button>
+                  <button class="page-btn">3</button>
+                  <button class="page-btn">4</button>
+                  <button class="page-btn">5</button>
+                  <span class="page-ellipsis">…</span>
+                  <button class="page-btn">9</button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+                  <div class="page-jumper">跳至<input type="text" value="1">页</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 图表 4：系统资源使用率 -->
+            <div class="card chart-card">
+              <div class="chart-head">
+                <div>
+                  <div class="chart-title">系统资源使用率</div>
+                  <div class="chart-sub">CPU / 内存 / 磁盘 / 网络</div>
+                </div>
+              </div>
+              <div class="resource-list">
+                <div class="resource-item">
+                  <div class="resource-head">
+                    <span class="resource-name">CPU</span>
+                    <span class="resource-value" style="color: var(--accent-teal)">42%</span>
+                  </div>
+                  <div class="resource-track"><div class="resource-fill" style="width: 42%; background: var(--accent-teal)"></div></div>
+                </div>
+                <div class="resource-item">
+                  <div class="resource-head">
+                    <span class="resource-name">内存</span>
+                    <span class="resource-value" style="color: var(--status-warning)">67%</span>
+                  </div>
+                  <div class="resource-track"><div class="resource-fill" style="width: 67%; background: var(--status-warning)"></div></div>
+                </div>
+                <div class="resource-item">
+                  <div class="resource-head">
+                    <span class="resource-name">磁盘</span>
+                    <span class="resource-value" style="color: var(--status-info)">55%</span>
+                  </div>
+                  <div class="resource-track"><div class="resource-fill" style="width: 55%; background: var(--status-info)"></div></div>
+                </div>
+                <div class="resource-item">
+                  <div class="resource-head">
+                    <span class="resource-name">网络</span>
+                    <span class="resource-value" style="color: var(--status-success)">23%</span>
+                  </div>
+                  <div class="resource-track"><div class="resource-fill" style="width: 23%; background: var(--status-success)"></div></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 新增：错误类型分布 -->
+          <div class="card chart-card">
+            <div class="chart-head">
+              <div>
+                <div class="chart-title">错误类型分布</div>
+                <div class="chart-sub">近 30 天 · 错误归因占比</div>
+              </div>
+            </div>
+            <div class="err-list">
+              <div class="err-item">
+                <span class="err-label">API 超时</span>
+                <div class="err-bar"><div class="err-bar-fill" style="width: 100%; background: #B91C1C"></div></div>
+                <span class="err-count">342</span>
+                <span class="err-pct">35.2%</span>
+              </div>
+              <div class="err-item">
+                <span class="err-label">数据库连接失败</span>
+                <div class="err-bar"><div class="err-bar-fill" style="width: 63.7%; background: #2D6A4F"></div></div>
+                <span class="err-count">218</span>
+                <span class="err-pct">22.4%</span>
+              </div>
+              <div class="err-item">
+                <span class="err-label">向量检索失败</span>
+                <div class="err-bar"><div class="err-bar-fill" style="width: 45.6%; background: #2D6A6A"></div></div>
+                <span class="err-count">156</span>
+                <span class="err-pct">16.1%</span>
+              </div>
+              <div class="err-item">
+                <span class="err-label">模型推理错误</span>
+                <div class="err-bar"><div class="err-bar-fill" style="width: 41.5%; background: #B7791F"></div></div>
+                <span class="err-count">142</span>
+                <span class="err-pct">14.6%</span>
+              </div>
+              <div class="err-item">
+                <span class="err-label">并发限制</span>
+                <div class="err-bar"><div class="err-bar-fill" style="width: 33%; background: #2D3B5E"></div></div>
+                <span class="err-count">113</span>
+                <span class="err-pct">11.6%</span>
+              </div>
+            </div>
+          </div>
+
+        </div>
+
+        <!-- ===== Tab 6: 自定义看板 ===== -->
+        <div class="tab-panel" data-panel="custom" style="display:none">
+
+          <!-- 页面说明区 -->
+          <div class="custom-head">
+            <div>
+              <h2 class="custom-title">自定义看板</h2>
+              <p class="custom-subtitle">按需组合指标卡片和图表，创建个性化数据视图</p>
+            </div>
+            <div class="flex gap-2">
+              <button class="btn btn-primary btn-sm">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+                创建看板
+              </button>
+              <button class="btn btn-ghost btn-sm">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M7 10l5 5 5-5"/><path d="M12 15V3"/></svg>
+                导入模板
+              </button>
+            </div>
+          </div>
+
+          <!-- 预设看板网格 -->
+          <div class="section-head">
+            <h3 class="section-title">预设看板</h3>
+            <span class="text-sm text-tertiary">精选模板 · 即开即用</span>
+          </div>
+          <div class="grid grid-3 preset-grid">
+
+            <!-- 预设 1：运维总览 -->
+            <div class="card preset-card card-hover">
+              <div class="preset-thumb">
+                <div class="preset-thumb-block"></div>
+                <div class="preset-thumb-block alt-2"></div>
+                <div class="preset-thumb-block alt-3"></div>
+                <div class="preset-thumb-block alt-4"></div>
+                <div class="preset-thumb-chart"></div>
+              </div>
+              <div class="preset-name">运维总览</div>
+              <p class="preset-desc line-clamp-2">包含 QPS、响应时间、错误率、服务状态等运维核心指标</p>
+              <div class="preset-tags">
+                <span class="tag tag-default">QPS</span>
+                <span class="tag tag-default">响应时间</span>
+                <span class="tag tag-default">错误率</span>
+                <span class="tag tag-default">服务状态</span>
+              </div>
+              <div class="preset-foot">
+                <button class="btn btn-primary btn-sm">使用</button>
+                <button class="btn btn-text btn-sm">预览</button>
+              </div>
+            </div>
+
+            <!-- 预设 2：知识库健康 -->
+            <div class="card preset-card card-hover">
+              <div class="preset-thumb">
+                <div class="preset-thumb-block alt-2"></div>
+                <div class="preset-thumb-block alt-3"></div>
+                <div class="preset-thumb-block alt-4"></div>
+                <div class="preset-thumb-block"></div>
+                <div class="preset-thumb-chart"></div>
+              </div>
+              <div class="preset-name">知识库健康</div>
+              <p class="preset-desc line-clamp-2">包含入库速率、检索命中率、向量化进度等知识库质量指标</p>
+              <div class="preset-tags">
+                <span class="tag tag-default">入库速率</span>
+                <span class="tag tag-default">命中率</span>
+                <span class="tag tag-default">向量化进度</span>
+              </div>
+              <div class="preset-foot">
+                <button class="btn btn-primary btn-sm">使用</button>
+                <button class="btn btn-text btn-sm">预览</button>
+              </div>
+            </div>
+
+            <!-- 预设 3：Agent监控 -->
+            <div class="card preset-card card-hover">
+              <div class="preset-thumb">
+                <div class="preset-thumb-block alt-3"></div>
+                <div class="preset-thumb-block alt-4"></div>
+                <div class="preset-thumb-block"></div>
+                <div class="preset-thumb-block alt-2"></div>
+                <div class="preset-thumb-chart"></div>
+              </div>
+              <div class="preset-name">Agent监控</div>
+              <p class="preset-desc line-clamp-2">包含执行次数、成功率、平均耗时、调度状态等Agent运行指标</p>
+              <div class="preset-tags">
+                <span class="tag tag-default">执行次数</span>
+                <span class="tag tag-default">成功率</span>
+                <span class="tag tag-default">平均耗时</span>
+              </div>
+              <div class="preset-foot">
+                <button class="btn btn-primary btn-sm">使用</button>
+                <button class="btn btn-text btn-sm">预览</button>
+              </div>
+            </div>
+
+          </div>
+
+          <!-- 我的看板区 -->
+          <div class="section-head mt-8">
+            <h3 class="section-title">我的看板</h3>
+            <button class="btn btn-text btn-sm">管理</button>
+          </div>
+          <div class="my-board-grid">
+
+            <!-- 看板 1：每日运营简报 -->
+            <div class="card my-board-card card-hover">
+              <div class="board-head">
+                <span class="board-name">每日运营简报</span>
+                <span class="board-time">修改于 2026-08-22</span>
+              </div>
+              <div class="mini-kpi-grid">
+                <div class="mini-kpi">
+                  <span class="mini-kpi-num">1,482</span>
+                  <span class="mini-kpi-label">对话数</span>
+                </div>
+                <div class="mini-kpi accent-teal">
+                  <span class="mini-kpi-num">4.6</span>
+                  <span class="mini-kpi-label">满意度</span>
+                </div>
+                <div class="mini-kpi accent-gold">
+                  <span class="mini-kpi-num">42</span>
+                  <span class="mini-kpi-label">活跃用户</span>
+                </div>
+                <div class="mini-kpi accent-success">
+                  <span class="mini-kpi-num">0.03%</span>
+                  <span class="mini-kpi-label">错误率</span>
+                </div>
+              </div>
+              <div class="mini-bar-chart">
+                <div class="mini-bar" style="height: 45%"></div>
+                <div class="mini-bar" style="height: 62%"></div>
+                <div class="mini-bar" style="height: 50%"></div>
+                <div class="mini-bar" style="height: 78%"></div>
+                <div class="mini-bar" style="height: 66%"></div>
+                <div class="mini-bar" style="height: 88%"></div>
+                <div class="mini-bar" style="height: 72%"></div>
+                <div class="mini-bar" style="height: 96%"></div>
+              </div>
+              <div class="board-foot">
+                <button class="btn btn-primary btn-sm">查看</button>
+                <button class="btn btn-ghost btn-sm">编辑</button>
+                <button class="btn btn-text btn-sm">复制</button>
+                <button class="btn btn-text btn-text-danger btn-sm">删除</button>
+              </div>
+            </div>
+
+            <!-- 看板 2：知识库质量周报 -->
+            <div class="card my-board-card card-hover">
+              <div class="board-head">
+                <span class="board-name">知识库质量周报</span>
+                <span class="board-time">修改于 2026-08-21</span>
+              </div>
+              <div class="mini-kpi-grid">
+                <div class="mini-kpi">
+                  <span class="mini-kpi-num">342</span>
+                  <span class="mini-kpi-label">新增</span>
+                </div>
+                <div class="mini-kpi accent-teal">
+                  <span class="mini-kpi-num">87.6%</span>
+                  <span class="mini-kpi-label">命中率</span>
+                </div>
+                <div class="mini-kpi accent-gold">
+                  <span class="mini-kpi-num">89</span>
+                  <span class="mini-kpi-label">入库</span>
+                </div>
+                <div class="mini-kpi accent-success">
+                  <span class="mini-kpi-num">96.8%</span>
+                  <span class="mini-kpi-label">覆盖率</span>
+                </div>
+              </div>
+              <div class="mini-bar-chart">
+                <div class="mini-bar" style="height: 55%"></div>
+                <div class="mini-bar" style="height: 48%"></div>
+                <div class="mini-bar" style="height: 70%"></div>
+                <div class="mini-bar" style="height: 58%"></div>
+                <div class="mini-bar" style="height: 82%"></div>
+                <div class="mini-bar" style="height: 74%"></div>
+                <div class="mini-bar" style="height: 90%"></div>
+                <div class="mini-bar" style="height: 80%"></div>
+              </div>
+              <div class="board-foot">
+                <button class="btn btn-primary btn-sm">查看</button>
+                <button class="btn btn-ghost btn-sm">编辑</button>
+                <button class="btn btn-text btn-sm">复制</button>
+                <button class="btn btn-text btn-text-danger btn-sm">删除</button>
+              </div>
+            </div>
+
+            <!-- 看板 3：Agent运行监控 -->
+            <div class="card my-board-card card-hover">
+              <div class="board-head">
+                <span class="board-name">Agent运行监控</span>
+                <span class="board-time">修改于 2026-08-22</span>
+              </div>
+              <div class="mini-kpi-grid">
+                <div class="mini-kpi">
+                  <span class="mini-kpi-num">156</span>
+                  <span class="mini-kpi-label">执行</span>
+                </div>
+                <div class="mini-kpi accent-teal">
+                  <span class="mini-kpi-num">98%</span>
+                  <span class="mini-kpi-label">成功率</span>
+                </div>
+                <div class="mini-kpi accent-gold">
+                  <span class="mini-kpi-num">4.7s</span>
+                  <span class="mini-kpi-label">耗时</span>
+                </div>
+                <div class="mini-kpi accent-success">
+                  <span class="mini-kpi-num">3</span>
+                  <span class="mini-kpi-label">失败</span>
+                </div>
+              </div>
+              <div class="mini-bar-chart">
+                <div class="mini-bar" style="height: 40%"></div>
+                <div class="mini-bar" style="height: 55%"></div>
+                <div class="mini-bar" style="height: 48%"></div>
+                <div class="mini-bar" style="height: 68%"></div>
+                <div class="mini-bar" style="height: 60%"></div>
+                <div class="mini-bar" style="height: 75%"></div>
+                <div class="mini-bar" style="height: 84%"></div>
+                <div class="mini-bar" style="height: 92%"></div>
+              </div>
+              <div class="board-foot">
+                <button class="btn btn-primary btn-sm">查看</button>
+                <button class="btn btn-ghost btn-sm">编辑</button>
+                <button class="btn btn-text btn-sm">复制</button>
+                <button class="btn btn-text btn-text-danger btn-sm">删除</button>
+              </div>
+            </div>
+
+            <!-- 看板 4：审批效率看板 -->
+            <div class="card my-board-card card-hover">
+              <div class="board-head">
+                <span class="board-name">审批效率看板</span>
+                <span class="board-time">修改于 2026-08-20</span>
+              </div>
+              <div class="mini-kpi-grid">
+                <div class="mini-kpi">
+                  <span class="mini-kpi-num">12</span>
+                  <span class="mini-kpi-label">待审</span>
+                </div>
+                <div class="mini-kpi accent-teal">
+                  <span class="mini-kpi-num">45</span>
+                  <span class="mini-kpi-label">已审</span>
+                </div>
+                <div class="mini-kpi accent-gold">
+                  <span class="mini-kpi-num">94.2%</span>
+                  <span class="mini-kpi-label">通过率</span>
+                </div>
+                <div class="mini-kpi accent-success">
+                  <span class="mini-kpi-num">2.3h</span>
+                  <span class="mini-kpi-label">平均耗时</span>
+                </div>
+              </div>
+              <div class="mini-bar-chart">
+                <div class="mini-bar" style="height: 50%"></div>
+                <div class="mini-bar" style="height: 65%"></div>
+                <div class="mini-bar" style="height: 52%"></div>
+                <div class="mini-bar" style="height: 70%"></div>
+                <div class="mini-bar" style="height: 58%"></div>
+                <div class="mini-bar" style="height: 80%"></div>
+                <div class="mini-bar" style="height: 68%"></div>
+                <div class="mini-bar" style="height: 86%"></div>
+              </div>
+              <div class="board-foot">
+                <button class="btn btn-primary btn-sm">查看</button>
+                <button class="btn btn-ghost btn-sm">编辑</button>
+                <button class="btn btn-text btn-sm">复制</button>
+                <button class="btn btn-text btn-text-danger btn-sm">删除</button>
+              </div>
+            </div>
+
+          </div>
+
+          <!-- 看板编辑器说明区 -->
+          <div class="card mt-8" style="padding: var(--space-6);">
+            <div class="section-head">
+              <h3 class="section-title">看板编辑器</h3>
+              <span class="tag tag-primary">设计稿示意</span>
+            </div>
+            <p class="text-md text-secondary" style="margin: 0 0 var(--space-5); max-width: 720px;">拖拽指标卡片和图表组件到画布区域，自由组合布局。支持调整大小、位置和刷新频率。</p>
+
+            <div class="editor-comp-list">
+              <!-- 组件 1：KPI 卡片 -->
+              <div class="editor-comp">
+                <div class="editor-comp-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="20" y1="9" y2="9"/><line x1="4" x2="20" y1="15" y2="15"/><line x1="10" x2="8" y1="3" y2="21"/><line x1="16" x2="14" y1="3" y2="21"/></svg>
+                </div>
+                <div class="editor-comp-name">KPI 卡片</div>
+                <div class="editor-comp-desc">单数值 + 同比变化</div>
+              </div>
+              <!-- 组件 2：折线图 -->
+              <div class="editor-comp">
+                <div class="editor-comp-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/><path d="M14 7h7v7"/></svg>
+                </div>
+                <div class="editor-comp-name">折线图</div>
+                <div class="editor-comp-desc">趋势数据可视化</div>
+              </div>
+              <!-- 组件 3：柱状图 -->
+              <div class="editor-comp">
+                <div class="editor-comp-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M9 17V9"/><path d="M14 17V5"/><path d="M19 17v-3"/></svg>
+                </div>
+                <div class="editor-comp-name">柱状图</div>
+                <div class="editor-comp-desc">分类数据对比</div>
+              </div>
+              <!-- 组件 4：饼图 -->
+              <div class="editor-comp">
+                <div class="editor-comp-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 1 0 10 10"/><path d="M12 2v10l8.5 5"/></svg>
+                </div>
+                <div class="editor-comp-name">饼图</div>
+                <div class="editor-comp-desc">占比分布</div>
+              </div>
+              <!-- 组件 5：数据表格 -->
+              <div class="editor-comp">
+                <div class="editor-comp-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/></svg>
+                </div>
+                <div class="editor-comp-name">数据表格</div>
+                <div class="editor-comp-desc">明细列表</div>
+              </div>
+              <!-- 组件 6：进度条 -->
+              <div class="editor-comp">
+                <div class="editor-comp-icon">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 0-9-9"/><path d="M12 12l4-4"/></svg>
+                </div>
+                <div class="editor-comp-name">进度条</div>
+                <div class="editor-comp-desc">目标达成率</div>
+              </div>
+            </div>
+
+            <div style="margin-top: var(--space-6);">
+              <button class="btn btn-primary btn-sm">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+                进入编辑器
+              </button>
+            </div>
+          </div>
+
+        </div>
 
       </main>
     </div>
   </div>
+  <script>
+    // ===== Tab 切换交互 =====
+    (function() {
+      var tabs = document.querySelectorAll('.tab-item');
+      var panels = document.querySelectorAll('.tab-panel');
+      tabs.forEach(function(tab) {
+        tab.addEventListener('click', function() {
+          var target = this.getAttribute('data-tab');
+          // 切换 Tab 激活态
+          tabs.forEach(function(t) { t.classList.remove('active'); });
+          this.classList.add('active');
+          // 切换面板显示
+          panels.forEach(function(p) {
+            if (p.getAttribute('data-panel') === target) {
+              p.style.display = '';
+            } else {
+              p.style.display = 'none';
+            }
+          });
+        });
+      });
+    })();
+  </script>
+
+<script>
+(function () {
+  'use strict';
+  var sidebar = document.querySelector('.sidebar');
+  var btn = document.querySelector('.sidebar-collapse-btn');
+  if (!sidebar || !btn) return;
+  var STORAGE_KEY = 'rag-v2-sidebar-collapsed';
+  function setCollapsed(c) {
+    sidebar.classList.toggle('collapsed', c);
+    try { localStorage.setItem(STORAGE_KEY, c ? '1' : '0'); } catch (e) {}
+  }
+  btn.addEventListener('click', function () {
+    setCollapsed(!sidebar.classList.contains('collapsed'));
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === '1') setCollapsed(true);
+  } catch (e) {}
+})();
+</script>
+
+
+<script>
+(function () {
+  'use strict';
+  var btn = document.getElementById('themeToggleBtn');
+  var icon = document.getElementById('themeToggleIcon');
+  if (!btn) return;
+  var STORAGE_KEY = 'v2-theme';
+  function applyTheme(dark) {
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    document.documentElement.classList.add('theme-transition');
+    setTimeout(function () { document.documentElement.classList.remove('theme-transition'); }, 350);
+    if (icon) {
+      icon.innerHTML = dark
+        ? '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/>'
+        : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
+    }
+    btn.title = dark ? '切换浅色模式' : '切换深色模式';
+  }
+  btn.addEventListener('click', function () {
+    var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    applyTheme(!dark);
+    try { localStorage.setItem(STORAGE_KEY, dark ? 'light' : 'dark'); } catch (e) {}
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === 'dark') applyTheme(true);
+  } catch (e) {}
+})();
+</script>
+
 </body>
 </html>

@@ -1,8 +1,8 @@
 'use client';
 import React, { useState, useEffect } from 'react';
 import {
-  Card, Table, Button, Space, message, Tag, Modal, Typography, Select, Input,
-  Form, Timeline, Descriptions, Statistic, Row, Col, Drawer, Popconfirm, Empty,
+  Card, Button, Space, message, Tag, Modal, Typography, Select, Input,
+  Form, Timeline, Descriptions, Statistic, Row, Col, Drawer, Popconfirm, Empty, Spin,
 } from 'antd';
 import {
   ExclamationCircleOutlined, PlusOutlined, ReloadOutlined, ClockCircleOutlined,
@@ -27,6 +27,22 @@ const STATUS_COLORS: Record<string, string> = {
 const STATUS_LABELS: Record<string, string> = {
   open: '待处理', investigating: '调查中', resolved: '已解决', closed: '已关闭',
 };
+
+// 卡片视图：tag-pill / pill-status 样式映射
+const SEVERITY_PILL_CLS: Record<string, string> = {
+  critical: 'error', major: 'warning', warning: 'warning', minor: 'info',
+};
+const STATUS_PILL: Record<string, { cls: string; text: string }> = {
+  open: { cls: 'warning', text: '处理中' },
+  investigating: { cls: 'warning', text: '处理中' },
+  resolved: { cls: 'success', text: '已解决' },
+  closed: { cls: 'default', text: '已关闭' },
+  pending: { cls: 'info', text: '待处理' },
+  failed: { cls: 'error', text: '失败' },
+};
+
+const getIncidentId = (r: any) =>
+  r.code || (r.id ? `INC-${String(r.id).slice(0, 8).toUpperCase()}` : '--');
 
 export default function IncidentPage() {
   const [incidents, setIncidents] = useState<any[]>([]);
@@ -171,82 +187,6 @@ export default function IncidentPage() {
     }
   };
 
-  const columns = [
-    {
-      title: '标题',
-      dataIndex: 'title',
-      key: 'title',
-      ellipsis: true,
-      render: (v: string, record: any) => (
-        <a onClick={() => handleViewDetail(record)}>{v}</a>
-      ),
-    },
-    {
-      title: '严重程度',
-      dataIndex: 'severity',
-      key: 'severity',
-      width: 90,
-      render: (v: string) => (
-        <Tag color={SEVERITY_COLORS[v] || 'default'}>{SEVERITY_LABELS[v] || v}</Tag>
-      ),
-    },
-    {
-      title: '状态',
-      dataIndex: 'status',
-      key: 'status',
-      width: 90,
-      render: (v: string) => (
-        <Tag color={STATUS_COLORS[v] || 'default'}>{STATUS_LABELS[v] || v}</Tag>
-      ),
-    },
-    {
-      title: '来源',
-      dataIndex: 'source',
-      key: 'source',
-      width: 80,
-      render: (v: string) => v || '-',
-    },
-    {
-      title: '报告人',
-      dataIndex: 'reported_by_name',
-      key: 'reported_by_name',
-      width: 100,
-      render: (v: string) => v || '-',
-    },
-    {
-      title: '处理人',
-      dataIndex: 'assigned_to_name',
-      key: 'assigned_to_name',
-      width: 100,
-      render: (v: string) => v || '-',
-    },
-    {
-      title: '创建时间',
-      dataIndex: 'created_at',
-      key: 'created_at',
-      width: 170,
-      render: (v: string) => v ? dayjs(v).format('YYYY-MM-DD HH:mm:ss') : '-',
-    },
-    {
-      title: '操作',
-      key: 'actions',
-      width: 140,
-      render: (_: any, record: any) => (
-        <Space size="small">
-          <Button type="link" size="small" icon={<EyeOutlined />} onClick={() => handleViewDetail(record)}>
-            详情
-          </Button>
-          <Button type="link" size="small" icon={<EditOutlined />} onClick={() => handleEdit(record)}>
-            编辑
-          </Button>
-          <Popconfirm title="确认删除此事件？" onConfirm={() => handleDelete(record.id)}>
-            <Button type="link" size="small" danger icon={<DeleteOutlined />} />
-          </Popconfirm>
-        </Space>
-      ),
-    },
-  ];
-
   return (
     <React.Fragment>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
@@ -323,22 +263,68 @@ export default function IncidentPage() {
             options={Object.entries(SEVERITY_LABELS).map(([k, v]) => ({ label: v, value: k }))}
           />
         </Space>
-        <Table
-          style={{ marginTop: 16 }}
-          columns={columns}
-          dataSource={incidents}
-          rowKey="id"
-          loading={loading}
-          size="small"
-          pagination={{
-            current: page,
-            pageSize: 20,
-            total,
-            onChange: (p) => setPage(p),
-            showTotal: (t) => `共 ${t} 条`,
-          }}
-          locale={{ emptyText: <Empty description="暂无事件记录" /> }}
-        />
+        <Spin spinning={loading}>
+          {incidents.length > 0 ? (
+            <div className="incident-list" style={{ marginTop: 16 }}>
+              {incidents.map((r: any) => (
+                <div className="incident-card" key={r.id}>
+                  <div className="incident-card-top">
+                    <span className="incident-id mono muted">{getIncidentId(r)}</span>
+                    <span className="incident-title">{r.title}</span>
+                    <span className={`tag-pill ${SEVERITY_PILL_CLS[r.severity] || 'default'}`}>
+                      {SEVERITY_LABELS[r.severity] || r.severity}
+                    </span>
+                    <span className={`pill-status ${STATUS_PILL[r.status]?.cls || 'default'}`}>
+                      {STATUS_PILL[r.status]?.text || r.status}
+                    </span>
+                    <span style={{ marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <button type="button" className="btn-text" onClick={() => handleViewDetail(r)}>
+                        <EyeOutlined /> 详情
+                      </button>
+                      <button type="button" className="btn-text" onClick={() => handleEdit(r)}>
+                        <EditOutlined /> 编辑
+                      </button>
+                      <Popconfirm title="确认删除此事件？" onConfirm={() => handleDelete(r.id)}>
+                        <button type="button" className="btn-text" style={{ color: '#b91c1c' }}>
+                          <DeleteOutlined /> 删除
+                        </button>
+                      </Popconfirm>
+                    </span>
+                  </div>
+                  <div className="incident-desc">
+                    {r.description || (r.affected_services?.length ? `受影响服务：${r.affected_services.join(', ')}` : '暂无事件描述')}
+                  </div>
+                  <div className="incident-meta">
+                    <span className="incident-meta-item">
+                      <span className="muted">影响范围:</span> {r.affected_services?.join(', ') || r.scope || r.impact || '-'}
+                    </span>
+                    <span className="incident-meta-item">
+                      <span className="muted">处理人:</span> {r.assigned_to_name || r.assignee || '-'}
+                    </span>
+                    <span className="incident-meta-item">
+                      <span className="muted">创建:</span> <span className="mono">{r.created_at ? dayjs(r.created_at).format('YYYY-MM-DD HH:mm') : '-'}</span>
+                    </span>
+                    <span className="incident-meta-item">
+                      <span className="muted">更新:</span> <span className="mono">{r.updated_at || r.resolved_at ? dayjs(r.updated_at || r.resolved_at).format('YYYY-MM-DD HH:mm') : '-'}</span>
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <Empty description="暂无事件记录" image={Empty.PRESENTED_IMAGE_SIMPLE} style={{ marginTop: 24 }} />
+          )}
+        </Spin>
+
+        <div className="pagination-bar">
+          <div className="pagination-info">
+            共 <strong>{total}</strong> 条事件，第 <strong>{page}</strong> / <strong>{Math.max(1, Math.ceil(total / 20))}</strong> 页
+          </div>
+          <div className="pagination-ctrl">
+            <button className="page-btn" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</button>
+            <button className="page-btn" disabled={page >= Math.max(1, Math.ceil(total / 20))} onClick={() => setPage(page + 1)}>下一页</button>
+          </div>
+        </div>
       </Card>
 
       {/* 创建/编辑 Modal */}

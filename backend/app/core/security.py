@@ -387,10 +387,10 @@ async def get_current_user(
     # 或本身份租户的租户（多租户用户）。无权/停用则拒绝（before 亦不回退为）
     # switched_tenant_id 标记显式切换，供各模块作用域辅助识别。
     switched_tenant_id = None
-    if x_tenant:
+    if isinstance(x_tenant, str) and x_tenant:
         try:
             requested = uuid.UUID(x_tenant)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, AttributeError):
             raise HTTPException(status_code=400, detail="无效的租户ID")
         if str(requested) != (tenant_id or ""):
             if not await _tenant_switch_allowed(user_id, role, requested):
@@ -403,6 +403,8 @@ async def get_current_user(
         "tenant_id": tenant_id,
         "role": role,
         "switched_tenant_id": switched_tenant_id,
+        # 设备会话：来自 access token 负载，用于安全设置"当前设备"标记与下线
+        "sid": payload.get("sid"),
     }
 
 
@@ -556,12 +558,14 @@ ROLE_PERMISSIONS = {
         "chat:use", "chat:history:view", "chat:export",
         "user:manage", "system:config", "system:view", "audit:view", "analytics:view",
         "ops:view", "ops:config", "ops:deploy", "ops:manage", "tenant:manage",
+        "integration:manage",
     ],
     "admin": [
         "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
         "chat:use", "chat:history:view", "chat:export",
         "user:manage", "system:view", "audit:view", "analytics:view",
         "ops:view", "ops:config", "ops:deploy", "ops:manage", "tenant:manage",
+        "integration:manage",
     ],
     "knowledge_manager": [
         "knowledge:view", "knowledge:create", "knowledge:edit", "knowledge:delete", "knowledge:approve",
@@ -608,6 +612,7 @@ PERMISSION_LABELS = {
     "chat:export": "对话导出",
     "user:manage": "用户与角色管理",
     "system:config": "系统配置",
+    "integration:manage": "集成管理",
     "audit:view": "审计日志查看",
     "analytics:view": "数据看板查看",
     "ops:view": "运维监控查看",

@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>v2.1 设计增强 — 状态 / 暗色 / 动效 / 空态</title>
+  <link rel="stylesheet" href="design-system.css">
+  <link rel="stylesheet" href="components.css">
+  <link rel="stylesheet" href="design-enhance.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    /* 页面级细节样式 */
+    html { scroll-behavior: smooth; }
+    .showcase-section { scroll-margin-top: 80px; }
+    code {
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-sm);
+      padding: 1px 6px;
+      color: var(--accent-primary);
+    }
+    /* 移动端：主题切换按钮仅保留图标 */
+    @media (max-width: 560px) {
+      .theme-toggle { padding: 8px; }
+      .theme-toggle span { display: none; }
+      .showcase-hero { padding: var(--space-8) 0 var(--space-6); }
+      .onboarding-banner { flex-wrap: wrap; }
+      .onboarding-banner .btn { margin-top: var(--space-1); }
+    }
+  </style>
+</head>
+<body>
+  <button class="theme-toggle" id="themeToggle" type="button">
+    <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+    <span id="themeLabel">切换暗色模式</span>
+  </button>
+
+  <div class="design-showcase">
+    <!-- Hero -->
+    <div class="showcase-hero">
+      <h1>v2.1 设计增强</h1>
+      <p>状态设计 · 暗色模式 · 动效规范 · 空态引导 —— 从高保真设计稿到企业级完整设计系统</p>
+    </div>
+
+    <!-- Section 1: 状态设计 -->
+    <section class="showcase-section" id="states">
+      <h2 class="showcase-section-title">01 · 状态设计</h2>
+      <p class="showcase-section-sub">空状态 / 加载状态 / 错误状态 / 成功反馈，统一组件规范，覆盖真实数据下的全部场景。</p>
+      <div class="showcase-grid">
+        <!-- 空状态 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">空状态 Empty <span class="label-new">NEW</span></div>
+          <div class="empty-state-v2">
+            <div class="empty-illustration"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
+            <div class="empty-title">暂无知识条目</div>
+            <div class="empty-desc">上传文档或创建条目后，AI 助手将基于企业知识库回答。</div>
+            <div class="empty-action">
+              <button class="btn btn-primary btn-sm">上传文档</button>
+              <button class="btn btn-ghost btn-sm">了解知识库</button>
+            </div>
+          </div>
+        </div>
+        <!-- 搜索无结果 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">搜索无结果 <span class="label-new">NEW</span></div>
+          <div class="empty-state-v2">
+            <div class="empty-illustration search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></div>
+            <div class="empty-title">未找到 "合同模板"</div>
+            <div class="empty-desc">检查关键词拼写，或尝试更短、更通用的词语。</div>
+            <div class="empty-action">
+              <button class="btn btn-ghost btn-sm">清空搜索</button>
+            </div>
+          </div>
+        </div>
+        <!-- 加载状态 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">加载状态 Loading <span class="label-new">NEW</span></div>
+          <div class="loading-state">
+            <div class="loading-spinner"></div>
+            <div class="loading-text">正在加载知识条目…</div>
+          </div>
+        </div>
+        <!-- 骨架屏 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">骨架屏 Skeleton <span class="label-new">NEW</span></div>
+          <div style="display:flex;flex-direction:column;gap:12px;padding:8px 0;">
+            <div style="display:flex;gap:10px;align-items:center;">
+              <div class="skeleton" style="width:32px;height:32px;border-radius:50%;"></div>
+              <div style="flex:1;">
+                <div class="skeleton" style="height:12px;width:60%;margin-bottom:6px;"></div>
+                <div class="skeleton" style="height:10px;width:40%;"></div>
+              </div>
+            </div>
+            <div style="display:flex;gap:10px;align-items:center;">
+              <div class="skeleton" style="width:32px;height:32px;border-radius:50%;"></div>
+              <div style="flex:1;">
+                <div class="skeleton" style="height:12px;width:70%;margin-bottom:6px;"></div>
+                <div class="skeleton" style="height:10px;width:35%;"></div>
+              </div>
+            </div>
+            <div style="display:flex;gap:10px;align-items:center;">
+              <div class="skeleton" style="width:32px;height:32px;border-radius:50%;"></div>
+              <div style="flex:1;">
+                <div class="skeleton" style="height:12px;width:55%;margin-bottom:6px;"></div>
+                <div class="skeleton" style="height:10px;width:45%;"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <!-- 错误状态 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">错误状态 Error <span class="label-new">NEW</span></div>
+          <div class="error-state">
+            <div class="error-illustration"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg></div>
+            <div class="error-title">加载失败</div>
+            <div class="error-desc">GET /api/v1/knowledge/items — 504 Gateway Timeout</div>
+            <div class="error-action">
+              <button class="btn btn-primary btn-sm">重试</button>
+              <button class="btn btn-ghost btn-sm">反馈问题</button>
+            </div>
+          </div>
+        </div>
+        <!-- 成功反馈 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">成功反馈 Toast <span class="label-new">NEW</span></div>
+          <div style="display:flex;flex-direction:column;gap:10px;padding:8px 0;">
+            <div class="toast toast-success" style="position:static;transform:none;animation:none;box-shadow:var(--shadow-md);">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+              知识条目发布成功，已进入审批流
+            </div>
+            <div class="toast toast-info" style="position:static;transform:none;animation:none;box-shadow:var(--shadow-md);">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+              周报已生成，可前往下载
+            </div>
+            <div class="toast toast-error" style="position:static;transform:none;animation:none;box-shadow:var(--shadow-md);">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+              保存失败：权限不足
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: 暗色模式 -->
+    <section class="showcase-section" id="dark">
+      <h2 class="showcase-section-title">02 · 暗色模式</h2>
+      <p class="showcase-section-sub">完整 Token 覆盖（背景/文本/品牌/语义/边框/阴影），点击右上角按钮全局切换。基于 CSS 变量，生产环境仅需挂载 <code style="font-family:var(--font-mono)">data-theme="dark"</code>。</p>
+      <div class="showcase-grid">
+        <!-- 暗色下的侧边栏示意 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">侧边栏 Dark Sider</div>
+          <div style="background:var(--bg-sidebar);border:1px solid var(--border-default);border-radius:var(--radius-lg);padding:12px;display:flex;flex-direction:column;gap:2px;">
+            <div style="padding:10px 12px;font-size:13px;font-weight:600;color:var(--text-primary);font-family:var(--font-display);border-bottom:1px solid var(--border-default);margin-bottom:8px;">企业智能助手</div>
+            <div style="padding:8px 12px;font-size:13px;border-radius:6px;background:var(--bg-active);color:var(--accent-primary);font-weight:600;">智能对话</div>
+            <div style="padding:8px 12px;font-size:13px;border-radius:6px;color:var(--text-secondary);">知识管理</div>
+            <div style="padding:8px 12px;font-size:13px;border-radius:6px;color:var(--text-secondary);">技能市场</div>
+            <div style="padding:8px 12px;font-size:13px;border-radius:6px;color:var(--text-secondary);">Agent 市场</div>
+            <div style="padding:8px 12px;font-size:13px;border-radius:6px;color:var(--text-secondary);">审批工作台</div>
+          </div>
+        </div>
+        <!-- 暗色下的表格 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">表格 Dark Table</div>
+          <table style="width:100%;font-size:13px;border-collapse:collapse;">
+            <thead>
+              <tr>
+                <th style="text-align:left;padding:8px 10px;color:var(--text-tertiary);font-weight:600;border-bottom:1px solid var(--border-default);">知识条目</th>
+                <th style="text-align:left;padding:8px 10px;color:var(--text-tertiary);font-weight:600;border-bottom:1px solid var(--border-default);">状态</th>
+                <th style="text-align:left;padding:8px 10px;color:var(--text-tertiary);font-weight:600;border-bottom:1px solid var(--border-default);">密级</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td style="padding:8px 10px;border-bottom:1px solid var(--border-subtle);">产品质量标准 SOP</td><td style="padding:8px 10px;border-bottom:1px solid var(--border-subtle);"><span class="tag tag-success">已发布</span></td><td style="padding:8px 10px;border-bottom:1px solid var(--border-subtle);"><span class="cls-tag cls-public">公开</span></td></tr>
+              <tr><td style="padding:8px 10px;border-bottom:1px solid var(--border-subtle);">客户服务流程手册</td><td style="padding:8px 10px;border-bottom:1px solid var(--border-subtle);"><span class="tag tag-warning">待审批</span></td><td style="padding:8px 10px;border-bottom:1px solid var(--border-subtle);"><span class="cls-tag cls-confidential">机密</span></td></tr>
+              <tr><td style="padding:8px 10px;">供应商评估标准</td><td style="padding:8px 10px;"><span class="tag tag-error">已拒绝</span></td><td style="padding:8px 10px;"><span class="cls-tag cls-internal">内部</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <!-- 暗色下的终端 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">终端 Dark Terminal</div>
+          <div style="background:#14141F;border-radius:8px;padding:12px;font-family:var(--font-mono);font-size:12px;line-height:1.9;">
+            <div><span style="color:#4ADE80;">14:32:01</span> <span style="color:#7C9BD1;">INFO</span> <span style="color:#E8E8F0;">milvus query ok (42ms)</span></div>
+            <div><span style="color:#4ADE80;">14:32:05</span> <span style="color:#D4A24C;">WARN</span> <span style="color:#E8E8F0;">ES search took 890ms</span></div>
+            <div><span style="color:#4ADE80;">14:32:09</span> <span style="color:#E57373;">ERROR</span> <span style="color:#E8E8F0;">connection pool exhausted</span></div>
+            <div><span style="color:#4ADE80;">14:32:12</span> <span style="color:#7C9BD1;">INFO</span> <span style="color:#E8E8F0;">retry 1/2 fallback to keyword</span></div>
+          </div>
+        </div>
+        <!-- 暗色下的 KPI -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">KPI 卡片 Dark Cards</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div style="background:var(--bg-elevated);border:1px solid var(--border-default);border-radius:var(--radius-md);padding:14px;">
+              <div style="font-size:11px;color:var(--text-tertiary);margin-bottom:4px;">总对话数</div>
+              <div style="font-family:var(--font-display);font-size:22px;font-weight:700;color:var(--text-primary);">3,847</div>
+              <div style="font-size:11px;color:var(--status-success);">↑ 12.3%</div>
+            </div>
+            <div style="background:var(--bg-elevated);border:1px solid var(--border-default);border-radius:var(--radius-md);padding:14px;">
+              <div style="font-size:11px;color:var(--text-tertiary);margin-bottom:4px;">满意度</div>
+              <div style="font-family:var(--font-display);font-size:22px;font-weight:700;color:var(--text-primary);">4.6</div>
+              <div style="font-size:11px;color:var(--status-warning);">↑ 0.2</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 3: 动效规范 -->
+    <section class="showcase-section" id="motion">
+      <h2 class="showcase-section-title">03 · 动效规范</h2>
+      <p class="showcase-section-sub">统一时长与缓动曲线（120ms 微交互 / 200ms 常规 / 320ms 面板级），交错延迟按 60ms 阶梯。悬停上浮、按压反馈、入场方向均有规范可循。</p>
+      <!-- Motion tokens -->
+      <div class="motion-spec" style="margin-bottom:var(--space-5);">
+        <span class="motion-chip"><strong>120ms</strong> 微交互 · hover/press</span>
+        <span class="motion-chip"><strong>200ms</strong> 常规 · 下拉/开关</span>
+        <span class="motion-chip"><strong>320ms</strong> 面板 · 抽屉/模态</span>
+        <span class="motion-chip"><strong>cubic-bezier(0.4, 0, 0.2, 1)</strong> 标准曲线</span>
+      </div>
+      <div class="showcase-grid">
+        <!-- 悬停上浮 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">悬停上浮 Lift</div>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;">
+            <div class="mo-lift" style="flex:1;min-width:120px;background:var(--bg-surface);border:1px solid var(--border-default);border-radius:var(--radius-md);padding:14px;text-align:center;font-size:13px;color:var(--text-primary);">
+              <div style="font-size:20px;margin-bottom:4px;">📄</div>文档摘要
+            </div>
+            <div class="mo-lift" style="flex:1;min-width:120px;background:var(--bg-surface);border:1px solid var(--border-default);border-radius:var(--radius-md);padding:14px;text-align:center;font-size:13px;color:var(--text-primary);">
+              <div style="font-size:20px;margin-bottom:4px;">📊</div>数据分析
+            </div>
+            <div class="mo-lift" style="flex:1;min-width:120px;background:var(--bg-surface);border:1px solid var(--border-default);border-radius:var(--radius-md);padding:14px;text-align:center;font-size:13px;color:var(--text-primary);">
+              <div style="font-size:20px;margin-bottom:4px;">🔍</div>知识检索
+            </div>
+          </div>
+          <div style="font-size:12px;color:var(--text-tertiary);margin-top:12px;">hover 查看：上浮 2px + 阴影加深</div>
+        </div>
+        <!-- 按钮按压 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">按压反馈 Press</div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;padding:8px 0;">
+            <button class="btn btn-primary mo-press">主按钮</button>
+            <button class="btn btn-ghost mo-press">次要按钮</button>
+            <button class="btn btn-danger mo-press">危险操作</button>
+          </div>
+          <div style="font-size:12px;color:var(--text-tertiary);margin-top:12px;">按住查看：scale(0.97) 120ms</div>
+        </div>
+        <!-- 入场方向 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">入场方向 Entrances</div>
+          <div style="display:flex;flex-direction:column;gap:8px;padding:4px 0;">
+            <div class="mo-fade-up" style="padding:10px 14px;background:var(--bg-subtle);border-radius:var(--radius-md);font-size:13px;color:var(--text-primary);">fade-up · 列表项（stagger 60ms）</div>
+            <div class="mo-fade-up mo-delay-1" style="padding:10px 14px;background:var(--bg-subtle);border-radius:var(--radius-md);font-size:13px;color:var(--text-primary);">fade-up · +1 阶梯</div>
+            <div class="mo-fade-up mo-delay-2" style="padding:10px 14px;background:var(--bg-subtle);border-radius:var(--radius-md);font-size:13px;color:var(--text-primary);">fade-up · +2 阶梯</div>
+          </div>
+          <div style="font-size:12px;color:var(--text-tertiary);margin-top:12px;">刷新页面查看 stagger 交错</div>
+        </div>
+        <!-- 滑入抽屉 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">滑入方向 Slide-in</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;padding:4px 0;">
+            <div class="mo-slide-in-right" style="padding:10px 14px;background:var(--accent-teal-soft);color:var(--accent-teal);border-radius:var(--radius-md);font-size:13px;">← 抽屉从右滑入</div>
+            <div class="mo-slide-in-left" style="padding:10px 14px;background:var(--accent-gold-soft);color:var(--accent-gold);border-radius:var(--radius-md);font-size:13px;">→ 面板从左滑入</div>
+          </div>
+          <div style="font-size:12px;color:var(--text-tertiary);margin-top:12px;">刷新页面查看滑入动画</div>
+        </div>
+        <!-- 呼吸指示 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">呼吸指示 Breathe</div>
+          <div style="display:flex;align-items:center;gap:10px;padding:8px 0;">
+            <span class="status-dot info mo-breathe" style="width:8px;height:8px;border-radius:50%;background:var(--status-info);"></span>
+            <span style="font-size:13px;color:var(--text-primary);">AI 诊断分析中…</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;margin-top:10px;">
+            <span class="status-dot info mo-breathe" style="width:8px;height:8px;border-radius:50%;background:var(--status-success);"></span>
+            <span style="font-size:13px;color:var(--text-primary);">SSE 实时流连接中…</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 4: 空态/引导 -->
+    <section class="showcase-section" id="onboarding">
+      <h2 class="showcase-section-title">04 · 空态与引导</h2>
+      <p class="showcase-section-sub">首次使用引导、情境化提示与分步引导，降低新用户上手成本，提升激活率。</p>
+      <div class="showcase-grid">
+        <!-- 首次引导横幅 -->
+        <div class="showcase-card" style="grid-column:1/-1;">
+          <div class="showcase-card-title">首次使用引导 Onboarding</div>
+          <div class="onboarding-banner">
+            <div style="width:44px;height:44px;border-radius:12px;background:var(--accent-primary);display:flex;align-items:center;justify-content:center;color:var(--accent-on-primary);flex-shrink:0;font-size:20px;">🚀</div>
+            <div class="onboarding-banner-text">
+              <div class="onboarding-banner-title">欢迎使用企业智能助手</div>
+              <div class="onboarding-banner-desc">3 步快速上手：导入知识 → 创建技能 → 开始对话。也可以先体验示例。</div>
+              <div class="steps-dots">
+                <span class="steps-dot active"></span>
+                <span class="steps-dot"></span>
+                <span class="steps-dot"></span>
+              </div>
+            </div>
+            <button class="btn btn-primary btn-sm">开始导入</button>
+            <button class="btn btn-ghost btn-sm">先逛逛</button>
+          </div>
+        </div>
+        <!-- 引导提示 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">情境提示 Guide Tip</div>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div class="guide-tip">
+              <span class="guide-tip-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8v4M12 16h.01"/></svg></span>
+              <span>切换"自动模式"后，热门问题将按真实对话热度每 6 小时自动更新。</span>
+              <button class="guide-tip-close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+            </div>
+            <div class="guide-tip">
+              <span class="guide-tip-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1h6c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2z"/></svg></span>
+              <span>启用 MFA 后，新设备登录需二次验证，保护账号安全。</span>
+              <button class="guide-tip-close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+            </div>
+          </div>
+        </div>
+        <!-- 引导操作列表 -->
+        <div class="showcase-card">
+          <div class="showcase-card-title">引导操作 Checklist</div>
+          <div style="display:flex;flex-direction:column;gap:10px;padding:4px 0;">
+            <div style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--border-default);border-radius:var(--radius-md);background:var(--bg-surface);">
+              <span style="width:20px;height:20px;border-radius:50%;background:var(--status-success);color:#fff;display:flex;align-items:center;justify-content:center;font-size:11px;"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" style="width:10px;height:10px;"><path d="M20 6 9 17l-5-5"/></svg></span>
+              <span style="font-size:13px;color:var(--text-secondary);text-decoration:line-through;">导入第一个知识文档</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--accent-primary-border);border-radius:var(--radius-md);background:var(--accent-primary-soft);">
+              <span style="width:20px;height:20px;border-radius:50%;background:var(--accent-primary);color:#fff;display:flex;align-items:center;justify-content:center;font-size:11px;border:2px solid var(--accent-primary-border);">2</span>
+              <span style="font-size:13px;color:var(--text-primary);font-weight:600;">创建第一个技能</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--border-default);border-radius:var(--radius-md);">
+              <span style="width:20px;height:20px;border-radius:50%;border:2px solid var(--border-strong);color:var(--text-tertiary);display:flex;align-items:center;justify-content:center;font-size:11px;">3</span>
+              <span style="font-size:13px;color:var(--text-tertiary);">发起第一次智能对话</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+  (function () {
+    'use strict';
+    var toggle = document.getElementById('themeToggle');
+    var icon = document.getElementById('themeIcon');
+    var label = document.getElementById('themeLabel');
+
+    function applyTheme(dark) {
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+      document.documentElement.classList.add('theme-transition');
+      setTimeout(function () { document.documentElement.classList.remove('theme-transition'); }, 350);
+      label.textContent = dark ? '切换浅色模式' : '切换暗色模式';
+      // 更新图标
+      icon.innerHTML = dark
+        ? '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/>'
+        : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
+      // 页面背景跟随
+      document.body.style.background = getComputedStyle(document.documentElement).getPropertyValue('--bg-canvas');
+      document.body.style.transition = 'background-color 300ms ease';
+    }
+
+    // 恢复上次选择
+    var saved = localStorage.getItem('v2-theme');
+    if (saved === 'dark') applyTheme(true);
+
+    toggle.addEventListener('click', function () {
+      var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+      applyTheme(!dark);
+      localStorage.setItem('v2-theme', dark ? 'light' : 'dark');
+    });
+  })();
+  </script>
+</body>
+</html>

@@ -37,14 +37,18 @@ const defaultProps = {
   bases: [makeBase()],
   selectedBase: null,
   searchKeyword: '',
+  statusFilter: null,
   onBaseChange: vi.fn(),
   onSearchChange: vi.fn(),
+  onStatusFilterChange: vi.fn(),
   onUploadClick: vi.fn(),
   onBatchUploadClick: vi.fn(),
   onEdit: vi.fn(),
   onViewVersions: vi.fn(),
   onDelete: vi.fn(),
   onDownload: vi.fn(),
+  onResubmit: vi.fn(),
+  onReupload: vi.fn(),
 };
 
 describe('KnowledgeTable', () => {

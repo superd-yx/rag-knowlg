@@ -25,6 +25,7 @@ from app.models.chat import HotQuestion, ChatMessage, ChatSession
 CACHE_TTL = 600  # 10 分钟
 STRATEGY_KEY_TTL = 7 * 24 * 3600  # 7 天（策略很少切换）
 DEFAULT_STRATEGY = "manual"  # manual | auto
+DEFAULT_COUNT = 6  # 自动模式默认展示条数
 
 
 def _tenant_label(tenant_id: Optional[uuid.UUID]) -> str:
@@ -37,6 +38,35 @@ def _cache_key(tenant_id: Optional[uuid.UUID]) -> str:
 
 def _strategy_key(tenant_id: Optional[uuid.UUID]) -> str:
     return f"chat:hot_questions:strategy:{_tenant_label(tenant_id)}"
+
+
+def _count_key(tenant_id: Optional[uuid.UUID]) -> str:
+    return f"chat:hot_questions:count:{_tenant_label(tenant_id)}"
+
+
+async def get_count(tenant_id: Optional[uuid.UUID]) -> int:
+    """获取自动模式展示条数，未配置时返回默认 6"""
+    try:
+        redis = await get_redis()
+        v = await redis.get(_count_key(tenant_id))
+        if v:
+            c = int(v)
+            if c > 0:
+                return c
+    except Exception as e:
+        logger.warning(f"读取热门问题数量失败（降级到默认）: {e}")
+    return DEFAULT_COUNT
+
+
+async def set_count(tenant_id: Optional[uuid.UUID], count: int) -> None:
+    """设置自动模式展示条数并清空结果缓存"""
+    try:
+        redis = await get_redis()
+        await redis.set(_count_key(tenant_id), str(int(count)))
+        # 数量变化影响结果集，需清空缓存让首页重新加载
+        await redis.delete(_cache_key(tenant_id))
+    except Exception as e:
+        logger.warning(f"写入热门问题数量失败: {e}")
 
 
 async def get_strategy(tenant_id: Optional[uuid.UUID]) -> str:
@@ -110,8 +140,8 @@ async def _query_manual(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> Lis
     return list(result.scalars().all())
 
 
-async def _query_auto(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> List[HotQuestion]:
-    """查询自动统计的 active 热门问题，按 ask_count 降序排序"""
+async def _query_auto(db: AsyncSession, tenant_id: Optional[uuid.UUID], limit: int = DEFAULT_COUNT) -> List[HotQuestion]:
+    """查询自动统计的 active 热门问题，按 ask_count 降序排序（数量以配置为准）"""
     q = select(HotQuestion).where(
         HotQuestion.status == "active",
         HotQuestion.is_auto.is_(True),
@@ -120,7 +150,7 @@ async def _query_auto(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> List[
         q = q.where(HotQuestion.tenant_id == tenant_id)
     else:
         q = q.where(HotQuestion.tenant_id.is_(None))
-    q = q.order_by(HotQuestion.ask_count.desc(), HotQuestion.sort_order).limit(6)
+    q = q.order_by(HotQuestion.ask_count.desc(), HotQuestion.sort_order).limit(limit)
     result = await db.execute(q)
     return list(result.scalars().all())
 
@@ -159,7 +189,9 @@ async def load_hot_questions(
     # 2. 查 DB
     strategy = await get_strategy(tenant_id)
     if strategy == "auto":
-        questions = await _query_auto(db, tenant_id)
+        # 自动模式数量以管理员配置为准（默认 6）
+        count = await get_count(tenant_id)
+        questions = await _query_auto(db, tenant_id, limit=count)
         # auto 策略无数据时降级到 manual
         if not questions:
             logger.info(f"auto 策略暂无数据，降级到 manual: tenant={tenant_id}")

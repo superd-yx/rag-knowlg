@@ -57,6 +57,10 @@ async def _execute_scheduled_agent(template_id: uuid.UUID) -> str:
         if not template:
             return "template_not_found"
 
+        # 暂停中的 Agent 跳过定时执行
+        if template.is_paused:
+            return "paused"
+
         # 执行人：模板 owner（读不到则跳过）
         user_context = None
         if template.owner_id:
@@ -81,6 +85,7 @@ async def _execute_scheduled_agent(template_id: uuid.UUID) -> str:
             name=template.display_name,
             description="定时调度触发",
             status="running",
+            trigger="定时",
             task_type=template.task_type,
             input_text=input_text,
             plan={},

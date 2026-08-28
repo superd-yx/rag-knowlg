@@ -10,6 +10,10 @@ export interface User {
   avatar?: string;
   created_at: string;
   employee_no?: string;
+  department?: string;
+  phone?: string;
+  position?: string;
+  tenant_id?: string;
 }
 
 export interface KnowledgeBase {
@@ -173,6 +177,7 @@ export interface ApprovalRequest {
   timeout_action?: 'auto_approve' | 'auto_reject' | 'notify_only';
   created_at: string;
   updated_at?: string;
+  completed_at?: string;  // 流程完成时间（approved/rejected 终态）
   current_assignee_id?: string;
   current_assignee_name?: string;
   current_assignee_employee_no?: string;
@@ -214,10 +219,29 @@ export interface ApprovalStats {
   type_counts: Record<string, number>;
   pending_by_type: Record<string, number>;
   today_pending: number;
+  today_reviewed: number;
+  week_reviewed: number;
   avg_processing_hours: number;
   total_pending: number;
   total_approved: number;
   total_rejected: number;
+}
+
+// 设计稿独立统计 Tab：月度总量 + 环比 / 通过率 / 平均耗时 / 驳回率 / 近 N 天趋势 / 类型分布
+export interface ApprovalStatsTrend {
+  month_total: number;
+  month_delta_pct: number | null;
+  pass_rate: number;
+  reject_rate: number;
+  // 环比 delta（较上月，百分点差）
+  pass_rate_delta: number | null;
+  reject_rate_delta: number | null;
+  // 本月平均处理时长（h）及环比（h 差）
+  avg_processing_hours: number;
+  avg_hours_delta: number | null;
+  days: number;
+  trend: { date: string; created: number; approved: number; rejected: number; completed: number }[];
+  by_type: { type: string; count: number; pct: number }[];
 }
 
 export interface KnowledgeVersion {
@@ -258,8 +282,8 @@ export interface QAPair {
 
 export interface AnalyticsOverview {
   knowledge: { total_bases: number; total_items: number; pending_review: number };
-  chat: { total_sessions: number; today_messages: number };
-  users: { total_users: number };
+  chat: { total_sessions: number; today_messages: number; avg_rounds?: number; avg_rating?: number };
+  users: { total_users: number; dau?: number; wau?: number; mau?: number };
   quality?: {
     recall_rate: number;
     hit_rate: number;
@@ -267,6 +291,11 @@ export interface AnalyticsOverview {
     accuracy_rate: number;
     avg_latency_ms: number;
     avg_ttft_ms: number;
+    adoption_rate?: number;
+    coverage_rate?: number;
+    hallucination_rate?: number | null;
+    satisfaction_score?: number;
+    quality_radar?: Array<{ dim: string; value: number }>;
   };
 }
 
@@ -289,6 +318,7 @@ export interface HotQuestion {
   question: string;
   category?: string;
   sort_order: number;
+  usage_count?: number;
 }
 
 // ========== 对话链路追踪 ==========
@@ -529,6 +559,25 @@ export interface AgentTemplate {
   rating_count: number;
   created_at: string;
   updated_at: string;
+  // 定时调度配置
+  schedule?: {
+    enabled?: boolean;
+    type?: 'daily' | 'weekly' | 'monthly';
+    time?: string;
+    weekday?: number;
+    day_of_month?: number;
+  };
+  // ===== 高保真整改新增：卡片聚合字段（列表接口填充）=====
+  is_paused?: boolean;
+  is_favorited?: boolean;
+  task_type_label?: string;
+  last_run_at?: string;
+  run_count?: number;
+  success_count?: number;
+  success_rate?: number;
+  latest_status?: string; // running | idle（来自最近会话）
+  recent_steps?: { step_name: string; status: string }[]; // 最近一次会话步骤
+  data_source_names?: string[];
 }
 
 export interface AgentDataSource {
@@ -565,7 +614,7 @@ export interface AgentSession {
   agent_template_id?: string;
   name: string;
   description?: string;
-  status: 'pending' | 'planning' | 'executing' | 'waiting_input' | 'completed' | 'failed';
+  status: 'pending' | 'planning' | 'executing' | 'waiting_input' | 'completed' | 'failed' | 'cancelled';
   task_type?: string;
   input_text?: string;
   plan: Record<string, any>;
@@ -579,6 +628,10 @@ export interface AgentSession {
   created_at: string;
   updated_at: string;
   completed_at?: string;
+  // 触发方式：定时 | API | 手动
+  trigger?: string;
+  // Agent 显示名（列表接口 enrichment 填充，缺失时前端回退到 name）
+  display_name?: string;
 }
 
 export interface AgentStep {
@@ -620,6 +673,7 @@ export const AGENT_STATUS_LABELS: Record<string, string> = {
   waiting_input: '等待输入',
   completed: '已完成',
   failed: '失败',
+  cancelled: '已取消',
 };
 
 export const AGENT_STATUS_COLORS: Record<string, string> = {
@@ -627,18 +681,19 @@ export const AGENT_STATUS_COLORS: Record<string, string> = {
   planning: 'processing',
   executing: 'processing',
   waiting_input: 'warning',
-  completed: 'success',
+  completed: 'green',
   failed: 'error',
+  cancelled: 'default',
 };
 
 export const AGENT_TEMPLATE_STATUS_LABELS: Record<string, string> = {
-  published: '已发布',
-  draft: '草稿',
+  published: '已上架',
+  draft: '未上架',
   archived: '已下架',
 };
 
 export const AGENT_TEMPLATE_STATUS_COLORS: Record<string, string> = {
-  published: 'success',
+  published: 'green',
   draft: 'default',
   archived: 'warning',
 };

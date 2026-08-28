@@ -178,13 +178,33 @@ export default function GlobalSearch() {
 
   return (
     <>
-      <Input
-        placeholder="搜索 (Ctrl+K)"
-        prefix={<SearchOutlined style={{ color: '#bfbfbf' }} />}
-        style={{ width: 240 }}
+      {/* 触发器：对齐设计稿 .search-box（240px、bg-subtle、⌘K 键位块、聚焦焦点环） */}
+      <button
+        className="search-box"
         onClick={() => setOpen(true)}
-        readOnly
-      />
+        aria-label="全局搜索"
+        style={{
+          display: 'flex', alignItems: 'center', gap: 8, width: 240, padding: '8px 12px',
+          background: 'var(--bg-subtle, #F5F4F1)', border: '1px solid var(--border-default, #E8E6E1)',
+          borderRadius: 8, cursor: 'pointer', transition: 'all 120ms', flexShrink: 0,
+        }}
+        onFocus={(e) => {
+          e.currentTarget.style.borderColor = 'var(--border-focus, #2D3B5E)';
+          e.currentTarget.style.boxShadow = '0 0 0 3px rgba(45,59,94,0.12)';
+          e.currentTarget.style.background = 'var(--bg-surface, #fff)';
+        }}
+        onBlur={(e) => {
+          e.currentTarget.style.borderColor = 'var(--border-default, #E8E6E1)';
+          e.currentTarget.style.boxShadow = 'none';
+          e.currentTarget.style.background = 'var(--bg-subtle, #F5F4F1)';
+        }}
+        onMouseEnter={(e) => { e.currentTarget.style.borderColor = 'var(--border-strong, #D1CFC8)'; }}
+        onMouseLeave={(e) => { if (document.activeElement !== e.currentTarget) e.currentTarget.style.borderColor = 'var(--border-default, #E8E6E1)'; }}
+      >
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ color: 'var(--text-tertiary, #8E8E9E)', flexShrink: 0 }}><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+        <span style={{ flex: 1, textAlign: 'left', fontSize: 13, color: 'var(--text-tertiary, #8E8E9E)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>搜索...</span>
+        <span style={{ fontSize: 11, lineHeight: '11px', color: 'var(--text-tertiary, #8E8E9E)', background: 'var(--bg-surface, #fff)', border: '1px solid var(--border-default, #E8E6E1)', borderRadius: 4, padding: '3px 5px', fontFamily: "'JetBrains Mono','SF Mono',Consolas,monospace", whiteSpace: 'nowrap' }}>⌘K</span>
+      </button>
       <Modal
         open={open}
         onCancel={handleClose}

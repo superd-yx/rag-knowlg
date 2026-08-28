@@ -1,0 +1,405 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>个人资料 — 企业智能助手</title>
+  <link rel="stylesheet" href="design-system.css">
+  <link rel="stylesheet" href="components.css">
+  <link rel="stylesheet" href="design-enhance.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    /* ============ 设置页布局 ============ */
+    .settings-layout {
+      display: flex;
+      gap: var(--space-6);
+      align-items: flex-start;
+      animation: fadeUp 0.4s cubic-bezier(0.4, 0, 0.2, 1) both;
+    }
+
+    /* ============ 左侧设置导航 ============ */
+    .settings-nav {
+      width: 220px;
+      flex-shrink: 0;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: var(--space-2);
+      position: sticky;
+      top: var(--space-6);
+    }
+    .settings-nav-title {
+      font-size: var(--text-xs);
+      font-weight: var(--font-semibold);
+      color: var(--text-tertiary);
+      letter-spacing: var(--tracking-wider);
+      text-transform: uppercase;
+      padding: var(--space-2) var(--space-3);
+    }
+    .settings-nav-item {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      padding: var(--space-2) var(--space-3);
+      border-radius: var(--radius-md);
+      color: var(--text-secondary);
+      font-size: var(--text-md);
+      font-weight: var(--font-medium);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+      margin-bottom: 2px;
+      text-decoration: none;
+    }
+    .settings-nav-item svg {
+      width: 17px;
+      height: 17px;
+      flex-shrink: 0;
+      stroke-width: 1.5;
+    }
+    .settings-nav-item:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+    .settings-nav-item.active {
+      background: var(--bg-active);
+      color: var(--accent-primary);
+      font-weight: var(--font-semibold);
+    }
+
+    /* ============ 右侧设置内容 ============ */
+    .settings-content {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: var(--card-gap);
+    }
+    .settings-content .card {
+      animation: fadeUp 0.4s cubic-bezier(0.4, 0, 0.2, 1) both;
+    }
+    .settings-content .card:nth-child(2) { animation-delay: var(--stagger-1); }
+    .settings-content .card:nth-child(3) { animation-delay: var(--stagger-2); }
+
+    .settings-card-title {
+      font-size: var(--text-lg);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      margin-bottom: var(--space-4);
+      padding-bottom: var(--space-3);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    /* ============ 头像上传 ============ */
+    .avatar-upload {
+      display: flex;
+      align-items: center;
+      gap: var(--space-6);
+    }
+    .avatar-preview {
+      width: 96px;
+      height: 96px;
+      border-radius: var(--radius-full);
+      background: var(--accent-primary);
+      color: var(--accent-on-primary);
+      font-family: var(--font-display);
+      font-size: 36px;
+      font-weight: var(--font-semibold);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      box-shadow: var(--shadow-md);
+    }
+    .avatar-actions {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: var(--space-2);
+    }
+    .avatar-hint {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+      line-height: 1.5;
+    }
+
+    /* ============ 表单 ============ */
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: var(--space-5) var(--space-6);
+    }
+    .form-field { margin-bottom: 0; }
+    .form-label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+      letter-spacing: var(--tracking-wide);
+    }
+    .form-input {
+      width: 100%;
+      height: 40px;
+      padding: 0 var(--space-3);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      font-size: var(--text-md);
+      font-family: var(--font-body);
+      color: var(--text-primary);
+      background: var(--bg-surface);
+      outline: none;
+      transition: all var(--transition-fast);
+    }
+    .form-input:hover { border-color: var(--border-strong); }
+    .form-input:focus { border-color: var(--border-focus); box-shadow: var(--shadow-focus); }
+    .form-input::placeholder { color: var(--text-tertiary); }
+    .form-input:disabled { background: var(--bg-subtle); color: var(--text-disabled); cursor: not-allowed; }
+
+    .form-actions {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      margin-top: var(--space-6);
+      padding-top: var(--space-5);
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    /* ============ 响应式 ============ */
+    @media (max-width: 1080px) {
+      .settings-layout { flex-direction: column; }
+      .settings-nav { width: 100%; position: static; display: flex; flex-wrap: wrap; gap: var(--space-1); }
+      .settings-nav-title { width: 100%; }
+    }
+    @media (max-width: 720px) {
+      .form-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+
+    <!-- ===== 侧边栏（简化版：品牌 + 用户菜单） ===== -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="sidebar-brand-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/>
+          </svg>
+        </div>
+        <span class="sidebar-brand-text">企业智能助手</span>
+
+        <button class="sidebar-collapse-btn" type="button" title="折叠/展开侧边栏" aria-label="折叠侧边栏">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+      <nav class="sidebar-nav">
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">个人中心</div>
+          <a href="profile.html" class="sidebar-item active">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.5-6 8-6s8 2 8 6"/></svg>
+            <span>个人资料</span>
+          </a>
+          <a href="security.html" class="sidebar-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.5 5-3 .5 1.5 3 3 5 3a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+            <span>安全设置</span>
+          </a>
+          <a href="#" class="sidebar-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            <span>通知偏好</span>
+          </a>
+          <a href="#" class="sidebar-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+            <span>我的偏好</span>
+          </a>
+        </div>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="sidebar-tenant">
+          <div class="sidebar-tenant-avatar">张</div>
+          <div>
+            <div style="font-size: var(--text-sm); font-weight: var(--font-medium); color: var(--text-primary);">张明</div>
+            <div style="font-size: var(--text-xs); color: var(--text-tertiary);">技术研发部</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ===== 主区域 ===== -->
+    <div class="main-area">
+      <!-- 顶栏 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="topbar-breadcrumb">
+            <span>个人中心</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-disabled); flex-shrink: 0;"><path d="m9 18 6-6-6-6"/></svg>
+            <span class="topbar-breadcrumb-current">个人资料</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="icon-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+          </button>
+                    <button class="theme-toggle-btn" id="themeToggleBtn" type="button" title="切换深色/浅色模式" aria-label="切换主题">
+            <svg id="themeToggleIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
+<div class="user-avatar">
+            <div class="user-avatar-img">张</div>
+            <span class="user-avatar-name">张明</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- 内容区 -->
+      <main class="content-area">
+        <!-- 页面头部 -->
+        <div class="page-header">
+          <h1 class="page-title">个人资料</h1>
+          <div class="page-actions">
+            <button class="btn btn-ghost btn-sm">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+              刷新
+            </button>
+          </div>
+        </div>
+
+        <div class="settings-layout">
+
+          <!-- ===== 左侧设置导航 ===== -->
+          <nav class="settings-nav">
+            <div class="settings-nav-title">账号设置</div>
+            <a href="profile.html" class="settings-nav-item active">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.5-6 8-6s8 2 8 6"/></svg>
+              个人资料
+            </a>
+            <a href="security.html" class="settings-nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.5 5-3 .5 1.5 3 3 5 3a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+              安全设置
+            </a>
+            <a href="#" class="settings-nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+              通知偏好
+            </a>
+            <a href="#" class="settings-nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+              我的偏好
+            </a>
+          </nav>
+
+          <!-- ===== 右侧设置内容 ===== -->
+          <div class="settings-content">
+
+            <!-- 头像上传卡片 -->
+            <div class="card">
+              <h2 class="settings-card-title">个人头像</h2>
+              <div class="avatar-upload">
+                <div class="avatar-preview">张</div>
+                <div class="avatar-actions">
+                  <button class="btn btn-ghost btn-sm">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
+                    上传头像
+                  </button>
+                  <p class="avatar-hint">支持 PNG / JPG，不超过 2MB</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- 基本信息表单卡片 -->
+            <div class="card">
+              <h2 class="settings-card-title">基本信息</h2>
+              <form onsubmit="return false;">
+                <div class="form-grid">
+                  <div class="form-field">
+                    <label class="form-label" for="pf-username">用户名</label>
+                    <input id="pf-username" class="form-input" type="text" value="张明" autocomplete="username">
+                  </div>
+                  <div class="form-field">
+                    <label class="form-label" for="pf-name">姓名</label>
+                    <input id="pf-name" class="form-input" type="text" value="张明" autocomplete="name">
+                  </div>
+                  <div class="form-field">
+                    <label class="form-label" for="pf-email">邮箱</label>
+                    <input id="pf-email" class="form-input" type="email" value="zhangming@company.com" autocomplete="email">
+                  </div>
+                  <div class="form-field">
+                    <label class="form-label" for="pf-phone">手机</label>
+                    <input id="pf-phone" class="form-input" type="tel" value="138****2345" autocomplete="tel">
+                  </div>
+                  <div class="form-field">
+                    <label class="form-label" for="pf-dept">部门</label>
+                    <input id="pf-dept" class="form-input" type="text" value="技术研发部">
+                  </div>
+                  <div class="form-field">
+                    <label class="form-label" for="pf-title">职位</label>
+                    <input id="pf-title" class="form-input" type="text" value="高级工程师">
+                  </div>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+                    保存修改
+                  </button>
+                  <button type="reset" class="btn btn-ghost">重置</button>
+                </div>
+              </form>
+            </div>
+
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+<script>
+(function () {
+  'use strict';
+  var sidebar = document.querySelector('.sidebar');
+  var btn = document.querySelector('.sidebar-collapse-btn');
+  if (!sidebar || !btn) return;
+  var STORAGE_KEY = 'rag-v2-sidebar-collapsed';
+  function setCollapsed(c) {
+    sidebar.classList.toggle('collapsed', c);
+    try { localStorage.setItem(STORAGE_KEY, c ? '1' : '0'); } catch (e) {}
+  }
+  btn.addEventListener('click', function () {
+    setCollapsed(!sidebar.classList.contains('collapsed'));
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === '1') setCollapsed(true);
+  } catch (e) {}
+})();
+</script>
+
+
+<script>
+(function () {
+  'use strict';
+  var btn = document.getElementById('themeToggleBtn');
+  var icon = document.getElementById('themeToggleIcon');
+  if (!btn) return;
+  var STORAGE_KEY = 'v2-theme';
+  function applyTheme(dark) {
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    document.documentElement.classList.add('theme-transition');
+    setTimeout(function () { document.documentElement.classList.remove('theme-transition'); }, 350);
+    if (icon) {
+      icon.innerHTML = dark
+        ? '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/>'
+        : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
+    }
+    btn.title = dark ? '切换浅色模式' : '切换深色模式';
+  }
+  btn.addEventListener('click', function () {
+    var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    applyTheme(!dark);
+    try { localStorage.setItem(STORAGE_KEY, dark ? 'light' : 'dark'); } catch (e) {}
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === 'dark') applyTheme(true);
+  } catch (e) {}
+})();
+</script>
+
+</body>
+</html>

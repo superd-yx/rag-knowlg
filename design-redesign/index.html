@@ -89,6 +89,17 @@
       font-size: var(--text-sm); color: var(--status-warning);
       margin-bottom: var(--space-6); display: flex; align-items: center; gap: var(--space-2);
     }
+    .enhance-list {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+      gap: var(--space-3); margin-bottom: var(--space-8);
+    }
+    .enhance-item {
+      background: var(--bg-surface); border: 1px solid var(--border-default);
+      border-radius: var(--radius-md); padding: 12px 16px;
+      font-size: var(--text-sm); color: var(--text-primary);
+      display: flex; align-items: center; gap: 10px; line-height: 1.5;
+    }
+    .enhance-check { color: var(--status-success); font-weight: 600; flex-shrink: 0; }
   </style>
 </head>
 <body>
@@ -100,7 +111,7 @@
         高保真设计稿 · 仅供评审
       </span>
       <h1>企业智能助手 RAG 知识管理平台</h1>
-      <p>浅色商务风全模块界面重设计。深墨蓝品牌主色、暖白底色、衬线+无衬线字体配对、4 组信息架构重组。以下为 9 个高保真设计页面，点击查看各模块设计方案。</p>
+      <p>浅色商务风全模块界面重设计。深墨蓝品牌主色、暖白底色、衬线+无衬线字体配对、4 组信息架构重组。以下为 13 个高保真设计页面，点击查看各模块设计方案。</p>
     </div>
   </div>
 
@@ -194,7 +205,7 @@
       <a href="chat.html" class="page-card" style="animation-delay: 120ms;">
         <div class="page-card-num">02</div>
         <div class="page-card-title">智能对话</div>
-        <div class="page-card-desc">三栏布局：会话列表 + 消息区（气泡+来源引用芯片）+ 溯源面板。空闲态展示热门问题卡片网格，输入栏支持技能/Agent/知识条目上下文选择。</div>
+        <div class="page-card-desc">三栏布局：顶栏全局搜索/通知/租户切换，会话分组管理。消息支持附件上传、来源引用与消息引用，任务进度卡片实时更新，空闲态展示热门问题与欢迎页。</div>
         <div class="page-card-arrow">查看设计 →</div>
       </a>
       <a href="knowledge.html" class="page-card" style="animation-delay: 180ms;">
@@ -206,13 +217,13 @@
       <a href="skill-market.html" class="page-card" style="animation-delay: 240ms;">
         <div class="page-card-num">04</div>
         <div class="page-card-title">技能市场</div>
-        <div class="page-card-desc">分类侧栏 + 卡片网格。技能卡片含图标圆框、评分星级、使用次数。执行历史采用时间轴+表格混合布局。</div>
+        <div class="page-card-desc">5 Tab 结构（含我的收藏）：分类侧栏 + 卡片网格。技能卡片含图标圆框、评分星级、使用次数，支持版本历史查看。</div>
         <div class="page-card-arrow">查看设计 →</div>
       </a>
       <a href="agent-market.html" class="page-card" style="animation-delay: 300ms;">
         <div class="page-card-num">05</div>
         <div class="page-card-title">Agent 市场</div>
-        <div class="page-card-desc">Agent 卡片含步骤预览流程图、数据源列表、调度信息。详情抽屉展示完整节点连线流程、数据源配置与输出模板。</div>
+        <div class="page-card-desc">Agent 卡片含任务类型标签、步骤预览流程图、数据源列表与调度配置。详情抽屉展示节点连线流程、数据源配置与 Docx 模板导出。</div>
         <div class="page-card-arrow">查看设计 →</div>
       </a>
       <a href="approval.html" class="page-card" style="animation-delay: 360ms;">
@@ -224,7 +235,7 @@
       <a href="analytics.html" class="page-card" style="animation-delay: 420ms;">
         <div class="page-card-num">07</div>
         <div class="page-card-title">数据看板</div>
-        <div class="page-card-desc">KPI 卡片（大数字衬线体+同比箭头）。纯 CSS+SVG 图表：饼图(conic-gradient)、柱状图、折线图。大屏模式深墨背景轮播。</div>
+        <div class="page-card-desc">日期范围选择器 + KPI 卡片下钻。5 类数据分析（趋势/对比/构成/明细/排行），纯 CSS+SVG 图表。支持运营周报导出与深墨大屏模式轮播。</div>
         <div class="page-card-arrow">查看设计 →</div>
       </a>
       <a href="admin.html" class="page-card" style="animation-delay: 480ms;">
@@ -236,9 +247,54 @@
       <a href="ops.html" class="page-card" style="animation-delay: 540ms;">
         <div class="page-card-num">09</div>
         <div class="page-card-title">运维管控</div>
-        <div class="page-card-desc">11 子 Tab 重组为 3 组（监控/诊断/管理）。监控仪表盘含实时指标卡片（sparkline）、服务状态列表（状态灯）、对话链路追踪流程图。</div>
+        <div class="page-card-desc">监控/诊断/管理 3 组：审计 6 子 Tab，热门问题手动/自动双模式，Prompt 编辑器与 Grafana 面板，服务诊断含状态列表与链路追踪流程图。</div>
         <div class="page-card-arrow">查看设计 →</div>
       </a>
+      <a href="chat-welcome.html" class="page-card" style="animation-delay: 600ms;">
+        <div class="page-card-num">10</div>
+        <div class="page-card-title">智能对话欢迎页</div>
+        <div class="page-card-desc">新建对话时的个性化欢迎界面：问候语 + 快捷操作、热门问题推荐、技能/Agent 快捷入口，共用顶栏全局搜索/通知/租户切换组件。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="register.html" class="page-card" style="animation-delay: 660ms;">
+        <div class="page-card-num">11</div>
+        <div class="page-card-title">注册页</div>
+        <div class="page-card-desc">与登录页一致的分屏布局：左侧品牌展示区，右侧注册表单（企业信息 + 账号信息 + 协议确认），支持邀请码校验与 SSO 开通。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="profile.html" class="page-card" style="animation-delay: 720ms;">
+        <div class="page-card-num">12</div>
+        <div class="page-card-title">个人资料页</div>
+        <div class="page-card-desc">个人中心双栏布局：左侧资料卡片（头像/部门/角色），右侧偏好设置（语言/时区/通知订阅），支持资料编辑与头像上传。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="security.html" class="page-card" style="animation-delay: 780ms;">
+        <div class="page-card-num">13</div>
+        <div class="page-card-title">安全设置页</div>
+        <div class="page-card-desc">安全设置三区块：MFA 多因素认证（应用/短信）、设备管理列表（在线状态/异地登录）、密码修改（强度校验 + 历史密码防重）。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+      <a href="design-enhance.html" class="page-card" style="animation-delay: 840ms;">
+        <div class="page-card-num">14</div>
+        <div class="page-card-title">v2.1 设计增强</div>
+        <div class="page-card-desc">状态设计（空/加载/错误/Toast）+ 暗色模式（完整 Token 覆盖 + 一键切换）+ 动效规范（时长/缓动/交错）+ 空态与引导（Onboarding/引导提示/Checklist）。</div>
+        <div class="page-card-arrow">查看设计 →</div>
+      </a>
+    </div>
+
+    <!-- 增强进度 -->
+    <div class="group-label">增强进度</div>
+    <div class="section-desc">第二轮迭代增强全部完成，覆盖共享组件、核心模块与新页面；v2.1 补充企业级完整度维度</div>
+    <div class="enhance-list">
+      <div class="enhance-item"><span class="enhance-check">✅</span> 分页组件 (24处)</div>
+      <div class="enhance-item"><span class="enhance-check">✅</span> 顶栏共享组件 (全局搜索/通知/租户切换)</div>
+      <div class="enhance-item"><span class="enhance-check">✅</span> Chat增强 (附件/引用/进度/分组/欢迎页)</div>
+      <div class="enhance-item"><span class="enhance-check">✅</span> Analytics增强 (日期/下钻/周报/5类分析)</div>
+      <div class="enhance-item"><span class="enhance-check">✅</span> Ops增强 (审计6子Tab/热门问题双模式/Prompt编辑器/Grafana/诊断)</div>
+      <div class="enhance-item"><span class="enhance-check">✅</span> Skill/Agent增强 (收藏/版本历史/任务类型/调度/Docx)</div>
+      <div class="enhance-item"><span class="enhance-check">✅</span> 新增页面 (欢迎页/注册/个人资料/安全设置)</div>
+      <div class="enhance-item"><span class="enhance-check">✅</span> v2.1 设计增强 (状态设计/暗色模式/动效规范/空态引导)</div>
+      <div class="enhance-item"><span class="enhance-check">✅</span> 侧边栏折叠 (全部内页支持展开/折叠 + 状态记忆)</div>
     </div>
 
     <!-- 信息架构 -->

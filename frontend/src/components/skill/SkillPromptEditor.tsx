@@ -991,94 +991,64 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
       <style jsx global>{`
         .skill-prompt-editor {
           width: 100%;
-          --spe-accent: #1677ff;
-          --spe-accent-2: #722ed1;
-          --spe-accent-soft: #f0f5ff;
-          --spe-accent-soft-2: #f9f0ff;
-          --spe-accent-border: #d6e4ff;
+          --spe-accent: var(--accent-primary);
+          --spe-accent-2: var(--accent-primary-hover);
+          --spe-accent-soft: var(--accent-primary-soft);
+          --spe-accent-soft-2: var(--accent-primary-soft);
+          --spe-accent-border: var(--accent-primary-border);
         }
 
-        /* ===== 每个 Tab 的专属配色（通过 data-tab-key 切换 CSS 变量）===== */
-        .spe-tab-body[data-tab-key="basic"] {
-          --spe-accent: #1677ff;
-          --spe-accent-2: #722ed1;
-          --spe-accent-soft: #f0f5ff;
-          --spe-accent-soft-2: #f9f0ff;
-          --spe-accent-border: #d6e4ff;
-        }
-        .spe-tab-body[data-tab-key="trigger"] {
-          --spe-accent: #fa8c16;
-          --spe-accent-2: #fa541c;
-          --spe-accent-soft: #fff7e6;
-          --spe-accent-soft-2: #fff2e8;
-          --spe-accent-border: #ffd591;
-        }
-        .spe-tab-body[data-tab-key="input_params"] {
-          --spe-accent: #722ed1;
-          --spe-accent-2: #eb2f96;
-          --spe-accent-soft: #f9f0ff;
-          --spe-accent-soft-2: #fff0f6;
-          --spe-accent-border: #d3adf7;
-        }
-        .spe-tab-body[data-tab-key="execution_steps"] {
-          --spe-accent: #52c41a;
-          --spe-accent-2: #13c2c2;
-          --spe-accent-soft: #f6ffed;
-          --spe-accent-soft-2: #e6fffb;
-          --spe-accent-border: #b7eb8f;
-        }
-        .spe-tab-body[data-tab-key="output_spec"] {
-          --spe-accent: #13c2c2;
-          --spe-accent-2: #1677ff;
-          --spe-accent-soft: #e6fffb;
-          --spe-accent-soft-2: #f0f5ff;
-          --spe-accent-border: #87e8de;
-        }
-        .spe-tab-body[data-tab-key="follow_up"] {
-          --spe-accent: #eb2f96;
-          --spe-accent-2: #fa541c;
-          --spe-accent-soft: #fff0f6;
-          --spe-accent-soft-2: #fff2e8;
-          --spe-accent-border: #ffadd2;
+        /* ===== 统一强调色（对齐高保真设计 token，所有 Tab 共用品牌主色）===== */
+        .spe-tab-body[data-tab-key] {
+          --spe-accent: var(--accent-primary);
+          --spe-accent-2: var(--accent-primary-hover);
+          --spe-accent-soft: var(--accent-primary-soft);
+          --spe-accent-soft-2: var(--accent-primary-soft);
+          --spe-accent-border: var(--accent-primary-border);
         }
 
         /* ===== 模式切换栏 ===== */
         .spe-mode-bar {
           display: flex;
           align-items: center;
+          gap: 8px;
           margin-bottom: 14px;
           padding: 10px 14px;
-          background: linear-gradient(135deg, #f8faff 0%, #f5f0ff 100%);
-          border: 1px solid #e8eef7;
-          border-radius: 10px;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border-default);
+          border-radius: var(--radius-md);
         }
         .spe-tabs :global(.ant-tabs-nav) {
           margin-bottom: 14px;
         }
         .spe-tabs :global(.ant-tabs-tab) {
           padding: 6px 14px !important;
-          border-radius: 8px 8px 0 0 !important;
+          border-radius: var(--radius-sm) var(--radius-sm) 0 0 !important;
           transition: all 0.2s;
         }
         .spe-tabs :global(.ant-tabs-tab-active) {
-          background: linear-gradient(135deg, #1677ff 0%, #722ed1 100%) !important;
-          color: #fff !important;
+          background: var(--accent-primary) !important;
         }
-        .spe-tabs :global(.ant-tabs-tab-active .ant-tabs-tab-btn) {
-          color: #fff !important;
-        }
+        .spe-tabs :global(.ant-tabs-tab-active .ant-tabs-tab-btn),
         .spe-tabs :global(.ant-tabs-tab-active .ant-tabs-tab-btn span) {
-          color: #fff !important;
+          color: var(--accent-on-primary) !important;
         }
 
         /* ===== Tab 内容区 ===== */
         .spe-tab-body {
-          background: linear-gradient(180deg, #fcfdff 0%, #f8faff 100%);
-          border: 1px solid #eef2f8;
+          background: var(--bg-surface);
+          border: 1px solid var(--border-default);
           border-left: 3px solid var(--spe-accent);
-          border-radius: 10px;
+          border-radius: var(--radius-md);
           padding: 20px;
           position: relative;
+        }
+        .spe-tab-body :global(.ant-tabs-tab-btn),
+        .spe-tab-body :global(input),
+        .spe-tab-body :global(textarea),
+        .spe-tab-body :global(.ant-select-selection-item),
+        .spe-tab-body :global(.ant-select-selection-placeholder) {
+          color: var(--text-primary);
         }
 
         /* ===== Tab 内区块标题 ===== */
@@ -1096,22 +1066,22 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           justify-content: center;
           width: 26px;
           height: 26px;
-          border-radius: 8px;
-          background: linear-gradient(135deg, var(--spe-accent) 0%, var(--spe-accent-2) 100%);
-          color: #fff;
+          border-radius: var(--radius-sm);
+          background: var(--spe-accent);
+          color: var(--accent-on-primary);
           font-size: 13px;
-          box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+          box-shadow: var(--shadow-sm);
         }
         .spe-tab-section-title > span:nth-child(2) {
           font-size: 14px;
           font-weight: 700;
-          color: #1f1f1f;
+          color: var(--text-primary);
           letter-spacing: 0.3px;
         }
         .spe-tab-section-desc {
           margin-left: auto;
           font-size: 11px;
-          color: #8c8c8c;
+          color: var(--text-tertiary);
           font-weight: 400;
         }
 
@@ -1121,15 +1091,15 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           flex: 1 1 100%;
           min-width: 0;
           padding: 10px 12px;
-          background: #fff;
-          border: 1px solid #f0f3f8;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border-subtle);
           border-left: 3px solid var(--spe-accent);
-          border-radius: 6px;
+          border-radius: var(--radius-sm);
           transition: all 0.2s;
         }
         .spe-field:hover {
           border-left-color: var(--spe-accent-2);
-          box-shadow: 0 2px 8px rgba(22, 119, 255, 0.06);
+          box-shadow: var(--shadow-sm);
           transform: translateY(-1px);
         }
         .spe-field-full {
@@ -1144,28 +1114,28 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           align-items: center;
           gap: 6px;
           font-size: 12px;
-          color: #555;
+          color: var(--text-secondary);
           margin-bottom: 6px;
           font-weight: 600;
           letter-spacing: 0.2px;
         }
         .spe-optional {
-          color: #8c8c8c;
           font-weight: 400;
           font-size: 10px;
           padding: 1px 7px;
           background: var(--spe-accent-soft);
-          border-radius: 8px;
+          color: var(--spe-accent);
+          border-radius: var(--radius-full);
           border: 1px solid var(--spe-accent-border);
         }
         .spe-required {
-          color: #ff4d4f;
+          color: var(--status-error);
           font-weight: 500;
           font-size: 10px;
           padding: 1px 7px;
-          background: #fff1f0;
-          border-radius: 8px;
-          border: 1px solid #ffccc7;
+          background: var(--status-error-bg);
+          border-radius: var(--radius-full);
+          border: 1px solid var(--status-error-border);
         }
 
         /* ===== metadata 网格（单列，避免挤在一起） ===== */
@@ -1185,12 +1155,12 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           gap: 8px;
           margin-bottom: 14px;
           padding: 8px 12px;
-          background: linear-gradient(135deg, #fffbe6 0%, #fff7e6 100%);
-          border: 1px solid #ffe58f;
-          border-left: 3px solid #faad14;
-          border-radius: 6px;
+          background: var(--status-warning-bg);
+          border: 1px solid var(--status-warning-border);
+          border-left: 3px solid var(--status-warning);
+          border-radius: var(--radius-sm);
           font-size: 11px;
-          color: #8c6d1f;
+          color: var(--status-warning);
         }
 
         /* ===== 列表（约束/关键词等） ===== */
@@ -1204,15 +1174,15 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           align-items: center;
           gap: 12px;
           padding: 10px 14px;
-          background: #fff;
-          border: 1px solid #eef2f8;
+          background: var(--bg-surface);
+          border: 1px solid var(--border-default);
           border-left: 3px solid var(--spe-accent);
-          border-radius: 8px;
+          border-radius: var(--radius-sm);
           transition: all 0.2s;
         }
         .spe-list-row:hover {
           border-left-color: var(--spe-accent-2);
-          box-shadow: 0 2px 8px rgba(22, 119, 255, 0.08);
+          box-shadow: var(--shadow-sm);
           transform: translateY(-1px);
         }
         .spe-list-num {
@@ -1222,22 +1192,22 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           flex-shrink: 0;
           width: 26px;
           height: 26px;
-          border-radius: 8px;
-          background: linear-gradient(135deg, var(--spe-accent) 0%, var(--spe-accent-2) 100%);
-          color: #fff;
+          border-radius: var(--radius-sm);
+          background: var(--spe-accent);
+          color: var(--accent-on-primary);
           font-size: 12px;
           font-weight: 700;
-          font-family: 'SF Mono', Monaco, Consolas, monospace;
-          box-shadow: 0 2px 5px rgba(22, 119, 255, 0.25);
+          font-family: var(--font-mono);
+          box-shadow: var(--shadow-sm);
         }
         .spe-list-input {
           flex: 1;
           min-width: 0;
         }
         .spe-list-row :global(.ant-input) {
-          background: #fafbfc;
-          border: 1px solid #e8eef7;
-          border-radius: 6px;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border-default);
+          border-radius: var(--radius-sm);
           padding: 6px 12px;
           height: 32px;
           transition: all 0.2s;
@@ -1247,34 +1217,34 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
         }
         .spe-list-row :global(.ant-input:focus),
         .spe-list-row :global(.ant-input-focused) {
-          background: #fff;
+          background: var(--bg-surface);
           border-color: var(--spe-accent);
-          box-shadow: 0 0 0 3px rgba(22, 119, 255, 0.1);
+          box-shadow: var(--shadow-focus);
         }
         .spe-list-del {
           flex-shrink: 0;
           width: 32px;
           height: 32px;
-          border: 1px solid #f0f3f8 !important;
-          background: #fff !important;
-          color: #8c8c8c !important;
-          border-radius: 6px;
+          border: 1px solid var(--border-default) !important;
+          background: var(--bg-surface) !important;
+          color: var(--text-tertiary) !important;
+          border-radius: var(--radius-sm);
           display: inline-flex;
           align-items: center;
           justify-content: center;
           transition: all 0.18s;
         }
         .spe-list-del:hover {
-          color: #ff4d4f !important;
-          background: #fff1f0 !important;
-          border-color: #ffccc7 !important;
+          color: var(--status-error) !important;
+          background: var(--status-error-bg) !important;
+          border-color: var(--status-error-border) !important;
         }
 
         /* ===== 添加按钮 ===== */
         .spe-add-btn {
           margin-top: 4px;
           height: 32px !important;
-          border-radius: 8px !important;
+          border-radius: var(--radius-sm) !important;
           border-style: dashed !important;
           border-color: var(--spe-accent-border) !important;
           background: var(--spe-accent-soft) !important;
@@ -1283,12 +1253,12 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           transition: all 0.2s !important;
         }
         .spe-add-btn:hover {
-          background: linear-gradient(135deg, var(--spe-accent) 0%, var(--spe-accent-2) 100%) !important;
+          background: var(--spe-accent) !important;
           border-color: transparent !important;
           border-style: solid !important;
-          color: #fff !important;
+          color: var(--accent-on-primary) !important;
           transform: translateY(-1px);
-          box-shadow: 0 3px 10px rgba(22, 119, 255, 0.18);
+          box-shadow: var(--shadow-md);
         }
         .spe-add-btn :global(.anticon) {
           transition: transform 0.2s;
@@ -1299,17 +1269,17 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
 
         /* ===== 卡片（input_params / execution_steps） ===== */
         .spe-card {
-          background: #fff;
-          border: 1px solid #eef2f8;
+          background: var(--bg-surface);
+          border: 1px solid var(--border-default);
           border-left: 3px solid var(--spe-accent);
-          border-radius: 10px;
+          border-radius: var(--radius-md);
           padding: 14px;
           margin-bottom: 12px;
-          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.03);
+          box-shadow: var(--shadow-xs);
           transition: all 0.22s;
         }
         .spe-card:hover {
-          box-shadow: 0 6px 16px rgba(114, 46, 209, 0.1);
+          box-shadow: var(--shadow-md);
           border-left-color: var(--spe-accent-2);
           transform: translateY(-1px);
         }
@@ -1337,19 +1307,21 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           min-width: 28px;
           height: 24px;
           padding: 0 8px;
-          border-radius: 7px;
-          background: linear-gradient(135deg, var(--spe-accent) 0%, var(--spe-accent-2) 100%);
-          color: #fff;
+          border-radius: var(--radius-sm);
+          background: var(--spe-accent);
+          color: var(--accent-on-primary);
           font-size: 11px;
           font-weight: 700;
-          font-family: 'SF Mono', Monaco, Consolas, monospace;
-          box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
+          font-family: var(--font-mono);
+          box-shadow: var(--shadow-sm);
           letter-spacing: 0.3px;
         }
+        .spe-card-badge--param { background: var(--status-info); }
+        .spe-card-badge--step { background: var(--status-success); }
         .spe-card-name {
           font-size: 13px;
           font-weight: 600;
-          color: #1f1f1f;
+          color: var(--text-primary);
           overflow: hidden;
           text-overflow: ellipsis;
           white-space: nowrap;
@@ -1377,23 +1349,23 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
 
         /* ===== 示例卡片 ===== */
         .spe-example-card {
-          background: linear-gradient(180deg, #fffdf7 0%, #fffaf0 100%);
-          border: 1px solid #ffe7ba;
-          border-left: 3px solid #fa8c16;
-          border-radius: 10px;
+          background: var(--status-info-bg);
+          border: 1px solid var(--status-info-border);
+          border-left: 3px solid var(--status-info);
+          border-radius: var(--radius-md);
           padding: 12px;
           margin-bottom: 8px;
           transition: all 0.2s;
         }
         .spe-example-card:hover {
-          box-shadow: 0 4px 12px rgba(250, 140, 22, 0.1);
+          box-shadow: var(--shadow-sm);
         }
         .spe-example-header {
           display: flex;
           align-items: center;
           gap: 8px;
           font-size: 11px;
-          color: #d48806;
+          color: var(--status-info);
           margin-bottom: 10px;
           font-weight: 600;
         }
@@ -1402,12 +1374,12 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           align-items: center;
           justify-content: center;
           padding: 2px 7px;
-          border-radius: 6px;
-          background: linear-gradient(135deg, #fa8c16 0%, #fa541c 100%);
-          color: #fff;
+          border-radius: var(--radius-sm);
+          background: var(--status-info);
+          color: var(--accent-on-primary);
           font-size: 10px;
           font-weight: 700;
-          font-family: 'SF Mono', Monaco, Consolas, monospace;
+          font-family: var(--font-mono);
           letter-spacing: 0.3px;
         }
         .spe-example-label {
@@ -1467,24 +1439,24 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           gap: 6px;
           margin-bottom: 10px;
           padding: 8px 12px;
-          background: linear-gradient(135deg, #f8faff 0%, #f5f0ff 100%);
-          border: 1px solid #e8eef7;
-          border-radius: 8px;
+          background: var(--bg-subtle);
+          border: 1px solid var(--border-default);
+          border-radius: var(--radius-sm);
         }
         .spe-var-label {
           font-size: 11px;
-          color: #666;
+          color: var(--text-secondary);
           font-weight: 600;
         }
         .spe-var-tag {
           cursor: pointer;
           font-size: 11px;
           transition: all 0.2s;
-          border-radius: 6px;
+          border-radius: var(--radius-sm);
         }
         .spe-var-tag:hover {
           transform: translateY(-2px);
-          box-shadow: 0 4px 10px rgba(22, 119, 255, 0.18);
+          box-shadow: var(--shadow-md);
         }
 
         /* ===== 底部提示 ===== */
@@ -1494,12 +1466,28 @@ export default function SkillPromptEditor({ value, onChange }: SkillPromptEditor
           gap: 6px;
           margin-top: 10px;
           padding: 8px 12px;
-          background: linear-gradient(135deg, #f0f9ff 0%, #e6f7ff 100%);
-          border: 1px solid #bae0ff;
-          border-left: 3px solid #1677ff;
-          border-radius: 6px;
+          background: var(--status-info-bg);
+          border: 1px solid var(--status-info-border);
+          border-left: 3px solid var(--status-info);
+          border-radius: var(--radius-sm);
           font-size: 11px;
-          color: #0958d9;
+          color: var(--status-info);
+        }
+
+        /* ===== 暗色模式 ===== */
+        [data-theme="dark"] .spe-mode-bar,
+        [data-theme="dark"] .spe-tab-body,
+        [data-theme="dark"] .spe-var-bar,
+        [data-theme="dark"] .spe-list-row,
+        [data-theme="dark"] .spe-card {
+          background: var(--bg-surface);
+        }
+        [data-theme="dark"] .spe-field {
+          background: var(--bg-subtle);
+        }
+        [data-theme="dark"] .spe-tab-body :global(input),
+        [data-theme="dark"] .spe-tab-body :global(textarea) {
+          color: var(--text-primary);
         }
       `}</style>
     </div>

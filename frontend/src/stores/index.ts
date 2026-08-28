@@ -44,11 +44,27 @@ export const useAuthStore = create<AuthStore>((set) => ({
 interface UIStore {
   sidebarCollapsed: boolean;
   toggleSidebar: () => void;
+  // v2 主题：浅色/暗色（持久化到 localStorage，key: rag-v2-theme）
+  theme: 'light' | 'dark';
+  toggleTheme: () => void;
+}
+
+function readStoredTheme(): 'light' | 'dark' {
+  if (typeof window === 'undefined') return 'light';
+  return localStorage.getItem('rag-v2-theme') === 'dark' ? 'dark' : 'light';
 }
 
 export const useUIStore = create<UIStore>((set) => ({
   sidebarCollapsed: false,
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+  theme: readStoredTheme(),
+  toggleTheme: () => {
+    set((s) => {
+      const next: 'light' | 'dark' = s.theme === 'dark' ? 'light' : 'dark';
+      if (typeof window !== 'undefined') localStorage.setItem('rag-v2-theme', next);
+      return { theme: next };
+    });
+  },
 }));
 
 // 聊天输入区相关状态（切换菜单时需保留）

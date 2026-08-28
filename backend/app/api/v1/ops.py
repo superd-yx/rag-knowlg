@@ -1,6 +1,7 @@
 """
 运维管控平台 API：监控 / CI-CD / 测试 / 配置 / 审计日志
 """
+import asyncio
 import csv
 import io
 import json
@@ -20,7 +21,7 @@ from app.core.database import get_db
 from app.core.security import PermissionChecker
 from app.models.analytics import AuditLog
 from app.models.audit import AuditRule, AuditAlert, AuditReport, AuditRetentionHold
-from app.models.ops import DeployHistory, TestRun, OpsConfig, TestCase, Incident, MonitorPanel, BackupRecord
+from app.models.ops import DeployHistory, TestRun, OpsConfig, TestCase, Incident, MonitorPanel, BackupRecord, TestSuite, TestBaseLine
 from app.models.user import User
 from app.schemas import ApiResponse, to_utc_iso, IncidentCreateRequest, IncidentUpdateRequest, IncidentAddTimelineRequest, IncidentResponse, MonitorPanelCreateRequest, MonitorPanelUpdateRequest, MonitorPanelResponse
 
@@ -62,6 +63,55 @@ async def _prometheus_query_range(query: str, start: float, end: float, step: st
             return data["data"].get("result", [])
     except Exception:
         return []
+
+
+async def _prometheus_series(query: str, hours: int, step: str = "") -> list:
+    """Prometheus range query → 浮点序列列表（无数据返回 []，供 Sparkline 使用）"""
+    if not step:
+        step = "1h" if hours <= 24 else ("3h" if hours <= 72 else "6h")
+    now_dt = datetime.now(timezone.utc)
+    start_ts = now_dt.timestamp() - hours * 3600
+    result = await _prometheus_query_range(query, start_ts, now_dt.timestamp(), step)
+    if not result:
+        return []
+    values = result[0].get("values", [])
+    out = []
+    for _, v in values:
+        try:
+            out.append(float(v))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _bytes_display(size: Optional[float]) -> str:
+    """字节数 → 可读字符串（B/KB/MB/GB）"""
+    if size is None:
+        return "-"
+    size = float(size)
+    if size >= 1024 ** 3:
+        return f"{size / 1024 ** 3:.2f} GB"
+    if size >= 1024 ** 2:
+        return f"{size / 1024 ** 2:.2f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.2f} KB"
+    return f"{size:.0f} B"
+
+
+async def _prometheus_instant_float(query: str) -> Optional[float]:
+    """Prometheus 瞬时查询 → 单个浮点值（无数据/异常返回 None）"""
+    try:
+        result = await _prometheus_query(query)
+        if not result:
+            return None
+        raw = result[0].get("value", [0, ""])
+        val = float(raw[1])
+        # NaN/Inf 兜底为 None
+        if val != val:
+            return None
+        return val
+    except Exception:
+        return None
 
 
 async def _alertmanager_alerts() -> tuple[list, Optional[str]]:
@@ -188,6 +238,96 @@ async def monitoring_overview(
         active_alerts = len(active_alerts_list)
         critical_alerts = sum(1 for a in active_alerts_list if a.get("labels", {}).get("severity") == "critical")
 
+        # ---- 趋势序列（Sparkline，B 批补齐真实数据；无数据返回空数组，前端不渲染） ----
+        # 服务健康趋势：up==1 的探针数随时间变化
+        services_trend = await _prometheus_series("count(up == 1)", hours)
+        # 活跃告警趋势：firing 告警数（Alertmanager 无历史，依赖 Prometheus ALERTS 指标）
+        alerts_trend = await _prometheus_series('count(ALERTS{firing="1"})', hours)
+        # Celery 队列积压趋势
+        celery_trend = await _prometheus_series("sum(celery_queue_length)", hours)
+        # DB 活跃连接数趋势
+        db_trend = await _prometheus_series("db_active_connections", hours)
+
+        # TTFT P95 趋势（PostgreSQL 按小时桶）
+        ttft_trend = []
+        try:
+            ttft_rows = (await db.execute(text(
+                f"SELECT date_trunc('hour', created_at) AS bucket, "
+                f"PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY ttft_ms) AS p95 "
+                f"FROM chat_messages WHERE ttft_ms > 0 "
+                f"AND created_at >= NOW() - INTERVAL '{hours} hours' "
+                f"GROUP BY bucket ORDER BY bucket"
+            ))).all()
+            ttft_trend = [float(r[1]) for r in ttft_rows if r[1] is not None]
+        except Exception as e:
+            logger.warning(f"[monitoring.overview] TTFT 趋势查询失败: {e}")
+
+        # 缓存命中率趋势（PostgreSQL 按小时桶）
+        cache_trend = []
+        try:
+            cache_rows = (await db.execute(text(
+                f"SELECT date_trunc('hour', created_at) AS bucket, "
+                f"COUNT(DISTINCT trace_id) FILTER (WHERE status = 'success') AS hits, "
+                f"COUNT(DISTINCT trace_id) AS total "
+                f"FROM chat_traces WHERE node_name IN ('cache_exact', 'cache_semantic') "
+                f"AND created_at >= NOW() - INTERVAL '{hours} hours' "
+                f"GROUP BY bucket ORDER BY bucket"
+            ))).all()
+            cache_trend = [float(r[1]) / float(r[2]) for r in cache_rows if r[2] and r[2] > 0]
+        except Exception as e:
+            logger.warning(f"[monitoring.overview] 缓存命中趋势查询失败: {e}")
+
+        # ---- QPS / 平均响应时间 / 错误率（Prometheus，5 分钟瞬时速率） ----
+        qps = await _prometheus_instant_float("sum(rate(http_requests_total[5m]))")
+        if qps is None:
+            qps = 0.0
+
+        avg_response_time_s = await _prometheus_instant_float(
+            "sum(rate(http_request_duration_seconds_sum[5m])) / sum(rate(http_request_duration_seconds_count[5m]))"
+        )
+        avg_response_time_ms = round(avg_response_time_s * 1000, 2) if avg_response_time_s is not None else None
+
+        error_rate = await _prometheus_instant_float(
+            'sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))'
+        )
+        if error_rate is None:
+            error_rate = 0.0
+
+        # 活跃对话：最近 5 分钟有消息交互的会话数（PostgreSQL）
+        active_conversations = 0
+        try:
+            conv_row = (await db.execute(text(
+                "SELECT COUNT(DISTINCT session_id) FROM chat_messages "
+                "WHERE created_at >= NOW() - INTERVAL '5 minutes'"
+            ))).first()
+            if conv_row and conv_row[0] is not None:
+                active_conversations = int(conv_row[0])
+        except Exception as e:
+            logger.warning(f"[monitoring.overview] 活跃对话查询失败: {e}")
+
+        # ---- 新指标趋势序列（Sparkline） ----
+        qps_trend = await _prometheus_series("sum(rate(http_requests_total[5m]))", hours)
+        resp_time_trend = await _prometheus_series(
+            "sum(rate(http_request_duration_seconds_sum[5m])) / sum(rate(http_request_duration_seconds_count[5m]))",
+            hours,
+        )
+        error_rate_trend = await _prometheus_series(
+            'sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))',
+            hours,
+        )
+        # 活跃对话趋势：按小时桶聚合
+        conv_trend: list = []
+        try:
+            conv_rows = (await db.execute(text(
+                f"SELECT date_trunc('hour', created_at) AS bucket, "
+                f"COUNT(DISTINCT session_id) AS cnt "
+                f"FROM chat_messages WHERE created_at >= NOW() - INTERVAL '{hours} hours' "
+                f"GROUP BY bucket ORDER BY bucket"
+            ))).all()
+            conv_trend = [int(r[1]) for r in conv_rows if r[1] is not None]
+        except Exception as e:
+            logger.warning(f"[monitoring.overview] 活跃对话趋势查询失败: {e}")
+
         return ApiResponse(data={
             "services": {"up": services_up, "total": services_total},
             "ttft_p95_ms": round(ttft_p95_ms, 2) if ttft_p95_ms is not None else None,
@@ -198,6 +338,21 @@ async def monitoring_overview(
             "active_alerts": active_alerts,
             "critical_alerts": critical_alerts,
             "alerts_error": alerts_err,
+            "qps": round(qps, 2),
+            "avg_response_time_ms": avg_response_time_ms,
+            "error_rate": round(error_rate, 4),
+            "active_conversations": active_conversations,
+            # 趋势序列（Sparkline 数据）
+            "services_trend": services_trend,
+            "alerts_trend": alerts_trend,
+            "ttft_trend": ttft_trend,
+            "cache_trend": cache_trend,
+            "celery_trend": celery_trend,
+            "db_trend": db_trend,
+            "qps_trend": qps_trend,
+            "resp_time_trend": resp_time_trend,
+            "error_rate_trend": error_rate_trend,
+            "conv_trend": conv_trend,
         })
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"监控查询失败: {e}")
@@ -348,10 +503,11 @@ async def monitoring_resources(
     disk_trend = []
     network_trend = []
 
+    # 单机部署：统一走 node-exporter 主机级指标（本机即"整个集群"）
+    # CPU：非 idle 累计速率（已用核秒）+ 总核数
     try:
-        # CPU 使用率（所有容器汇总，rate 5m）
         cpu_result = await _prometheus_query_range(
-            'sum(rate(container_cpu_usage_seconds_total{name=~".+"}[5m]))',
+            'sum(rate(node_cpu_seconds_total{mode!="idle"}[5m]))',
             start_ts, end_ts, step,
         )
         cpu_trend = _parse_range_result(cpu_result)
@@ -359,9 +515,9 @@ async def monitoring_resources(
         logger.warning(f"[monitoring.resources] CPU 查询失败: {e}")
 
     try:
-        # 内存使用量（所有容器汇总，字节）
+        # 内存使用量（节点级别，总 - 可用）
         mem_result = await _prometheus_query_range(
-            'sum(container_memory_usage_bytes{name=~".+"})',
+            '(node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes)',
             start_ts, end_ts, step,
         )
         memory_trend = _parse_range_result(mem_result)
@@ -379,20 +535,71 @@ async def monitoring_resources(
         logger.warning(f"[monitoring.resources] 磁盘查询失败: {e}")
 
     try:
-        # 网络 IO（接收字节速率，所有容器汇总）
+        # 网络 IO（节点接收字节速率）
         net_result = await _prometheus_query_range(
-            'sum(rate(container_network_receive_bytes_total{name=~".+"}[5m]))',
+            'sum(rate(node_network_receive_bytes_total[5m]))',
             start_ts, end_ts, step,
         )
         network_trend = _parse_range_result(net_result)
     except Exception as e:
         logger.warning(f"[monitoring.resources] 网络查询失败: {e}")
 
+    # ---- 当前使用量/百分比（供 ResourceItem 进度条） ----
+    # CPU：已用核数 / 机器总核数（node-exporter，单机汇总）
+    cpu_used_cores = await _prometheus_instant_float(
+        'sum(rate(node_cpu_seconds_total{mode!="idle"}[5m]))'
+    )
+    cpu_total_cores = await _prometheus_instant_float(
+        'count(node_cpu_seconds_total{mode="idle"})'
+    )
+    cpu_pct = (cpu_used_cores / cpu_total_cores * 100) if (cpu_used_cores is not None and cpu_total_cores) else None
+    # 内存：节点总内存 - 可用内存 = 已用
+    mem_total_bytes = await _prometheus_instant_float("node_memory_MemTotal_bytes")
+    mem_avail_bytes = await _prometheus_instant_float("node_memory_MemAvailable_bytes")
+    mem_used_bytes = (mem_total_bytes - mem_avail_bytes) if (mem_total_bytes is not None and mem_avail_bytes is not None) else None
+    mem_pct = (mem_used_bytes / mem_total_bytes * 100) if (mem_used_bytes is not None and mem_total_bytes) else None
+    # 磁盘：已用 / 总量（节点级别）
+    disk_used_bytes = await _prometheus_instant_float(
+        'max((node_filesystem_size_bytes{fstype="ext4"} - node_filesystem_avail_bytes{fstype="ext4"}))'
+    )
+    disk_total_bytes = await _prometheus_instant_float(
+        'max(node_filesystem_size_bytes{fstype="ext4"})'
+    )
+    disk_pct = (disk_used_bytes / disk_total_bytes * 100) if (disk_used_bytes is not None and disk_total_bytes) else None
+    # 网络：接收速率（bytes/s）
+    net_rate = await _prometheus_instant_float(
+        'sum(rate(node_network_receive_bytes_total[5m]))'
+    )
+
+    current = {
+        "cpu": {
+            "pct": round(cpu_pct, 1) if cpu_pct is not None else None,
+            "used": f"{cpu_used_cores:.2f} 核" if cpu_used_cores is not None else None,
+            "total": f"{cpu_total_cores:.0f} 核" if cpu_total_cores else None,
+        },
+        "memory": {
+            "pct": round(mem_pct, 1) if mem_pct is not None else None,
+            "used": _bytes_display(mem_used_bytes),
+            "total": _bytes_display(mem_total_bytes),
+        },
+        "disk": {
+            "pct": round(disk_pct, 1) if disk_pct is not None else None,
+            "used": _bytes_display(disk_used_bytes),
+            "total": _bytes_display(disk_total_bytes),
+        },
+        "network": {
+            "pct": None,
+            "used": f"{net_rate / 1024 / 1024:.2f} MB/s" if net_rate is not None else None,
+            "total": None,
+        },
+    }
+
     return ApiResponse(data={
         "cpu_trend": cpu_trend,
         "memory_trend": memory_trend,
         "disk_trend": disk_trend,
         "network_trend": network_trend,
+        "current": current,
         "query_time_range_hours": hours,
     })
 
@@ -639,6 +846,139 @@ async def diagnose_service(
     )
 
 
+@router.get("/monitoring/services/{service_name}/structured", response_model=ApiResponse)
+async def structured_service_check(
+    service_name: str,
+    tail: int = Query(200, ge=20, le=2000, description="错误日志取样行数"),
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+):
+    """结构式服务诊断：健康检查 + 依赖检查 + 错误日志（非 AI）
+
+    返回四部分：
+    - container: 容器元信息（状态/健康/启动时间/镜像）
+    - health: 健康检查结论（运行时长、健康标签、端口）
+    - dependencies: 基于拓扑推断的依赖与被依赖服务
+    - error_logs: 最近 N 行中过滤出的 error/warn/exception 行（含行号）
+    """
+    from app.core.docker_client import get_container_by_name, get_container_logs
+
+    try:
+        container_info = await get_container_by_name(service_name)
+        if not container_info:
+            raise HTTPException(status_code=404, detail=f"未找到容器: {service_name}")
+        raw_logs = await get_container_logs(service_name, tail=tail)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"结构式检查失败: {e}")
+
+    # 错误日志过滤：ERROR / WARN / WARNING / EXCEPTION / TRACEBACK / FAILED
+    error_lines = []
+    line_no = 0
+    for line in raw_logs.splitlines():
+        line_no += 1
+        upper = line.upper()
+        if any(k in upper for k in ("ERROR", "WARNING", "WARN ", "EXCEPTION", "TRACEBACK", " FAILED", "CRITICAL")):
+            error_lines.append({"line": line_no, "content": line[:500]})
+
+    # 依赖检查：复用拓扑推断
+    from app.core.docker_client import list_containers
+    try:
+        containers = await list_containers(include_all=True)
+        names = {c["name"] for c in containers}
+        # 依赖方向：源 → 目标（src 依赖 dst）
+        known_deps = [
+            ("nginx", "backend"), ("nginx", "frontend"),
+            ("backend", "postgres"), ("backend", "redis"), ("backend", "milvus"),
+            ("backend", "elasticsearch"), ("backend", "neo4j"), ("backend", "minio"), ("backend", "ollama"),
+            ("celery", "postgres"), ("celery", "redis"), ("celery", "milvus"),
+            ("celery", "elasticsearch"),
+            ("prometheus", "postgres"), ("prometheus", "redis"), ("prometheus", "backend"),
+            ("grafana", "prometheus"), ("alertmanager", "prometheus"),
+            ("milvus", "etcd"), ("milvus", "minio"),
+        ]
+        name = container_info.get("name", service_name)
+        def _match(key: str) -> list:
+            return [n for n in names if key in n.lower() and n != name]
+        def _self_matches(key: str) -> bool:
+            return key in name.lower()
+        # 该服务依赖的下游
+        dependencies = []
+        # 该服务被谁依赖（上游）
+        dependents = []
+        for src_key, dst_key in known_deps:
+            if _self_matches(src_key):
+                for d in _match(dst_key):
+                    dependencies.append(d)
+            if _self_matches(dst_key):
+                for s in _match(src_key):
+                    dependents.append(s)
+        dependencies = sorted(set(dependencies))
+        dependents = sorted(set(dependents))
+    except Exception:
+        dependencies, dependents = [], []
+
+    health_label = container_info.get("health_label", "")
+    health_color = {
+        "running": "green", "unhealthy": "volcano", "failed": "red",
+        "starting": "blue", "restarting": "orange", "paused": "default", "created": "default",
+    }.get(health_label, "default")
+
+    return ApiResponse(data={
+        "container": {
+            "name": container_info.get("name", ""),
+            "service": container_info.get("service", ""),
+            "image": container_info.get("image", ""),
+            "status": container_info.get("status", ""),
+            "status_text": container_info.get("status_text", ""),
+            "health_label": health_label,
+            "health_color": health_color,
+            "started_at": container_info.get("started_at"),
+            "ports": container_info.get("ports", []),
+        },
+        "health": {
+            "label": health_label,
+            "color": health_color,
+            "healthy": health_label in ("running",),
+            "restart_count": None,
+        },
+        "dependencies": {"upstream": dependents, "downstream": dependencies},
+        "error_logs": {"total_filtered": len(error_lines), "items": error_lines[:100], "sampled_lines": tail},
+    })
+
+
+@router.post("/monitoring/services/{service_name}/restart", response_model=ApiResponse)
+async def restart_service(
+    service_name: str,
+    current_user: dict = Depends(PermissionChecker(["ops:config"])),
+):
+    """重启服务容器（aiodocker 调用 Docker API）
+
+    注意：当前部署以只读方式挂载 /var/run/docker.sock，若权限不足将返回明确错误提示。
+    """
+    import aiodocker
+    from app.core.docker_client import get_container_by_name
+    from app.core.logging import logger
+
+    try:
+        container_info = await get_container_by_name(service_name)
+        if not container_info:
+            raise HTTPException(status_code=404, detail=f"未找到容器: {service_name}")
+        async with aiodocker.Docker() as docker:
+            container = await docker.containers.get(container_info["name"])
+            await container.restart()
+        logger.info(f"[restart-service] 容器 {container_info['name']} 已重启，由 user_id={current_user.get('sub')} 触发")
+        return ApiResponse(message=f"容器 {container_info['name']} 已触发重启，稍后状态将刷新")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.warning(f"[restart-service] 重启失败: {e}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"重启失败：{e}。当前部署以只读方式挂载 Docker socket，可能不支持远程重启，请在宿主机执行 docker restart {service_name} 完成操作。",
+        )
+
+
 class LoraExportRequest(BaseModel):
     """QLoRA 训练数据导出请求参数"""
     days: int = 30  # 回溯天数
@@ -676,8 +1016,17 @@ async def grafana_dashboards(
     return ApiResponse(data={"items": dashboards})
 
 
+class TestAlertRequest(BaseModel):
+    """测试告警请求体：级别 / 标题 / 内容 / 来源服务"""
+    severity: str = "warning"
+    title: str = "TestAlert"
+    content: str = "运维控制台触发的测试告警"
+    source_service: str = "ops-console"
+
+
 @router.post("/monitoring/test-alert", response_model=ApiResponse)
 async def test_alert(
+    body: Optional[TestAlertRequest] = None,
     current_user: dict = Depends(PermissionChecker(["ops:config"])),
 ):
     """触发测试告警（真正推送一条 alert 到 Alertmanager，验证告警链路）
@@ -685,24 +1034,26 @@ async def test_alert(
     Alertmanager v2 API：POST /api/v2/alerts，body 为告警数组。
     推送后约 1-2 秒可在 /monitoring/alerts 列表看到该告警。
     告警自动过期（ttl 60s），不会长期占用列表。
+    可选请求体：severity/title/content/source_service。
     """
     from app.core.logging import logger
     from datetime import datetime, timezone, timedelta
     try:
+        req = body or TestAlertRequest()
         # 构造 Alertmanager v2 告警载荷
         now = datetime.now(timezone.utc)
         starts_at = now.isoformat().replace("+00:00", "Z")
         ends_at = (now + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
         payload = [{
             "labels": {
-                "alertname": "TestAlert",
-                "severity": "warning",
-                "source": "ops-console",
+                "alertname": req.title or "TestAlert",
+                "severity": req.severity,
+                "source": req.source_service or "ops-console",
                 "triggered_by": str(current_user.get("sub", "unknown")),
             },
             "annotations": {
-                "summary": "运维控制台触发的测试告警",
-                "description": f"用于验证告警链路（Alertmanager → 后端 → 前端）是否正常。由用户 {current_user.get('username', 'unknown')} 触发。",
+                "summary": req.content or "运维控制台触发的测试告警",
+                "description": f"由用户 {current_user.get('username', 'unknown')} 触发。用于验证告警链路是否正常。",
             },
             "startsAt": starts_at,
             "endsAt": ends_at,
@@ -818,6 +1169,26 @@ async def alerts_center(
     audit_active = sum(1 for it in audit_items if it.get("severity") != "info" and it.get("status") == "open")
     active_total = prometheus_active + audit_active
 
+    # 按级别统计（B 批补齐，基于全量未分页数据，供统计块展示）
+    # 统一时间字段：prometheus 用 starts_at，audit 用 starts_at
+    def _same_day(iso: Optional[str]) -> bool:
+        if not iso:
+            return False
+        try:
+            d = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+            now = datetime.now(timezone.utc)
+            return d.date() == now.date()
+        except (ValueError, TypeError):
+            return False
+
+    stats = {
+        "critical": sum(1 for it in all_items if it.get("severity") == "critical"),
+        "warning": sum(1 for it in all_items if it.get("severity") == "warning"),
+        "info": sum(1 for it in all_items if it.get("severity") == "info"),
+        "today_new": sum(1 for it in all_items if _same_day(it.get("starts_at"))),
+        "total": total,
+    }
+
     return ApiResponse(data={
         "items": paged_items,
         "total": total,
@@ -828,6 +1199,7 @@ async def alerts_center(
         "audit_anomalies_count": audit_active,
         "prometheus_error": am_error,
         "system_health": system_health,
+        "stats": stats,
     })
 
 
@@ -987,13 +1359,71 @@ async def _github_api(path: str, method: str = "GET", json_body: Optional[dict] 
         return resp.json() if resp.content else {}
 
 
+def _github_step_duration(start: Optional[str], end: Optional[str]) -> str:
+    """GitHub step started_at/completed_at → 展示耗时"""
+    if start and end:
+        try:
+            s = datetime.fromisoformat(start.replace("Z", "+00:00"))
+            e = datetime.fromisoformat(end.replace("Z", "+00:00"))
+            sec = (e - s).total_seconds()
+            if sec > 0:
+                if sec < 60:
+                    return f"{sec:.0f}s"
+                m = int(sec // 60)
+                rs = int(sec % 60)
+                return f"{m}m {rs}s" if rs else f"{m}m"
+        except (ValueError, TypeError):
+            pass
+    if start:
+        return "进行中"
+    return "待执行"
+
+
+async def _github_jobs_steps(run_id: int) -> list:
+    """拉取某次 run 的 jobs，合并为步骤时间轴（name/state/dur）
+
+    state: done（成功/跳过）| failed（失败/取消）| current（进行中）| pending（排队）
+    """
+    try:
+        jobs = await _github_api(f"/actions/runs/{run_id}/jobs")
+    except Exception:
+        return []
+    steps = []
+    for job in jobs.get("jobs", []):
+        for s in job.get("steps", []):
+            st = s.get("status", "")
+            if st == "completed":
+                concl = s.get("conclusion") or "success"
+                state = "done" if concl in ("success", "skipped") else "failed"
+            elif st == "in_progress":
+                state = "current"
+            else:
+                state = "pending"
+            steps.append({
+                "name": s.get("name", f"步骤 {len(steps) + 1}"),
+                "state": state,
+                "dur": _github_step_duration(s.get("started_at"), s.get("completed_at")),
+            })
+    return steps
+
+
+async def _pipeline_run_steps(run: dict) -> list:
+    """为单个 run 补充真实 steps（GitHub jobs）；排队中/取不到返回空，由前端回退推导"""
+    if run.get("status") == "queued":
+        return []
+    try:
+        return await asyncio.wait_for(_github_jobs_steps(run["id"]), timeout=3.0)
+    except Exception:
+        return []
+
+
 @router.get("/pipeline/runs", response_model=ApiResponse)
 async def pipeline_runs(
     page: int = Query(1, ge=1),
     per_page: int = Query(30, ge=1, le=100),
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
 ):
-    """GitHub Actions workflow runs 列表"""
+    """GitHub Actions workflow runs 列表（含真实步骤时间轴 steps）"""
     try:
         data = await _github_api(f"/actions/runs", json_body={"page": page, "per_page": per_page})
         items = []
@@ -1006,13 +1436,27 @@ async def pipeline_runs(
                     "id": r.get("head_commit", {}).get("id", ""),
                     "message": r.get("head_commit", {}).get("message", ""),
                 },
+                "event": r.get("event", ""),
                 "status": r.get("status", ""),
                 "conclusion": r.get("conclusion"),
                 "html_url": r.get("html_url", ""),
                 "created_at": r.get("created_at", ""),
                 "updated_at": r.get("updated_at", ""),
                 "run_started_at": r.get("run_started_at", ""),
+                "steps": [],
             })
+
+        # B 批：并发拉取每次运行的 GitHub jobs 作为真实步骤（限流 5，单次 3s 超时）
+        if items:
+            sem = asyncio.Semaphore(5)
+
+            async def _with_steps(item: dict) -> dict:
+                async with sem:
+                    item["steps"] = await _pipeline_run_steps(item)
+                return item
+
+            items = await asyncio.gather(*(_with_steps(it) for it in items))
+
         return ApiResponse(data={
             "items": items,
             "total": data.get("total_count", 0),
@@ -1078,6 +1522,20 @@ async def trigger_deploy(
     await db.commit()
     await db.refresh(deploy)
 
+    # 生产发布（上线）时，实时用发布版本替换基础配置版本号（登录页展示）
+    if env == "prod":
+        try:
+            from app.api.v1.admin import _get_or_create_system_config, DEFAULT_SYSTEM_CONFIG
+            cfg = await _get_or_create_system_config(db)
+            merged = dict(DEFAULT_SYSTEM_CONFIG)
+            merged.update(cfg.config or {})
+            merged["version"] = image_tag
+            cfg.config = merged
+            await db.commit()
+        except Exception as e:
+            from app.core.logging import logger
+            logger.warning(f"发布后更新基础配置版本号失败: {e}")
+
     # 异步任务触发（容错：Celery 不可用时仅记录）
     try:
         from app.workers.celery_app import celery_app
@@ -1134,15 +1592,26 @@ async def test_runs(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     scope: Optional[str] = None,
+    baseline_id: Optional[str] = Query(None, description="按版本基线过滤执行历史"),
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """测试运行历史列表"""
+    """测试运行历史列表
+
+    baseline_id 传入时，仅返回该基线自己的执行记录（支持多基线并存、互不继承）。
+    """
     q = select(TestRun)
     count_q = select(func.count()).select_from(TestRun)
     if scope:
         q = q.where(TestRun.scope == scope)
         count_q = count_q.where(TestRun.scope == scope)
+    if baseline_id:
+        try:
+            bid = uuid.UUID(baseline_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="无效的 baseline_id")
+        q = q.where(TestRun.baseline_id == bid)
+        count_q = count_q.where(TestRun.baseline_id == bid)
 
     total = (await db.execute(count_q)).scalar()
     rows = (
@@ -1157,6 +1626,7 @@ async def test_runs(
         "items": [{
             "id": str(r.id),
             "scope": r.scope,
+            "baseline_id": str(r.baseline_id) if r.baseline_id else None,
             "triggered_by": str(r.triggered_by),
             "status": r.status,
             "total": r.total,
@@ -1779,18 +2249,19 @@ async def batch_execute_test_cases(
 ):
     """批量执行测试用例
 
-    body: {"case_ids": ["uuid1", "uuid2", ...]}
-
-    执行策略：
-    - 仅 auto=true 且 script_path 不为空的用例才会真正执行（调用 pytest）
-    - auto=false 的用例标记为 skipped（无脚本可执行）
-    - 创建一个 TestRun 记录（scope=test_cases），异步执行后回写结果
-
-    返回 test_run_id，前端可轮询 /ops/tests/runs/{run_id} 获取执行状态
+    body: {"case_ids": ["uuid1", "uuid2", ...], "baseline_id": "可选"}
     """
     case_ids = payload.get("case_ids") or []
     if not case_ids or not isinstance(case_ids, list):
         raise HTTPException(status_code=400, detail="case_ids 必须为非空数组")
+
+    # 解析基线归属（可选）：标记本次运行属于哪个版本基线（用于按基线隔离历史）
+    baseline_uuid = None
+    if payload.get("baseline_id"):
+        try:
+            baseline_uuid = uuid.UUID(payload["baseline_id"])
+        except ValueError:
+            raise HTTPException(status_code=400, detail="无效的 baseline_id")
 
     # 查询选中的用例
     cids = []
@@ -1818,6 +2289,7 @@ async def batch_execute_test_cases(
     # 创建 TestRun 记录
     run = TestRun(
         scope="test_cases",
+        baseline_id=baseline_uuid,
         triggered_by=uuid.UUID(current_user["user_id"]),
         status="pending",
         skipped=len(skipped_cases),
@@ -1854,6 +2326,344 @@ async def execute_single_test_case(
     return await batch_execute_test_cases(
         {"case_ids": [case_id]}, current_user, db
     )
+
+
+# ==================== 3.1.3.2 测试套件 + 版本基线（多基线并存） ====================
+
+def _serialize_test_suite(s: TestSuite) -> dict:
+    return {
+        "id": str(s.id),
+        "name": s.name,
+        "description": s.description,
+        "module": s.module,
+        "case_ids": s.case_ids or [],
+        "status": s.status,
+        "created_at": to_utc_iso(s.created_at),
+        "updated_at": to_utc_iso(s.updated_at),
+    }
+
+
+def _serialize_test_baseline(b: TestBaseLine, suite_name: Optional[str] = None) -> dict:
+    return {
+        "id": str(b.id),
+        "name": b.name,
+        "description": b.description,
+        "suite_id": str(b.suite_id) if b.suite_id else None,
+        "suite_name": suite_name,
+        "case_ids": b.case_ids or [],
+        "status": b.status,
+        "created_by": str(b.created_by) if b.created_by else None,
+        "created_at": to_utc_iso(b.created_at),
+        "updated_at": to_utc_iso(b.updated_at),
+    }
+
+
+@router.get("/test-suites", response_model=ApiResponse)
+async def list_test_suites(
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """测试套件列表"""
+    rows = (await db.execute(select(TestSuite).order_by(TestSuite.created_at.desc()))).scalars().all()
+    return ApiResponse(data={"items": [_serialize_test_suite(r) for r in rows], "total": len(rows)})
+
+
+@router.post("/test-suites", response_model=ApiResponse)
+async def create_test_suite(
+    payload: dict,
+    current_user: dict = Depends(PermissionChecker(["ops:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """新建测试套件"""
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name 不能为空")
+    module = payload.get("module")
+    if module and module not in _VALID_CASE_MODULES:
+        raise HTTPException(status_code=400, detail=f"module 必须为: {sorted(_VALID_CASE_MODULES)}")
+    case_ids = payload.get("case_ids") or []
+    suite = TestSuite(
+        name=name,
+        description=payload.get("description"),
+        module=module or None,
+        case_ids=[str(c) for c in case_ids],
+        status=payload.get("status", "active"),
+        created_by=uuid.UUID(current_user["user_id"]),
+    )
+    db.add(suite)
+    await db.commit()
+    await db.refresh(suite)
+    return ApiResponse(data=_serialize_test_suite(suite), message="测试套件已创建")
+
+
+@router.put("/test-suites/{suite_id}", response_model=ApiResponse)
+async def update_test_suite(
+    suite_id: str,
+    payload: dict,
+    current_user: dict = Depends(PermissionChecker(["ops:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新测试套件（含重新圈定用例）"""
+    try:
+        sid = uuid.UUID(suite_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的 suite_id")
+    suite = (await db.execute(select(TestSuite).where(TestSuite.id == sid))).scalar_one_or_none()
+    if not suite:
+        raise HTTPException(status_code=404, detail="测试套件不存在")
+    if "name" in payload:
+        n = (payload["name"] or "").strip()
+        if not n:
+            raise HTTPException(status_code=400, detail="name 不能为空")
+        suite.name = n
+    if "description" in payload:
+        suite.description = payload["description"]
+    if "module" in payload:
+        m = payload.get("module")
+        if m and m not in _VALID_CASE_MODULES:
+            raise HTTPException(status_code=400, detail=f"module 必须为: {sorted(_VALID_CASE_MODULES)}")
+        suite.module = m or None
+    if "case_ids" in payload:
+        suite.case_ids = [str(c) for c in (payload["case_ids"] or [])]
+    if "status" in payload:
+        suite.status = payload["status"]
+    await db.commit()
+    await db.refresh(suite)
+    return ApiResponse(data=_serialize_test_suite(suite), message="测试套件已更新")
+
+
+@router.delete("/test-suites/{suite_id}", response_model=ApiResponse)
+async def delete_test_suite(
+    suite_id: str,
+    current_user: dict = Depends(PermissionChecker(["ops:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除测试套件（不影响引用它的基线，基线退化为按 case_ids 执行）"""
+    try:
+        sid = uuid.UUID(suite_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的 suite_id")
+    suite = (await db.execute(select(TestSuite).where(TestSuite.id == sid))).scalar_one_or_none()
+    if not suite:
+        raise HTTPException(status_code=404, detail="测试套件不存在")
+    await db.delete(suite)
+    await db.commit()
+    return ApiResponse(message="测试套件已删除")
+
+
+@router.get("/test-baselines", response_model=ApiResponse)
+async def list_test_baselines(
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """版本基线列表（多基线并存，各自独立）"""
+    rows = (await db.execute(select(TestBaseLine).order_by(TestBaseLine.created_at.desc()))).scalars().all()
+    suites = {str(s.id): s for s in (await db.execute(select(TestSuite))).scalars().all()}
+    return ApiResponse(data={
+        "items": [
+            _serialize_test_baseline(b, suites.get(str(b.suite_id)) and suites[str(b.suite_id)].name)
+            for b in rows
+        ],
+        "total": len(rows),
+    })
+
+
+@router.post("/test-baselines", response_model=ApiResponse)
+async def create_test_baseline(
+    payload: dict,
+    current_user: dict = Depends(PermissionChecker(["ops:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """新建版本基线（独立，无继承历史，可配置套件或用例）
+
+    body: {"name", "description?", "suite_id"?, "case_ids"?}
+    - suite_id 与 case_ids 二者其一提及其中一即可；新建时默认空用例范围。
+    """
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name 不能为空")
+    baseline = TestBaseLine(
+        name=name,
+        description=payload.get("description"),
+        suite_id=None,
+        case_ids=[],
+        status=payload.get("status", "active"),
+        created_by=uuid.UUID(current_user["user_id"]),
+    )
+    if payload.get("suite_id"):
+        try:
+            baseline.suite_id = uuid.UUID(payload["suite_id"])
+        except ValueError:
+            pass
+    if payload.get("case_ids"):
+        baseline.case_ids = [str(c) for c in payload["case_ids"]]
+    db.add(baseline)
+    await db.commit()
+    await db.refresh(baseline)
+    return ApiResponse(data=_serialize_test_baseline(baseline), message="版本基线已创建（空基线，无历史执行记录）")
+
+
+@router.put("/test-baselines/{baseline_id}", response_model=ApiResponse)
+async def update_test_baseline(
+    baseline_id: str,
+    payload: dict,
+    current_user: dict = Depends(PermissionChecker(["ops:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新版本基线（改名/改描述/改覆盖范围：套件或用例）"""
+    try:
+        bid = uuid.UUID(baseline_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的 baseline_id")
+    bl = (await db.execute(select(TestBaseLine).where(TestBaseLine.id == bid))).scalar_one_or_none()
+    if not bl:
+        raise HTTPException(status_code=404, detail="版本基线不存在")
+    if "name" in payload:
+        n = (payload["name"] or "").strip()
+        if not n:
+            raise HTTPException(status_code=400, detail="name 不能为空")
+        bl.name = n
+    if "description" in payload:
+        bl.description = payload["description"]
+    if "suite_id" in payload:
+        sid = payload.get("suite_id")
+        if sid:
+            try:
+                bl.suite_id = uuid.UUID(sid)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="无效的 suite_id")
+        else:
+            bl.suite_id = None
+    if "case_ids" in payload:
+        bl.case_ids = [str(c) for c in (payload["case_ids"] or [])]
+    if "status" in payload:
+        bl.status = payload["status"]
+    await db.commit()
+    await db.refresh(bl)
+    return ApiResponse(data=_serialize_test_baseline(bl), message="版本基线已更新")
+
+
+@router.delete("/test-baselines/{baseline_id}", response_model=ApiResponse)
+async def delete_test_baseline(
+    baseline_id: str,
+    current_user: dict = Depends(PermissionChecker(["ops:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除版本基线"""
+    try:
+        bid = uuid.UUID(baseline_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的 baseline_id")
+    bl = (await db.execute(select(TestBaseLine).where(TestBaseLine.id == bid))).scalar_one_or_none()
+    if not bl:
+        raise HTTPException(status_code=404, detail="版本基线不存在")
+    await db.delete(bl)
+    await db.commit()
+    return ApiResponse(message="版本基线已删除")
+
+
+async def _resolve_baseline_cases(db: AsyncSession, bl: TestBaseLine) -> list:
+    """解析基线覆盖范围对应的用例（auto+active 且带脚本的优先）。
+
+    优先级：基线 case_ids > 套件(case_ids > 套件.module) > 全部。
+    返回 [(case, script_path_or_None)]。
+    """
+    selected_ids = [c for c in (bl.case_ids or []) if c]
+    suite = None
+    if bl.suite_id and not selected_ids:
+        suite = (await db.execute(select(TestSuite).where(TestSuite.id == bl.suite_id))).scalar_one_or_none()
+    if suite and (suite.case_ids or []) and not selected_ids:
+        selected_ids = [str(c) for c in suite.case_ids]
+
+    q = select(TestCase)
+    if selected_ids:
+        try:
+            cids = [uuid.UUID(c) for c in selected_ids]
+            q = q.where(TestCase.id.in_(cids))
+        except ValueError:
+            q = q.where(TestCase.id.isnot(None))
+    elif suite and suite.module:
+        q = q.where(TestCase.module == suite.module)
+    rows = (await db.execute(q)).scalars().all()
+    return list(rows)
+
+
+@router.post("/test-baselines/{baseline_id}/execute", response_model=ApiResponse)
+async def execute_test_baseline(
+    baseline_id: str,
+    current_user: dict = Depends(PermissionChecker(["ops:deploy"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """执行版本基线：解析该基线的覆盖范围 → 批量执行 → 记录 baseline_id 归属
+
+    新建基线为空范围时返回 400 提示先配置套件或用例。
+    """
+    try:
+        bid = uuid.UUID(baseline_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的 baseline_id")
+    bl = (await db.execute(select(TestBaseLine).where(TestBaseLine.id == bid))).scalar_one_or_none()
+    if not bl:
+        raise HTTPException(status_code=404, detail="版本基线不存在")
+
+    cases = await _resolve_baseline_cases(db, bl)
+    if not cases:
+        raise HTTPException(
+            status_code=400,
+            detail=f"基线「{bl.name}」尚未配置可执行的用例，请先配置测试套件或用例后再执行",
+        )
+    executable = [c for c in cases if c.auto and c.script_path]
+
+    scripts = [c.script_path for c in executable]
+    skipped_cases = [
+        {"id": str(c.id), "name": c.name, "reason": "无脚本或非自动化用例"}
+        for c in cases if not (c.auto and c.script_path)
+    ]
+
+    run = TestRun(
+        scope="test_cases",
+        baseline_id=bid,
+        triggered_by=uuid.UUID(current_user["user_id"]),
+        status="pending",
+        skipped=len(skipped_cases),
+        total=len(scripts),
+        report_json={
+            "scripts": scripts,
+            "skipped_cases": skipped_cases,
+            "case_ids": [str(c.id) for c in cases],
+            "baseline_name": bl.name,
+        },
+    )
+    db.add(run)
+    await db.commit()
+    await db.refresh(run)
+
+    try:
+        from app.workers.celery_app import celery_app
+        celery_app.send_task("ops.run_tests", args=[str(run.id), "test_cases", scripts])
+    except Exception as e:
+        from app.core.logging import logger
+        logger.warning(f"Celery 任务派发失败: {e}")
+
+    return ApiResponse(data={
+        "test_run_id": str(run.id),
+        "status": run.status,
+        "scripts_to_run": len(scripts),
+        "skipped_cases": len(skipped_cases),
+        "baseline_id": str(bid),
+    }, message=f"基线「{bl.name}」批量执行已触发：{len(scripts)} 个脚本运行，{len(skipped_cases)} 个跳过")
+
+
+@router.get("/test-baselines/{baseline_id}/runs", response_model=ApiResponse)
+async def test_baseline_runs(
+    baseline_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """按基线查询其专属执行历史（新建基线无任何记录）"""
+    return await test_runs(page, page_size, None, baseline_id, current_user, db)
 
 
 # ==================== 3.1.4 配置中心接口 ====================
@@ -1948,6 +2758,66 @@ async def update_pipeline_config(
             db.add(OpsConfig(category="pipeline", key=key, value=value, updated_by=uid))
     await db.commit()
     return ApiResponse(message="流水线配置已更新")
+
+
+@router.get("/config/list", response_model=ApiResponse)
+async def list_ops_config(
+    category: Optional[str] = Query(None, description="按分类筛选：monitoring|pipeline|tests|backup"),
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """统一配置列表（B 批）：聚合各分类 OpsConfig 记录 → 配置项/分类/修改人/修改时间
+
+    返回：
+    - items: 配置项明细（按修改时间倒序）
+    - stats: 各分类记录数 + 最近修改时间
+    """
+    q = select(OpsConfig)
+    if category:
+        q = q.where(OpsConfig.category == category)
+    q = q.order_by(OpsConfig.updated_at.desc())
+    rows = (await db.execute(q)).scalars().all()
+
+    # 关联修改人姓名
+    user_ids = {r.updated_by for r in rows if r.updated_by}
+    users: dict = {}
+    if user_ids:
+        us = (await db.execute(select(User).where(User.id.in_(user_ids)))).scalars().all()
+        users = {u.id: u.username for u in us}
+
+    category_labels = {
+        "monitoring": "监控配置",
+        "pipeline": "流水线配置",
+        "tests": "测试配置",
+        "backup": "备份配置",
+    }
+
+    items = []
+    for r in rows:
+        raw = r.value
+        value = raw if not isinstance(raw, dict) else {k: str(v) for k, v in list(raw.items())[:5]}
+        items.append({
+            "id": str(r.id),
+            "category": r.category,
+            "category_label": category_labels.get(r.category, r.category),
+            "key": r.key,
+            "value": value,
+            "updated_by": users.get(r.updated_by, "系统默认"),
+            "updated_at": to_utc_iso(r.updated_at) if r.updated_at else None,
+        })
+
+    stats = {}
+    for cat in ("monitoring", "pipeline", "tests", "backup"):
+        cat_rows = [r for r in rows if r.category == cat]
+        last = None
+        if cat_rows:
+            last = max(r.updated_at for r in cat_rows)
+        stats[cat] = {
+            "count": len(cat_rows),
+            "last_updated_at": to_utc_iso(last) if last else None,
+        }
+
+    return ApiResponse(data={"items": items, "total": len(items), "stats": stats})
 
 
 # ==================== 3.1.4.1 Prompt 模板配置接口 ====================
@@ -5064,7 +5934,20 @@ async def list_backups(
             })
 
     items = legacy + records
-    return ApiResponse(data={"items": items, "total": len(items), "config": config})
+
+    # B 批：备份统计（全量口径，含历史文件），供顶部统计卡
+    stats = {
+        "total": len(items),
+        "success": sum(1 for it in items if it.get("status") == "success"),
+        "failed": sum(1 for it in items if it.get("status") == "failed"),
+        "running": sum(1 for it in items if it.get("status") in ("running", "pending")),
+        "total_size_bytes": sum(int(it.get("file_size") or 0) for it in items),
+        "total_size_display": _backup_size_display(
+            sum(int(it.get("file_size") or 0) for it in items)
+        ),
+    }
+
+    return ApiResponse(data={"items": items, "total": len(items), "config": config, "stats": stats})
 
 
 @router.post("/backup/trigger", response_model=ApiResponse)
@@ -5161,6 +6044,54 @@ async def restore_backup(
     return ApiResponse(
         message="恢复任务已派发，恢复完成后建议刷新页面查看结果",
         data={"task_id": result.id, "record_id": str(rec.id), "targets": targets, "rebuild": rebuild},
+    )
+
+
+@router.get("/backup/{record_id}/download")
+async def download_backup(
+    record_id: str,
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """下载备份文件（支持 DB 记录与 legacy 历史文件）
+
+    权限：ops:view 即可下载（与查看备份列表同级）
+    """
+    from pathlib import Path
+    backup_dir = Path("/app/backups")
+
+    # legacy 记录 id 形如 legacy_{filename}
+    if record_id.startswith("legacy_"):
+        filename = record_id[len("legacy_"):]
+        file_path = backup_dir / filename
+    else:
+        try:
+            rid = uuid.UUID(record_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="无效的 record_id")
+        rec = (await db.execute(select(BackupRecord).where(BackupRecord.id == rid))).scalar_one_or_none()
+        if not rec:
+            raise HTTPException(status_code=404, detail="备份记录不存在")
+        if not rec.file_name:
+            raise HTTPException(status_code=400, detail="该备份未保存本地文件（可能仅存于 MinIO），暂不支持下载")
+        file_path = backup_dir / rec.file_name
+
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="备份文件不存在或已被清理")
+
+    db.add(AuditLog(
+        user_id=uuid.UUID(current_user["user_id"]),
+        action="backup_download",
+        resource_type="backup",
+        detail={"record_id": record_id, "file_name": file_path.name},
+        ip_address=current_user.get("ip_address"),
+    ))
+    await db.commit()
+
+    return FileResponse(
+        path=str(file_path),
+        filename=file_path.name,
+        media_type="application/octet-stream",
     )
 
 

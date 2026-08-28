@@ -25,7 +25,7 @@ from app.core.security import (
     create_file_access_token,
 )
 from app.core.logging import logger
-from app.models.user import User, Tenant
+from app.models.user import User, Tenant, UserSession
 from app.schemas import (
     UserCreate, UserLogin, TokenResponse, RefreshTokenRequest, UserResponse,
     ChangePasswordRequest, UpdateProfileRequest, ApiResponse,
@@ -48,21 +48,70 @@ def _user_public_dict(user: User) -> dict:
         "avatar": user.avatar,
         "mfa_enabled": bool(user.mfa_enabled),
         "employee_no": user.employee_no,
+        "department": getattr(user, "department", None),
+        "phone": getattr(user, "phone", None),
+        "position": getattr(user, "position", None),
     }
 
 
-def _issue_tokens(user: User) -> dict:
+def _issue_tokens(user: User, sid: str | None = None) -> dict:
     """为用户签发 access_token + refresh_token"""
     token_data = {
         "sub": str(user.id),
         "tenant_id": str(user.tenant_id) if user.tenant_id else None,
         "role": user.role,
     }
+    if sid:
+        token_data["sid"] = sid
     return {
         "access_token": create_access_token(token_data),
         "refresh_token": create_refresh_token(token_data),
         "token_type": "bearer",
     }
+
+
+async def _record_session(request: Request, db: AsyncSession, user: User) -> str:
+    """登录时记录一条设备会话，返回 sid（随 token 签发）"""
+    from uuid import uuid4
+    sid = str(uuid4())
+    ua = request.headers.get("user-agent", "")
+    # 简易设备名：取 UA 中的浏览器/系统片段
+    device_name = _guess_device_name(ua)
+    db.add(UserSession(
+        user_id=user.id,
+        sid=sid,
+        device_name=device_name,
+        ip_address=request.client.host if request.client else None,
+        user_agent=ua[:300],
+    ))
+    await db.commit()
+    return sid
+
+
+def _guess_device_name(ua: str) -> str:
+    ua = ua or ""
+    lower = ua.lower()
+    if "edg" in lower:
+        browser = "Edge"
+    elif "firefox" in lower:
+        browser = "Firefox"
+    elif "chrome" in lower:
+        browser = "Chrome"
+    elif "safari" in lower:
+        browser = "Safari"
+    else:
+        browser = "浏览器"
+    if "windows" in lower:
+        os = "Windows"
+    elif "mac os" in lower:
+        os = "macOS"
+    elif "android" in lower:
+        os = "Android"
+    elif "iphone" in lower or "ios" in lower:
+        os = "iOS"
+    else:
+        os = "设备"
+    return f"{browser} · {os}"
 
 
 @router.post("/register", response_model=ApiResponse)
@@ -87,7 +136,7 @@ async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/login", response_model=ApiResponse)
-async def login(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
+async def login(login_data: UserLogin, request: Request, db: AsyncSession = Depends(get_db)):
     """
     用户登录
     - Task 17: 支持 auth_type=local (默认) / ldap (AD 域账号)
@@ -127,7 +176,8 @@ async def login(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
         user.last_login_at = datetime.utcnow()
         await db.commit()
         # LDAP 用户默认不走 MFA (域账号已有第二因子策略)
-        tokens = _issue_tokens(user)
+        sid = await _record_session(request, db, user)
+        tokens = _issue_tokens(user, sid)
         return ApiResponse(
             message="域账号登录成功",
             data={**tokens, "user": _user_public_dict(user), "auth_type": "ldap"},
@@ -170,7 +220,8 @@ async def login(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
     user.last_login_at = datetime.utcnow()
     await db.commit()
 
-    tokens = _issue_tokens(user)
+    sid = await _record_session(request, db, user)
+    tokens = _issue_tokens(user, sid)
     return ApiResponse(
         message="登录成功",
         data={**tokens, "user": _user_public_dict(user), "auth_type": "local"},
@@ -178,7 +229,7 @@ async def login(login_data: UserLogin, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/login/mfa", response_model=ApiResponse)
-async def login_with_mfa(data: MFALoginRequest, db: AsyncSession = Depends(get_db)):
+async def login_with_mfa(data: MFALoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
     """Task 15: MFA 二步登录 - 用 mfa_token + totp_code 完成登录"""
     payload = decode_token(data.mfa_token)
     if payload.get("type") != "mfa":
@@ -211,7 +262,8 @@ async def login_with_mfa(data: MFALoginRequest, db: AsyncSession = Depends(get_d
     user.last_login_at = datetime.utcnow()
     await db.commit()
 
-    tokens = _issue_tokens(user)
+    sid = await _record_session(request, db, user)
+    tokens = _issue_tokens(user, sid)
     return ApiResponse(
         message="登录成功",
         data={**tokens, "user": _user_public_dict(user), "auth_type": "local"},
@@ -219,13 +271,28 @@ async def login_with_mfa(data: MFALoginRequest, db: AsyncSession = Depends(get_d
 
 
 @router.post("/refresh", response_model=ApiResponse)
-async def refresh_token(request: RefreshTokenRequest):
-    """刷新令牌"""
+async def refresh_token(request: RefreshTokenRequest, db: AsyncSession = Depends(get_db)):
+    """刷新令牌（校验设备会话未撤销，实现"踢出"）"""
     payload = decode_token(request.refresh_token)
     if payload.get("type") != "refresh":
         raise HTTPException(status_code=401, detail="无效的刷新令牌")
 
+    sid = payload.get("sid")
+    if sid:
+        sid_row = (await db.execute(
+            select(UserSession).where(UserSession.sid == sid)
+        )).scalar_one_or_none()
+        if not sid_row:
+            raise HTTPException(status_code=401, detail="会话不存在，请重新登录")
+        if sid_row.is_revoked:
+            raise HTTPException(status_code=401, detail="该设备会话已下线，请重新登录")
+        from datetime import datetime
+        sid_row.last_active_at = datetime.utcnow()
+        await db.commit()
+
     token_data = {"sub": payload["sub"], "tenant_id": payload.get("tenant_id"), "role": payload.get("role")}
+    if sid:
+        token_data["sid"] = sid
     access_token = create_access_token(token_data)
     refresh_token = create_refresh_token(token_data)
 
@@ -319,6 +386,19 @@ async def my_accessible_tenants(
     return ApiResponse(data=[{"id": str(t.id), "name": t.name, "code": t.code} for t in tenant_map.values()])
 
 
+@router.get("/app-info", response_model=ApiResponse)
+async def public_app_info(db: AsyncSession = Depends(get_db)):
+    """公开应用信息（登录/注册页无需登录即可读取版本号）"""
+    from app.api.v1.admin import _get_or_create_system_config, DEFAULT_SYSTEM_CONFIG
+    cfg = await _get_or_create_system_config(db)
+    merged = dict(DEFAULT_SYSTEM_CONFIG)
+    merged.update(cfg.config or {})
+    return ApiResponse(data={
+        "app_name": merged.get("app_name", "企业智能助手"),
+        "version": merged.get("version", "v1.0.0"),
+    })
+
+
 @router.get("/tenant-options", response_model=ApiResponse)
 async def tenant_options(
     current_user: dict = Depends(get_current_user),
@@ -385,11 +465,21 @@ async def update_profile(
         user.display_name = data.display_name
     if data.email is not None:
         user.email = data.email
+    if data.phone is not None:
+        user.phone = data.phone or None
+    if data.department is not None:
+        user.department = data.department or None
+    if data.position is not None:
+        user.position = data.position or None
 
     await db.commit()
     return ApiResponse(message="个人信息更新成功", data={
         "display_name": user.display_name,
         "email": user.email,
+        "phone": user.phone,
+        "department": user.department,
+        "position": user.position,
+        "employee_no": user.employee_no,
     })
 
 
@@ -431,14 +521,70 @@ async def upload_avatar(
 
 
 @router.post("/logout")
-async def logout(request: Request, current_user: dict = Depends(get_current_user)):
-    """登出：将当前 access token 加入黑名单使其失效 (S-10)"""
+async def logout(request: Request, current_user: dict = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """登出：将当前 access token 加入黑名单使其失效 (S-10)，并撤销对应设备会话"""
     token = request.headers.get("Authorization", "").replace("Bearer ", "")
     payload = decode_token(token) if token else {}
     jti = payload.get("jti")
     exp = payload.get("exp")
     await blacklist_token(jti, exp)  # S-10: 注销令牌加入黑名单
+
+    sid = payload.get("sid")
+    if sid:
+        sid_row = (await db.execute(
+            select(UserSession).where(UserSession.sid == sid)
+        )).scalar_one_or_none()
+        if sid_row:
+            sid_row.is_revoked = True
+            await db.commit()
     return ApiResponse(message="已登出")
+
+
+@router.get("/me/sessions", response_model=ApiResponse)
+async def list_my_sessions(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """安全设置：当前用户的设备会话列表"""
+    current_sid = current_user.get("sid")
+    rows = (await db.execute(
+        select(UserSession)
+        .where(UserSession.user_id == uuid.UUID(current_user["user_id"]))
+        .order_by(UserSession.last_active_at.desc())
+    )).scalars().all()
+    return ApiResponse(data=[{
+        "id": str(s.id),
+        "sid": s.sid,
+        "device_name": s.device_name,
+        "ip_address": s.ip_address,
+        "user_agent": s.user_agent,
+        "created_at": to_utc_iso(s.created_at),
+        "last_active_at": to_utc_iso(s.last_active_at),
+        "is_revoked": s.is_revoked,
+        "is_current": bool(current_sid) and s.sid == current_sid,
+    } for s in rows])
+
+
+@router.post("/me/sessions/{session_id}/revoke", response_model=ApiResponse)
+async def revoke_session(
+    session_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """安全设置：下线（撤销）指定设备会话"""
+    row = (await db.execute(
+        select(UserSession).where(
+            UserSession.id == uuid.UUID(session_id),
+            UserSession.user_id == uuid.UUID(current_user["user_id"]),
+        )
+    )).scalar_one_or_none()
+    if not row:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    if row.sid == current_user.get("sid"):
+        raise HTTPException(status_code=400, detail="不能下线当前设备，请使用退出登录")
+    row.is_revoked = True
+    await db.commit()
+    return ApiResponse(message="已下线该设备会话")
 
 
 @router.post("/file-token", response_model=ApiResponse)
@@ -683,7 +829,8 @@ async def sso_callback(data: SSOCallbackRequest, db: AsyncSession = Depends(get_
     user.last_login_at = datetime.utcnow()
     await db.commit()
 
-    tokens = _issue_tokens(user)
+    sid = await _record_session(request, db, user)
+    tokens = _issue_tokens(user, sid)
     return ApiResponse(
         message="SSO 登录成功",
         data={**tokens, "user": _user_public_dict(user), "auth_type": "sso"},

@@ -132,6 +132,35 @@ export default function LogQueryTab() {
     return 'red';
   };
 
+  // 提取修改前/后 JSON（优先顶层 before_value/after_value，兼容 detail 内 before/after、old_value/new_value）
+  const extractDiff = (r: any): { before: any; after: any } => {
+    const d = r?.detail || {};
+    return {
+      before: r?.before_value ?? d?.before ?? d?.old_value ?? d?.before_value,
+      after: r?.after_value ?? d?.after ?? d?.new_value ?? d?.after_value,
+    };
+  };
+
+  const renderDiff = (r: any) => {
+    const { before, after } = extractDiff(r);
+    return (
+      <div className="audit-diff">
+        {before !== undefined && before !== null && (
+          <div className="audit-diff-col">
+            <div className="audit-diff-label">修改前</div>
+            <pre className="audit-diff-pre before">{JSON.stringify(before, null, 2)}</pre>
+          </div>
+        )}
+        {after !== undefined && after !== null && (
+          <div className="audit-diff-col">
+            <div className="audit-diff-label">修改后</div>
+            <pre className="audit-diff-pre after">{JSON.stringify(after, null, 2)}</pre>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div>
       <Row gutter={16} style={{ marginBottom: 16 }}>
@@ -238,6 +267,13 @@ export default function LogQueryTab() {
           rowKey="id"
           dataSource={logs}
           loading={loading}
+          expandable={{
+            expandedRowRender: renderDiff,
+            rowExpandable: (r) => {
+              const { before, after } = extractDiff(r);
+              return (before !== undefined && before !== null) || (after !== undefined && after !== null);
+            },
+          }}
           pagination={{
             current: page,
             pageSize: pageSize,

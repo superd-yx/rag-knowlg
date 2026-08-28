@@ -1,10 +1,10 @@
 'use client';
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message,
   Tabs, Tooltip, Statistic, Row, Col, Empty, Spin, Switch, Typography,
   Divider, Timeline, Steps, DatePicker, TimePicker, InputNumber, Alert,
-  Collapse, Rate, Radio, Upload,
+  Collapse, Rate, Radio, Upload, Drawer, List, Descriptions,
 } from 'antd';
 import {
   PlusOutlined, RobotOutlined, DeleteOutlined, EditOutlined,
@@ -14,7 +14,8 @@ import {
   LoadingOutlined, CloseCircleOutlined, ExclamationCircleOutlined,
   RocketOutlined, CopyOutlined, SearchOutlined, StarFilled,
   DatabaseOutlined, FileWordOutlined, UploadOutlined, DownloadOutlined,
-  CloudServerOutlined, ApiOutlined, TableOutlined,
+  CloudServerOutlined, ApiOutlined, TableOutlined, ReloadOutlined, ThunderboltOutlined,
+  StarOutlined, ClockCircleOutlined, TeamOutlined, SettingOutlined,
 } from '@ant-design/icons';
 import { agentApi, skillApi, knowledgeApi } from '@/services/api';
 import {
@@ -24,6 +25,7 @@ import {
   AGENT_TASK_TYPE_LABELS, AGENT_TOOL_TYPE_LABELS,
 } from '@/types';
 import { showErrorMessage } from '@/utils/errorMessage';
+import RatingStars from '@/components/RatingStars';
 import MemberPermissionModal, { MemberItem } from '@/components/common/MemberPermissionModal';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
@@ -79,6 +81,39 @@ function taskTypeLabel(v?: string): string {
   return (v && AGENT_TASK_TYPE_LABELS[v]) || v || '-';
 }
 
+// W4：任务类型彩色标签（对齐 v2 agent-market.html task-type-tag--*，未匹配时回退 default）
+const TASK_TYPE_COLOR: Record<string, string> = {
+  free_qa: 'cyan',
+  multi_doc_summary: 'gold',
+  compare_analysis: 'green',
+  fault_diagnosis: 'red',
+  data_report: 'geekblue',
+  report_generate: 'geekblue',
+  single_skill: 'blue',
+  summary: 'gold',
+  chat: 'cyan',
+  extraction: 'green',
+  qa_generation: 'magenta',
+  email_writer: 'geekblue',
+  translation: 'cyan',
+};
+
+function taskTypeColor(v?: string): string {
+  return TASK_TYPE_COLOR[v || ''] || 'default';
+}
+
+// W4：数据源类型彩色标签（对齐 v2 agent-market.html 数据源 pill）
+const SOURCE_TYPE_COLOR: Record<string, string> = {
+  postgres: 'blue',
+  http_api: 'cyan',
+  mysql: 'geekblue',
+  orm: 'green',
+  oracle: 'red',
+  mongodb: 'gold',
+  elasticsearch: 'purple',
+  hdfs: 'volcano',
+};
+
 // 拼装预览 Prompt：系统提示词 + 需求描述 + 步骤列表
 function buildPreviewPrompt(requirement: string, steps: any[], systemPrompt: string): string {
   const parts: string[] = [];
@@ -108,6 +143,7 @@ export default function AgentMarketPage() {
   const [myTemplates, setMyTemplates] = useState<AgentTemplate[]>([]);
   const [allTemplates, setAllTemplates] = useState<AgentTemplate[]>([]);
   const [sessions, setSessions] = useState<AgentSession[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [stats, setStats] = useState<Record<string, any>>({});
   const [marketSkills, setMarketSkills] = useState<any[]>([]);
   const [mySkills, setMySkills] = useState<any[]>([]);
@@ -130,6 +166,21 @@ export default function AgentMarketPage() {
   const [executing, setExecuting] = useState(false);
   const [execResult, setExecResult] = useState('');
   const [execSteps, setExecSteps] = useState<any[]>([]);
+  // 配置抽屉（我的 Agent：聚合详情/编辑/上架下架/删除/成员管理）
+  const [configOpen, setConfigOpen] = useState(false);
+  const [configTemplate, setConfigTemplate] = useState<AgentTemplate | null>(null);
+  // 执行前确认（我的 Agent 卡片 / 会话重新执行：最后确认当前配置后直接执行）
+  const [execConfirmOpen, setExecConfirmOpen] = useState(false);
+  const [execConfirmTemplate, setExecConfirmTemplate] = useState<AgentTemplate | null>(null);
+  // 确认弹窗内的调度配置（非 none 时保存到模板配置，不立即执行）
+  const [execConfirmSchedule, setExecConfirmSchedule] = useState<string>('none');
+  const [execConfirmTime, setExecConfirmTime] = useState<any>(dayjs('00:00', 'HH:mm'));
+  const [execConfirmWeekday, setExecConfirmWeekday] = useState(0);
+  const [execConfirmDay, setExecConfirmDay] = useState(1);
+  // 确认执行的默认输入（会话重新执行时带上原输入，我的 Agent 默认为空）
+  const [execConfirmDefaultInput, setExecConfirmDefaultInput] = useState('');
+  // 停止：按模板 id 记录进行中的 SSE 请求，用于中断
+  const execAbortRef = useRef<Record<string, AbortController>>({});
   // 会话详情 Modal
   const [sessionDetailOpen, setSessionDetailOpen] = useState(false);
   const [selectedSession, setSelectedSession] = useState<AgentSession | null>(null);
@@ -186,6 +237,21 @@ export default function AgentMarketPage() {
   const [uplTplDesc, setUplTplDesc] = useState('');
   const [uplTplFile, setUplTplFile] = useState<any>(null);
   const [uplTplLoading, setUplTplLoading] = useState(false);
+
+  // ===== 高保真整改新增：收藏 / 暂停 / 会话统计 / 过滤 =====
+  const [favorites, setFavorites] = useState<AgentTemplate[]>([]);
+  const [favLoading, setFavLoading] = useState(false);
+  // 市场 Tab：分类 chips + 排序
+  const [marketSort, setMarketSort] = useState('usage_desc');
+  // 我的 Agent Tab：状态 chips（全部/运行中/已暂停/错误）+ 排序
+  const [myStatusFilter, setMyStatusFilter] = useState('all');
+  const [mySort, setMySort] = useState('created_desc');
+  // 会话记录 Tab：顶部统计 + 搜索/状态/时间过滤
+  const [sessionStats, setSessionStats] = useState<Record<string, any>>({});
+  const [sessionSearch, setSessionSearch] = useState('');
+  const [sessionStatusFilter, setSessionStatusFilter] = useState<string | undefined>();
+  const [sessionDays, setSessionDays] = useState<number | undefined>();
+  const [sessionTemplateId, setSessionTemplateId] = useState<string | undefined>();
 
   const loadTaskTypes = useCallback(async () => {
     try {
@@ -280,15 +346,46 @@ export default function AgentMarketPage() {
     }
   }, []);
 
-  const loadSessions = useCallback(async () => {
+  const loadSessions = useCallback(async (params?: { status?: string; keyword?: string; days?: number; template_id?: string }) => {
     setHistoryLoading(true);
     try {
-      const res = await agentApi.listSessions({ limit: 50 });
-      setSessions(res.data || []);
+      const res = await agentApi.listSessions({
+        limit: 50,
+        status: params?.status,
+        keyword: params?.keyword,
+        days: params?.days,
+        template_id: params?.template_id,
+      });
+      const data = res.data || [];
+      setSessions(data);
+      // 默认选中第一条，保证右侧详情有内容
+      setSelectedSessionId(prev => (data.length ? (data.some((s: AgentSession) => s.id === prev) ? prev : data[0].id) : null));
     } catch (err: any) {
       showErrorMessage(err, '加载执行历史失败');
     } finally {
       setHistoryLoading(false);
+    }
+  }, []);
+
+  // ===== 高保真整改新增：收藏 / 会话统计 =====
+  const loadFavorites = useCallback(async () => {
+    setFavLoading(true);
+    try {
+      const res = await agentApi.listFavoriteTemplates();
+      setFavorites(res.data || []);
+    } catch (err: any) {
+      showErrorMessage(err, '加载收藏失败');
+    } finally {
+      setFavLoading(false);
+    }
+  }, []);
+
+  const loadSessionStats = useCallback(async () => {
+    try {
+      const res = await agentApi.getSessionStats();
+      setSessionStats(res.data?.data || res.data || {});
+    } catch {
+      setSessionStats({});
     }
   }, []);
 
@@ -344,6 +441,8 @@ export default function AgentMarketPage() {
       loadTaskTypes(),
       loadDataSources(),
       loadDocxTemplates(),
+      loadFavorites(),
+      loadSessionStats(),
     ]).finally(() => setInitialLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -354,7 +453,8 @@ export default function AgentMarketPage() {
     loadMyTemplates();
     loadAllTemplates();
     loadSessions();
-  }, [loadStats, loadMarketTemplates, loadMyTemplates, loadAllTemplates, loadSessions]);
+    loadSessionStats();
+  }, [loadStats, loadMarketTemplates, loadMyTemplates, loadAllTemplates, loadSessions, loadSessionStats]);
 
   // ====== 统计 ======
   const statsData = useMemo(() => {
@@ -379,12 +479,19 @@ export default function AgentMarketPage() {
         (t.description || '').toLowerCase().includes(kw)
       );
     }
-    return list;
-  }, [marketTemplates, marketTaskType, marketKeyword]);
+    // 排序：使用次数/更新时间/名称
+    const sorted = [...list];
+    if (marketSort === 'created_desc') sorted.sort((a, b) => dayjs(b.created_at).valueOf() - dayjs(a.created_at).valueOf());
+    else if (marketSort === 'name_asc') sorted.sort((a, b) => (a.display_name || '').localeCompare(b.display_name || '', 'zh'));
+    else sorted.sort((a, b) => (b.usage_count ?? 0) - (a.usage_count ?? 0));
+    return sorted;
+  }, [marketTemplates, marketTaskType, marketKeyword, marketSort]);
 
   const filteredMyTemplates = useMemo(() => {
     let list = myTemplates;
-    if (myTaskType) list = list.filter(t => t.task_type === myTaskType);
+    if (myStatusFilter === 'running') list = list.filter(t => t.latest_status === 'running');
+    else if (myStatusFilter === 'paused') list = list.filter(t => t.is_paused);
+    else if (myStatusFilter === 'error') list = list.filter(t => t.latest_status === 'error');
     if (myKeyword.trim()) {
       const kw = myKeyword.trim().toLowerCase();
       list = list.filter(t =>
@@ -393,8 +500,13 @@ export default function AgentMarketPage() {
         (t.description || '').toLowerCase().includes(kw)
       );
     }
-    return list;
-  }, [myTemplates, myTaskType, myKeyword]);
+    // 排序：创建时间/运行次数/成功率
+    const sorted = [...list];
+    if (mySort === 'run_desc') sorted.sort((a, b) => (b.run_count ?? 0) - (a.run_count ?? 0));
+    else if (mySort === 'success_desc') sorted.sort((a, b) => (b.success_rate ?? 0) - (a.success_rate ?? 0));
+    else sorted.sort((a, b) => dayjs(b.created_at).valueOf() - dayjs(a.created_at).valueOf());
+    return sorted;
+  }, [myTemplates, myStatusFilter, myKeyword, mySort]);
 
   const filteredAllTemplates = useMemo(() => {
     let list = allTemplates;
@@ -626,6 +738,114 @@ export default function AgentMarketPage() {
     } catch (err: any) {
       showErrorMessage(err, '下架失败');
     }
+  };
+
+  // ===== 高保真整改新增：收藏 / 暂停恢复 =====
+  const patchFavoriteFlag = (list: AgentTemplate[], id: string, favorited: boolean) =>
+    list.map(t => (t.id === id ? { ...t, is_favorited: favorited } : t));
+
+  const handleToggleFavorite = async (template: AgentTemplate) => {
+    try {
+      const res = await agentApi.toggleTemplateFavorite(template.id);
+      const favorited = !!res.data?.data?.favorited;
+      setMarketTemplates(prev => patchFavoriteFlag(prev, template.id, favorited));
+      setMyTemplates(prev => patchFavoriteFlag(prev, template.id, favorited));
+      setAllTemplates(prev => patchFavoriteFlag(prev, template.id, favorited));
+      message.success(favorited ? '已收藏' : '已取消收藏');
+      if (activeTab === 'favorites') loadFavorites();
+    } catch (err: any) {
+      showErrorMessage(err, '收藏操作失败');
+    }
+  };
+
+  // 打开配置抽屉（聚合：详情+编辑+上架下架+删除+成员）
+  const handleOpenConfig = (template: AgentTemplate) => {
+    setConfigTemplate(template);
+    setConfigOpen(true);
+    if (dataSources.length === 0) loadDataSources();
+    if (docxTemplates.length === 0) loadDocxTemplates();
+  };
+
+  // 卡片执行/停止切换：运行中显示「停止」，否则显示「执行」
+  const isAgentRunning = (template: AgentTemplate) => template.latest_status === 'running';
+
+  // 打开执行确认弹窗（重置调度配置）
+  const handleOpenExecConfirm = (template: AgentTemplate) => {
+    setExecConfirmTemplate(template);
+    setExecConfirmSchedule('none');
+    setExecConfirmTime(dayjs('00:00', 'HH:mm'));
+    setExecConfirmWeekday(0);
+    setExecConfirmDay(1);
+    setExecConfirmDefaultInput('');
+    setExecConfirmOpen(true);
+  };
+
+  // 确认执行：如需调度则保存到模板配置；否则按当前配置立即执行
+  const handleConfirmExecute = async () => {
+    const t = execConfirmTemplate;
+    if (!t) return;
+    setExecConfirmOpen(false);
+    // 配置了定时调度 → 保存到 Agent 配置，不立即执行
+    if (execConfirmSchedule && execConfirmSchedule !== 'none') {
+      const schedule = {
+        type: execConfirmSchedule,
+        time: execConfirmTime ? execConfirmTime.format('HH:mm') : '00:00',
+        weekday: execConfirmWeekday ?? 0,
+        day_of_month: execConfirmDay ?? 1,
+        enabled: true,
+      };
+      try {
+        await agentApi.updateTemplate(t.id, { schedule });
+        message.success('已设置定时调度');
+        loadMyTemplates();
+        reloadAll();
+      } catch (e: any) {
+        showErrorMessage(e, '设置定时调度失败');
+      }
+      return;
+    }
+    // 立即执行：按当前 Agent 配置直接执行
+    setSelectedTemplateForExec(t);
+    setMyTemplates(prev => prev.map(x => (x.id === t.id ? { ...x, latest_status: 'running' } : x)));
+    setExecResult('');
+    setExecSteps([]);
+    const values = {
+      input_text: execConfirmDefaultInput || '',
+      knowledge_item_ids: [],
+      skill_ids: [],
+    };
+    await streamExecute(t, values);
+    loadMyTemplates();
+  };
+
+  // 停止运行中的 Agent：中断客户端 SSE 并取消其后端运行会话
+  const handleStopAgent = async (template: AgentTemplate) => {
+    const ctrl = execAbortRef.current[template.id];
+    if (ctrl) {
+      try { ctrl.abort(); } catch { /* ignore */ }
+      delete execAbortRef.current[template.id];
+    }
+    // 兜底：取消该模板的后端 running 会话
+    try {
+      const res = await agentApi.listSessions({ template_id: template.id, status: 'running', limit: 20 });
+      const running = res.data || [];
+      for (const s of running) {
+        try { await agentApi.cancelSession(s.id); } catch { /* ignore */ }
+      }
+    } catch { /* ignore */ }
+    setExecuting(false);
+    setMyTemplates(prev => prev.map(x => (x.id === template.id ? { ...x, latest_status: 'idle' } : x)));
+    message.success('已停止');
+  };
+
+  // 查看某 Agent 的会话记录（切换到会话记录 Tab 并按其过滤）
+  const handleViewLogs = (template: AgentTemplate) => {
+    setSessionTemplateId(template.id);
+    setSessionSearch('');
+    setSessionStatusFilter(undefined);
+    setSessionDays(undefined);
+    setActiveTab('history');
+    loadSessions({ template_id: template.id });
   };
 
   // ====== Agent 评分 ======
@@ -932,50 +1152,37 @@ export default function AgentMarketPage() {
     }
   };
 
-  const handleRunAgent = async () => {
-    if (!selectedTemplateForExec) return;
-    let values: any;
-    try {
-      values = await execForm.validateFields();
-    } catch (err: any) {
-      if (err?.errorFields) return;
-      return;
-    }
-    // 定时调度：真实提交到 Agent 配置（每天/每周/每月），不立即执行
-    const scheduleType = values.schedule_type || 'none';
-    if (scheduleType !== 'none') {
-      try {
-        const schedule = {
-          type: scheduleType,
-          time: values.schedule_time ? values.schedule_time.format('HH:mm') : '00:00',
-          weekday: values.schedule_weekday ?? 0,
-          day_of_month: values.schedule_day ?? 1,
-          enabled: true,
-        };
-        await agentApi.updateTemplate(selectedTemplateForExec.id, { schedule });
-        message.success('已设置定时调度');
-        loadMyTemplates();
-      } catch (e: any) {
-        showErrorMessage(e, '设置定时调度失败');
-      }
-      setExecuteModalOpen(false);
-      return;
-    }
+  // 按模板定位 Agent（会话记录/重新执行需要真实 Agent 配置）
+  const findTemplateById = (id?: string): AgentTemplate | null => {
+    if (!id) return null;
+    return [...myTemplates, ...marketTemplates, ...allTemplates, ...favorites].find(t => t.id === id) || null;
+  };
+
+  // SSE 流式执行：以给定模板与 values（含 input_text 等）发起一次 Agent 执行
+  const streamExecute = async (template: AgentTemplate, values: any): Promise<boolean> => {
+    if (!template) return false;
     setExecuting(true);
     setExecResult('');
     setExecSteps([]);
     let errorMsg: string | null = null;
+    const tid = template.id;
+    const controller = new AbortController();
+    // 若此前已有该模板的执行，先中断旧的
+    const old = execAbortRef.current[tid];
+    if (old) { try { old.abort(); } catch { /* ignore */ } }
+    execAbortRef.current[tid] = controller;
     try {
       const token = typeof window !== 'undefined' ? localStorage.getItem('access_token') : null;
       const url = agentApi.executeStreamUrl();
       const response = await fetch(url, {
         method: 'POST',
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          agent_template_id: selectedTemplateForExec.id,
+          agent_template_id: template.id,
           input_text: values.input_text,
           knowledge_item_ids: values.knowledge_item_ids || [],
           skill_ids: values.skill_ids || [],
@@ -1009,7 +1216,6 @@ export default function AgentMarketPage() {
                 const idx = typeof data.step_index === 'number' ? data.step_index : 0;
                 setExecSteps(prev => {
                   const next = [...prev];
-                  // 前置未上报的步骤标记为成功
                   for (let i = 0; i < idx; i++) {
                     if (!next[i]) next[i] = { step_index: i, step_name: '', status: 'success' };
                   }
@@ -1030,7 +1236,6 @@ export default function AgentMarketPage() {
               } else if (currentEventType === 'error') {
                 errorMsg = data.error || data.message || '执行失败';
               } else {
-                // 兼容无 event 的 token 数据
                 if (data.token) setExecResult(prev => prev + data.token);
               }
             }
@@ -1046,11 +1251,46 @@ export default function AgentMarketPage() {
       message.success('Agent 执行完成');
       loadSessions();
       loadStats();
+      return true;
     } catch (err: any) {
       message.error(err.message || 'Agent 执行失败');
+      return false;
     } finally {
       setExecuting(false);
     }
+  };
+
+  const handleRunAgent = async () => {
+    if (!selectedTemplateForExec) return;
+    let values: any;
+    try {
+      values = await execForm.validateFields();
+    } catch (err: any) {
+      if (err?.errorFields) return;
+      return;
+    }
+    // 定时调度：真实提交到 Agent 配置（每天/每周/每月），不立即执行
+    const scheduleType = values.schedule_type || 'none';
+    if (scheduleType !== 'none') {
+      try {
+        const schedule = {
+          type: scheduleType,
+          time: values.schedule_time ? values.schedule_time.format('HH:mm') : '00:00',
+          weekday: values.schedule_weekday ?? 0,
+          day_of_month: values.schedule_day ?? 1,
+          enabled: true,
+        };
+        await agentApi.updateTemplate(selectedTemplateForExec.id, { schedule });
+        message.success('已设置定时调度');
+        loadMyTemplates();
+      } catch (e: any) {
+        showErrorMessage(e, '设置定时调度失败');
+      }
+      setExecuteModalOpen(false);
+      return;
+    }
+    // 立即执行
+    await streamExecute(selectedTemplateForExec, values);
   };
 
   // ====== 会话详情 ======
@@ -1067,6 +1307,19 @@ export default function AgentMarketPage() {
     } finally {
       setSessionDetailLoading(false);
     }
+  };
+
+  // 重新执行：按当前 Agent 配置执行，只需确认弹窗做最后确认
+  const handleRetrySession = (session: AgentSession) => {
+    const tpl = findTemplateById(session.agent_template_id) ||
+      ({ ...session, data_source_ids: [], docx_template_ids: [] } as unknown as AgentTemplate);
+    setExecConfirmTemplate(tpl);
+    setExecConfirmSchedule('none');
+    setExecConfirmTime(dayjs('00:00', 'HH:mm'));
+    setExecConfirmWeekday(0);
+    setExecConfirmDay(1);
+    setExecConfirmDefaultInput(session.input_text || '');
+    setExecConfirmOpen(true);
   };
 
   // ====== 选择器选项 ======
@@ -1157,6 +1410,129 @@ export default function AgentMarketPage() {
   });
 
   // ====== 渲染辅助 ======
+
+  // ==== 高保真整改：卡片可视化辅助函数 ====
+  // 图标按任务类型配变体
+  const agentIconVariant = (t: AgentTemplate) => {
+    const tt = t.task_type || '';
+    if (tt === 'data_report' || tt === 'report_generate' || tt === 'email_writer') return 'variant-gold';
+    if (tt === 'compare_analysis' || tt === 'summary' || tt === 'extraction') return 'variant-teal';
+    return 'variant-primary';
+  };
+  // 运行状态徽章（pulse 点）
+  const agentStatusBadge = (t: AgentTemplate) => {
+    if (t.is_paused) return <span className="agent-status paused"><span className="agent-status-dot" />已暂停</span>;
+    if (t.latest_status === 'running') return <span className="agent-status running"><span className="agent-status-dot" />运行中</span>;
+    return <span className="agent-status idle"><span className="agent-status-dot" />空闲</span>;
+  };
+  // 执行流程水平步骤预览
+  const renderStepFlow = (t: AgentTemplate) => {
+    const steps = (t.recent_steps && t.recent_steps.length > 0)
+      ? t.recent_steps
+      : ((t.plan_template?.steps as any[]) || []).map((s: any) => ({ step_name: s.step_name || s.step_name || '步骤', status: 'pending' }));
+    if (steps.length === 0) return null;
+    const doneCount = steps.filter(s => s.status === 'success' || s.status === 'completed').length;
+    const inFlight = steps.some(s => s.status === 'running' || s.status === 'active');
+    // 展示进度：done 数 + （正在执行则 +1 active）
+    const progress = inFlight ? doneCount + 1 : doneCount;
+    const statusFor = (s: any, idx: number) => {
+      if (s.status === 'success' || s.status === 'completed') return 'done';
+      if (s.status === 'running' || s.status === 'active') return 'active';
+      return 'pending';
+    };
+    return (
+      <div>
+        <div className="step-flow-title">执行流程 · 进度 {Math.min(progress, steps.length)}/{steps.length}</div>
+        <div className="step-flow">
+          {steps.map((s, idx) => (
+            <React.Fragment key={idx}>
+              <span className={`step-node ${statusFor(s, idx)}`} title={s.step_name}>
+                <span className="step-ico">{statusFor(s, idx) === 'done' ? <CheckCircleOutlined /> : statusFor(s, idx) === 'active' ? <LoadingOutlined /> : <AppstoreOutlined />}</span>
+                {s.step_name}
+              </span>
+              {idx < steps.length - 1 && <span className="step-arrow">›</span>}
+            </React.Fragment>
+          ))}
+        </div>
+      </div>
+    );
+  };
+  // 数据源药丸（优先用后端下发的名称，缺省时用前端数据源列表兜底）
+  const renderSourcePills = (t: AgentTemplate) => {
+    let names = t.data_source_names || [];
+    if (names.length === 0 && t.data_source_ids && t.data_source_ids.length > 0) {
+      names = t.data_source_ids
+        .map(id => dataSources.find(d => d.id === id)?.display_name || '')
+        .filter(Boolean);
+    }
+    if (names.length === 0) {
+      return <span className="source-pill empty">无数据源</span>;
+    }
+    return (
+      <div className="source-pills">
+        {names.map((n, i) => <span key={i} className="source-pill"><DatabaseOutlined /> {n}</span>)}
+      </div>
+    );
+  };
+  // 调度时间描述
+  const scheduleLabel = (t: AgentTemplate) => {
+    const sched = t.schedule || {};
+    const type = sched.type;
+    if (type === 'daily') return `每日 ${sched.time || '00:00'}`;
+    if (type === 'weekly') {
+      const wd = Number(sched.weekday ?? 0);
+      const names = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+      return `${names[wd] || '周一'} ${sched.time || '00:00'}`;
+    }
+    if (type === 'monthly') return `每月 ${sched.day_of_month || '1'} 日 ${sched.time || '00:00'}`;
+    return '实时';
+  };
+  // 会话记录表格状态徽章（对齐技能市场执行历史）
+  const agentSessionStatusTag = (s: AgentSession) => {
+    const st = s.status;
+    if (st === 'completed') return <span className="history-status-tag success" style={{ margin: 0 }}><CheckCircleOutlined /> 成功</span>;
+    if (st === 'failed') return <span className="history-status-tag failed" style={{ margin: 0 }}><StopOutlined /> 失败</span>;
+    if (st === 'cancelled') return <span className="history-status-tag cancelled" style={{ margin: 0 }}><CloseCircleOutlined /> 已取消</span>;
+    return <span className="history-status-tag running" style={{ margin: 0 }}><ThunderboltOutlined /> 运行中</span>;
+  };
+  // 会话记录 Tab 顶部统计卡
+  const renderSessionStatCards = () => {
+    const total = sessionStats.total ?? sessionStats.total_count ?? 0;
+    const today = sessionStats.today_count ?? sessionStats.today ?? 0;
+    const successRate = sessionStats.success_rate ?? 0;
+    const avgMs = sessionStats.avg_duration_ms ?? 0;
+    const cards = [
+      { title: '总会话数', value: total, unit: '次', icon: <HistoryOutlined /> },
+      { title: '今日会话', value: today, unit: '次', icon: <RocketOutlined /> },
+      { title: '成功率', value: successRate.toFixed(1), unit: '%', icon: <CheckCircleOutlined /> },
+      { title: '平均耗时', value: avgMs ? (avgMs / 1000).toFixed(1) : '-', unit: avgMs ? 's' : '', icon: <ThunderboltOutlined /> },
+    ];
+    return (
+      <Row gutter={[16, 16]}>
+        {cards.map((c, i) => (
+          <Col xs={12} sm={6} key={i}>
+            <div className="stat-card">
+              <div className="stat-card-title">{c.icon} {c.title}</div>
+              <div className="stat-card-value">{c.value}<span className="unit">{c.unit}</span></div>
+            </div>
+          </Col>
+        ))}
+      </Row>
+    );
+  };
+
+  // 会话记录：成功/失败/运行中统计数量（供过滤 chips）
+  const sessionCounts = useMemo(() => {
+    const c = { success: 0, failed: 0, running: 0 };
+    sessions.forEach(s => {
+      if (s.status === 'completed') c.success++;
+      else if (s.status === 'failed') c.failed++;
+      else if (s.status === 'cancelled') { /* cancelled 归入失败灰显 */ }
+      else c.running++;
+    });
+    return c;
+  }, [sessions]);
+
   const renderStatsBlock = () => (
     <Row gutter={16}>
       <Col span={4}>
@@ -1182,119 +1558,99 @@ export default function AgentMarketPage() {
 
   const renderAgentCard = (template: AgentTemplate, actions: React.ReactNode[], showStatus?: boolean) => (
     <Col key={template.id} xs={24} sm={12} lg={12} xl={8}>
-      <Card
-        size="small"
-        hoverable
-        className="agent-card"
-        style={{ height: '100%', borderRadius: 14, overflow: 'hidden', transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)' }}
-        styles={{ body: { padding: 18, display: 'flex', flexDirection: 'column', height: '100%' } }}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 }}>
-          <Space>
-            <span className="agent-card-icon">{getIcon(template.icon)}</span>
-            <Text strong style={{ fontSize: 15 }}>{template.display_name}</Text>
-          </Space>
-          <Tag style={{ borderRadius: 10, marginRight: 0 }}>{taskTypeLabel(template.task_type)}</Tag>
-        </div>
-        {showStatus && (
-          <div style={{ marginBottom: 8 }}>
-            <Tag color={AGENT_TEMPLATE_STATUS_COLORS[template.status] || 'default'} style={{ borderRadius: 10 }}>
-              {AGENT_TEMPLATE_STATUS_LABELS[template.status] || template.status}
-            </Tag>
+      <div className="agent-card">
+        <div className="agent-card-head">
+          <div className="agent-card-head-left">
+            <span className={`agent-icon ${agentIconVariant(template)}`}>{getIcon(template.icon)}</span>
+            <div>
+              <div className="agent-name-row">
+                <Text strong ellipsis={{ tooltip: template.display_name }} className="agent-name">{template.display_name}</Text>
+                <span className="agent-version">v{template.version}</span>
+              </div>
+              {showStatus ? (
+                <div style={{ marginTop: 4 }}>{agentStatusBadge(template)}</div>
+              ) : (
+                <div style={{ marginTop: 4 }}>
+                  <Tag color={taskTypeColor(template.task_type)} style={{ borderRadius: 10, margin: 0 }}>
+                    {taskTypeLabel(template.task_type) || '自由问答'}
+                  </Tag>
+                </div>
+              )}
+            </div>
           </div>
-        )}
-        <Paragraph type="secondary" ellipsis={{ rows: 2 }} style={{ fontSize: 12, flex: 1, marginBottom: 10, minHeight: 36 }}>
+          <button
+            className={`agent-bookmark${template.is_favorited ? ' active' : ''}`}
+            title={template.is_favorited ? '取消收藏' : '收藏'}
+            onClick={(e) => { e.stopPropagation(); handleToggleFavorite(template); }}
+          >
+            {template.is_favorited ? <StarFilled /> : <StarOutlined />}
+          </button>
+        </div>
+        <Paragraph className="agent-desc" ellipsis={{ rows: 2 }}>
           {template.description || '暂无描述'}
         </Paragraph>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 12, color: '#999' }}>
-          <Space size="small">
-            <Tooltip title="使用次数">
-              <span><RocketOutlined /> {template.usage_count ?? 0}</span>
-            </Tooltip>
-            <Tooltip title="点击评分">
-              <span style={{ cursor: 'pointer', color: '#faad14' }} onClick={() => handleOpenRating(template)}>
-                <StarFilled /> {(template.rating_avg ?? 0).toFixed(1)} ({template.rating_count ?? 0})
-              </span>
-            </Tooltip>
-          </Space>
-          <Text type="secondary" style={{ fontSize: 11 }}>
-            {template.updated_at ? dayjs(template.updated_at).format('YYYY-MM-DD') : '-'}
-          </Text>
+        {renderStepFlow(template)}
+        {!showStatus && renderSourcePills(template)}
+        <div className="agent-card-footer">
+          <div className="agent-card-meta">
+            <span className="meta-item" title="调度时间"><ClockCircleOutlined /> {scheduleLabel(template)}</span>
+            <span className="meta-item" title="上次运行"><ThunderboltOutlined /> {template.last_run_at ? dayjs.utc(template.last_run_at).tz('Asia/Shanghai').format('MM-DD HH:mm') : '未运行'}</span>
+            <span className="meta-item" title="运行次数"><AppstoreOutlined /> {template.run_count ?? 0} 次</span>
+            {showStatus && (
+              <span className="meta-item" title="成功率"><RocketOutlined /> <strong>{(template.success_rate ?? 0).toFixed(1)}%</strong></span>
+            )}
+          </div>
+          <div className="agent-actions">
+            <Space size="small" wrap>
+              {actions}
+            </Space>
+          </div>
         </div>
-        <Space size="small" wrap>
-          {actions}
-        </Space>
-      </Card>
+      </div>
     </Col>
   );
 
   const renderTemplateCard = (template: AgentTemplate) => (
     <Col key={template.id} xs={24} sm={12} lg={12} xl={8}>
-      <Card
-        size="small"
-        hoverable
-        className="agent-card"
-        style={{ height: '100%', borderRadius: 14, overflow: 'hidden', transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)' }}
-        styles={{ body: { padding: 18, display: 'flex', flexDirection: 'column', height: '100%' } }}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 }}>
-          <Space>
-            <span className="agent-card-icon">{getIcon(template.icon)}</span>
-            <Text strong style={{ fontSize: 15 }}>{template.display_name}</Text>
-          </Space>
-          <Space size="small">
-            {template.is_system && <Tag color="gold" style={{ borderRadius: 10 }}>系统</Tag>}
-            <Tag style={{ borderRadius: 10, marginRight: 0 }}>v{template.version}</Tag>
-          </Space>
+      <div className="skill-card">
+        <div className="skill-card-head">
+          <div className="skill-card-head-left">
+            <span className="skill-card-icon cat-file">{getIcon(template.icon)}</span>
+            {template.is_system && <span className="skill-cat-tag">系统</span>}
+          </div>
+          <span className="skill-cat-tag">{taskTypeLabel(template.task_type)}</span>
         </div>
-        <Paragraph type="secondary" ellipsis={{ rows: 2 }} style={{ fontSize: 12, flex: 1, marginBottom: 10, minHeight: 36 }}>
-          {template.description || '暂无描述'}
-        </Paragraph>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 12, color: '#999' }}>
-          <Tag style={{ borderRadius: 10 }}>{taskTypeLabel(template.task_type)}</Tag>
-          <Tooltip title="使用次数">
-            <span><RocketOutlined /> {template.usage_count ?? 0}</span>
-          </Tooltip>
+        <div>
+          <div className="skill-name-row">
+            <Text strong ellipsis={{ tooltip: template.display_name }} className="skill-name">{template.display_name}</Text>
+            <span className="skill-version">v{template.version}</span>
+          </div>
+          <Paragraph className="skill-desc" ellipsis={{ rows: 2 }}>
+            {template.description || '暂无描述'}
+          </Paragraph>
         </div>
-        <Space size="small" wrap>
-          <Button size="small" type="primary" icon={<CopyOutlined />} onClick={() => handleUseTemplate(template)}>使用模板</Button>
-          {!template.is_system && (
-            <>
-              <Button size="small" icon={<EditOutlined />} onClick={() => handleOpenEditTemplate(template)}>编辑</Button>
-              <Button size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteTemplate(template)} />
-            </>
-          )}
-        </Space>
-      </Card>
+        <div className="skill-card-footer">
+          <div className="skill-card-meta" style={{ justifyContent: 'space-between' }}>
+            <span className="skill-usage"><RocketOutlined /> {template.usage_count ?? 0}</span>
+            {template.updated_at && (
+              <span className="skill-usage">{dayjs(template.updated_at).format('YYYY-MM-DD')}</span>
+            )}
+          </div>
+          <div className="skill-actions">
+            <Space size="small" wrap>
+              <Button size="small" type="primary" icon={<CopyOutlined />} onClick={() => handleUseTemplate(template)}>使用模板</Button>
+              {!template.is_system && (
+                <>
+                  <Button size="small" icon={<EditOutlined />} onClick={() => handleOpenEditTemplate(template)}>编辑</Button>
+                  <Button size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteTemplate(template)} />
+                </>
+              )}
+            </Space>
+          </div>
+        </div>
+      </div>
     </Col>
   );
-
-  // ====== 会话表格列 ======
-  const sessionColumns = [
-    { title: 'Agent 名称', dataIndex: 'name', key: 'name', width: 180,
-      render: (v: string) => <Text strong style={{ fontSize: 13 }}>{v || '-'}</Text> },
-    { title: '输入', dataIndex: 'input_text', key: 'input_text', ellipsis: true,
-      render: (v: string) => v ? <Text style={{ fontSize: 12 }}>{v.slice(0, 80)}{v.length > 80 ? '...' : ''}</Text> : '-' },
-    { title: '状态', dataIndex: 'status', key: 'status', width: 100,
-      render: (v: string) => <Tag color={AGENT_STATUS_COLORS[v] || 'default'} style={{ borderRadius: 10 }}>{AGENT_STATUS_LABELS[v] || v}</Tag> },
-    { title: '任务类型', dataIndex: 'task_type', key: 'task_type', width: 110,
-      render: (v: string) => <Tag style={{ borderRadius: 10 }}>{taskTypeLabel(v)}</Tag> },
-    { title: '步数', key: 'steps', width: 70,
-      render: (_: any, r: AgentSession) => r.tool_call_count ?? 0 },
-    { title: '耗时', dataIndex: 'total_duration_ms', key: 'duration', width: 90,
-      render: (v: number) => v ? `${(v / 1000).toFixed(1)}s` : '-' },
-    { title: '时间', dataIndex: 'created_at', key: 'created_at', width: 120,
-      render: (v: string) => v ? dayjs.utc(v).tz('Asia/Shanghai').format('MM-DD HH:mm') : '-' },
-    { title: '操作', key: 'actions', width: 150,
-      render: (_: any, record: AgentSession) => (
-        <Space size={0}>
-          <Button size="small" type="link" onClick={() => handleViewSession(record)}>查看详情</Button>
-          {record.report_artifact_id && (
-            <Button size="small" type="link" icon={<DownloadOutlined />} onClick={() => handleDownloadReport(record.id)}>下载报告</Button>
-          )}
-        </Space>
-      ) },
-  ];
 
   // 首次加载：全屏 Spin，避免渲染空壳闪烁
   if (initialLoading) {
@@ -1329,7 +1685,7 @@ export default function AgentMarketPage() {
             label: <span><ShopOutlined /> Agent 市场</span>,
             children: (
               <div>
-                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
                   <Space>
                     <Select
                       allowClear
@@ -1348,6 +1704,16 @@ export default function AgentMarketPage() {
                       onChange={(e) => setMarketKeyword(e.target.value)}
                     />
                   </Space>
+                  <Select
+                    value={marketSort}
+                    onChange={setMarketSort}
+                    style={{ width: 140 }}
+                    options={[
+                      { value: 'usage_desc', label: '使用次数排序' },
+                      { value: 'created_desc', label: '更新时间排序' },
+                      { value: 'name_asc', label: '名称排序' },
+                    ]}
+                  />
                 </div>
                 <Spin spinning={marketLoading}>
                   {filteredMarketTemplates.length === 0 && !marketLoading ? (
@@ -1355,7 +1721,8 @@ export default function AgentMarketPage() {
                   ) : (
                     <Row gutter={[24, 24]}>
                       {filteredMarketTemplates.map(t => renderAgentCard(t, [
-                        <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(t)}>执行</Button>,
+                        <Button key="use" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(t)}>使用</Button>,
+                        <Button key="config" size="small" icon={<EditOutlined />} onClick={() => handleOpenConfig(t)}>配置</Button>,
                       ]))}
                     </Row>
                   )}
@@ -1368,26 +1735,32 @@ export default function AgentMarketPage() {
             label: <span><UserOutlined /> 我的 Agent</span>,
             children: (
               <div>
-                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Space>
-                    <Select
-                      allowClear
-                      placeholder="任务类型筛选"
-                      style={{ width: 160 }}
-                      value={myTaskType}
-                      onChange={setMyTaskType}
-                      options={taskTypeOptions}
-                    />
+                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <div className="filter-chips">
+                    <span className={`filter-chip${myStatusFilter === 'all' ? ' active' : ''}`} onClick={() => setMyStatusFilter('all')}>全部<span className="chip-count">{myTemplates.length}</span></span>
+                    <span className={`filter-chip${myStatusFilter === 'running' ? ' active' : ''}`} onClick={() => setMyStatusFilter('running')}>运行中<span className="chip-count">{myTemplates.filter(t => t.latest_status === 'running').length}</span></span>
+                    <span className={`filter-chip${myStatusFilter === 'paused' ? ' active' : ''}`} onClick={() => setMyStatusFilter('paused')}>已暂停<span className="chip-count">{myTemplates.filter(t => t.is_paused).length}</span></span>
+                    <span className={`filter-chip${myStatusFilter === 'error' ? ' active' : ''}`} onClick={() => setMyStatusFilter('error')}>错误<span className="chip-count">{myTemplates.filter(t => t.latest_status === 'error').length}</span></span>
                     <Input
                       allowClear
                       placeholder="搜索 Agent 名称/标识/描述"
-                      style={{ width: 260 }}
+                      style={{ width: 220 }}
                       prefix={<SearchOutlined />}
                       value={myKeyword}
                       onChange={(e) => setMyKeyword(e.target.value)}
                     />
-                  </Space>
+                  </div>
                   <Space>
+                    <Select
+                      value={mySort}
+                      onChange={setMySort}
+                      style={{ width: 140 }}
+                      options={[
+                        { value: 'created_desc', label: '创建时间排序' },
+                        { value: 'run_desc', label: '运行次数排序' },
+                        { value: 'success_desc', label: '成功率排序' },
+                      ]}
+                    />
                     <Button icon={<DatabaseOutlined />} onClick={openDsManager}>数据源</Button>
                     <Button icon={<FileWordOutlined />} onClick={openTplManager}>docx模板</Button>
                     <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenCreateTemplate}>创建 Agent</Button>
@@ -1399,14 +1772,44 @@ export default function AgentMarketPage() {
                   ) : (
                     <Row gutter={[24, 24]}>
                       {filteredMyTemplates.map(t => renderAgentCard(t, [
-                        <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(t)}>执行</Button>,
-                        !t.is_system && <Button key="edit" size="small" icon={<EditOutlined />} onClick={() => handleOpenEditTemplate(t)}>编辑</Button>,
-                        !t.is_system && <Button key="member" size="small" icon={<UserOutlined />} onClick={() => handleOpenMember(t)}>成员</Button>,
-                        !t.is_system && (t.status === 'published'
-                          ? <Button key="unpub" size="small" icon={<StopOutlined />} onClick={() => handleUnpublishTemplate(t)}>下架</Button>
-                          : <Button key="pub" size="small" icon={<RocketOutlined />} onClick={() => handlePublishTemplate(t)}>上架</Button>),
-                        !t.is_system && <Button key="del" size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteTemplate(t)}>删除</Button>,
+                        <Button
+                          key="exec"
+                          type="primary"
+                          size="small"
+                          icon={isAgentRunning(t) ? <StopOutlined /> : <PlayCircleOutlined />}
+                          onClick={() => (isAgentRunning(t) ? handleStopAgent(t) : handleOpenExecConfirm(t))}
+                        >
+                          {isAgentRunning(t) ? '停止' : '执行'}
+                        </Button>,
+                        <Button key="config" size="small" icon={<EditOutlined />} onClick={() => handleOpenConfig(t)}>配置</Button>,
+                        <Button key="log" size="small" icon={<HistoryOutlined />} onClick={() => handleViewLogs(t)}>查看日志</Button>,
                       ], true))}
+                    </Row>
+                  )}
+                </Spin>
+              </div>
+            ),
+          },
+          {
+            key: 'favorites',
+            label: <span><StarOutlined /> 我的收藏</span>,
+            children: (
+              <div>
+                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <Text type="secondary">收藏的 Agent，可在市场或我的 Agent 中点击星标收藏</Text>
+                  <Button onClick={loadFavorites} icon={<ReloadOutlined />}>刷新</Button>
+                </div>
+                <Spin spinning={favLoading}>
+                  {favorites.length === 0 && !favLoading ? (
+                    <Card style={{ textAlign: 'center', padding: '40px 0', borderRadius: 14 }}>
+                      <Empty description="暂无收藏，在市场或我的 Agent 中点击星标收藏" />
+                    </Card>
+                  ) : (
+                    <Row gutter={[24, 24]}>
+                      {favorites.map(t => renderAgentCard(t, [
+                        <Button key="unfav" size="small" icon={<StarOutlined />} onClick={() => handleToggleFavorite(t)}>取消收藏</Button>,
+                        <Button key="use-fav" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecConfirm(t)}>使用</Button>,
+                      ]))}
                     </Row>
                   )}
                 </Spin>
@@ -1453,21 +1856,129 @@ export default function AgentMarketPage() {
           },
           {
             key: 'history',
-            label: <span><HistoryOutlined /> 执行历史</span>,
+            label: <span><HistoryOutlined /> 会话记录</span>,
             children: (
               <div>
-                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Text type="secondary">最近 50 条 Agent 执行记录</Text>
-                  <Button onClick={loadSessions}>刷新</Button>
+                <div style={{ marginBottom: 16 }}>{renderSessionStatCards()}</div>
+
+                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <Space>
+                    <Input
+                      allowClear
+                      placeholder="搜索会话ID/Agent名称"
+                      style={{ width: 200 }}
+                      prefix={<SearchOutlined />}
+                      value={sessionSearch}
+                      onChange={(e) => setSessionSearch(e.target.value)}
+                      onPressEnter={() => loadSessions({ keyword: sessionSearch, status: sessionStatusFilter, days: sessionDays, template_id: sessionTemplateId })}
+                    />
+                    <Select
+                      allowClear
+                      placeholder="状态筛选"
+                      style={{ width: 120 }}
+                      value={sessionStatusFilter}
+                      onChange={setSessionStatusFilter}
+                      options={[
+                        { label: '成功', value: 'completed' },
+                        { label: '失败', value: 'failed' },
+                        { label: '运行中', value: 'running' },
+                      ]}
+                    />
+                    <Select
+                      allowClear
+                      placeholder="时间范围"
+                      style={{ width: 120 }}
+                      value={sessionDays}
+                      onChange={setSessionDays}
+                      options={[
+                        { label: '今天', value: 1 },
+                        { label: '近7天', value: 7 },
+                        { label: '近30天', value: 30 },
+                      ]}
+                    />
+                    <Button
+                      type="primary"
+                      icon={<SearchOutlined />}
+                      onClick={() => loadSessions({ keyword: sessionSearch, status: sessionStatusFilter, days: sessionDays, template_id: sessionTemplateId })}
+                    >
+                      搜索
+                    </Button>
+                  </Space>
+                  <Space>
+                    <Text type="secondary">最近 {sessions.length} 条 Agent 执行记录</Text>
+                    <Button onClick={() => loadSessions({ keyword: sessionSearch, status: sessionStatusFilter, days: sessionDays, template_id: sessionTemplateId })} icon={<ReloadOutlined />}>刷新</Button>
+                  </Space>
                 </div>
-                <Table
-                  columns={sessionColumns}
-                  dataSource={sessions}
-                  rowKey="id"
-                  loading={historyLoading}
-                  size="small"
-                  pagination={{ pageSize: 20, showSizeChanger: false }}
-                />
+
+                <div style={{ marginBottom: 16 }} className="filter-chips">
+                  <span className={`filter-chip${!sessionStatusFilter ? ' active' : ''}`} onClick={() => { setSessionStatusFilter(undefined); }}>全部<span className="chip-count">{sessions.length}</span></span>
+                  <span className={`filter-chip${sessionStatusFilter === 'completed' ? ' active' : ''}`} onClick={() => { setSessionStatusFilter('completed'); }}>成功<span className="chip-count">{sessionCounts.success}</span></span>
+                  <span className={`filter-chip${sessionStatusFilter === 'failed' ? ' active' : ''}`} onClick={() => { setSessionStatusFilter('failed'); }}>失败<span className="chip-count">{sessionCounts.failed}</span></span>
+                  <span className={`filter-chip${sessionStatusFilter === 'running' ? ' active' : ''}`} onClick={() => { setSessionStatusFilter('running'); }}>运行中<span className="chip-count">{sessionCounts.running}</span></span>
+                </div>
+
+                <Spin spinning={historyLoading}>
+                  <Table
+                    rowKey="id"
+                    loading={historyLoading}
+                    dataSource={sessions}
+                    pagination={{ pageSize: 10, showSizeChanger: false, showTotal: (t) => `共 ${t} 条` }}
+                    scroll={{ x: 900 }}
+                    columns={[
+                      {
+                        title: '会话ID',
+                        dataIndex: 'id',
+                        width: 220,
+                        render: (id: string) => <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--text-tertiary)' }} title={id}>{id.slice(0, 12)}…</span>,
+                      },
+                      {
+                        title: 'Agent 名称',
+                        dataIndex: 'name',
+                        width: 180,
+                        render: (v: string, r) => {
+                          const tpl = findTemplateById(r.agent_template_id);
+                          return <Text strong>{tpl?.display_name || r.name || '未命名 Agent'}</Text>;
+                        },
+                      },
+                      {
+                        title: '触发方式',
+                        dataIndex: 'trigger',
+                        width: 100,
+                        render: (v: string) => <span className="agent-table-trigger">{v || '手动'}</span>,
+                      },
+                      {
+                        title: '状态',
+                        dataIndex: 'status',
+                        width: 100,
+                        render: (_: string, r) => agentSessionStatusTag(r),
+                      },
+                      {
+                        title: '开始时间',
+                        dataIndex: 'created_at',
+                        width: 150,
+                        render: (v: string) => dayjs.utc(v).tz('Asia/Shanghai').format('YYYY-MM-DD HH:mm'),
+                      },
+                      {
+                        title: '耗时',
+                        dataIndex: 'total_duration_ms',
+                        width: 90,
+                        render: (v: number) => (v ? `${(v / 1000).toFixed(1)}s` : '-'),
+                      },
+                      {
+                        title: '操作',
+                        key: 'action',
+                        width: 180,
+                        fixed: 'right',
+                        render: (_: string, r: AgentSession) => (
+                          <Space size="small" wrap>
+                            <Button size="small" icon={<SearchOutlined />} onClick={() => handleViewSession(r)}>查看详情</Button>
+                            <Button size="small" type="primary" icon={<ReloadOutlined />} onClick={() => handleRetrySession(r)}>重新执行</Button>
+                          </Space>
+                        ),
+                      },
+                    ]}
+                  />
+                </Spin>
               </div>
             ),
           },
@@ -1599,6 +2110,7 @@ export default function AgentMarketPage() {
           <Divider>智能编排</Divider>
           {watchedTaskType === 'data_report' && (
             <Alert
+              className="alert-soft"
               type="info"
               showIcon
               style={{ marginBottom: 16 }}
@@ -1767,6 +2279,7 @@ export default function AgentMarketPage() {
         {selectedTemplateForExec && (
           <Form form={execForm} layout="vertical">
             <Alert
+              className="alert-soft"
               type="info"
               showIcon
               message={<span>正在执行 Agent：<Text strong>{selectedTemplateForExec.display_name}</Text></span>}
@@ -1887,7 +2400,202 @@ export default function AgentMarketPage() {
         )}
       </Modal>
 
-      {/* 会话详情 Modal */}
+      {/* ====== 配置抽屉：聚合详情/编辑/上架下架/删除/成员 ====== */}
+      <Drawer
+        title={configTemplate?.display_name ? `Agent 配置：${configTemplate.display_name}` : 'Agent 配置'}
+        open={configOpen}
+        onClose={() => setConfigOpen(false)}
+        width={480}
+        destroyOnClose
+      >
+        {configTemplate && (
+          <>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginBottom: 16 }}>
+              <Button size="small" icon={<SettingOutlined />} onClick={() => handleOpenEditTemplate(configTemplate)}>编辑</Button>
+              {configTemplate.status === 'published' && (
+                <Button size="small" icon={<StopOutlined />} onClick={() => handleUnpublishTemplate(configTemplate)}>下架</Button>
+              )}
+              {configTemplate.status !== 'published' && !configTemplate.is_system && (
+                <Button size="small" type="primary" icon={<UploadOutlined />} onClick={() => handlePublishTemplate(configTemplate)}>上架</Button>
+              )}
+              {!configTemplate.is_system && (
+                <>
+                  <Button size="small" icon={<TeamOutlined />} onClick={() => handleOpenMember(configTemplate)}>成员</Button>
+                  <Button size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteTemplate(configTemplate)}>删除</Button>
+                </>
+              )}
+            </div>
+
+            <Descriptions column={1} size="small" bordered style={{ marginBottom: 16 }}>
+              <Descriptions.Item label="任务类型">
+                <Tag color={taskTypeColor(configTemplate.task_type)} style={{ borderRadius: 10 }}>{taskTypeLabel(configTemplate.task_type)}</Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="调度">
+                <Tag color="blue" style={{ borderRadius: 10 }}>{scheduleLabel(configTemplate)}</Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="版本">v{configTemplate.version}</Descriptions.Item>
+              <Descriptions.Item label="可见性">{configTemplate.visibility}</Descriptions.Item>
+              <Descriptions.Item label="状态">
+                <Tag color={AGENT_TEMPLATE_STATUS_COLORS[configTemplate.status] || 'default'} style={{ borderRadius: 10 }}>
+                  {AGENT_TEMPLATE_STATUS_LABELS[configTemplate.status] || configTemplate.status}
+                </Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="使用次数">{configTemplate.usage_count ?? 0}</Descriptions.Item>
+            </Descriptions>
+
+            <Divider orientation="left"><Text strong>数据源</Text></Divider>
+            {configTemplate.data_source_ids && configTemplate.data_source_ids.length > 0 ? (
+              <Space wrap style={{ marginBottom: 16 }}>
+                {configTemplate.data_source_ids.map((dsId) => {
+                  const ds = dataSources.find((d) => d.id === dsId);
+                  return (
+                    <Tag key={dsId} icon={<DatabaseOutlined />} style={{ borderRadius: 10 }}>
+                      {ds?.display_name || ds?.name || dsId}
+                    </Tag>
+                  );
+                })}
+              </Space>
+            ) : (
+              <Text type="secondary" style={{ fontSize: 12 }}>未配置数据源</Text>
+            )}
+
+            <Divider orientation="left"><Text strong>参数配置</Text></Divider>
+            <List
+              size="small"
+              dataSource={[
+                { label: '启用 RAG 检索', value: configTemplate.enable_rag ? '是' : '否' },
+                { label: '启用记忆', value: configTemplate.enable_memory ? '是' : '否' },
+                { label: '最大步骤数', value: configTemplate.max_steps },
+                { label: '最大耗时(ms)', value: configTemplate.max_duration_ms },
+              ]}
+              renderItem={(it) => (
+                <List.Item style={{ padding: '6px 0' }}>
+                  <Space style={{ justifyContent: 'space-between', width: '100%' }}>
+                    <Text type="secondary">{it.label}</Text>
+                    <Text>{String(it.value)}</Text>
+                  </Space>
+                </List.Item>
+              )}
+            />
+
+            <Divider orientation="left"><Text strong>Docx 模板</Text></Divider>
+            {configTemplate.docx_template_ids && configTemplate.docx_template_ids.length > 0 ? (
+              <Space wrap>
+                {configTemplate.docx_template_ids.map((tplId) => {
+                  const tpl = docxTemplates.find((t) => t.id === tplId);
+                  return (
+                    <Tag key={tplId} icon={<FileWordOutlined />} style={{ borderRadius: 10 }}>
+                      {tpl?.display_name || tpl?.name || tplId}
+                    </Tag>
+                  );
+                })}
+              </Space>
+            ) : (
+              <Text type="secondary" style={{ fontSize: 12 }}>未配置 Docx 模板</Text>
+            )}
+          </>
+        )}
+      </Drawer>
+
+      {/* ====== 执行前确认 Modal：展示当前配置详情，最后确认后直接执行 ====== */}
+      <Modal
+        title={execConfirmTemplate?.display_name ? `确认执行：${execConfirmTemplate.display_name}` : '确认执行'}
+        open={execConfirmOpen}
+        onCancel={() => setExecConfirmOpen(false)}
+        width={520}
+        destroyOnClose
+        footer={[
+          <Button key="cancel" onClick={() => setExecConfirmOpen(false)}>取消</Button>,
+          <Button key="confirm" type="primary" icon={<PlayCircleOutlined />} onClick={handleConfirmExecute}>确认执行</Button>,
+        ]}
+      >
+        {execConfirmTemplate && (
+          <>
+            <Alert
+              className="alert-soft"
+              type="info"
+              showIcon
+              message="请确认以下配置，确认后将按当前 Agent 配置执行"
+              style={{ marginBottom: 16 }}
+            />
+            <Descriptions column={1} size="small" bordered style={{ marginBottom: 16 }}>
+              <Descriptions.Item label="名称">
+                <Text strong>{execConfirmTemplate.display_name}</Text>
+              </Descriptions.Item>
+              <Descriptions.Item label="任务类型">
+                <Tag color={taskTypeColor(execConfirmTemplate.task_type)} style={{ borderRadius: 10 }}>{taskTypeLabel(execConfirmTemplate.task_type)}</Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="数据源">
+                {execConfirmTemplate.data_source_ids && execConfirmTemplate.data_source_ids.length > 0 ? (
+                  <Space wrap size={[4, 4]}>
+                    {execConfirmTemplate.data_source_ids.map((dsId) => {
+                      const ds = dataSources.find((d) => d.id === dsId);
+                      return <Tag key={dsId} icon={<DatabaseOutlined />} style={{ borderRadius: 10 }}>{ds?.display_name || ds?.name || dsId}</Tag>;
+                    })}
+                  </Space>
+                ) : (
+                  <Text type="secondary">未配置数据源</Text>
+                )}
+              </Descriptions.Item>
+              <Descriptions.Item label="Docx 模板">
+                {execConfirmTemplate.docx_template_ids && execConfirmTemplate.docx_template_ids.length > 0 ? (
+                  <Space wrap size={[4, 4]}>
+                    {execConfirmTemplate.docx_template_ids.map((tplId) => {
+                      const tpl = docxTemplates.find((t) => t.id === tplId);
+                      return <Tag key={tplId} icon={<FileWordOutlined />} style={{ borderRadius: 10 }}>{tpl?.display_name || tpl?.name || tplId}</Tag>;
+                    })}
+                  </Space>
+                ) : (
+                  <Text type="secondary">未配置 Docx 模板</Text>
+                )}
+              </Descriptions.Item>
+              <Descriptions.Item label="参数">
+                <Text>RAG {execConfirmTemplate.enable_rag ? '开' : '关'} · 记忆 {execConfirmTemplate.enable_memory ? '开' : '关'} · 最大 {execConfirmTemplate.max_steps} 步</Text>
+              </Descriptions.Item>
+            </Descriptions>
+
+            <Divider orientation="left"><Text strong>定时调度</Text></Divider>
+            <Form layout="vertical">
+              <Form.Item label="执行方式">
+                <Radio.Group value={execConfirmSchedule} onChange={(e) => setExecConfirmSchedule(e.target.value)}>
+                  <Radio.Button value="none">立即执行</Radio.Button>
+                  <Radio.Button value="daily">每天</Radio.Button>
+                  <Radio.Button value="weekly">每周</Radio.Button>
+                  <Radio.Button value="monthly">每月</Radio.Button>
+                </Radio.Group>
+              </Form.Item>
+              {execConfirmSchedule !== 'none' && (
+                <Form.Item label="调度时间">
+                  <Space wrap>
+                    <TimePicker
+                      format="HH:mm"
+                      value={execConfirmTime}
+                      onChange={(t) => setExecConfirmTime(t)}
+                      placeholder="时间"
+                    />
+                    {execConfirmSchedule === 'weekly' && (
+                      <Select
+                        style={{ width: 110 }}
+                        value={execConfirmWeekday}
+                        onChange={setExecConfirmWeekday}
+                        options={[0, 1, 2, 3, 4, 5, 6].map(i => ({ value: i, label: `周${'一二三四五六日'[i]}` }))}
+                      />
+                    )}
+                    {execConfirmSchedule === 'monthly' && (
+                      <InputNumber min={1} max={31} value={execConfirmDay} onChange={(v) => setExecConfirmDay(v || 1)} placeholder="几号" />
+                    )}
+                  </Space>
+                </Form.Item>
+              )}
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                选择「立即执行」将按当前配置直接执行；选择定时调度将保存到 Agent 配置，不会立即执行。
+              </Text>
+            </Form>
+          </>
+        )}
+      </Modal>
+
+      {/* ====== 会话详情 Modal ====== */}
       <Modal
         title={`执行详情：${selectedSession?.name || ''}`}
         open={sessionDetailOpen}
@@ -1907,7 +2615,7 @@ export default function AgentMarketPage() {
               </Col>
               <Col span={8}>
                 <Text type="secondary">任务类型：</Text>
-                <Tag style={{ borderRadius: 10 }}>{taskTypeLabel(selectedSession.task_type)}</Tag>
+                <Tag color={taskTypeColor(selectedSession.task_type)} style={{ borderRadius: 10 }}>{taskTypeLabel(selectedSession.task_type)}</Tag>
               </Col>
               <Col span={8}>
                 <Text type="secondary">耗时：</Text>
@@ -2026,6 +2734,7 @@ export default function AgentMarketPage() {
         destroyOnClose
       >
         <Alert
+          className="alert-soft"
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
@@ -2045,12 +2754,12 @@ export default function AgentMarketPage() {
           size="small"
           rowKey="id"
           dataSource={dataSources}
-          pagination={{ pageSize: 6, showSizeChanger: false }}
+          pagination={{ pageSize: 6, showSizeChanger: true, showQuickJumper: true, showTotal: (total, range) => `共 ${total} 条，第 ${Math.ceil(range[1]/6)}/${Math.ceil(total/6)} 页`, pageSizeOptions: ['10', '20', '50'] }}
           columns={[
             { title: '名称', key: 'name', render: (_, r) => <Text strong>{r.display_name}</Text> },
             { title: '标识', dataIndex: 'name' },
             { title: '类型', dataIndex: 'source_type', width: 150,
-              render: (v) => <Tag style={{ borderRadius: 10 }}>{SOURCE_TYPE_LABELS[v] || v}</Tag> },
+              render: (v) => <Tag color={SOURCE_TYPE_COLOR[v] || 'default'} style={{ borderRadius: 10 }}>{SOURCE_TYPE_LABELS[v] || v}</Tag> },
             { title: '说明', dataIndex: 'description', ellipsis: true },
             { title: '操作', key: 'actions', width: 220,
               render: (_, r) => (
@@ -2188,6 +2897,7 @@ export default function AgentMarketPage() {
         destroyOnClose
       >
         <Alert
+          className="alert-soft"
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
@@ -2217,7 +2927,7 @@ export default function AgentMarketPage() {
           size="small"
           rowKey="id"
           dataSource={docxTemplates}
-          pagination={{ pageSize: 6, showSizeChanger: false }}
+          pagination={{ pageSize: 6, showSizeChanger: true, showQuickJumper: true, showTotal: (total, range) => `共 ${total} 条，第 ${Math.ceil(range[1]/6)}/${Math.ceil(total/6)} 页`, pageSizeOptions: ['10', '20', '50'] }}
           columns={[
             { title: '名称', key: 'name', render: (_, r) => <Text strong>{r.display_name}</Text> },
             { title: '标识', dataIndex: 'name' },

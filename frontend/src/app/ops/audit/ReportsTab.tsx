@@ -257,6 +257,10 @@ export default function ReportsTab() {
                 current: reportsPage,
                 pageSize: 20,
                 total: reportsTotal,
+                showSizeChanger: true,
+                showQuickJumper: true,
+                showTotal: (total, range) => `共 ${total} 条，第 ${Math.ceil(range[1]/10)}/${Math.ceil(total/10)} 页`,
+                pageSizeOptions: ['10', '20', '50'],
                 onChange: (p) => { setReportsPage(p); fetchReports(p); },
               }}
               columns={[

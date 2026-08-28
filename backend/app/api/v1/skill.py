@@ -441,6 +441,70 @@ async def list_my_skills(
     return result.scalars().all()
 
 
+@router.post("/{skill_id}/install", response_model=SkillResponse)
+async def install_skill(
+    skill_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """安装技能：把目标技能克隆为当前用户自己的技能（用于我的收藏页「安装」）"""
+    user_id = uuid.UUID(current_user["user_id"])
+    tenant_id = current_user.get("tenant_id")
+
+    src = await db.execute(select(Skill).where(Skill.id == skill_id))
+    src = src.scalar_one_or_none()
+    if not src:
+        raise HTTPException(status_code=404, detail="技能不存在")
+
+    # 已是自己的技能，直接返回
+    if src.owner_id == user_id:
+        return src
+
+    # 克隆技能名：同租户唯一，冲突则追加 "_install" / "_install_2"...
+    base_name = src.skill_name
+    new_name = base_name
+    suffix = 2
+    while True:
+        existing_q = select(Skill).where(Skill.skill_name == new_name)
+        if tenant_id is not None:
+            existing_q = existing_q.where(Skill.tenant_id == tenant_id)
+        else:
+            existing_q = existing_q.where(Skill.tenant_id.is_(None))
+        existing = await db.execute(existing_q)
+        if not existing.scalar_one_or_none():
+            break
+        if suffix == 2:
+            new_name = f"{base_name}_install"
+        else:
+            new_name = f"{base_name}_install_{suffix}"
+        suffix += 1
+
+    clone = Skill(
+        skill_name=new_name,
+        display_name=f"{src.display_name}（已安装）",
+        description=src.description,
+        icon=src.icon,
+        category=src.category,
+        template_id=src.template_id,
+        prompt_template=src.prompt_template,
+        prompt_config=src.prompt_config,
+        parameter_schema=src.parameter_schema,
+        kb_ids=src.kb_ids or [],
+        enable_rag=src.enable_rag,
+        enable_attachment=src.enable_attachment,
+        llm_config=src.llm_config,
+        output_format=src.output_format,
+        owner_id=user_id,
+        tenant_id=tenant_id,
+        visibility="private",
+        status="draft",
+    )
+    db.add(clone)
+    await db.commit()
+    await db.refresh(clone)
+    return clone
+
+
 # ==================== 收藏 ====================
 
 @router.post("/{skill_id}/favorite", response_model=ApiResponse)

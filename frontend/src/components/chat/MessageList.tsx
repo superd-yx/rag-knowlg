@@ -1,6 +1,6 @@
 'use client';
 import React, { Fragment, useState } from 'react';
-import { Button, Space, Tag, Typography, Modal, Input, message } from 'antd';
+import { Button, Space, Tag, Modal, Input, message } from 'antd';
 import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined, PaperClipOutlined, CloudUploadOutlined, MessageOutlined, RobotOutlined } from '@ant-design/icons';
 import { ChatMessage } from '@/types';
 import ReactMarkdown from 'react-markdown';
@@ -9,8 +9,6 @@ import PromoteModal, { PromoteAttachmentMeta } from './PromoteModal';
 import ProgressCard from './ProgressCard';
 import { CHAT_THEME } from './theme';
 import { fmtTime, toBeijingDayjs, nowBeijing } from '@/lib/time';
-
-const { Text: TextTypography } = Typography;
 
 export interface MessageListProps {
   messages: ChatMessage[];
@@ -137,21 +135,21 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
                     <div
                       style={{
-                        width: 24,
-                        height: 24,
-                        borderRadius: '50%',
+                        width: 32,
+                        height: 32,
+                        borderRadius: 'var(--radius-full, 9999px)',
                         background: CHAT_THEME.primary,
-                        color: '#fff',
+                        color: CHAT_THEME.textInverse,
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
                         flexShrink: 0,
                       }}
                     >
-                      <RobotOutlined style={{ fontSize: 13 }} />
+                      <RobotOutlined style={{ fontSize: 15 }} />
                     </div>
-                    <span style={{ fontSize: 13, fontWeight: 500, color: CHAT_THEME.textPrimary }}>知识助手</span>
-                    <span style={{ fontSize: 12, color: CHAT_THEME.textTertiary }}>
+                    <span style={{ fontSize: 12, fontWeight: 500, color: CHAT_THEME.textTertiary }}>知识助手</span>
+                    <span style={{ fontSize: 11, color: CHAT_THEME.textTertiary }}>
                       {fmtTime(msg.created_at, 'HH:mm')}
                     </span>
                   </div>
@@ -161,16 +159,19 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                   <ProgressCard progress={msg.progress} />
                 )}
                 <div style={{
-                  padding: '10px 16px',
-                  borderRadius: msg.role === 'user' ? '12px 12px 6px 12px' : '12px 12px 12px 6px',
+                  padding: msg.role === 'assistant' ? 16 : '10px 16px',
+                  borderRadius: msg.role === 'user'
+                    ? 'var(--radius-lg, 12px) var(--radius-lg, 12px) var(--radius-sm, 4px) var(--radius-lg, 12px)'
+                    : `0 var(--radius-lg, 12px) var(--radius-lg, 12px) 0`,
                   background: msg.role === 'user' ? CHAT_THEME.bubbleUserBg : CHAT_THEME.bubbleAssistantBg,
-                  color: msg.role === 'user' ? '#fff' : CHAT_THEME.textPrimary,
+                  color: msg.role === 'user' ? CHAT_THEME.textInverse : CHAT_THEME.textPrimary,
                   border: msg.role === 'user' ? 'none' : `1px solid ${CHAT_THEME.bubbleBorder}`,
+                  // v2 设计：助手消息卡片左侧 3px 主色条
+                  borderLeft: msg.role === 'user' ? undefined : `3px solid ${CHAT_THEME.primary}`,
                   overflowWrap: 'break-word',
                   wordBreak: 'break-word',
                   maxWidth: '100%',
                   overflow: 'hidden',
-                  boxShadow: msg.role === 'user' ? '0 2px 8px rgba(22,119,255,0.18)' : 'none',
                 }}>
                   <div className="msg-markdown" style={{ overflowX: 'hidden', maxWidth: '100%' }}>
                     <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
@@ -186,27 +187,65 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                   )}
                 </div>
                 {msg.sources && msg.sources.length > 0 && (
-                  <div className="msg-source-block" style={{ marginTop: 8 }}>
-                    <TextTypography style={{ fontSize: 12, color: CHAT_THEME.textSecondary, marginRight: 6 }}>参考来源：</TextTypography>
-                    {msg.sources.map((s: any, i: number) => {
+                  <div style={{ marginTop: 10, display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                    {msg.sources.slice(0, 3).map((s: any, i: number) => {
                       const relevancePct = s.relevance_score != null
                         ? Math.round((s.relevance_score || 0) * 100)
                         : null;
                       return (
-                        <Tag
+                        <span
                           key={i}
-                          style={{ fontSize: 11, cursor: 'pointer', background: CHAT_THEME.sourceChipBg, border: `1px solid ${CHAT_THEME.primaryBorder}`, color: CHAT_THEME.primary, borderRadius: 4, padding: '1px 8px' }}
                           onClick={() => onSourceClick(s)}
+                          title={s.title}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            maxWidth: 220,
+                            height: 26,
+                            padding: '0 10px',
+                            borderRadius: 'var(--radius-sm, 4px)',
+                            background: CHAT_THEME.sourceChipBg,
+                            color: CHAT_THEME.primary,
+                            fontSize: 12,
+                            fontWeight: 500,
+                            cursor: 'pointer',
+                            transition: 'all var(--transition-fast, 120ms)',
+                            lineHeight: 1,
+                          }}
+                          onMouseEnter={(e) => { e.currentTarget.style.background = CHAT_THEME.primaryBorder; }}
+                          onMouseLeave={(e) => { e.currentTarget.style.background = CHAT_THEME.sourceChipBg; }}
                         >
-                          {s.title}{s.chunk_index != null ? ` (片段${s.chunk_index + 1})` : ''}
+                          <PaperClipOutlined style={{ fontSize: 11, flexShrink: 0 }} />
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {s.title}{s.chunk_index != null ? ` (片段${s.chunk_index + 1})` : ''}
+                          </span>
                           {relevancePct != null && (
-                            <span style={{ marginLeft: 4, fontWeight: 600, color: relevancePct >= 70 ? CHAT_THEME.primary : CHAT_THEME.textSecondary }}>
-                              · {relevancePct}%
+                            <span style={{ flexShrink: 0, fontWeight: 600, color: relevancePct >= 70 ? CHAT_THEME.primary : CHAT_THEME.textSecondary }}>
+                              {relevancePct}%
                             </span>
                           )}
-                        </Tag>
+                        </span>
                       );
                     })}
+                    {msg.sources.length > 3 && (
+                      <span
+                        onClick={() => onSourceClick(msg.sources[0])}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          padding: '3px 8px',
+                          fontSize: 12,
+                          fontWeight: 500,
+                          color: CHAT_THEME.primary,
+                          cursor: 'pointer',
+                          background: 'none',
+                          border: 'none',
+                        }}
+                      >
+                        查看全部 ({msg.sources.length})
+                      </span>
+                    )}
                   </div>
                 )}
                 {msg.role === 'assistant' && (

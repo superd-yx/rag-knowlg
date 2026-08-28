@@ -291,6 +291,30 @@ export default function ProgressCard({ progress }: ProgressCardProps) {
           font-variant-numeric: tabular-nums;
           letter-spacing: 0.3px;
         }
+
+        /* ===== 深色模式适配（[data-theme="dark"] 时覆盖浅色玻璃态） ===== */
+        :global([data-theme="dark"]) .aurora-progress-card {
+          background: linear-gradient(135deg, rgba(38, 38, 54, 0.92), rgba(30, 30, 44, 0.92));
+          border: 1px solid rgba(92, 111, 168, 0.4);
+          box-shadow:
+            0 4px 16px rgba(0, 0, 0, 0.4),
+            0 1px 3px rgba(0, 0, 0, 0.35),
+            inset 0 1px 0 rgba(255, 255, 255, 0.06);
+        }
+        :global([data-theme="dark"]) .aurora-status-text,
+        :global([data-theme="dark"]) .aurora-doc-label {
+          color: #E8E8F0;
+        }
+        :global([data-theme="dark"]) .aurora-num-sep {
+          color: rgba(166, 166, 184, 0.5);
+        }
+        :global([data-theme="dark"]) .aurora-num-total {
+          color: rgba(166, 166, 184, 0.7);
+        }
+        :global([data-theme="dark"]) .aurora-track {
+          background: rgba(255, 255, 255, 0.08);
+          box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.4);
+        }
       `}</style>
     </>
   );

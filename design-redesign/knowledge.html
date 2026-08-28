@@ -8,6 +8,7 @@
     <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap"></noscript>
   <link rel="stylesheet" href="design-system.css">
   <link rel="stylesheet" href="components.css">
+  <link rel="stylesheet" href="design-enhance.css">
   <style>
     /* ===== 知识库布局 ===== */
     .kb-layout {
@@ -388,6 +389,10 @@
       <div class="sidebar-brand">
         <div class="sidebar-brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></div>
         <span class="sidebar-brand-text">企业智能助手</span>
+
+        <button class="sidebar-collapse-btn" type="button" title="折叠/展开侧边栏" aria-label="折叠侧边栏">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
       </div>
       <nav class="sidebar-nav">
         <div class="sidebar-group">
@@ -440,6 +445,10 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
             <span class="icon-btn-badge"></span>
           </button>
+
+          <button class="theme-toggle-btn" id="themeToggleBtn" type="button" title="切换深色/浅色模式" aria-label="切换主题">
+            <svg id="themeToggleIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
           <div class="user-avatar">
             <div class="user-avatar-img">张</div>
             <span class="user-avatar-name">张明</span>
@@ -469,13 +478,13 @@
 
         <!-- Tab 栏 -->
         <div class="tabs">
-          <div class="tab-item active">知识条目</div>
-          <div class="tab-item">知识库管理</div>
-          <div class="tab-item">问答对</div>
+          <div class="tab-item active" data-tab="entries">知识条目</div>
+          <div class="tab-item" data-tab="libraries">知识库管理</div>
+          <div class="tab-item" data-tab="qa">问答对</div>
         </div>
 
         <!-- ===== Tab 1: 知识条目 ===== -->
-        <div class="tab-panel active">
+        <div class="tab-panel active" data-panel="entries">
           <div class="kb-layout">
             <!-- 知识库树 -->
             <div class="kb-tree-panel">
@@ -827,72 +836,134 @@
 
               <!-- 分页器 -->
               <div class="pagination">
-                <span class="pagination-info">显示 1-10 / 共 12,580 条</span>
-                <div class="pagination-pages">
-                  <button class="page-btn" title="上一页"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+                <div class="pagination-info">共 <strong>128</strong> 条记录，第 <strong>1</strong> / <strong>13</strong> 页</div>
+                <div class="pagination-controls">
+                  <select class="page-size-select">
+                    <option value="10" selected>10 条/页</option>
+                    <option value="20">20 条/页</option>
+                    <option value="50">50 条/页</option>
+                  </select>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
                   <button class="page-btn active">1</button>
                   <button class="page-btn">2</button>
                   <button class="page-btn">3</button>
                   <button class="page-btn">4</button>
                   <button class="page-btn">5</button>
-                  <span class="pagination-ellipsis">...</span>
-                  <button class="page-btn">1258</button>
-                  <button class="page-btn" title="下一页"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                  <span class="page-ellipsis">…</span>
+                  <button class="page-btn">13</button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+                  <div class="page-jumper">跳至<input type="text" value="1">页</div>
                 </div>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- ===== Tab 2: 知识库管理（注释标记，不显示） =====
-        <div class="tab-panel">
+        <div class="tab-panel" data-panel="libraries" style="display:none">
           <div class="grid grid-3">
             <div class="card card-hover">
               <div class="card-header">
                 <div class="card-title" style="font-family: var(--font-display); font-size: var(--text-lg);">产品知识库</div>
-                <div style="display: flex; gap: 4px;">
-                  <button class="row-action" title="编辑"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg></button>
-                  <button class="row-action" title="配置"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
-                  <button class="row-action danger" title="删除"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>
-                </div>
               </div>
               <div style="display: flex; gap: 8px; margin-bottom: 16px;">
-                <span class="tag tag-primary">产品技术</span>
+                <span class="tag tag-default">分类: 产品</span>
                 <span class="cls-tag cls-internal">内部</span>
               </div>
-              <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px;">
-                <div><div class="text-xs text-tertiary" style="margin-bottom: 2px;">条目数</div><div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">3,245</div></div>
-                <div><div class="text-xs text-tertiary" style="margin-bottom: 2px;">文档数</div><div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">1,820</div></div>
-                <div><div class="text-xs text-tertiary" style="margin-bottom: 2px;">QA对数</div><div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">486</div></div>
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); margin-bottom: 16px;">
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">条目数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">3,245</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">文档数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">1,820</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px;">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">QA对数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">456</div>
+                </div>
               </div>
               <div style="margin-bottom: 12px;">
                 <div style="display: flex; justify-content: space-between; margin-bottom: 6px;">
                   <span class="text-xs text-tertiary">向量化进度</span>
-                  <span class="text-xs" style="color: var(--accent-primary); font-weight: 600;">87%</span>
+                  <span class="text-xs" style="color: var(--accent-primary); font-weight: 600;">96%</span>
                 </div>
                 <div style="height: 4px; background: var(--bg-subtle); border-radius: 2px; overflow: hidden;">
-                  <div style="width: 87%; height: 100%; background: var(--accent-primary); border-radius: 2px;"></div>
+                  <div style="width: 96%; height: 100%; background: var(--accent-primary); border-radius: 2px;"></div>
                 </div>
               </div>
-              <div class="text-xs text-tertiary">最后更新: 2026-08-21 14:30</div>
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <div class="text-xs text-tertiary">最后更新: 2026-08-21</div>
+                <div style="display: flex; gap: 4px;">
+                  <button class="btn btn-ghost btn-sm">编辑</button>
+                  <button class="btn btn-ghost btn-sm">配置</button>
+                  <button class="btn btn-text btn-text-danger btn-sm">删除</button>
+                </div>
+              </div>
             </div>
             <div class="card card-hover">
               <div class="card-header">
                 <div class="card-title" style="font-family: var(--font-display); font-size: var(--text-lg);">技术文档库</div>
-                <div style="display: flex; gap: 4px;">
-                  <button class="row-action"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg></button>
-                  <button class="row-action"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/></svg></button>
-                  <button class="row-action danger"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/></svg></button>
-                </div>
               </div>
               <div style="display: flex; gap: 8px; margin-bottom: 16px;">
-                <span class="tag tag-primary">技术研发</span>
+                <span class="tag tag-default">分类: 技术</span>
                 <span class="cls-tag cls-internal">内部</span>
               </div>
-              <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px;">
-                <div><div class="text-xs text-tertiary">条目数</div><div class="font-semibold" style="font-family: var(--font-display);">2,890</div></div>
-                <div><div class="text-xs text-tertiary">文档数</div><div class="font-semibold" style="font-family: var(--font-display);">1,567</div></div>
-                <div><div class="text-xs text-tertiary">QA对数</div><div class="font-semibold" style="font-family: var(--font-display);">323</div></div>
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); margin-bottom: 16px;">
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">条目数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">2,890</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">文档数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">2,340</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px;">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">QA对数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">120</div>
+                </div>
+              </div>
+              <div style="margin-bottom: 12px;">
+                <div style="display: flex; justify-content: space-between; margin-bottom: 6px;">
+                  <span class="text-xs text-tertiary">向量化进度</span>
+                  <span class="text-xs" style="color: var(--accent-primary); font-weight: 600;">88%</span>
+                </div>
+                <div style="height: 4px; background: var(--bg-subtle); border-radius: 2px; overflow: hidden;">
+                  <div style="width: 88%; height: 100%; background: var(--accent-primary); border-radius: 2px;"></div>
+                </div>
+              </div>
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <div class="text-xs text-tertiary">最后更新: 2026-08-20</div>
+                <div style="display: flex; gap: 4px;">
+                  <button class="btn btn-ghost btn-sm">编辑</button>
+                  <button class="btn btn-ghost btn-sm">配置</button>
+                  <button class="btn btn-text btn-text-danger btn-sm">删除</button>
+                </div>
+              </div>
+            </div>
+            <div class="card card-hover">
+              <div class="card-header">
+                <div class="card-title" style="font-family: var(--font-display); font-size: var(--text-lg);">规章制度库</div>
+              </div>
+              <div style="display: flex; gap: 8px; margin-bottom: 16px;">
+                <span class="tag tag-default">分类: 制度</span>
+                <span class="cls-tag cls-confidential">机密</span>
+              </div>
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); margin-bottom: 16px;">
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">条目数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">1,560</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">文档数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">980</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px;">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">QA对数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">210</div>
+                </div>
               </div>
               <div style="margin-bottom: 12px;">
                 <div style="display: flex; justify-content: space-between; margin-bottom: 6px;">
@@ -903,106 +974,318 @@
                   <div style="width: 72%; height: 100%; background: var(--accent-primary); border-radius: 2px;"></div>
                 </div>
               </div>
-              <div class="text-xs text-tertiary">最后更新: 2026-08-17 10:15</div>
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <div class="text-xs text-tertiary">最后更新: 2026-08-19</div>
+                <div style="display: flex; gap: 4px;">
+                  <button class="btn btn-ghost btn-sm">编辑</button>
+                  <button class="btn btn-ghost btn-sm">配置</button>
+                  <button class="btn btn-text btn-text-danger btn-sm">删除</button>
+                </div>
+              </div>
             </div>
             <div class="card card-hover">
               <div class="card-header">
-                <div class="card-title" style="font-family: var(--font-display); font-size: var(--text-lg);">规章制度库</div>
-                <div style="display: flex; gap: 4px;">
-                  <button class="row-action"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4Z"/></svg></button>
-                  <button class="row-action"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/></svg></button>
-                  <button class="row-action danger"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/></svg></button>
-                </div>
+                <div class="card-title" style="font-family: var(--font-display); font-size: var(--text-lg);">客户服务库</div>
               </div>
               <div style="display: flex; gap: 8px; margin-bottom: 16px;">
-                <span class="tag tag-warning">合规制度</span>
-                <span class="cls-tag cls-confidential">机密</span>
+                <span class="tag tag-default">分类: 客服</span>
+                <span class="cls-tag cls-internal">内部</span>
               </div>
-              <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px;">
-                <div><div class="text-xs text-tertiary">条目数</div><div class="font-semibold" style="font-family: var(--font-display);">1,560</div></div>
-                <div><div class="text-xs text-tertiary">文档数</div><div class="font-semibold" style="font-family: var(--font-display);">890</div></div>
-                <div><div class="text-xs text-tertiary">QA对数</div><div class="font-semibold" style="font-family: var(--font-display);">201</div></div>
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); margin-bottom: 16px;">
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">条目数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">2,134</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">文档数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">1,456</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px;">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">QA对数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">340</div>
+                </div>
               </div>
               <div style="margin-bottom: 12px;">
                 <div style="display: flex; justify-content: space-between; margin-bottom: 6px;">
                   <span class="text-xs text-tertiary">向量化进度</span>
-                  <span class="text-xs" style="color: var(--accent-primary); font-weight: 600;">95%</span>
+                  <span class="text-xs" style="color: var(--accent-primary); font-weight: 600;">91%</span>
                 </div>
                 <div style="height: 4px; background: var(--bg-subtle); border-radius: 2px; overflow: hidden;">
-                  <div style="width: 95%; height: 100%; background: var(--accent-primary); border-radius: 2px;"></div>
+                  <div style="width: 91%; height: 100%; background: var(--accent-primary); border-radius: 2px;"></div>
                 </div>
               </div>
-              <div class="text-xs text-tertiary">最后更新: 2026-08-19 16:45</div>
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <div class="text-xs text-tertiary">最后更新: 2026-08-18</div>
+                <div style="display: flex; gap: 4px;">
+                  <button class="btn btn-ghost btn-sm">编辑</button>
+                  <button class="btn btn-ghost btn-sm">配置</button>
+                  <button class="btn btn-text btn-text-danger btn-sm">删除</button>
+                </div>
+              </div>
+            </div>
+            <div class="card card-hover">
+              <div class="card-header">
+                <div class="card-title" style="font-family: var(--font-display); font-size: var(--text-lg);">人力资源库</div>
+              </div>
+              <div style="display: flex; gap: 8px; margin-bottom: 16px;">
+                <span class="tag tag-default">分类: 人事</span>
+                <span class="cls-tag cls-public">公开</span>
+              </div>
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); margin-bottom: 16px;">
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">条目数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">951</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">文档数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">620</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px;">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">QA对数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">89</div>
+                </div>
+              </div>
+              <div style="margin-bottom: 12px;">
+                <div style="display: flex; justify-content: space-between; margin-bottom: 6px;">
+                  <span class="text-xs text-tertiary">向量化进度</span>
+                  <span class="text-xs" style="color: var(--accent-primary); font-weight: 600;">65%</span>
+                </div>
+                <div style="height: 4px; background: var(--bg-subtle); border-radius: 2px; overflow: hidden;">
+                  <div style="width: 65%; height: 100%; background: var(--accent-primary); border-radius: 2px;"></div>
+                </div>
+              </div>
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <div class="text-xs text-tertiary">最后更新: 2026-08-17</div>
+                <div style="display: flex; gap: 4px;">
+                  <button class="btn btn-ghost btn-sm">编辑</button>
+                  <button class="btn btn-ghost btn-sm">配置</button>
+                  <button class="btn btn-text btn-text-danger btn-sm">删除</button>
+                </div>
+              </div>
+            </div>
+            <div class="card card-hover">
+              <div class="card-header">
+                <div class="card-title" style="font-family: var(--font-display); font-size: var(--text-lg);">供应商管理</div>
+              </div>
+              <div style="display: flex; gap: 8px; margin-bottom: 16px;">
+                <span class="tag tag-default">分类: 采购</span>
+                <span class="cls-tag cls-internal">内部</span>
+              </div>
+              <div style="display: grid; grid-template-columns: repeat(3, 1fr); margin-bottom: 16px;">
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">条目数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">798</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px; border-right: 1px solid var(--border-subtle);">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">文档数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">520</div>
+                </div>
+                <div style="text-align: center; padding: 0 8px;">
+                  <div class="text-xs text-tertiary" style="margin-bottom: 4px;">QA对数</div>
+                  <div class="font-semibold" style="font-family: var(--font-display); font-size: var(--text-md);">45</div>
+                </div>
+              </div>
+              <div style="margin-bottom: 12px;">
+                <div style="display: flex; justify-content: space-between; margin-bottom: 6px;">
+                  <span class="text-xs text-tertiary">向量化进度</span>
+                  <span class="text-xs" style="color: var(--accent-primary); font-weight: 600;">58%</span>
+                </div>
+                <div style="height: 4px; background: var(--bg-subtle); border-radius: 2px; overflow: hidden;">
+                  <div style="width: 58%; height: 100%; background: var(--accent-primary); border-radius: 2px;"></div>
+                </div>
+              </div>
+              <div style="display: flex; justify-content: space-between; align-items: center;">
+                <div class="text-xs text-tertiary">最后更新: 2026-08-16</div>
+                <div style="display: flex; gap: 4px;">
+                  <button class="btn btn-ghost btn-sm">编辑</button>
+                  <button class="btn btn-ghost btn-sm">配置</button>
+                  <button class="btn btn-text btn-text-danger btn-sm">删除</button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
-        -->
 
-        <!-- ===== Tab 3: 问答对（注释标记，不显示） =====
-        <div class="tab-panel">
-          <div style="display: flex; gap: 16px; height: calc(100vh - 280px);">
-            <div style="width: 400px; flex-shrink: 0; display: flex; flex-direction: column; gap: 12px;">
+        <div class="tab-panel" data-panel="qa" style="display:none">
+          <div style="display: flex; gap: 16px; min-height: calc(100vh - 280px);">
+            <!-- 左侧: QA 列表 -->
+            <div style="width: 40%; flex-shrink: 0; display: flex; flex-direction: column; gap: 12px;">
               <div class="search-box">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-tertiary); flex-shrink: 0;"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
                 <input type="text" placeholder="搜索问答...">
               </div>
-              <div style="display: flex; flex-direction: column; gap: 8px; overflow-y: auto;">
-                <div class="card card-hover" style="padding: 16px; cursor: pointer; border-color: var(--accent-primary-border); box-shadow: var(--shadow-sm);">
-                  <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 6px; font-size: var(--text-md);">如何申请产品质量检验？</div>
-                  <div class="text-sm text-secondary line-clamp-2">产品质量检验需提交申请表至质检部门，附上产品批次号与生产日期，质检部门将在 3 个工作日内完成审核并安排检验。</div>
-                  <div style="display: flex; gap: 4px; margin-top: 8px;">
-                    <span class="tag tag-primary">产品质量</span>
-                    <span class="tag tag-default">SOP</span>
+              <div style="display: flex; flex-direction: column; gap: 8px; overflow-y: auto; flex: 1;">
+                <div class="card" style="padding: 16px; cursor: pointer; border-left: 3px solid var(--accent-primary); background: var(--accent-primary-soft);">
+                  <div class="line-clamp-2" style="font-size: var(--text-md); font-weight: var(--font-medium); color: var(--text-primary); margin-bottom: 6px;">产品质量检验的标准流程是什么？</div>
+                  <div class="truncate text-sm text-tertiary" style="margin-bottom: 8px;">产品质量检验分为来料检验、过程检验、成品检验和出厂检验四个阶段...</div>
+                  <div style="display: flex; gap: 4px;">
+                    <span class="tag tag-default">产品质量</span>
                   </div>
                 </div>
-                <div class="card card-hover" style="padding: 16px; cursor: pointer;">
-                  <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 6px; font-size: var(--text-md);">供应商评估的标准是什么？</div>
-                  <div class="text-sm text-secondary line-clamp-2">供应商评估从质量体系、交付能力、价格竞争力、技术实力、服务响应五个维度进行评分，总分 100 分，80 分以上为合格供应商。</div>
-                  <div style="display: flex; gap: 4px; margin-top: 8px;">
-                    <span class="tag tag-primary">供应商</span>
-                    <span class="tag tag-default">评估</span>
+                <div class="card" style="padding: 16px; cursor: pointer;">
+                  <div class="line-clamp-2" style="font-size: var(--text-md); font-weight: var(--font-medium); color: var(--text-primary); margin-bottom: 6px;">数据安全管理规定中关于密级分类的要求？</div>
+                  <div class="truncate text-sm text-tertiary" style="margin-bottom: 8px;">根据数据安全管理规定，信息密级分为公开、内部、机密、秘密四级...</div>
+                  <div style="display: flex; gap: 4px;">
+                    <span class="tag tag-default">合规制度</span>
                   </div>
                 </div>
-                <div class="card card-hover" style="padding: 16px; cursor: pointer;">
-                  <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 6px; font-size: var(--text-md);">数据安全管理规范的核心要求？</div>
-                  <div class="text-sm text-secondary line-clamp-2">数据安全管理规范要求全员遵守数据分级分类、访问权限最小化、操作审计追溯三大原则，确保企业数据资产安全合规。</div>
-                  <div style="display: flex; gap: 4px; margin-top: 8px;">
-                    <span class="tag tag-warning">合规</span>
-                    <span class="cls-tag cls-confidential">机密</span>
+                <div class="card" style="padding: 16px; cursor: pointer;">
+                  <div class="line-clamp-2" style="font-size: var(--text-md); font-weight: var(--font-medium); color: var(--text-primary); margin-bottom: 6px;">供应商评估流程包含哪些步骤？</div>
+                  <div class="truncate text-sm text-tertiary" style="margin-bottom: 8px;">供应商评估包含资质审查、实地考察、样品测试、综合评分四个主要步骤...</div>
+                  <div style="display: flex; gap: 4px;">
+                    <span class="tag tag-default">供应商</span>
                   </div>
+                </div>
+                <div class="card" style="padding: 16px; cursor: pointer;">
+                  <div class="line-clamp-2" style="font-size: var(--text-md); font-weight: var(--font-medium); color: var(--text-primary); margin-bottom: 6px;">新员工入职需要办理哪些手续？</div>
+                  <div class="truncate text-sm text-tertiary" style="margin-bottom: 8px;">新员工入职需办理入职登记、签订劳动合同、领取办公用品、参加入职培训...</div>
+                  <div style="display: flex; gap: 4px;">
+                    <span class="tag tag-default">人事</span>
+                  </div>
+                </div>
+                <div class="card" style="padding: 16px; cursor: pointer;">
+                  <div class="line-clamp-2" style="font-size: var(--text-md); font-weight: var(--font-medium); color: var(--text-primary); margin-bottom: 6px;">客户投诉处理的标准话术是什么？</div>
+                  <div class="truncate text-sm text-tertiary" style="margin-bottom: 8px;">客户投诉处理应遵循'倾听-确认-致歉-解决-回访'五步法...</div>
+                  <div style="display: flex; gap: 4px;">
+                    <span class="tag tag-default">客服</span>
+                  </div>
+                </div>
+                <div class="card" style="padding: 16px; cursor: pointer;">
+                  <div class="line-clamp-2" style="font-size: var(--text-md); font-weight: var(--font-medium); color: var(--text-primary); margin-bottom: 6px;">代码审查需要关注哪些重点？</div>
+                  <div class="truncate text-sm text-tertiary" style="margin-bottom: 8px;">代码审查重点关注安全性、性能、可读性、测试覆盖率和文档完整性...</div>
+                  <div style="display: flex; gap: 4px;">
+                    <span class="tag tag-default">技术</span>
+                  </div>
+                </div>
+              </div>
+              <div class="pagination">
+                <div class="pagination-info">共 <strong>86</strong> 条记录，第 <strong>1</strong> / <strong>9</strong> 页</div>
+                <div class="pagination-controls">
+                  <select class="page-size-select">
+                    <option value="10">10 条/页</option>
+                    <option value="20" selected>20 条/页</option>
+                    <option value="50">50 条/页</option>
+                  </select>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+                  <button class="page-btn active">1</button>
+                  <button class="page-btn">2</button>
+                  <button class="page-btn">3</button>
+                  <button class="page-btn">4</button>
+                  <button class="page-btn">5</button>
+                  <span class="page-ellipsis">…</span>
+                  <button class="page-btn">9</button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+                  <div class="page-jumper">跳至<input type="text" value="1">页</div>
                 </div>
               </div>
             </div>
+            <!-- 右侧: QA 详情 -->
             <div class="card" style="flex: 1; padding: 24px; display: flex; flex-direction: column;">
               <div style="margin-bottom: 20px;">
                 <div class="text-xs text-tertiary" style="margin-bottom: 6px;">问题</div>
-                <div style="font-family: var(--font-display); font-size: var(--text-lg); font-weight: 600; color: var(--text-primary);">如何申请产品质量检验？</div>
+                <div style="font-size: var(--text-lg); font-weight: var(--font-semibold); color: var(--text-primary);">产品质量检验的标准流程是什么？</div>
               </div>
               <div style="margin-bottom: 20px;">
                 <div class="text-xs text-tertiary" style="margin-bottom: 6px;">答案</div>
-                <div style="color: var(--text-secondary); line-height: 1.7;">产品质量检验需提交申请表至质检部门，附上产品批次号与生产日期，质检部门将在 3 个工作日内完成审核并安排检验。检验完成后出具检验报告，报告有效期为 6 个月。如对检验结果有异议，可在 5 个工作日内申请复检。</div>
+                <div style="font-size: var(--text-md); color: var(--text-secondary); line-height: 1.7;">
+                  <p style="margin-bottom: 12px;">产品质量检验分为来料检验、过程检验、成品检验和出厂检验四个阶段，每个阶段承担不同的质量把控职责。</p>
+                  <p style="margin-bottom: 12px;">来料检验阶段主要对原材料、外协件进行入库前的质量把关，确保不符合要求的物料不进入生产环节；过程检验阶段在生产过程中对各工序进行抽检和巡检，及时发现和纠正生产偏差。</p>
+                  <p>成品检验阶段对完成全部生产工序的产品进行最终检测，出厂检验阶段则在产品交付前进行最终确认，确保交付产品完全符合质量标准和客户要求。每个阶段均需出具相应的检验报告并存档备查。</p>
+                </div>
               </div>
               <div style="margin-bottom: 20px;">
                 <div class="text-xs text-tertiary" style="margin-bottom: 8px;">关联文档</div>
                 <div style="display: flex; flex-direction: column; gap: 6px;">
-                  <div style="display: flex; align-items: center; gap: 8px; padding: 8px 12px; border: 1px solid var(--border-default); border-radius: var(--radius-md); cursor: pointer;">
-                    <span class="file-type-icon file-type-pdf" style="width: 20px; height: 20px;"><svg viewBox="0 0 24 24" style="width:10px;height:10px;"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/></svg></span>
-                    <span class="text-sm text-primary">产品质量检验标准SOP.pdf</span>
+                  <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border: 1px solid var(--border-default); border-radius: var(--radius-md); cursor: pointer;">
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                      <span class="file-type-icon file-type-pdf" style="width: 20px; height: 20px;"><svg viewBox="0 0 24 24" style="width:10px;height:10px;"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg></span>
+                      <span class="text-sm text-primary">产品质量检验标准SOP.pdf</span>
+                    </div>
+                    <span class="cls-tag cls-internal">内部</span>
+                  </div>
+                  <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; border: 1px solid var(--border-default); border-radius: var(--radius-md); cursor: pointer;">
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                      <span class="file-type-icon file-type-pdf" style="width: 20px; height: 20px;"><svg viewBox="0 0 24 24" style="width:10px;height:10px;"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/></svg></span>
+                      <span class="text-sm text-primary">质量管理体系手册.pdf</span>
+                    </div>
+                    <span class="cls-tag cls-confidential">机密</span>
                   </div>
                 </div>
               </div>
-              <div style="margin-top: auto;">
-                <div style="display: flex; gap: 8px; justify-content: flex-end;">
-                  <button class="btn btn-ghost btn-sm">取消</button>
-                  <button class="btn btn-primary btn-sm">保存修改</button>
-                </div>
+              <div style="margin-top: auto; display: flex; gap: 8px; justify-content: flex-end;">
+                <button class="btn btn-ghost btn-sm">编辑</button>
+                <button class="btn btn-primary btn-sm">保存修改</button>
               </div>
             </div>
           </div>
         </div>
-        -->
       </main>
     </div>
   </div>
+  <script>
+document.querySelectorAll('.tab-item').forEach(tab => {
+  tab.addEventListener('click', function() {
+    document.querySelectorAll('.tab-item').forEach(t => t.classList.remove('active'));
+    this.classList.add('active');
+    const target = this.getAttribute('data-tab');
+    document.querySelectorAll('.tab-panel').forEach(p => {
+      p.style.display = p.getAttribute('data-panel') === target ? 'block' : 'none';
+    });
+  });
+});
+</script>
+
+<script>
+(function () {
+  'use strict';
+  var sidebar = document.querySelector('.sidebar');
+  var btn = document.querySelector('.sidebar-collapse-btn');
+  if (!sidebar || !btn) return;
+  var STORAGE_KEY = 'rag-v2-sidebar-collapsed';
+  function setCollapsed(c) {
+    sidebar.classList.toggle('collapsed', c);
+    try { localStorage.setItem(STORAGE_KEY, c ? '1' : '0'); } catch (e) {}
+  }
+  btn.addEventListener('click', function () {
+    setCollapsed(!sidebar.classList.contains('collapsed'));
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === '1') setCollapsed(true);
+  } catch (e) {}
+})();
+</script>
+
+
+<script>
+(function () {
+  'use strict';
+  var btn = document.getElementById('themeToggleBtn');
+  var icon = document.getElementById('themeToggleIcon');
+  if (!btn) return;
+  var STORAGE_KEY = 'v2-theme';
+  function applyTheme(dark) {
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    document.documentElement.classList.add('theme-transition');
+    setTimeout(function () { document.documentElement.classList.remove('theme-transition'); }, 350);
+    if (icon) {
+      icon.innerHTML = dark
+        ? '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/>'
+        : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
+    }
+    btn.title = dark ? '切换浅色模式' : '切换深色模式';
+  }
+  btn.addEventListener('click', function () {
+    var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    applyTheme(!dark);
+    try { localStorage.setItem(STORAGE_KEY, dark ? 'light' : 'dark'); } catch (e) {}
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === 'dark') applyTheme(true);
+  } catch (e) {}
+})();
+</script>
+
 </body>
 </html>

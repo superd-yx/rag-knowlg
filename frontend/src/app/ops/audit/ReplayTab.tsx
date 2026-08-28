@@ -2,9 +2,12 @@
 import React, { useEffect, useState, useCallback, memo } from 'react';
 import {
   Card, Row, Col, Tabs, Table, Button, Select, DatePicker, Timeline, Tag, Drawer, Empty, message,
-  Descriptions, Typography,
+  Descriptions, Typography, Slider, Space, Tooltip,
 } from 'antd';
-import { ReloadOutlined, SearchOutlined, ClockCircleOutlined } from '@ant-design/icons';
+import {
+  ReloadOutlined, SearchOutlined, ClockCircleOutlined,
+  StepBackwardOutlined, CaretRightOutlined, PauseOutlined, StepForwardOutlined,
+} from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { fmtTime } from '@/lib/time';
 import { opsApi } from '@/services/api';
@@ -120,6 +123,11 @@ export default function ReplayTab() {
   const [detailOpen, setDetailOpen] = useState(false);
   const [currentDetail, setCurrentDetail] = useState<any>(null);
 
+  // 播放控制：当前高亮索引 / 是否播放 / 播放速度（每秒步数）
+  const [playIndex, setPlayIndex] = useState(-1);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playSpeed, setPlaySpeed] = useState(1);
+
   const fetchUsers = useCallback(async () => {
     try {
       const res = await opsApi.getReplayActiveUsers({ limit: 200 });
@@ -161,6 +169,52 @@ export default function ReplayTab() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
+
+  // 新数据加载时重置播放位置
+  useEffect(() => {
+    setPlayIndex(-1);
+    setIsPlaying(false);
+  }, [replayItems]);
+
+  // 播放推进：按速度每秒前进一步，到末尾自动停止
+  useEffect(() => {
+    if (!isPlaying || replayItems.length === 0) return;
+    const id = setInterval(() => {
+      setPlayIndex((prev) => {
+        const next = prev + 1;
+        if (next >= replayItems.length) {
+          setIsPlaying(false);
+          return replayItems.length - 1;
+        }
+        return next;
+      });
+    }, Math.max(200, Math.round(1000 / playSpeed)));
+    return () => clearInterval(id);
+  }, [isPlaying, playSpeed, replayItems]);
+
+  const togglePlay = () => {
+    if (replayItems.length === 0) {
+      message.warning('请先查询回放数据');
+      return;
+    }
+    if (!isPlaying) {
+      // 从末尾继续时回到起点
+      if (playIndex >= replayItems.length - 1) setPlayIndex(-1);
+      setIsPlaying(true);
+    } else {
+      setIsPlaying(false);
+    }
+  };
+
+  const stepPlay = (dir: 1 | -1) => {
+    setIsPlaying(false);
+    setPlayIndex((prev) => {
+      const next = prev + dir;
+      if (next < 0) return replayItems.length > 0 ? 0 : -1;
+      if (next >= replayItems.length) return replayItems.length - 1;
+      return next;
+    });
+  };
 
   const onQueryByUser = async () => {
     if (!selectedUserId) {
@@ -303,7 +357,7 @@ export default function ReplayTab() {
                         rowKey={(r) => `${r.ip_address}_${r.user_agent}`.slice(0, 64)}
                         dataSource={sessions}
                         loading={sessionsLoading}
-                        pagination={{ pageSize: 10, size: 'small' }}
+                        pagination={{ pageSize: 10, size: 'small', showSizeChanger: true, showQuickJumper: true, showTotal: (total, range) => `共 ${total} 条，第 ${Math.ceil(range[1]/10)}/${Math.ceil(total/10)} 页`, pageSizeOptions: ['10', '20', '50'] }}
                         onRow={(r) => ({ onClick: () => onQueryBySession(r), style: { cursor: 'pointer' } })}
                         columns={[
                           { title: 'IP', dataIndex: 'ip_address', key: 'ip_address', width: 110 },
@@ -355,31 +409,99 @@ export default function ReplayTab() {
                     ))}
                   </div>
                 </div>
+
+                {/* 播放控制条：⏮ ▶/⏸ ⏭ + 速度 + 进度条（对齐设计稿 .replay-control） */}
+                <div className="replay-control" style={{ marginBottom: 16 }}>
+                  <Space size="small">
+                    <Tooltip title="上一步">
+                      <Button
+                        size="small" icon={<StepBackwardOutlined />}
+                        onClick={() => stepPlay(-1)}
+                        disabled={replayItems.length === 0}
+                        aria-label="上一步"
+                      />
+                    </Tooltip>
+                    <Tooltip title={isPlaying ? '暂停' : '播放'}>
+                      <Button
+                        size="small" type="primary"
+                        icon={isPlaying ? <PauseOutlined /> : <CaretRightOutlined />}
+                        onClick={togglePlay}
+                        disabled={replayItems.length === 0}
+                        aria-label={isPlaying ? '暂停' : '播放'}
+                      />
+                    </Tooltip>
+                    <Tooltip title="下一步">
+                      <Button
+                        size="small" icon={<StepForwardOutlined />}
+                        onClick={() => stepPlay(1)}
+                        disabled={replayItems.length === 0}
+                        aria-label="下一步"
+                      />
+                    </Tooltip>
+                  </Space>
+                  <Select
+                    className="replay-speed"
+                    size="small"
+                    bordered={false}
+                    style={{ width: 70 }}
+                    value={playSpeed}
+                    onChange={setPlaySpeed}
+                    options={[
+                      { label: '1x', value: 1 },
+                      { label: '2x', value: 2 },
+                      { label: '4x', value: 4 },
+                    ]}
+                    aria-label="播放速度"
+                  />
+                  <div className="replay-progress" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <Slider
+                      style={{ margin: '0 4px', flex: 1 }}
+                      min={0}
+                      max={Math.max(0, replayItems.length - 1)}
+                      value={Math.max(0, playIndex)}
+                      onChange={(v) => { setIsPlaying(false); setPlayIndex(v); }}
+                      tooltip={{ formatter: (v) => `${v + 1} / ${replayItems.length}` }}
+                      aria-label="回放进度"
+                    />
+                    <Text type="secondary" className="replay-time" style={{ width: 150, textAlign: 'right' }}>
+                      第 {Math.max(0, playIndex) + 1} / {replayItems.length} 条
+                      {playIndex >= 0 && replayItems[playIndex] ? ` · ${fmtTime(replayItems[playIndex].created_at, 'HH:mm:ss')}` : ''}
+                    </Text>
+                  </div>
+                </div>
+
                 <div style={{ maxHeight: 500, overflow: 'auto' }}>
                   <Timeline
-                    items={replayItems.map((item, idx) => ({
-                      key: idx,
-                      color: statusColor(item.status) === 'green' ? 'green' : statusColor(item.status) === 'red' ? 'red' : 'blue',
-                      children: (
-                        <div
-                          style={{ cursor: 'pointer', padding: 4 }}
-                          onClick={() => showDetail(item)}
-                        >
-                          <span style={{ color: '#999', marginRight: 8 }}>
-                            {fmtTime(item.created_at)}
-                          </span>
-                          <Tag style={{ marginRight: 4 }}>{item.action}</Tag>
-                          {item.resource_type && <Tag color="blue">{item.resource_type}</Tag>}
-                          <Tag color={statusColor(item.status)}>{item.status || '-'}</Tag>
-                          {item.duration_ms != null && (
-                            <span style={{ color: '#999', marginLeft: 8, fontSize: 12 }}>{item.duration_ms}ms</span>
-                          )}
-                          <div style={{ color: '#666', fontSize: 12, marginTop: 2 }}>
-                            {item.method} {item.path}
+                    items={replayItems.map((item, idx) => {
+                      const isActive = idx === playIndex;
+                      return {
+                        key: idx,
+                        color: isActive ? '#1677ff' : (statusColor(item.status) === 'green' ? 'green' : statusColor(item.status) === 'red' ? 'red' : 'blue'),
+                        children: (
+                          <div
+                            style={{
+                              cursor: 'pointer', padding: 4, borderRadius: 4,
+                              background: isActive ? '#e6f4ff' : undefined,
+                              borderLeft: isActive ? '3px solid #1677ff' : '3px solid transparent',
+                            }}
+                            onClick={() => { setPlayIndex(idx); setIsPlaying(false); showDetail(item); }}
+                          >
+                            <span style={{ color: '#999', marginRight: 8 }}>
+                              {fmtTime(item.created_at)}
+                            </span>
+                            <Tag style={{ marginRight: 4 }}>{item.action}</Tag>
+                            {item.resource_type && <Tag color="blue">{item.resource_type}</Tag>}
+                            <Tag color={statusColor(item.status)}>{item.status || '-'}</Tag>
+                            {item.duration_ms != null && (
+                              <span style={{ color: '#999', marginLeft: 8, fontSize: 12 }}>{item.duration_ms}ms</span>
+                            )}
+                            <div style={{ color: '#666', fontSize: 12, marginTop: 2 }}>
+                              {item.method} {item.path}
+                            </div>
                           </div>
-                        </div>
-                      ),
-                    }))}
+                        ),
+                      };
+                    })}
                   />
                 </div>
               </>

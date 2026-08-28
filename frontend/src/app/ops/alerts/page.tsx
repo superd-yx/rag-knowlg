@@ -1,21 +1,23 @@
 'use client';
 import React, { useEffect, useState } from 'react';
-import { Card, Table, Tag, Statistic, Row, Col, Select, Button, Space, message, Empty, Tooltip, Modal, Input, Popconfirm } from 'antd';
-import { ReloadOutlined, WarningOutlined, CheckCircleOutlined, AlertOutlined, SafetyOutlined, InfoCircleOutlined, HistoryOutlined } from '@ant-design/icons';
+import { Card, Table, Tag, Select, Button, Space, message, Empty, Modal, Input, Popconfirm, Form, Alert } from 'antd';
+import { ReloadOutlined, HistoryOutlined, ExperimentOutlined } from '@ant-design/icons';
 import { opsApi } from '@/services/api';
 
-const SEVERITY_MAP: Record<string, { color: string; text: string }> = {
-  critical: { color: 'red', text: '严重' },
-  warning: { color: 'orange', text: '警告' },
-  info: { color: 'blue', text: '信息' },
+const SEVERITY_PILL: Record<string, { cls: string; text: string }> = {
+  critical: { cls: 'error', text: '严重' },
+  warning: { cls: 'warning', text: '重要' },
+  info: { cls: 'info', text: '信息' },
 };
 
-const STATUS_MAP: Record<string, { color: string; text: string }> = {
-  open: { color: 'red', text: '未处理' },
-  acknowledged: { color: 'orange', text: '已确认' },
-  resolved: { color: 'green', text: '已解决' },
-  active: { color: 'red', text: '活跃' },
-  suppressed: { color: 'default', text: '已抑制' },
+const STATUS_PILL: Record<string, { cls: string; text: string }> = {
+  open: { cls: 'warning', text: '未处理' },
+  unresolved: { cls: 'warning', text: '未处理' },
+  pending: { cls: 'warning', text: '未处理' },
+  active: { cls: 'warning', text: '未处理' },
+  acknowledged: { cls: 'info', text: '处理中' },
+  resolved: { cls: 'success', text: '已解决' },
+  suppressed: { cls: 'muted', text: '已抑制' },
 };
 
 const SOURCE_MAP: Record<string, { color: string; text: string }> = {
@@ -44,14 +46,10 @@ export default function AlertCenterPage() {
   const [historyData, setHistoryData] = useState<any[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
 
-  const StatisticTitle: React.FC<{ title: string; tip: string }> = ({ title, tip }) => (
-    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-      {title}
-      <Tooltip title={tip}>
-        <InfoCircleOutlined style={{ color: '#999', fontSize: 12 }} />
-      </Tooltip>
-    </div>
-  );
+  // 测试告警表单
+  const [testModalOpen, setTestModalOpen] = useState(false);
+  const [testForm] = Form.useForm();
+  const [testSubmitting, setTestSubmitting] = useState(false);
 
   const fetchData = async () => {
     setLoading(true);
@@ -112,6 +110,27 @@ export default function AlertCenterPage() {
     }
   };
 
+  const confirmTestAlert = async () => {
+    try {
+      const values = await testForm.validateFields();
+      setTestSubmitting(true);
+      await opsApi.testAlert({
+        severity: values.severity,
+        title: values.title,
+        content: values.content,
+        source_service: values.source_service,
+      });
+      message.success('测试告警已推送到 Alertmanager，1-2 秒后刷新列表查看');
+      setTestModalOpen(false);
+      testForm.resetFields();
+    } catch (err: any) {
+      if (err?.errorFields) return; // 表单校验失败
+      message.error(err.response?.data?.detail || '触发测试告警失败');
+    } finally {
+      setTestSubmitting(false);
+    }
+  };
+
   const columns = [
     {
       title: '来源',
@@ -131,8 +150,8 @@ export default function AlertCenterPage() {
       key: 'severity',
       width: 90,
       render: (v: string) => {
-        const info = SEVERITY_MAP[v] || { color: 'default', text: v };
-        return <Tag color={info.color}>{info.text}</Tag>;
+        const info = SEVERITY_PILL[v] || { cls: 'default', text: v };
+        return <span className={`tag-pill ${info.cls}`}>{info.text}</span>;
       },
     },
     {
@@ -143,8 +162,8 @@ export default function AlertCenterPage() {
       render: (v: string, r: any) => {
         // prometheus 来源用 state（active/suppressed），audit 来源用 status
         const st = v || r.state;
-        const info = STATUS_MAP[st] || { color: 'default', text: st };
-        return <Tag color={info.color}>{info.text}</Tag>;
+        const info = STATUS_PILL[st] || { cls: 'default', text: st };
+        return <span className={`pill-status ${info.cls}`}>{info.text}</span>;
       },
     },
     { title: '摘要', dataIndex: 'summary', key: 'summary', ellipsis: true,
@@ -170,18 +189,13 @@ export default function AlertCenterPage() {
         const isHandled = (r.source === 'audit' && r.status === 'resolved') || (r.source === 'prometheus' && r.state === 'suppressed');
         if (isHandled) {
           return (
-            <Button
-              type="text"
-              size="small"
-              icon={<HistoryOutlined />}
-              onClick={() => handleViewHistory(r)}
-            >
-              历史
-            </Button>
+            <button type="button" className="btn-text" onClick={() => handleViewHistory(r)}>
+              <HistoryOutlined /> 历史
+            </button>
           );
         }
         return (
-          <Space size="small">
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
             {!(r.source === 'audit' && r.status === 'acknowledged') && (
               <Popconfirm
                 title="确认该告警？"
@@ -189,127 +203,97 @@ export default function AlertCenterPage() {
                 okText="确定"
                 cancelText="取消"
               >
-                <Button type="text" size="small" style={{ color: '#faad14' }}>确认</Button>
+                <button type="button" className="btn-text" style={{ color: '#b7791f' }}>确认</button>
               </Popconfirm>
             )}
-            <Button
-              type="text"
-              size="small"
-              danger
-              onClick={() => handleResolve(r, 'resolve')}
-            >
+            <button type="button" className="btn-text" style={{ color: '#b91c1c' }} onClick={() => handleResolve(r, 'resolve')}>
               消除
-            </Button>
-            <Button
-              type="text"
-              size="small"
-              icon={<HistoryOutlined />}
-              onClick={() => handleViewHistory(r)}
-            />
-          </Space>
+            </button>
+            <button type="button" className="btn-text" onClick={() => handleViewHistory(r)}>
+              <HistoryOutlined /> 历史
+            </button>
+          </div>
         );
       },
     },
   ];
 
-  const health = data?.system_health;
+  const items = data?.items || [];
+  // 统计块优先读后端聚合的 data.stats（全量口径），缺失时降级用当前页 items 估算
+  const stats = data?.stats || {};
+  const criticalCount = stats.critical ?? items.filter((a: any) => (a.severity || '') === 'critical').length;
+  const warningCount = stats.warning ?? items.filter((a: any) => (a.severity || '') === 'warning').length;
+  const infoCount = stats.info ?? items.filter((a: any) => (a.severity || '') === 'info').length;
+  const todayCount = stats.today_new ?? items.filter((a: any) => {
+    const t = a.starts_at || a.created_at;
+    if (!t) return false;
+    const d = new Date(t);
+    const n = new Date();
+    return d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate();
+  }).length;
 
   return (
     <div>
-      <Row gutter={16} style={{ marginBottom: 16 }}>
-        <Col span={4}>
-          <Card>
-            <Statistic
-              title={<StatisticTitle title="活跃告警" tip="Prometheus + 审计异常中非 info 级别且未处理的数量（info 信息类告警不计入）" />}
-              value={data?.active_total ?? 0}
-              valueStyle={{ color: (data?.active_total ?? 0) > 0 ? '#ff4d4f' : '#52c41a' }}
-              prefix={<AlertOutlined />}
-            />
-          </Card>
-        </Col>
-        <Col span={4}>
-          <Card>
-            <Statistic
-              title={<StatisticTitle title="Prometheus" tip="Alertmanager 活跃告警数量" />}
-              value={data?.prometheus_alerts_count ?? 0}
-              prefix={<WarningOutlined />}
-            />
-          </Card>
-        </Col>
-        <Col span={4}>
-          <Card>
-            <Statistic
-              title={<StatisticTitle title="审计异常" tip="审计规则触发的异常告警数量" />}
-              value={data?.audit_anomalies_count ?? 0}
-              prefix={<SafetyOutlined />}
-            />
-          </Card>
-        </Col>
-        <Col span={4}>
-          <Card>
-            <Statistic
-              title={<StatisticTitle title="健康容器" tip="Docker 健康状态为 running 的容器数" />}
-              value={health ? `${health.healthy} / ${health.total}` : '--'}
-              prefix={<CheckCircleOutlined style={{ color: '#52c41a' }} />}
-            />
-          </Card>
-        </Col>
-        <Col span={4}>
-          <Card>
-            <Statistic
-              title={<StatisticTitle title="异常容器" tip="Docker 健康状态为 unhealthy/restarting 的容器数" />}
-              value={health?.unhealthy ?? 0}
-              valueStyle={{ color: health?.unhealthy > 0 ? '#ff4d4f' : '#52c41a' }}
-              prefix={<WarningOutlined />}
-            />
-          </Card>
-        </Col>
-        <Col span={4}>
-          <Card>
-            <Statistic
-              title={<StatisticTitle title="故障容器" tip="Docker 状态为 failed 的容器数" />}
-              value={health?.failed ?? 0}
-              valueStyle={{ color: health?.failed > 0 ? '#ff4d4f' : '#52c41a' }}
-              prefix={<WarningOutlined />}
-            />
-          </Card>
-        </Col>
-      </Row>
+      <div className="stat-row">
+        <div className="stat-card-block">
+          <div className="stat-block-label"><span className="status-dot error sm" />严重</div>
+          <div className="stat-block-value" style={{ color: '#b91c1c' }}>{criticalCount}</div>
+          <div className="stat-block-sub">需立即处理</div>
+        </div>
+        <div className="stat-card-block">
+          <div className="stat-block-label"><span className="status-dot warn sm" />重要</div>
+          <div className="stat-block-value" style={{ color: '#b7791f' }}>{warningCount}</div>
+          <div className="stat-block-sub">建议尽快跟进</div>
+        </div>
+        <div className="stat-card-block">
+          <div className="stat-block-label"><span className="status-dot info sm" />信息</div>
+          <div className="stat-block-value" style={{ color: '#2d4a7e' }}>{infoCount}</div>
+          <div className="stat-block-sub">仅记录，无需处理</div>
+        </div>
+        <div className="stat-card-block">
+          <div className="stat-block-label"><span className="status-dot ok sm" />今日新增</div>
+          <div className="stat-block-value">{todayCount}</div>
+          <div className="stat-block-sub">按触发时间统计</div>
+        </div>
+      </div>
 
-      <Card
-        title="告警列表"
-        size="small"
-        extra={
-          <Space>
-            <Select
-              allowClear
-              placeholder="严重级别"
-              style={{ width: 110 }}
-              value={severity}
-              onChange={(v) => { setSeverity(v); setPage(1); }}
-              options={[
-                { label: '严重', value: 'critical' },
-                { label: '警告', value: 'warning' },
-                { label: '信息', value: 'info' },
-              ]}
-            />
-            <Select
-              allowClear
-              placeholder="状态"
-              style={{ width: 110 }}
-              value={status}
-              onChange={(v) => { setStatus(v); setPage(1); }}
-              options={[
-                { label: '未处理', value: 'open' },
-                { label: '已确认', value: 'acknowledged' },
-                { label: '已解决', value: 'resolved' },
-                { label: '活跃', value: 'active' },
-              ]}
-            />
-            <Button icon={<ReloadOutlined />} onClick={handleFilter} loading={loading}>刷新</Button>
-          </Space>
-        }
-      >
+      <div className="panel-toolbar">
+        <div className="panel-toolbar-left">
+          <Select
+            allowClear
+            placeholder="严重级别"
+            style={{ width: 110 }}
+            value={severity}
+            onChange={(v) => { setSeverity(v); setPage(1); }}
+            options={[
+              { label: '严重', value: 'critical' },
+              { label: '重要', value: 'warning' },
+              { label: '信息', value: 'info' },
+            ]}
+          />
+          <Select
+            allowClear
+            placeholder="状态"
+            style={{ width: 110 }}
+            value={status}
+            onChange={(v) => { setStatus(v); setPage(1); }}
+            options={[
+              { label: '未处理', value: 'open' },
+              { label: '处理中', value: 'acknowledged' },
+              { label: '已解决', value: 'resolved' },
+              { label: '活跃', value: 'active' },
+            ]}
+          />
+        </div>
+        <div className="panel-toolbar-right">
+          <Button type="primary" icon={<ExperimentOutlined />} onClick={() => setTestModalOpen(true)}>
+            测试告警
+          </Button>
+          <Button icon={<ReloadOutlined />} onClick={handleFilter} loading={loading}>刷新</Button>
+        </div>
+      </div>
+
+      <Card title="告警列表" size="small">
         {data?.items?.length > 0 ? (
           <Table
             size="small"
@@ -345,7 +329,7 @@ export default function AlertCenterPage() {
       >
         <div style={{ marginBottom: 12 }}>
           <p><strong>告警名称：</strong>{resolvingAlert?.title || resolvingAlert?.name || '-'}</p>
-          <p><strong>严重级别：</strong>{SEVERITY_MAP[resolvingAlert?.severity]?.text || resolvingAlert?.severity}</p>
+          <p><strong>严重级别：</strong>{SEVERITY_PILL[resolvingAlert?.severity]?.text || resolvingAlert?.severity}</p>
           <p><strong>操作：</strong>{resolveAction === 'resolve' ? '消除告警' : '确认告警'}</p>
         </div>
         <Input.TextArea
@@ -376,9 +360,9 @@ export default function AlertCenterPage() {
           columns={[
             { title: '操作', dataIndex: 'action', key: 'action', width: 120,
               render: (v: string) => {
-                if (v === 'alert_resolve') return <Tag color="green">消除</Tag>;
-                if (v === 'alert_acknowledge') return <Tag color="orange">确认</Tag>;
-                if (v === 'alert_created') return <Tag color="red">触发</Tag>;
+                if (v === 'alert_resolve') return <Tag color="#2D6A4F">消除</Tag>;
+                if (v === 'alert_acknowledge') return <Tag color="#B7791F">确认</Tag>;
+                if (v === 'alert_created') return <Tag color="#B91C1C">触发</Tag>;
                 return <Tag>{v}</Tag>;
               },
             },
@@ -387,6 +371,53 @@ export default function AlertCenterPage() {
             { title: '时间', dataIndex: 'created_at', key: 'created_at', width: 170,
               render: (v: string) => v ? new Date(v).toLocaleString('zh-CN') : '-' },
           ]}
+        />
+      </Modal>
+
+      {/* 测试告警表单 Modal */}
+      <Modal
+        title={<Space><ExperimentOutlined /> 测试告警</Space>}
+        open={testModalOpen}
+        onCancel={() => setTestModalOpen(false)}
+        onOk={confirmTestAlert}
+        confirmLoading={testSubmitting}
+        okText="推送告警"
+        cancelText="取消"
+        width={520}
+      >
+        <Form
+          form={testForm}
+          layout="vertical"
+          initialValues={{
+            severity: 'warning',
+            title: '测试告警',
+            content: '运维控制台触发的测试告警，用于验证告警链路是否正常。',
+            source_service: 'ops-console',
+          }}
+        >
+          <Form.Item label="严重级别" name="severity" rules={[{ required: true, message: '请选择级别' }]}>
+            <Select
+              options={[
+                { label: '严重（critical）', value: 'critical' },
+                { label: '警告（warning）', value: 'warning' },
+                { label: '信息（info）', value: 'info' },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item label="标题" name="title" rules={[{ required: true, message: '请输入标题' }]}>
+            <Input placeholder="如：测试告警 / 高错误率" maxLength={100} />
+          </Form.Item>
+          <Form.Item label="内容" name="content" rules={[{ required: true, message: '请输入内容' }]}>
+            <Input.TextArea placeholder="告警摘要与描述" rows={3} maxLength={500} showCount />
+          </Form.Item>
+          <Form.Item label="来源服务" name="source_service" rules={[{ required: true, message: '请输入来源服务' }]}>
+            <Input placeholder="如：ops-console / backend / celery-worker" maxLength={100} />
+          </Form.Item>
+        </Form>
+        <Alert
+          type="info"
+          message="推送后约 1-2 秒出现在告警列表中，自动过期（TTL 60s），用于验证告警链路。"
+          showIcon
         />
       </Modal>
     </div>

@@ -3,7 +3,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Card, Table, Button, Modal, Form, Input, Select, Tag, Space, message,
   Tabs, Tooltip, Statistic, Row, Col, Empty, Spin, Pagination, Skeleton,
-  Switch, Collapse, Typography, Divider, Alert, Rate, Checkbox,
+  Switch, Collapse, Typography, Divider, Alert, Rate, Checkbox, Drawer, Descriptions,
 } from 'antd';
 import {
   PlusOutlined, SearchOutlined, DeleteOutlined, EditOutlined,
@@ -12,7 +12,9 @@ import {
   ExclamationCircleOutlined, CheckCircleOutlined, StopOutlined,
   FileTextOutlined, BarChartOutlined, ExperimentOutlined,
   TranslationOutlined, ToolOutlined, RocketOutlined, ReloadOutlined,
-  HeartOutlined, HeartFilled,
+  HeartOutlined, HeartFilled, SettingOutlined, DownloadOutlined,
+  TeamOutlined, CloudUploadOutlined, CloudDownloadOutlined,
+  ArrowUpOutlined, ArrowDownOutlined, FolderViewOutlined, FormOutlined,
 } from '@ant-design/icons';
 import { skillApi, knowledgeApi } from '@/services/api';
 import {
@@ -21,6 +23,7 @@ import {
   SKILL_VISIBILITY_LABELS, SKILL_STATUS_LABELS,
 } from '@/types';
 import SkillPromptEditor from '@/components/skill/SkillPromptEditor';
+import RatingStars from '@/components/RatingStars';
 import SkillPromptEditorField from '@/components/skill/SkillPromptEditorField';
 import CategorySelect from '@/components/skill/CategorySelect';
 import { showErrorMessage } from '@/utils/errorMessage';
@@ -43,6 +46,23 @@ const ICON_MAP: Record<string, React.ReactNode> = {
 
 function getIcon(name: string): React.ReactNode {
   return ICON_MAP[name] || <ToolOutlined />;
+}
+
+// 分类 → 设计稿分类图标色板 tone（cat-text/data/api/file）
+function catTone(category: string): string {
+  switch (category) {
+    case 'document_processing':
+    case 'knowledge_qa':
+      return 'cat-text';
+    case 'data_analysis':
+      return 'cat-data';
+    case 'workflow_guide':
+      return 'cat-data';
+    case 'translation':
+      return 'cat-api';
+    default:
+      return 'cat-file';
+  }
 }
 
 // KB 绑定策略映射
@@ -69,6 +89,7 @@ export default function SkillMarketPage() {
   // 执行历史筛选
   const [execStatus, setExecStatus] = useState<string | undefined>();
   const [execSkillName, setExecSkillName] = useState('');
+  const [selectedExecId, setSelectedExecId] = useState<string | null>(null);
   // 首次加载：所有数据并行加载完成前显示全屏 Spin，避免渲染空壳闪烁
   const [initialLoading, setInitialLoading] = useState(true);
   // 筛选
@@ -93,6 +114,10 @@ export default function SkillMarketPage() {
   const [editingTemplate, setEditingTemplate] = useState<SkillTemplate | null>(null);
   const [selectedSkillForExec, setSelectedSkillForExec] = useState<Skill | null>(null);
   const [selectedTemplate, setSelectedTemplate] = useState<SkillTemplate | null>(null);
+  // 执行历史「重新执行」确认弹窗（无需输入，按技能配置直接执行）
+  const [execConfirmSkill, setExecConfirmSkill] = useState<Skill | null>(null);
+  const [execConfirmOpen, setExecConfirmOpen] = useState(false);
+  const [execConfirmDefaultInput, setExecConfirmDefaultInput] = useState('');
   // 表单
   const [skillForm] = Form.useForm();
   const [templateForm] = Form.useForm();
@@ -116,6 +141,9 @@ export default function SkillMarketPage() {
   const [favoriteIds, setFavoriteIds] = useState<Set<string>>(new Set());
   // 批量操作
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  // 技能配置抽屉（收敛版本/成员/上下架/编辑/删除）
+  const [configSkill, setConfigSkill] = useState<Skill | null>(null);
+  const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
   // 版本历史
   const [versionModalOpen, setVersionModalOpen] = useState(false);
   const [versionSkill, setVersionSkill] = useState<Skill | null>(null);
@@ -256,6 +284,8 @@ export default function SkillMarketPage() {
         });
       }
       setExecutions(data);
+      // 默认选中第一条，保证右侧详情有内容
+      setSelectedExecId(prev => (data.length ? (data.some((d: SkillExecution) => d.id === prev) ? prev : data[0].id) : null));
     } catch (err: any) {
       showErrorMessage(err, '加载执行历史失败');
     } finally {
@@ -288,6 +318,23 @@ export default function SkillMarketPage() {
       message.success(favorited ? '已收藏' : '已取消收藏');
       if (activeTab === 'favorites') loadFavorites();
     } catch {}
+  };
+
+  // 打开技能配置抽屉（含版本/成员/上下架/编辑/删除）
+  const handleOpenSkillConfig = (skill: Skill) => {
+    setConfigSkill(skill);
+    setConfigDrawerOpen(true);
+  };
+
+  // 收藏页「安装」：把市场技能克隆到我的技能
+  const handleInstallSkill = async (skill: Skill) => {
+    try {
+      const res = await skillApi.installSkill(skill.id);
+      message.success(res.data?.message || '安装成功');
+      await Promise.all([loadMySkills(), loadFavorites()]);
+    } catch (e: any) {
+      showErrorMessage(e, '安装失败');
+    }
   };
 
   const handleBatchAction = async (action: string) => {
@@ -330,6 +377,13 @@ export default function SkillMarketPage() {
   };
 
   // ====== 版本历史 ======
+  // 打开成员权限弹窗
+  const handleOpenMemberPermission = (skill: Skill) => {
+    setMemberSkill(skill);
+    setMemberModalOpen(true);
+    loadSkillMembers(skill.id);
+  };
+
   const handleOpenVersions = async (skill: Skill) => {
     setVersionSkill(skill);
     setVersionModalOpen(true);
@@ -779,210 +833,170 @@ export default function SkillMarketPage() {
     }
   };
 
+  // ====== 执行历史「重新执行」确认弹窗（无需输入） ======
+  const handleOpenSkillExecConfirm = (skill: Skill, defaultInput?: string) => {
+    setExecConfirmSkill(skill);
+    setExecConfirmDefaultInput(defaultInput || '');
+    setExecConfirmOpen(true);
+  };
+
+  // 确认后按技能当前配置直接执行
+  const handleConfirmSkillExecute = async () => {
+    const skill = execConfirmSkill;
+    if (!skill) return;
+    setExecConfirmOpen(false);
+    setExecuting(true);
+    try {
+      await skillApi.executeSkill(skill.id, {
+        input_text: execConfirmDefaultInput || '',
+        input_params: {},
+      });
+      message.success('技能执行完成');
+      loadExecutions();
+    } catch (err: any) {
+      showErrorMessage(err, '执行失败');
+    } finally {
+      setExecuting(false);
+    }
+  };
+
   // ====== 渲染辅助 ======
-  const renderSkillCard = (skill: Skill, actions: React.ReactNode[], checkbox?: React.ReactNode) => (
+  // 卡片按设计稿统一：图标+心形收藏 / 名称+版本号 / 描述 / 分类+评分条+使用量 / 操作区
+  const renderSkillCard = (skill: Skill, actions: React.ReactNode[], opts?: { checkbox?: React.ReactNode; status?: React.ReactNode; extra?: React.ReactNode }) => (
     <Col key={skill.id} xs={24} sm={12} lg={12} xl={8}>
-      <Card
-        size="small"
-        hoverable
-        className="skill-card"
-        style={{ height: '100%', borderRadius: 14, overflow: 'hidden', transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)' }}
-        styles={{ body: { padding: 18, display: 'flex', flexDirection: 'column', height: '100%' } }}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 }}>
-          <Space>
-            {checkbox && <span style={{ marginRight: 4 }}>{checkbox}</span>}
-            <span className="skill-card-icon">{getIcon(skill.icon)}</span>
-            <Text strong style={{ fontSize: 15 }}>{skill.display_name}</Text>
-          </Space>
-          <Space size="small">
-            <Tooltip title={favoriteIds.has(skill.id) ? '取消收藏' : '收藏'}>
-              <Button
-                type="text"
-                size="small"
-                icon={favoriteIds.has(skill.id) ? <HeartFilled style={{ color: '#ff4d4f' }} /> : <HeartOutlined />}
-                onClick={() => handleToggleFavorite(skill.id)}
-              />
-            </Tooltip>
-            <Tag color={SKILL_CATEGORY_COLORS[skill.category] || 'default'} style={{ borderRadius: 10, marginRight: 0 }}>
-              {SKILL_CATEGORY_LABELS[skill.category] || skill.category}
-            </Tag>
-          </Space>
+      <div className="skill-card">
+        {/* 头部：图标（分类色板）+ 状态 + 收藏心形 */}
+        <div className="skill-card-head">
+          <div className="skill-card-head-left">
+            {opts?.checkbox}
+            <span className={`skill-card-icon ${catTone(skill.category)}`}>{getIcon(skill.icon)}</span>
+            {opts?.status}
+          </div>
+          <Tooltip title={favoriteIds.has(skill.id) ? '取消收藏' : '收藏'}>
+            <button
+              type="button"
+              aria-label="收藏"
+              className={favoriteIds.has(skill.id) ? 'skill-bookmark active' : 'skill-bookmark'}
+              onClick={() => handleToggleFavorite(skill.id)}
+            >
+              {favoriteIds.has(skill.id) ? <HeartFilled /> : <HeartOutlined />}
+            </button>
+          </Tooltip>
         </div>
-        <div style={{ marginBottom: 10 }}>
-          <Text code style={{ fontSize: 12 }}>/{skill.skill_name}</Text>
-          <Tag color={skill.status === 'published' ? 'green' : 'default'} style={{ marginLeft: 8, borderRadius: 10 }}>
-            {SKILL_STATUS_LABELS[skill.status] || skill.status}
-          </Tag>
-          <Tag style={{ borderRadius: 10 }}>{SKILL_VISIBILITY_LABELS[skill.visibility] || skill.visibility}</Tag>
+        {/* 名称行：名称 + 等宽版本号 */}
+        <div>
+          <div className="skill-name-row">
+            <Text strong ellipsis={{ tooltip: skill.display_name }} className="skill-name">{skill.display_name}</Text>
+            <span className="skill-version">v{skill.version}</span>
+          </div>
+          <Paragraph className="skill-desc" ellipsis={{ rows: 2 }}>
+            {skill.description || '暂无描述'}
+          </Paragraph>
         </div>
-        <Paragraph type="secondary" ellipsis={{ rows: 2 }} style={{ fontSize: 12, flex: 1, marginBottom: 10, minHeight: 36 }}>
-          {skill.description || '暂无描述'}
-        </Paragraph>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 12, color: '#999' }}>
-          <Space size="small">
-            <Tooltip title="使用次数">
-              <span><RocketOutlined /> {skill.usage_count}</span>
-            </Tooltip>
-            <Tooltip title="点击评分">
-              <span style={{ cursor: 'pointer', color: '#faad14' }} onClick={() => handleOpenRating(skill)}>
-                <StarFilled /> {skill.rating_avg.toFixed(1)} ({skill.rating_count})
-              </span>
-            </Tooltip>
-          </Space>
-          <Text type="secondary" style={{ fontSize: 11 }}>
-            {dayjs(skill.updated_at).format('YYYY-MM-DD')}
-          </Text>
+        {/* footer：meta + 操作 */}
+        <div className="skill-card-footer">
+          <div className="skill-card-meta">
+            <span className="skill-cat-tag">{SKILL_CATEGORY_LABELS[skill.category] || skill.category}</span>
+            <span className="rating rating-click" onClick={() => handleOpenRating(skill)} title="点击评分">
+              <RatingStars value={skill.rating_avg} />
+              <span className="rating-value">{skill.rating_avg.toFixed(1)}</span>
+            </span>
+            <span className="skill-usage"><RocketOutlined /> {skill.usage_count}</span>
+          </div>
+          <div className="skill-actions">
+            <Space size="small" wrap>{actions}</Space>
+            {opts?.extra}
+          </div>
         </div>
-        <Space size="small" wrap>
-          {actions}
-        </Space>
-      </Card>
+      </div>
     </Col>
   );
 
   const renderTemplateCard = (template: SkillTemplate) => (
     <Col key={template.id} xs={24} sm={12} lg={12} xl={8}>
-      <Card
-        size="small"
-        hoverable
-        className="skill-card"
-        style={{ height: '100%', borderRadius: 14, overflow: 'hidden', transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)' }}
-        styles={{ body: { padding: 18, display: 'flex', flexDirection: 'column', height: '100%' } }}
-      >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 10 }}>
-          <Space>
-            <span className="skill-card-icon">{getIcon(template.icon)}</span>
-            <Text strong style={{ fontSize: 15 }}>{template.display_name}</Text>
-          </Space>
-          <Space size="small">
-            {template.is_system && <Tag color="gold" style={{ borderRadius: 10 }}>系统</Tag>}
-            <Tag color={SKILL_CATEGORY_COLORS[template.category] || 'default'} style={{ borderRadius: 10, marginRight: 0 }}>
-              {SKILL_CATEGORY_LABELS[template.category] || template.category}
-            </Tag>
-          </Space>
+      <div className="skill-card">
+        {/* 头部：分类色板图标 + 分类/系统标签 */}
+        <div className="skill-card-head">
+          <span className={`skill-card-icon ${catTone(template.category)}`}>{getIcon(template.icon)}</span>
+          <div className="skill-card-head-left">
+            {template.is_system && <span className="skill-cat-tag">系统</span>}
+            <span className="skill-cat-tag">{SKILL_CATEGORY_LABELS[template.category] || template.category}</span>
+          </div>
         </div>
-        <Paragraph type="secondary" ellipsis={{ rows: 2 }} style={{ fontSize: 12, flex: 1, marginBottom: 10, minHeight: 36 }}>
-          {template.description || '暂无描述'}
-        </Paragraph>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, fontSize: 12, color: '#999' }}>
-          <Space size="small">
-            <Tooltip title="使用次数">
-              <span><RocketOutlined /> {template.usage_count}</span>
-            </Tooltip>
-            <Tag style={{ fontSize: 11, borderRadius: 10 }}>v{template.version}</Tag>
-          </Space>
-          <Text type="secondary" style={{ fontSize: 11 }}>
-            KB: {KB_STRATEGY_LABELS[template.kb_binding_strategy] || template.kb_binding_strategy}
-          </Text>
+        {/* 名称行：名称 + 等宽版本号 */}
+        <div>
+          <div className="skill-name-row">
+            <Text strong ellipsis={{ tooltip: template.display_name }} className="skill-name">{template.display_name}</Text>
+            <span className="skill-version">v{template.version}</span>
+          </div>
+          <Paragraph className="skill-desc" ellipsis={{ rows: 2 }}>
+            {template.description || '暂无描述'}
+          </Paragraph>
         </div>
-      <Space size="middle" wrap>
-        <Button
-          type="primary"
-          size="small"
-          icon={<PlusOutlined />}
-          onClick={() => handleOpenCreateFromTemplate(template)}
-        >
-          从模板创建
-        </Button>
-        {!template.is_system && (
-          <>
-            <Button size="small" icon={<EditOutlined />} onClick={() => handleOpenEditTemplate(template)}>编辑</Button>
-            <Button size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteTemplate(template)} />
-          </>
-        )}
-      </Space>
-    </Card>
+        {/* footer：下载量 + 操作 */}
+        <div className="skill-card-footer">
+          <div className="skill-card-meta">
+            <span className="skill-usage"><CloudDownloadOutlined /> {template.usage_count}</span>
+            <span className="skill-cat-tag" style={{ marginLeft: 'auto' }}>KB: {KB_STRATEGY_LABELS[template.kb_binding_strategy] || template.kb_binding_strategy}</span>
+          </div>
+          <div className="skill-actions">
+            <Space size="small" wrap>
+              <Button type="primary" size="small" icon={<PlusOutlined />} onClick={() => handleOpenCreateFromTemplate(template)}>使用模板创建</Button>
+              {!template.is_system && (
+                <>
+                  <Button size="small" icon={<EditOutlined />} onClick={() => handleOpenEditTemplate(template)}>编辑</Button>
+                  <Button size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteTemplate(template)} />
+                </>
+              )}
+            </Space>
+          </div>
+        </div>
+      </div>
     </Col>
   );
 
-  // ====== 表格列定义 ======
-  const executionColumns = [
-    {
-      title: '时间',
-      dataIndex: 'created_at',
-      key: 'created_at',
-      width: 160,
-      render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm:ss'),
-    },
-    {
-      title: '技能 ID',
-      dataIndex: 'skill_id',
-      key: 'skill_id',
-      width: 120,
-      render: (v: string) => <Text code style={{ fontSize: 11 }}>{v.slice(0, 8)}</Text>,
-    },
-    {
-      title: '输入',
-      dataIndex: 'input_text',
-      key: 'input_text',
-      ellipsis: true,
-      render: (v: string) => v ? <Text style={{ fontSize: 12 }}>{v.slice(0, 80)}{v.length > 80 ? '...' : ''}</Text> : '-',
-    },
-    {
-      title: '状态',
-      dataIndex: 'status',
-      key: 'status',
-      width: 100,
-      render: (v: string) => {
-        const map: Record<string, { color: string; icon: React.ReactNode }> = {
-          success: { color: 'green', icon: <CheckCircleOutlined /> },
-          failed: { color: 'red', icon: <StopOutlined /> },
-          running: { color: 'blue', icon: <ThunderboltOutlined /> },
-        };
-        const m = map[v] || { color: 'default', icon: null };
-        return <Tag color={m.color} style={{ fontSize: 12 }}>{m.icon} {v}</Tag>;
-      },
-    },
-    {
-      title: '耗时',
-      dataIndex: 'duration_ms',
-      key: 'duration_ms',
-      width: 100,
-      render: (v: number) => v ? `${v}ms` : '-',
-    },
-    {
-      title: 'Tokens',
-      dataIndex: 'llm_tokens_used',
-      key: 'llm_tokens_used',
-      width: 90,
-      render: (v: number) => v || 0,
-    },
-    {
-      title: '操作',
-      key: 'action',
-      width: 100,
-      render: (_: any, record: SkillExecution) => (
-        <Button
-          size="small"
-          type="link"
-          onClick={() => {
-            Modal.info({
-              title: '执行详情',
-              width: 720,
-              content: (
-                <div>
-                  <Paragraph><Text strong>输入：</Text>{record.input_text || '-'}</Paragraph>
-                  <Paragraph><Text strong>状态：</Text>{record.status}</Paragraph>
-                  {record.error_message && <Paragraph type="danger"><Text strong>错误：</Text>{record.error_message}</Paragraph>}
-                  {record.output_text && (
-                    <>
-                      <Text strong>输出：</Text>
-                      <pre style={{ background: '#f5f5f5', padding: 12, borderRadius: 4, maxHeight: 400, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap' }}>
-                        {record.output_text}
-                      </pre>
-                    </>
-                  )}
-                </div>
-              ),
-            });
-          }}
-        >
-          查看
-        </Button>
+  // ====== 执行历史：技能名映射 + 状态标签 + 详情弹窗 helper ======
+  const skillNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const s of marketSkills) map[s.id] = s.display_name || s.skill_name;
+    for (const s of mySkills) map[s.id] = s.display_name || s.skill_name;
+    for (const t of templates) map[t.id] = t.display_name;
+    return map;
+  }, [marketSkills, mySkills, templates]);
+
+  const getExecSkillName = (e: SkillExecution) =>
+    (e as any).skill_name
+      ? String((e as any).skill_name)
+      : (skillNameMap[e.skill_id] || `技能 ${e.skill_id.slice(0, 8)}`);
+
+  const execStatusTag = (status: string) => {
+    if (status === 'success') return <span className="history-status-tag success" style={{ margin: 0 }}><CheckCircleOutlined /> 成功</span>;
+    if (status === 'failed') return <span className="history-status-tag failed" style={{ margin: 0 }}><StopOutlined /> 失败</span>;
+    return <span className="history-status-tag running" style={{ margin: 0 }}><ThunderboltOutlined /> 运行中</span>;
+  };
+
+  const openExecDetail = (e: SkillExecution) => {
+    Modal.info({
+      title: '执行详情',
+      width: 720,
+      content: (
+        <div>
+          <Paragraph><Text strong>技能：</Text>{getExecSkillName(e)}</Paragraph>
+          <Paragraph><Text strong>输入：</Text>{e.input_text || '-'}</Paragraph>
+          <Paragraph><Text strong>状态：</Text>{execStatusTag(e.status)}</Paragraph>
+          {e.error_message && <Paragraph type="danger"><Text strong>错误：</Text>{e.error_message}</Paragraph>}
+          {e.output_text && (
+            <>
+              <Text strong>输出：</Text>
+              <pre style={{ background: 'var(--bg-subtle, #f5f4f1)', padding: 12, borderRadius: 4, maxHeight: 400, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap', color: 'var(--text-primary, #1a1a2e)' }}>
+                {e.output_text}
+              </pre>
+            </>
+          )}
+        </div>
       ),
-    },
-  ];
+    });
+  };
 
   // ====== 统计 ======
   const stats = useMemo(() => ({
@@ -1007,6 +1021,16 @@ export default function SkillMarketPage() {
     }
     return list;
   }, [mySkills, myCategory, myKeyword]);
+
+  // ====== 技能市场：左栏分类计数（基于已加载市场数据聚合） ======
+  const marketCategoryCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const s of marketSkills) {
+      const c = s.category || 'other';
+      counts[c] = (counts[c] || 0) + 1;
+    }
+    return counts;
+  }, [marketSkills]);
 
   const filteredTemplates = useMemo(() => {
     let list = templates;
@@ -1092,69 +1116,109 @@ export default function SkillMarketPage() {
             key: 'market',
             label: <span><ShopOutlined /> 技能市场</span>,
             children: (
-              <div>
-                <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <Space>
-                    <Select
-                      allowClear
-                      placeholder="分类筛选"
-                      style={{ width: 160 }}
-                      value={marketCategory}
-                      onChange={(v) => { setMarketCategory(v); setMarketPage(1); }}
-                      options={categories.map(c => ({ value: c.value, label: c.label }))}
-                    />
-                    <Input
-                      allowClear
-                      placeholder="搜索技能名/描述"
-                      style={{ width: 240 }}
-                      prefix={<SearchOutlined />}
-                      value={marketKeyword}
-                      onChange={(e) => { setMarketKeyword(e.target.value); setMarketPage(1); }}
-                    />
-                    <Select
-                      style={{ width: 140 }}
-                      value={`${marketOrderBy}_${marketOrderDir}`}
-                      onChange={(v) => {
-                        const [by, dir] = v.split('_');
-                        setMarketOrderBy(by);
-                        setMarketOrderDir(dir);
-                        setMarketPage(1);
-                      }}
-                      options={[
-                        { value: 'usage_desc', label: '使用最多' },
-                        { value: 'rating_desc', label: '评分最高' },
-                        { value: 'created_desc', label: '最新发布' },
-                        { value: 'name_asc', label: '名称 A-Z' },
-                      ]}
-                    />
-                  </Space>
+              <div style={{ display: 'flex', gap: 24 }}>
+                {/* 左栏：分类 + 热门标签 */}
+                <aside style={{ width: 180, flexShrink: 0 }}>
+                  <div style={{
+                    fontSize: 12, fontWeight: 600, color: 'var(--text-tertiary, #8A8A98)',
+                    letterSpacing: 1, textTransform: 'uppercase', padding: '0 12px', marginBottom: 8,
+                  }}>
+                    分类
+                  </div>
+                  <ul style={{ listStyle: 'none', margin: 0, padding: 0 }}>
+                    {([{ value: undefined as string | undefined, label: '全部', icon: <AppstoreOutlined /> }] as Array<{ value?: string; label: string; icon: React.ReactNode }>)
+                      .concat(categories.map(c => ({ value: c.value, label: c.label, icon: getIcon(c.value) })))
+                      .map(item => {
+                        const active = marketCategory === item.value;
+                        return (
+                          <li
+                            key={item.value || '__all__'}
+                            onClick={() => { setMarketCategory(item.value); setMarketPage(1); }}
+                            style={{
+                              display: 'flex', alignItems: 'center', gap: 8,
+                              padding: '6px 12px', marginBottom: 2, borderRadius: 8,
+                              cursor: 'pointer', fontSize: 14, fontWeight: 500,
+                              color: active ? '#fff' : 'var(--text-secondary, #555a66)',
+                              background: active ? 'var(--accent-primary, #2D3B5E)' : 'transparent',
+                            }}
+                          >
+                            <span style={{ fontSize: 15, display: 'inline-flex' }}>{item.icon}</span>
+                            <span style={{ flex: 1, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {item.label}
+                            </span>
+                            <span style={{
+                              fontSize: 12, fontVariantNumeric: 'tabular-nums',
+                              color: active ? 'rgba(255,255,255,0.7)' : 'var(--text-tertiary, #8A8A98)',
+                            }}>
+                              {item.value ? (marketCategoryCounts[item.value] ?? 0) : marketTotal}
+                            </span>
+                          </li>
+                        );
+                      })}
+                  </ul>
+                </aside>
+
+                {/* 主区：工具条 + 网格 */}
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <Space>
+                      <Input
+                        allowClear
+                        placeholder="搜索技能名/描述"
+                        style={{ width: 240 }}
+                        prefix={<SearchOutlined />}
+                        value={marketKeyword}
+                        onChange={(e) => { setMarketKeyword(e.target.value); setMarketPage(1); }}
+                      />
+                      <Select
+                        style={{ width: 140 }}
+                        value={`${marketOrderBy}_${marketOrderDir}`}
+                        onChange={(v) => {
+                          const [by, dir] = v.split('_');
+                          setMarketOrderBy(by);
+                          setMarketOrderDir(dir);
+                          setMarketPage(1);
+                        }}
+                        options={[
+                          { value: 'usage_desc', label: '使用最多' },
+                          { value: 'rating_desc', label: '评分最高' },
+                          { value: 'created_desc', label: '最新发布' },
+                          { value: 'name_asc', label: '名称 A-Z' },
+                        ]}
+                      />
+                    </Space>
+                    <span style={{ fontSize: 13, color: 'var(--text-tertiary, #8A8A98)' }}>
+                      共 <strong style={{ color: 'var(--text-primary, #1A1A2E)' }}>{marketTotal}</strong> 个技能
+                    </span>
+                  </div>
+                  <Spin spinning={marketLoading}>
+                    {marketSkills.length === 0 && !marketLoading ? (
+                      <EmptyGuide type="skill" onCreate={() => { setActiveTab('my'); setTimeout(handleOpenCreateSkill, 0); }} onExplore={() => setActiveTab('templates')} />
+                    ) : (
+                      <>
+                        <Row gutter={[24, 24]}>
+                          {marketSkills.map(skill => renderSkillCard(skill, [
+                            <Button key="use" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenSkillExecConfirm(skill)}>使用</Button>,
+                            <Button key="detail" size="small" onClick={() => handleOpenSkillConfig(skill)}>详情</Button>,
+                          ]))}
+                        </Row>
+                        {marketTotal > marketPageSize && (
+                          <div style={{ textAlign: 'center', marginTop: 24 }}>
+                            <Pagination
+                              current={marketPage}
+                              pageSize={marketPageSize}
+                              total={marketTotal}
+                              showSizeChanger
+                              pageSizeOptions={['12', '24', '48']}
+                              onChange={(p, ps) => { setMarketPage(p); setMarketPageSize(ps); }}
+                              showTotal={(t) => `共 ${t} 个技能`}
+                            />
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </Spin>
                 </div>
-                <Spin spinning={marketLoading}>
-                  {marketSkills.length === 0 && !marketLoading ? (
-                    <EmptyGuide type="skill" onCreate={() => { setActiveTab('my'); setTimeout(handleOpenCreateSkill, 0); }} onExplore={() => setActiveTab('templates')} />
-                  ) : (
-                    <>
-                      <Row gutter={[24, 24]}>
-                        {marketSkills.map(skill => renderSkillCard(skill, [
-                          <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(skill)}>执行</Button>,
-                        ]))}
-                      </Row>
-                      {marketTotal > marketPageSize && (
-                        <div style={{ textAlign: 'center', marginTop: 24 }}>
-                          <Pagination
-                            current={marketPage}
-                            pageSize={marketPageSize}
-                            total={marketTotal}
-                            showSizeChanger
-                            pageSizeOptions={['12', '24', '48']}
-                            onChange={(p, ps) => { setMarketPage(p); setMarketPageSize(ps); }}
-                            showTotal={(t) => `共 ${t} 个技能`}
-                          />
-                        </div>
-                      )}
-                    </>
-                  )}
-                </Spin>
               </div>
             ),
           },
@@ -1224,15 +1288,15 @@ export default function SkillMarketPage() {
                   ) : (
                     <Row gutter={[24, 24]}>
                       {filteredMySkills.map(skill => renderSkillCard(skill, [
-                        <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(skill)}>执行</Button>,
-                        <Button key="edit" size="small" icon={<EditOutlined />} onClick={() => handleOpenEditSkill(skill)}>编辑</Button>,
-                        <Button key="version" size="small" icon={<HistoryOutlined />} onClick={() => handleOpenVersions(skill)}>版本</Button>,
-                        <Button key="member" size="small" icon={<UserOutlined />} onClick={() => { setMemberSkill(skill); loadSkillMembers(skill.id); setMemberModalOpen(true); }}>成员</Button>,
-                        skill.status === 'published'
-                          ? <Button key="unpub" size="small" icon={<StopOutlined />} onClick={() => handleUnpublishSkill(skill)}>下架</Button>
-                          : <Button key="pub" size="small" icon={<RocketOutlined />} onClick={() => handlePublishSkill(skill)}>上架</Button>,
-                        <Button key="del" size="small" danger icon={<DeleteOutlined />} onClick={() => handleDeleteSkill(skill)}>删除</Button>,
-                      ], <Checkbox checked={selectedIds.has(skill.id)} onChange={(e) => handleSelectOne(skill.id, e.target.checked)} />))}
+                        <Button key="use" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenSkillExecConfirm(skill)}>使用</Button>,
+                        <Button key="config" size="small" icon={<SettingOutlined />} onClick={() => handleOpenSkillConfig(skill)}>配置</Button>,
+                        <Button key="uninstall" size="small" type="link" danger onClick={() => handleDeleteSkill(skill)}>卸载</Button>,
+                      ], {
+                        checkbox: <Checkbox checked={selectedIds.has(skill.id)} onChange={(e) => handleSelectOne(skill.id, e.target.checked)} />,
+                        status: skill.status === 'published'
+                          ? <Tag color="green" style={{ borderRadius: 10, marginRight: 0 }}>已上架</Tag>
+                          : <Tag style={{ borderRadius: 10, marginRight: 0 }}>未上架</Tag>,
+                      }))}
                     </Row>
                   )}
                 </Spin>
@@ -1252,7 +1316,8 @@ export default function SkillMarketPage() {
                   ) : (
                     <Row gutter={[24, 24]}>
                       {favorites.map(skill => renderSkillCard(skill, [
-                        <Button key="exec" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(skill)}>执行</Button>,
+                        <Button key="unfav" size="small" icon={<HeartOutlined />} onClick={() => handleToggleFavorite(skill.id)}>取消收藏</Button>,
+                        <Button key="use-fav" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenSkillExecConfirm(skill)}>使用</Button>,
                       ]))}
                     </Row>
                   )}
@@ -1334,17 +1399,86 @@ export default function SkillMarketPage() {
                     />
                     <Button onClick={loadExecutions}>搜索</Button>
                   </Space>
-                  <Text type="secondary">最近 100 条技能执行记录</Text>
-                  <Button onClick={loadExecutions} icon={<ReloadOutlined />}>刷新</Button>
+                  <Space>
+                    <Text type="secondary">最近 {executions.length} 条技能执行记录</Text>
+                    <Button onClick={loadExecutions} icon={<ReloadOutlined />}>刷新</Button>
+                  </Space>
                 </div>
-                <Table
-                  columns={executionColumns}
-                  dataSource={executions}
-                  rowKey="id"
-                  loading={execLoading}
-                  size="small"
-                  pagination={{ pageSize: 20, showSizeChanger: false }}
-                />
+
+                <div className="history-layout">
+                  {/* 左侧时间轴（30%） */}
+                  <aside className="history-timeline">
+                    {execLoading ? (
+                      <div style={{ padding: 24 }}><Spin /></div>
+                    ) : executions.length === 0 ? (
+                      <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无执行记录" style={{ padding: 24 }} />
+                    ) : (
+                      executions.map(e => {
+                        const active = selectedExecId === e.id;
+                        return (
+                          <div
+                            key={e.id}
+                            className={`history-node${active ? ' active' : ''}`}
+                            onClick={() => setSelectedExecId(e.id)}
+                          >
+                            <span className="history-node-dot" />
+                            <div className="history-node-time">{dayjs(e.created_at).format('MM-DD HH:mm')}</div>
+                            <div className="history-node-skill">{getExecSkillName(e)}</div>
+                            <div>{execStatusTag(e.status)}</div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </aside>
+
+                  {/* 右侧执行详情（70%） */}
+                  <div className="history-detail">
+                    {(() => {
+                      const e = executions.find(x => x.id === selectedExecId) || executions[0];
+                      if (!e) return <Empty description="选择左侧记录查看详情" style={{ padding: 48 }} />;
+                      return (
+                        <div className="history-detail-card">
+                          <div className="skill-name-row">
+                            <span className="skill-name">{getExecSkillName(e)}</span>
+                            <span className="skill-version">{dayjs(e.created_at).format('YYYY-MM-DD HH:mm')}</span>
+                          </div>
+                          <div className="history-status-row">{execStatusTag(e.status)}</div>
+
+                          <div className="history-section">
+                            <div className="history-section-title">输入摘要</div>
+                            <div className="history-input-box">
+                              <FileTextOutlined />
+                              <span style={{ wordBreak: 'break-all' }}>{e.input_text || '无输入'}</span>
+                            </div>
+                          </div>
+
+                          <div className="history-section">
+                            <div className="history-section-title">输出预览</div>
+                            <div className="history-output-box">
+                              {e.output_text || (e.status === 'failed' ? (e.error_message || '执行失败，无输出') : '暂无输出')}
+                            </div>
+                          </div>
+
+                          <div className="history-footer">
+                            <div className="history-footer-meta">
+                              <span className="meta-item"><ThunderboltOutlined /> 耗时 {e.duration_ms ? `${e.duration_ms}ms` : '-'}</span>
+                              <span className="meta-item"><BarChartOutlined /> {e.llm_tokens_used || 0} Tokens</span>
+                              <span className="meta-item"><TeamOutlined /> 技能 {e.skill_id.slice(0, 8)}</span>
+                            </div>
+                            <div className="history-footer-actions">
+                              <Button size="small" onClick={() => openExecDetail(e)}>查看详情</Button>
+                              <Button size="small" type="primary" icon={<PlayCircleOutlined />} onClick={() => {
+                                const skill = [...marketSkills, ...mySkills].find(s => s.id === e.skill_id);
+                                if (skill) handleOpenSkillExecConfirm(skill, e.input_text);
+                                else message.warning('未找到对应技能，无法重新执行');
+                              }}>重新执行</Button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </div>
               </div>
             ),
           },
@@ -1361,6 +1495,7 @@ export default function SkillMarketPage() {
         destroyOnClose
       >
         <Alert
+          className="alert-soft"
           type="info"
           showIcon
           message="输入一段业务需求描述，AI 将自动生成可执行的工作流技能草稿（含执行步骤、输入参数、输出规范等），确认后可继续编辑完善。"
@@ -1417,9 +1552,9 @@ export default function SkillMarketPage() {
                 </Tag>
               </Space>
             </div>
-            <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
+            <div className="info-panel" style={{ marginBottom: 8, fontSize: 12, whiteSpace: 'pre-wrap' }}>
               {aiDraft.description || '暂无描述'}
-            </Paragraph>
+            </div>
             <div style={{ fontSize: 12, marginBottom: 8 }}>
               <Text strong>任务：</Text>
               <Text>{aiDraft.prompt_config?.task || '-'}</Text>
@@ -1563,6 +1698,7 @@ export default function SkillMarketPage() {
         {selectedTemplate && (
           <>
             <Alert
+              className="alert-soft"
               type="info"
               showIcon
               message={selectedTemplate.description || '该模板可快速生成一个技能实例'}
@@ -1709,6 +1845,39 @@ export default function SkillMarketPage() {
         </Form>
       </Modal>
 
+      {/* 执行历史「重新执行」确认 Modal：按技能配置做最后确认 */}
+      <Modal
+        title={execConfirmSkill?.display_name ? `确认执行：${execConfirmSkill.display_name}` : '确认执行'}
+        open={execConfirmOpen}
+        onCancel={() => setExecConfirmOpen(false)}
+        width={460}
+        destroyOnClose
+        footer={[
+          <Button key="cancel" onClick={() => setExecConfirmOpen(false)}>取消</Button>,
+          <Button key="confirm" type="primary" icon={<PlayCircleOutlined />} onClick={handleConfirmSkillExecute}>确认执行</Button>,
+        ]}
+      >
+        {execConfirmSkill && (
+          <>
+            <Alert
+              className="alert-soft"
+              type="info"
+              showIcon
+              message="将按该技能的当前配置直接执行，无需再填写输入"
+              style={{ marginBottom: 16 }}
+            />
+            <Descriptions column={1} size="small" bordered>
+              <Descriptions.Item label="技能名称">
+                <Text strong>{execConfirmSkill.display_name}</Text>
+              </Descriptions.Item>
+              {execConfirmSkill.description && (
+                <Descriptions.Item label="描述">{execConfirmSkill.description}</Descriptions.Item>
+              )}
+            </Descriptions>
+          </>
+        )}
+      </Modal>
+
       {/* 执行技能 Modal */}
       <Modal
         title={`执行技能：${selectedSkillForExec?.display_name || ''}`}
@@ -1721,6 +1890,7 @@ export default function SkillMarketPage() {
         {selectedSkillForExec && (
           <div>
             <Alert
+              className="alert-soft"
               type="info"
               showIcon
               message={
@@ -1758,6 +1928,93 @@ export default function SkillMarketPage() {
           </div>
         )}
       </Modal>
+
+      {/* 技能配置 Drawer（收敛 编辑/版本/成员/上下架/删除） */}
+      <Drawer
+        title="技能配置"
+        placement="right"
+        width={460}
+        open={configDrawerOpen}
+        onClose={() => setConfigDrawerOpen(false)}
+      >
+        {configSkill && (
+          <div>
+            {/* 头部信息 */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
+              <span className="skill-card-icon" style={{ fontSize: 28 }}>{getIcon(configSkill.icon)}</span>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Text strong style={{ fontSize: 16 }} ellipsis>{ configSkill.display_name }</Text>
+                  <Text code style={{ fontSize: 12, color: 'var(--text-secondary, #666)' }}>v{configSkill.version}</Text>
+                </div>
+                <Text type="secondary" style={{ fontSize: 12 }}>/ {configSkill.skill_name}</Text>
+              </div>
+              {configSkill.status === 'published'
+                ? <Tag color="green" style={{ borderRadius: 10, margin: 0 }}>已上架</Tag>
+                : <Tag style={{ borderRadius: 10, margin: 0 }}>未上架</Tag>}
+            </div>
+
+            {/* 基础信息 */}
+            <Card size="small" style={{ borderRadius: 12, marginBottom: 16 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8, fontSize: 13 }}>
+                <Text type="secondary">分类</Text>
+                <Tag color={SKILL_CATEGORY_COLORS[configSkill.category] || 'default'} style={{ borderRadius: 10, marginRight: 0 }}>
+                  {SKILL_CATEGORY_LABELS[configSkill.category] || configSkill.category}
+                </Tag>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8, fontSize: 13 }}>
+                <Text type="secondary">评分</Text>
+                <Space size={4}>
+                  <RatingStars value={configSkill.rating_avg} />
+                  <Text type="secondary" style={{ fontSize: 12 }}>{configSkill.rating_avg.toFixed(1)}</Text>
+                </Space>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13 }}>
+                <Text type="secondary">使用次数</Text>
+                <Text style={{ fontSize: 13 }}><RocketOutlined /> {configSkill.usage_count}</Text>
+              </div>
+            </Card>
+
+            {/* 描述 */}
+            <div style={{ marginBottom: 16 }}>
+              <Text type="secondary" style={{ fontSize: 13 }}>描述</Text>
+              <div className="info-panel" style={{ fontSize: 13, marginTop: 4, whiteSpace: 'pre-wrap' }}>
+                {configSkill.description || '暂无描述'}
+              </div>
+            </div>
+
+            <Divider style={{ margin: '12px 0' }} />
+
+            {/* 配置操作 */}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <Button icon={<FormOutlined />} onClick={() => { handleOpenEditSkill(configSkill); setConfigDrawerOpen(false); }}>
+                编辑配置
+              </Button>
+              <Button icon={<FolderViewOutlined />} onClick={() => handleOpenVersions(configSkill)}>
+                版本历史
+              </Button>
+              <Button icon={<TeamOutlined />} onClick={() => handleOpenMemberPermission(configSkill)}>
+                成员权限
+              </Button>
+              {configSkill.status === 'published' ? (
+                <Button icon={<ArrowDownOutlined />} onClick={() => handleUnpublishSkill(configSkill)}>
+                  下架
+                </Button>
+              ) : (
+                <Button icon={<ArrowUpOutlined />} onClick={() => handlePublishSkill(configSkill)}>
+                  上架
+                </Button>
+              )}
+              <Button icon={<PlayCircleOutlined />} type="primary" onClick={() => { handleOpenExecute(configSkill); setConfigDrawerOpen(false); }}>
+                执行
+              </Button>
+              <Button danger icon={<DeleteOutlined />} onClick={() => { setConfigDrawerOpen(false); handleDeleteSkill(configSkill); }}>
+                删除
+              </Button>
+            </div>
+          </div>
+        )}
+      </Drawer>
 
       {/* 成员权限 Modal（技能卡片"成员"按钮入口） */}
       <MemberPermissionModal
@@ -1884,30 +2141,6 @@ export default function SkillMarketPage() {
           )}
         </Spin>
       </Modal>
-
-      {/* 技能卡片精致样式：hover 上浮 + 图标圆形背景 */}
-      <style jsx global>{`
-        .skill-card {
-          border: 1px solid #eef0f4 !important;
-          box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
-        }
-        .skill-card:hover {
-          transform: translateY(-4px);
-          box-shadow: 0 12px 28px rgba(22, 119, 255, 0.12), 0 4px 8px rgba(0, 0, 0, 0.06) !important;
-          border-color: #d6e4ff !important;
-        }
-        .skill-card-icon {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          width: 30px;
-          height: 30px;
-          border-radius: 10px;
-          background: linear-gradient(135deg, #e8f0ff 0%, #f0e8ff 100%);
-          color: #1677ff;
-          font-size: 15px;
-        }
-      `}</style>
     </div>
   );
 }

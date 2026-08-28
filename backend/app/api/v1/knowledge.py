@@ -711,6 +711,7 @@ _MEDIA_TYPE_BY_FILE_TYPE = {
 async def _get_user_from_header_or_token(
     authorization: Optional[str] = Header(None),
     token: Optional[str] = Query(None),
+    x_tenant: Optional[str] = Header(None, alias="X-Tenant-Id"),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Part A Task 2.2: 文件下载鉴权双模式
@@ -720,7 +721,8 @@ async def _get_user_from_header_or_token(
     # 1) 优先 Bearer header
     if authorization and authorization.lower().startswith("bearer "):
         bearer_token = authorization.split(" ", 1)[1].strip()
-        return await get_current_user(bearer_token)
+        # 显式透传 X-Tenant-Id，避免 get_current_user 的 Header 默认对象进入 uuid.UUID 引发 500
+        return await get_current_user(bearer_token, x_tenant)
 
     # 2) 退而求其次：?token= 短期文件访问 token
     if token:

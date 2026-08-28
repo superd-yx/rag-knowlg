@@ -135,7 +135,7 @@ export default function SessionList({
           placeholder="搜索会话…"
           value={keyword}
           onChange={(e) => setKeyword(e.target.value)}
-          style={{ height: 34, borderRadius: 8, background: '#FFFFFF', fontSize: 13 }}
+          style={{ height: 34, borderRadius: 8, background: 'var(--bg-surface, #FFFFFF)', fontSize: 13 }}
         />
       </div>
 
@@ -143,7 +143,7 @@ export default function SessionList({
       <div style={{ flex: 1, overflow: 'auto', overscrollBehavior: 'contain', padding: '0 8px 16px' }}>
         {groups.length === 0 ? (
           <div style={{ padding: '48px 16px', textAlign: 'center' }}>
-            <MessageOutlined style={{ fontSize: 28, color: '#D6DDE5' }} />
+            <MessageOutlined style={{ fontSize: 28, color: 'var(--border-strong, #D1CFC8)' }} />
             <div style={{ marginTop: 8, fontSize: 12, color: CHAT_THEME.textTertiary }}>
               {keyword.trim() ? '未找到匹配会话' : '暂无会话，点击上方新建'}
             </div>
@@ -242,7 +242,7 @@ export default function SessionList({
                               minWidth: 0,
                               fontSize: 14,
                               fontWeight: 500,
-                              color: CHAT_THEME.textPrimary,
+                              color: active ? 'var(--accent-primary, #2D3B5E)' : CHAT_THEME.textPrimary,
                               whiteSpace: 'nowrap',
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
@@ -320,7 +320,7 @@ export default function SessionList({
           style={{
             height: 52,
             flexShrink: 0,
-            background: '#FFFFFF',
+            background: 'var(--bg-elevated, #FFFFFF)',
             borderTop: `1px solid ${CHAT_THEME.sidebarBorder}`,
             display: 'flex',
             alignItems: 'center',
@@ -357,7 +357,7 @@ export default function SessionList({
       {/* 条目背景 / hover 显隐操作 / 新建按钮样式 */}
       <style>{`
         .chat-session-item {
-          background: #FFFFFF;
+          background: var(--bg-surface, #FFFFFF);
         }
         .chat-session-item:hover {
           background: ${CHAT_THEME.surfaceHover};
@@ -381,21 +381,22 @@ export default function SessionList({
           visibility: visible;
         }
         .chat-new-session-btn {
-          background: #EFF2F5 !important;
-          border-color: #E6EBF1 !important;
-          color: #1F2329 !important;
+          background: var(--accent-primary-soft, #E8EAF0) !important;
+          border-color: var(--accent-primary-border, #C5CAD8) !important;
+          color: var(--accent-primary, #2D3B5E) !important;
           transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
         }
         .chat-new-session-btn:hover,
         .chat-new-session-btn:focus-visible {
-          background: #E6F4FF !important;
-          border-color: #91CAFF !important;
-          color: #1677ff !important;
+          background: var(--accent-primary, #2D3B5E) !important;
+          border-color: var(--accent-primary, #2D3B5E) !important;
+          color: var(--accent-on-primary, #FFFFFF) !important;
         }
         .chat-new-session-btn:active {
-          background: #BAE0FF !important;
-          border-color: #69B1FF !important;
-          color: #0958d9 !important;
+          background: var(--accent-primary, #2D3B5E) !important;
+          border-color: var(--accent-primary, #2D3B5E) !important;
+          color: var(--accent-on-primary, #FFFFFF) !important;
+          opacity: 0.85;
         }
       `}</style>
     </div>

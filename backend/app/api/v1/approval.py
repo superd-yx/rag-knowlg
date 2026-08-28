@@ -103,6 +103,33 @@ def _generate_ticket_id(request_id: str, created_at: Optional[datetime]) -> str:
     return f'APR{ts}{hash_part}'
 
 
+# 审批类型 → 优先级（对齐前端 APPROVAL_TYPE_META：删除类高、发布/QA类中、权限类低）
+_PRIORITY_BY_TYPE = {
+    'knowledge_deletion': 'high',
+    'qa_deletion': 'high',
+    'knowledge_item': 'medium',
+    'qa_pairs': 'medium',
+    'document_access': 'low',
+}
+_PRIORITY_ORDER = {'high': 0, 'medium': 1, 'low': 2}
+# 优先级 → 可过滤的编译器类型集合（删除类=high 等）
+_PRIORITY_TYPES = {
+    'high': {'knowledge_deletion', 'qa_deletion'},
+    'medium': {'knowledge_item', 'qa_pairs'},
+    'low': {'document_access'},
+}
+
+
+def _priority_of(request_type: Optional[str]) -> str:
+    return _PRIORITY_BY_TYPE.get(request_type or '', 'medium')
+
+
+def _priority_state_key(state) -> str:
+    """把优先级字符串归一为 'high'/'medium'/'low'，用于列表过滤比较。"""
+    s = (state or 'medium').lower()
+    return s if s in _PRIORITY_ORDER else 'medium'
+
+
 def _check_tenant_access(resource_tenant_id, current_user):
     """S-5: 租户归属校验，越权返回 404（不泄露存在性）"""
     if current_user.get("role") == "super_admin":
@@ -206,6 +233,9 @@ async def list_pending_approvals(
     start_date: Optional[str] = Query(None, description="起始日期 (ISO)"),
     end_date: Optional[str] = Query(None, description="截止日期 (ISO)"),
     scope: Optional[str] = Query(None, description="my_submissions: 仅看我提交的"),
+    result: Optional[str] = Query(None, description="按结果过滤（pending 列表通常不用）"),
+    priority: Optional[str] = Query(None, description="按优先级过滤: high/medium/low"),
+    status: Optional[str] = Query(None, description="按状态过滤（scope=my_submissions 时对我提交的全部状态生效；缺省为待审批）"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -240,9 +270,11 @@ async def list_pending_approvals(
         ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
     ).outerjoin(
         current_assignee, ApprovalRequest.current_assignee_id == current_assignee.id
-    ).where(ApprovalRequest.status == "pending")
+    ).where(ApprovalRequest.status == (status if (scope == "my_submissions" and status) else "pending"))
 
-    count_query = select(func.count()).select_from(ApprovalRequest).where(ApprovalRequest.status == "pending")
+    count_query = select(func.count()).select_from(ApprovalRequest).where(
+        ApprovalRequest.status == (status if (scope == "my_submissions" and status) else "pending")
+    )
 
     # S-5: 非超管仅查看本租户提交的审批
     user_tenant = _user_tenant_filter(current_user)
@@ -280,6 +312,14 @@ async def list_pending_approvals(
         query = query.where(ApprovalRequest.request_type == request_type)
         count_query = count_query.where(ApprovalRequest.request_type == request_type)
 
+    # 过滤: priority（按类型归类，删除类=high / 发布QA类=medium / 权限类=low）
+    if priority:
+        pkey = _priority_state_key(priority)
+        ptypes = _PRIORITY_TYPES.get(pkey)
+        if ptypes:
+            query = query.where(ApprovalRequest.request_type.in_(ptypes))
+            count_query = count_query.where(ApprovalRequest.request_type.in_(ptypes))
+
     # 搜索: keyword (匹配知识条目标题)
     if keyword:
         keyword_filter = KnowledgeItem.title.ilike(f"%{keyword}%")
@@ -309,6 +349,11 @@ async def list_pending_approvals(
         end_dt = (end_dt + timedelta(days=1)) - timedelta(hours=8)
         query = query.where(ApprovalRequest.created_at < end_dt)
         count_query = count_query.where(ApprovalRequest.created_at < end_dt)
+
+    # 过滤: result（审批结果，对应终态 status；history 使用）
+    if result:
+        query = query.where(ApprovalRequest.status == result)
+        count_query = count_query.where(ApprovalRequest.status == result)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
@@ -351,6 +396,7 @@ async def list_pending_approvals(
             "workflow_steps": steps,
             "workflow_name": row.workflow_name,
             "request_type": req.request_type,
+            "priority": _priority_of(req.request_type),
             "qa_count": qa_count,
             "access_type": access_type,
             "doc_classification": doc_classification,
@@ -360,6 +406,7 @@ async def list_pending_approvals(
             "current_assignee_employee_no": row.current_assignee_employee_no,
             "created_at": to_utc_iso(req.created_at),
             "updated_at": to_utc_iso(req.updated_at),
+            "completed_at": to_utc_iso(req.completed_at) if req.completed_at else None,
             "batch_group": str(req.batch_group) if hasattr(req, 'batch_group') and req.batch_group else None,
         })
 
@@ -380,6 +427,8 @@ async def list_approval_history(
     keyword: Optional[str] = Query(None, description="按知识条目标题搜索"),
     start_date: Optional[str] = Query(None, description="起始日期 (ISO)"),
     end_date: Optional[str] = Query(None, description="截止日期 (ISO)"),
+    result: Optional[str] = Query(None, description="按结果过滤: approved/rejected/recalled/withdrawn"),
+    priority: Optional[str] = Query(None, description="按优先级过滤: high/medium/low"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -387,7 +436,7 @@ async def list_approval_history(
 
     Task 10.2: 响应追加 current_assignee_name / current_assignee_employee_no。
 
-    增强: 支持 request_type / keyword / start_date / end_date 过滤搜索
+    增强: 支持 request_type / keyword / start_date / end_date / result 过滤搜索
     """
     submitter = aliased(User)
     current_assignee = aliased(User)
@@ -425,6 +474,14 @@ async def list_approval_history(
         query = query.where(ApprovalRequest.request_type == request_type)
         count_query = count_query.where(ApprovalRequest.request_type == request_type)
 
+    # 过滤: priority（按类型归类，删除类=high / 发布QA类=medium / 权限类=low）
+    if priority:
+        pkey = _priority_state_key(priority)
+        ptypes = _PRIORITY_TYPES.get(pkey)
+        if ptypes:
+            query = query.where(ApprovalRequest.request_type.in_(ptypes))
+            count_query = count_query.where(ApprovalRequest.request_type.in_(ptypes))
+
     # 搜索: keyword (匹配知识条目标题)
     if keyword:
         keyword_filter = KnowledgeItem.title.ilike(f"%{keyword}%")
@@ -454,6 +511,11 @@ async def list_approval_history(
         end_dt = (end_dt + timedelta(days=1)) - timedelta(hours=8)
         query = query.where(ApprovalRequest.created_at < end_dt)
         count_query = count_query.where(ApprovalRequest.created_at < end_dt)
+
+    # 过滤: result（审批结果，对应终态 status；history 使用）
+    if result:
+        query = query.where(ApprovalRequest.status == result)
+        count_query = count_query.where(ApprovalRequest.status == result)
 
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
@@ -496,6 +558,7 @@ async def list_approval_history(
             "workflow_steps": steps,
             "workflow_name": row.workflow_name,
             "request_type": req.request_type,
+            "priority": _priority_of(req.request_type),
             "qa_count": qa_count,
             "access_type": access_type,
             "doc_classification": doc_classification,
@@ -505,6 +568,7 @@ async def list_approval_history(
             "current_assignee_employee_no": row.current_assignee_employee_no,
             "created_at": to_utc_iso(req.created_at),
             "updated_at": to_utc_iso(req.updated_at),
+            "completed_at": to_utc_iso(req.completed_at) if req.completed_at else None,
             "batch_group": str(req.batch_group) if hasattr(req, 'batch_group') and req.batch_group else None,
         })
 
@@ -748,6 +812,7 @@ async def approve_request(
     approval_req.current_step = next_step
     if is_final:
         approval_req.status = "approved"
+        approval_req.completed_at = datetime.utcnow()
         approval_req.current_assignee_id = None
         # 流程完成：清理全部 assignees
         await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == request_id))
@@ -898,6 +963,7 @@ async def reject_request(
         raise HTTPException(status_code=403, detail="您不是当前步骤的审批人")
 
     approval_req.status = "rejected"
+    approval_req.completed_at = datetime.utcnow()
     approval_req.current_assignee_id = None
     # 流程终止：清理全部 assignees
     await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == request_id))
@@ -1027,6 +1093,7 @@ async def partial_qa_action(
     # If no remaining QA pairs, auto-complete the approval
     if remaining == 0:
         approval_req.status = "approved"
+        approval_req.completed_at = datetime.utcnow()
         approval_req.current_assignee_id = None
         await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == request_id))
 
@@ -1392,8 +1459,16 @@ async def get_approval_stats(
     type_result = await db.execute(type_query)
     type_counts = {row[0]: row[1] for row in type_result.all()}
 
+    # 今日/本周时间边界（按完成时间统计已审，国籍时区以数据库时间为准）
+    now_utc = datetime.utcnow()
+    today_start = now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
+    # 本周一（周一为一周起点）
+    weekday = now_utc.isoweekday()
+    week_start = (now_utc - timedelta(days=weekday - 1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+
     # Today's pending count
-    today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     today_pending = await db.execute(
         select(func.count()).select_from(ApprovalRequest).where(
             ApprovalRequest.status == "pending",
@@ -1401,10 +1476,26 @@ async def get_approval_stats(
         )
     )
 
-    # Average processing time (for approved/rejected)
+    # 今日已审 / 本周已审：按 completed_at（终态时间）统计
+    reviewed = select(func.count()).select_from(ApprovalRequest).where(
+        ApprovalRequest.status.in_(["approved", "rejected"]),
+        ApprovalRequest.completed_at.isnot(None),
+    )
+    today_reviewed = (await db.execute(
+        reviewed.where(ApprovalRequest.completed_at >= today_start)
+    )).scalar() or 0
+    week_reviewed = (await db.execute(
+        reviewed.where(ApprovalRequest.completed_at >= week_start)
+    )).scalar() or 0
+
+    # Average processing time (for approved/rejected) — 以 completed_at - created_at 计算，回退 updated_at
     avg_time_query = select(
         func.avg(
-            func.extract('epoch', ApprovalRequest.updated_at - ApprovalRequest.created_at)
+            func.extract(
+                'epoch',
+                func.coalesce(ApprovalRequest.completed_at, ApprovalRequest.updated_at)
+                - ApprovalRequest.created_at,
+            )
         )
     ).where(ApprovalRequest.status.in_(["approved", "rejected"]))
     avg_time_result = await db.execute(avg_time_query)
@@ -1428,10 +1519,134 @@ async def get_approval_stats(
         "type_counts": type_counts,
         "pending_by_type": pending_by_type,
         "today_pending": today_pending.scalar() or 0,
+        "today_reviewed": today_reviewed,
+        "week_reviewed": week_reviewed,
         "avg_processing_hours": round((avg_processing_seconds or 0) / 3600, 1),
         "total_pending": status_counts.get("pending", 0),
         "total_approved": status_counts.get("approved", 0),
         "total_rejected": status_counts.get("rejected", 0),
+    })
+
+
+@router.get("/stats/trend", response_model=ApiResponse)
+async def get_approval_stats_trend(
+    days: int = Query(30, ge=7, le=180, description="趋势统计最近天数"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """审批统计增强：月度总量+环比、通过率/驳回率+环比、平均耗时+环比、近 N 天双折线趋势、本月按类型分布（含占比）。
+
+    对齐设计稿独立统计 Tab：4 个 KPI（本月审批总数/通过率/平均耗时/驳回率，均含较上月 delta）、
+    近 30 天审批趋势（提交数/完成数双折线）、审批类型分布（横向条形图 + 数量 + 占比）。
+    """
+    user_tenant = _user_tenant_filter(current_user)
+    now_utc = datetime.utcnow()
+    # 本月起点（UTC 月粒度）
+    month_start = now_utc.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    prev_month_start = (month_start - timedelta(days=1)).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+    def _tenant_where(q):
+        if user_tenant is not None:
+            q = q.join(User, ApprovalRequest.submitter_id == User.id).where(User.tenant_id == user_tenant)
+        return q
+
+    # 本月 / 上月各状态数量
+    async def month_counts(start):
+        q = select(
+            ApprovalRequest.status, func.count(ApprovalRequest.id)
+        ).where(ApprovalRequest.created_at >= start)
+        res = await db.execute(_tenant_where(q).group_by(ApprovalRequest.status))
+        return {row[0]: row[1] for row in res.all()}
+
+    this_month = await month_counts(month_start)
+    prev_month = await month_counts(prev_month_start)
+    month_total = sum(this_month.values())
+    prev_total = sum(prev_month.values())
+    month_delta_pct = round(((month_total - prev_total) / prev_total) * 100, 1) if prev_total else None
+
+    def _calc_rates(counts: dict):
+        decided = counts.get("approved", 0) + counts.get("rejected", 0)
+        return {
+            "total": decided,
+            "pass": round(counts.get("approved", 0) * 100 / decided, 1) if decided else 0.0,
+            "reject": round(counts.get("rejected", 0) * 100 / decided, 1) if decided else 0.0,
+        }
+
+    cur = _calc_rates(this_month)
+    prev = _calc_rates(prev_month)
+    pass_rate = cur["pass"]
+    reject_rate = cur["reject"]
+    # 环比 = 当前值 - 上月值（百分点差）
+    pass_rate_delta = round(pass_rate - prev["pass"], 1) if prev["total"] else None
+    reject_rate_delta = round(reject_rate - prev["reject"], 1) if prev["total"] else None
+
+    # 本月 / 上月平均处理时长（h）：completed_at - created_at，回退 updated_at
+    async def month_avg_hours(start):
+        q = select(
+            func.avg(
+                func.extract(
+                    'epoch',
+                    func.coalesce(ApprovalRequest.completed_at, ApprovalRequest.updated_at)
+                    - ApprovalRequest.created_at,
+                )
+            )
+        ).where(
+            ApprovalRequest.created_at >= start,
+            ApprovalRequest.status.in_(["approved", "rejected"]),
+        )
+        res = await db.execute(_tenant_where(q))
+        seconds = res.scalar()
+        return round((seconds or 0) / 3600, 1)
+
+    avg_processing_hours = await month_avg_hours(month_start)
+    prev_avg_hours = await month_avg_hours(prev_month_start)
+    avg_hours_delta = round(avg_processing_hours - prev_avg_hours, 1) if prev_avg_hours else None
+
+    # 近 days 天逐日趋势（按 created_at 的 UTC 自然日）
+    since = now_utc - timedelta(days=days - 1)
+    since_day = since.replace(hour=0, minute=0, second=0, microsecond=0)
+    trend_q = select(
+        func.date_trunc('day', ApprovalRequest.created_at).label("day"),
+        ApprovalRequest.status,
+        func.count(ApprovalRequest.id),
+    ).where(ApprovalRequest.created_at >= since_day)
+    trend_rows = (await db.execute(_tenant_where(trend_q).group_by(
+        "day", ApprovalRequest.status
+    ))).all()
+
+    by_day: dict = {}
+    for day, status, cnt in trend_rows:
+        key = day.strftime("%Y-%m-%d")
+        by_day.setdefault(key, {"date": key, "created": 0, "approved": 0, "rejected": 0, "completed": 0})
+        by_day[key][status if status in ("approved", "rejected") else "created"] += cnt
+        if status in ("approved", "rejected"):
+            by_day[key]["completed"] += cnt
+    trend = []
+    for i in range(days):
+        day = since_day + timedelta(days=i)
+        key = day.strftime("%Y-%m-%d")
+        trend.append(by_day.get(key, {"date": key, "created": 0, "approved": 0, "rejected": 0, "completed": 0}))
+
+    # 本月按类型分布（含占比）
+    type_q = select(
+        ApprovalRequest.request_type, func.count(ApprovalRequest.id)
+    ).where(ApprovalRequest.created_at >= month_start)
+    type_rows = (await db.execute(_tenant_where(type_q).group_by(ApprovalRequest.request_type))).all()
+    total_type = sum(c for _, c in type_rows) or 1
+    by_type = [{"type": t, "count": c, "pct": round(c * 100 / total_type, 1)} for t, c in type_rows]
+
+    return ApiResponse(data={
+        "month_total": month_total,
+        "month_delta_pct": month_delta_pct,
+        "pass_rate": pass_rate,
+        "reject_rate": reject_rate,
+        "pass_rate_delta": pass_rate_delta,
+        "reject_rate_delta": reject_rate_delta,
+        "avg_processing_hours": avg_processing_hours,
+        "avg_hours_delta": avg_hours_delta,
+        "trend": trend,
+        "by_type": by_type,
+        "days": days,
     })
 
 
@@ -1666,6 +1881,7 @@ async def batch_approval_action(
         # Perform action
         if data.action == "approve":
             req.status = "approved"
+            req.completed_at = datetime.utcnow()
             req.current_assignee_id = None
             # Update associated item
             item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == req.knowledge_id))
@@ -1679,6 +1895,7 @@ async def batch_approval_action(
                 _trigger_chunks_vectorization(req.knowledge_id)
         else:
             req.status = "rejected"
+            req.completed_at = datetime.utcnow()
             req.current_assignee_id = None
             item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == req.knowledge_id))
             item = item_result.scalar_one_or_none()

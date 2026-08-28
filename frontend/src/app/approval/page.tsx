@@ -1,10 +1,11 @@
 'use client';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs, Steps, Spin, Typography, Select, DatePicker, Row, Col, Statistic, Badge, Popover, List, Empty } from 'antd';
-import { CheckOutlined, CloseOutlined, BellOutlined, EyeOutlined, ClockCircleOutlined, CheckCircleOutlined, CloseCircleOutlined, FileSearchOutlined, KeyOutlined } from '@ant-design/icons';
+import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs, Steps, Spin, Typography, Select, DatePicker, Row, Col, Badge, Popover, List, Empty } from 'antd';
+import { CheckOutlined, CloseOutlined, BellOutlined, EyeOutlined, ClockCircleOutlined, CheckCircleOutlined, CloseCircleOutlined, CalendarOutlined, FieldTimeOutlined, ArrowUpOutlined, ArrowDownOutlined, DownloadOutlined, SearchOutlined } from '@ant-design/icons';
 import dynamic from 'next/dynamic';
+import { Line } from '@ant-design/charts';
 import { approvalApi, analyticsApi, knowledgeApi } from '@/services/api';
-import { ApprovalRequest, VersionDiff, QAPair, ApprovalNotification, ApprovalStats } from '@/types';
+import { ApprovalRequest, VersionDiff, QAPair, ApprovalNotification, ApprovalStats, ApprovalStatsTrend } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import ApprovalTable from '@/components/approval/ApprovalTable';
 import TenantApplicationsPanel from '@/components/approval/TenantApplicationsPanel';
@@ -42,10 +43,17 @@ export default function ApprovalPage() {
   const [filterType, setFilterType] = useState<string | undefined>(undefined);
   const [filterKeyword, setFilterKeyword] = useState('');
   const [filterDateRange, setFilterDateRange] = useState<[any, any] | null>(null);
+  // 筛选增强：历史结果 / 我的提交状态 / 待审批优先级
+  const [filterResult, setFilterResult] = useState<string | undefined>(undefined);
+  const [filterPriority, setFilterPriority] = useState<string | undefined>(undefined);
+  const [filterStatus, setFilterStatus] = useState<string | undefined>(undefined);
 
   // Stats
   const [stats, setStats] = useState<ApprovalStats | null>(null);
   const [statsLoading, setStatsLoading] = useState(false);
+  // 统计增强（设计稿独立统计 Tab）
+  const [trend, setTrend] = useState<ApprovalStatsTrend | null>(null);
+  const [trendLoading, setTrendLoading] = useState(false);
 
   // Notifications
   const [notifications, setNotifications] = useState<ApprovalNotification[]>([]);
@@ -60,7 +68,11 @@ export default function ApprovalPage() {
     keyword: filterKeyword || undefined,
     start_date: filterDateRange?.[0]?.format('YYYY-MM-DD'),
     end_date: filterDateRange?.[1]?.format('YYYY-MM-DD'),
-  }), [filterType, filterKeyword, filterDateRange]);
+    // 筛选增强：按 Tab 生效（各后端端点忽略无关参数）
+    result: filterResult,
+    priority: filterPriority,
+    status: filterStatus,
+  }), [filterType, filterKeyword, filterDateRange, filterResult, filterPriority, filterStatus]);
 
   const loadData = useCallback((tab?: string) => {
     const t = tab || activeTab;
@@ -75,10 +87,15 @@ export default function ApprovalPage() {
     loadHistory();
     loadMySubmissions();
     loadNotifications();
+    loadStats();
+    loadStatsTrend();
   }, []);
 
   useEffect(() => {
-    if (activeTab === 'stats') loadStats();
+    if (activeTab === 'stats') {
+      loadStats();
+      loadStatsTrend();
+    }
     else loadData(activeTab);
   }, [filterParams, activeTab]);
 
@@ -111,6 +128,45 @@ export default function ApprovalPage() {
       const res = await approvalApi.getStats();
       setStats(res.data.data);
     } catch {} finally { setStatsLoading(false); }
+  };
+
+  const exportHistoryCsv = () => {
+    if (!history.length) { message.warning('暂无可导出的审批历史'); return; }
+    const columns: { key: string; title: string }[] = [
+      { key: 'id', title: '电子流ID' },
+      { key: 'request_type', title: '审批类型' },
+      { key: 'title', title: '标题' },
+      { key: 'priority', title: '优先级' },
+      { key: 'status', title: '状态' },
+      { key: 'submitter_name', title: '提交人' },
+      { key: 'created_at', title: '提交时间' },
+      { key: 'completed_at', title: '完成时间' },
+    ];
+    const esc = (v: any) => {
+      const s = String(v ?? '');
+      return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    };
+    const rows = [
+      columns.map(c => c.title).join(','),
+      ...history.map(r => columns.map(c => esc((r as any)[c.key])).join(',')),
+    ];
+    const csv = '\uFEFF' + rows.join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `审批历史_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    message.success('审批历史已导出');
+  };
+
+  const loadStatsTrend = async () => {
+    setTrendLoading(true);
+    try {
+      const res = await approvalApi.getStatsTrend({ days: 30 });
+      setTrend(res.data.data);
+    } catch {} finally { setTrendLoading(false); }
   };
 
   const loadNotifications = async () => {
@@ -318,6 +374,152 @@ export default function ApprovalPage() {
     { label: '知识条目删除', value: 'knowledge_deletion' },
   ];
 
+  // 审批类型展示名 / 条形图配色（对齐设计稿水平条形图）
+  const REQUEST_TYPE_LABELS: Record<string, string> = {
+    knowledge_item: '知识条目',
+    knowledge_deletion: '知识条目删除',
+    qa_pairs: 'QA对批量',
+    qa_deletion: 'QA对删除',
+    document_access: '文档访问',
+  };
+  const REQUEST_TYPE_COLORS = ['#2D3B5E', '#2D6A6A', '#B7791F', '#2D4A7E', '#8E8E9E', '#6B5B95', '#C2680A'];
+
+  // 构造较上月 delta（null → 无环比；0 → 持平；其余 → 箭头+文本）
+  const mkDelta = (v: number | null | undefined, unit: string, goodWhenDown = false) => {
+    if (v == null) return { deltaText: null as string | null, deltaIcon: undefined as 'up' | 'down' | undefined, deltaGood: undefined as boolean | undefined };
+    if (v === 0) return { deltaText: '持平 较上月', deltaIcon: undefined, deltaGood: undefined };
+    const up = v > 0;
+    return {
+      deltaText: `${up ? '+' : ''}${v}${unit} 较上月`,
+      deltaIcon: up ? 'up' as const : 'down' as const,
+      deltaGood: goodWhenDown ? !up : up,
+    };
+  };
+
+  // 内联统计：今日已审 / 本周已审（优先用后端按 completed_at 统计的指标，本地按完成时间兜底）
+  const reviewStats = useMemo(() => {
+    if (stats && typeof stats.today_reviewed === 'number' && typeof stats.week_reviewed === 'number') {
+      return { today: stats.today_reviewed, week: stats.week_reviewed };
+    }
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    // 本周一
+    const day = now.getDay() || 7;
+    const startOfWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (day - 1)).getTime();
+    let today = 0, week = 0;
+    const decided = history.filter((r) => r.status === 'approved' || r.status === 'rejected');
+    decided.forEach((r) => {
+      const t = new Date(r.completed_at || r.created_at).getTime();
+      if (t >= startOfToday) today += 1;
+      if (t >= startOfWeek) week += 1;
+    });
+    return { today, week };
+  }, [history, stats]);
+
+  // 本月审批类型分布（优先 trend.by_type，兜底 stats.type_counts）
+  const byTypeList = useMemo(() => {
+    if (trend?.by_type?.length) return trend.by_type;
+    const tc = stats?.type_counts || {};
+    const total = Object.values(tc).reduce((a, b) => a + (b || 0), 0) || 1;
+    return Object.entries(tc).map(([type, count]) => ({
+      type,
+      count: count as number,
+      pct: Math.round(((count as number) * 100 / total) * 10) / 10,
+    }));
+  }, [trend, stats]);
+
+  // 近 30 天审批趋势：提交数 / 完成数 双折线数据
+  const trendSeries = useMemo(() => {
+    if (!trend?.trend?.length) return [];
+    return trend.trend.flatMap((d) => [
+      { date: d.date, 指标: '提交数', value: d.created },
+      { date: d.date, 指标: '完成数', value: d.completed },
+    ]);
+  }, [trend]);
+
+  const quickOpinions = ['同意发布', '需修改后重新提交', '信息不完整，请补充'];
+
+  /** 高保真紧凑统计卡（对齐设计稿 .kpi-stat：名称/图标 + 数值/单位 + 可选环比 delta） */
+  const KpiStat: React.FC<{
+    label: string;
+    value: React.ReactNode;
+    unit?: string;
+    color: string;
+    icon?: React.ReactNode;
+    deltaPct?: number | null;
+    deltaLabel?: string;
+  }> = ({ label, value, unit, color, icon, deltaPct, deltaLabel }) => {
+    const up = (deltaPct ?? 0) >= 0;
+    return (
+      <div style={{
+        background: 'var(--bg-surface, #fff)',
+        border: '1px solid var(--border-default, #e5e6eb)',
+        borderRadius: 12,
+        padding: '16px 20px',
+        transition: 'box-shadow .2s, transform .2s',
+      }}>
+        <div style={{ fontSize: 12, color: 'var(--text-tertiary, #8c8c8c)', fontWeight: 500, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
+          {icon && <span style={{ color, fontSize: 14 }}>{icon}</span>}
+          {label}
+        </div>
+        <div style={{ fontSize: 24, fontWeight: 600, color: 'var(--text-primary, #1f2329)', lineHeight: 1.2, fontVariantNumeric: 'tabular-nums' }}>
+          {value}
+          {unit && <span style={{ fontSize: 13, color: 'var(--text-tertiary, #8c8c8c)', fontWeight: 400, marginLeft: 2 }}> {unit}</span>}
+        </div>
+        {deltaPct != null && (
+          <div style={{ fontSize: 12, fontWeight: 600, marginTop: 4, color: up ? 'var(--status-success, #52c41a)' : 'var(--status-error, #ff4d4f)', display: 'flex', alignItems: 'center', gap: 3 }}>
+            {up ? <ArrowUpOutlined /> : <ArrowDownOutlined />}
+            <span>{up ? '+' : ''}{deltaPct}%</span>
+            <span style={{ fontWeight: 400, color: 'var(--text-tertiary, #8c8c8c)' }}>{deltaLabel ?? '较上月'}</span>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // 高保真 stat-compact 指标卡片
+  const statCards = [
+    { label: '待审批', value: pending.length, unit: '件', color: 'var(--status-info, #1677ff)', icon: <ClockCircleOutlined /> },
+    { label: '今日已审', value: reviewStats.today, unit: '件', color: 'var(--status-success, #52c41a)', icon: <CheckCircleOutlined /> },
+    { label: '本周已审', value: reviewStats.week, unit: '件', color: 'var(--status-warning, #13c2c2)', icon: <CalendarOutlined /> },
+    { label: '平均耗时', value: stats?.avg_processing_hours != null ? `${stats.avg_processing_hours}` : '—', unit: stats?.avg_processing_hours != null ? 'h' : '', color: 'var(--status-error, #722ed1)', icon: <FieldTimeOutlined /> },
+  ];
+  const inlineStats = (
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 16, marginBottom: 20 }}>
+      {statCards.map((s) => (
+        <KpiStat key={s.label} label={s.label} value={s.value} unit={s.unit} color={s.color} icon={s.icon} />
+      ))}
+    </div>
+  );
+
+  /** 设计稿 .stat-card：指标名 + 大数值（含单位）+ 较上月环比 delta（箭头+文本，利好方向绿） */
+  const StatCard: React.FC<{
+    label: string;
+    value: React.ReactNode;
+    unit?: string;
+    deltaText?: string | null;
+    deltaIcon?: 'up' | 'down' | undefined;
+    deltaGood?: boolean | undefined;
+  }> = ({ label, value, unit, deltaText, deltaIcon, deltaGood }) => {
+    const color = deltaGood == null ? 'var(--text-tertiary)' : deltaGood ? 'var(--status-success)' : 'var(--status-error)';
+    return (
+      <div className="stat-card">
+        <div className="stat-card-label">{label}</div>
+        <div className="stat-card-value">
+          {value}
+          {unit && <span className="stat-card-unit">{unit}</span>}
+        </div>
+        {deltaText != null && (
+          <div className="stat-card-delta" style={{ color }}>
+            {deltaIcon === 'up' && <ArrowUpOutlined />}
+            {deltaIcon === 'down' && <ArrowDownOutlined />}
+            {deltaText}
+          </div>
+        )}
+      </div>
+    );
+  };
+
   const filterBar = (
     <Space wrap style={{ marginBottom: 16 }}>
       <Select
@@ -340,6 +542,52 @@ export default function ApprovalPage() {
         value={filterDateRange}
         onChange={(dates) => setFilterDateRange(dates as [any, any] | null)}
       />
+      {activeTab === 'pending' && (
+        <Select
+          placeholder="优先级"
+          allowClear
+          style={{ width: 130 }}
+          value={filterPriority}
+          onChange={setFilterPriority}
+          options={[
+            { value: 'high', label: '高优先级' },
+            { value: 'medium', label: '中优先级' },
+            { value: 'low', label: '低优先级' },
+          ]}
+        />
+      )}
+      {activeTab === 'my_submissions' && (
+        <Select
+          placeholder="状态"
+          allowClear
+          style={{ width: 150 }}
+          value={filterStatus}
+          onChange={setFilterStatus}
+          options={[
+            { value: 'pending', label: '待审批' },
+            { value: 'approved', label: '已通过' },
+            { value: 'rejected', label: '已驳回' },
+            { value: 'withdrawn', label: '已撤回' },
+          ]}
+        />
+      )}
+      {activeTab === 'history' && (
+        <Select
+          placeholder="审批结果"
+          allowClear
+          style={{ width: 130 }}
+          value={filterResult}
+          onChange={setFilterResult}
+          options={[
+            { value: 'approved', label: '已通过' },
+            { value: 'rejected', label: '已驳回' },
+            { value: 'withdrawn', label: '已撤回' },
+          ]}
+        />
+      )}
+      {activeTab === 'history' && (
+        <Button icon={<DownloadOutlined />} onClick={exportHistoryCsv}>导出 CSV</Button>
+      )}
     </Space>
   );
 
@@ -383,109 +631,140 @@ export default function ApprovalPage() {
   return (
     <div>
       <Tabs activeKey={activeTab} onChange={setActiveTab}>
-        <Tabs.TabPane tab={`待审批 (${pending.length})`} key="pending">
+        <Tabs.TabPane tab={<span>待审批{pending.length > 0 && <span className="tab-badge">{pending.length}</span>}</span>} key="pending">
           <Card>
+            {inlineStats}
             {filterBar}
             <ApprovalTable dataSource={pending} loading={loading} showActions onAction={handleAction} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} />
           </Card>
         </Tabs.TabPane>
-        <Tabs.TabPane tab={`我的提交 (${mySubmissions.length})`} key="my_submissions">
+        <Tabs.TabPane tab={<span>我的提交{mySubmissions.length > 0 && <span className="tab-badge">{mySubmissions.length}</span>}</span>} key="my_submissions">
           <Card>
             {filterBar}
             <ApprovalTable dataSource={mySubmissions} loading={loading} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} />
           </Card>
         </Tabs.TabPane>
         <Tabs.TabPane tab="审批历史" key="history">
-          <Card>
-            {filterBar}
-            <ApprovalTable dataSource={history} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} onRowClick={handleHistoryDetail} />
-          </Card>
+          <div className="approval-table-card">
+            <div className="history-filters">
+              <div className="history-filter-group">
+                <span className="history-filter-label">日期</span>
+                <RangePicker
+                  value={filterDateRange}
+                  onChange={(dates) => setFilterDateRange(dates as [any, any] | null)}
+                  size="small"
+                  allowClear
+                />
+              </div>
+              <div className="history-filter-group">
+                <span className="history-filter-label">类型</span>
+                <Select
+                  placeholder="全部类型"
+                  allowClear
+                  style={{ width: 140 }}
+                  value={filterType}
+                  onChange={setFilterType}
+                  options={typeOptions}
+                />
+              </div>
+              <div className="history-filter-group">
+                <span className="history-filter-label">结果</span>
+                <Select
+                  placeholder="全部结果"
+                  allowClear
+                  style={{ width: 120 }}
+                  value={filterResult}
+                  onChange={setFilterResult}
+                  options={[
+                    { value: 'approved', label: '通过' },
+                    { value: 'rejected', label: '驳回' },
+                    { value: 'withdrawn', label: '撤回' },
+                  ]}
+                />
+              </div>
+              <div className="search-box">
+                <SearchOutlined />
+                <Input
+                  placeholder="搜索审批标题、申请人…"
+                  allowClear
+                  variant="borderless"
+                  value={filterKeyword}
+                  onChange={(e) => setFilterKeyword(e.target.value)}
+                  onPressEnter={() => loadHistory()}
+                />
+              </div>
+            </div>
+            <div className="table-toolbar">
+              <div className="table-count">共 <strong>{history.length}</strong> 条审批记录</div>
+              <div className="table-toolbar-right">
+                <Button className="filter-btn" icon={<DownloadOutlined />} onClick={exportHistoryCsv}>导出 CSV</Button>
+              </div>
+            </div>
+            <ApprovalTable dataSource={history} onDetail={handleHistoryDetail} onWithdraw={handleWithdraw} onRowClick={handleHistoryDetail} />
+          </div>
         </Tabs.TabPane>
-        <Tabs.TabPane tab="统计概览" key="stats">
-          <Card loading={statsLoading}>
+        <Tabs.TabPane tab="审批统计" key="stats">
+          <Card loading={statsLoading || trendLoading}>
             {stats && (
               <>
-                <Row gutter={24} style={{ marginBottom: 24 }}>
-                  <Col span={6}>
-                    <Card size="small">
-                      <Statistic
-                        title="待审批"
-                        value={stats.total_pending}
-                        prefix={<ClockCircleOutlined style={{ color: '#1677ff' }} />}
-                        valueStyle={{ color: '#1677ff' }}
-                      />
-                    </Card>
-                  </Col>
-                  <Col span={6}>
-                    <Card size="small">
-                      <Statistic
-                        title="已通过"
-                        value={stats.total_approved}
-                        prefix={<CheckCircleOutlined style={{ color: '#52c41a' }} />}
-                        valueStyle={{ color: '#52c41a' }}
-                      />
-                    </Card>
-                  </Col>
-                  <Col span={6}>
-                    <Card size="small">
-                      <Statistic
-                        title="已驳回"
-                        value={stats.total_rejected}
-                        prefix={<CloseCircleOutlined style={{ color: '#ff4d4f' }} />}
-                        valueStyle={{ color: '#ff4d4f' }}
-                      />
-                    </Card>
-                  </Col>
-                  <Col span={6}>
-                    <Card size="small">
-                      <Statistic
-                        title="今日新增待审批"
-                        value={stats.today_pending}
-                        prefix={<FileSearchOutlined />}
-                      />
-                    </Card>
-                  </Col>
-                </Row>
-                <Row gutter={24} style={{ marginBottom: 24 }}>
-                  <Col span={8}>
-                    <Card size="small" title="平均处理时长">
-                      <Statistic value={stats.avg_processing_hours} suffix="小时" />
-                    </Card>
-                  </Col>
-                  <Col span={16}>
-                    <Card size="small" title="待审批按类型分布">
-                      {Object.entries(stats.pending_by_type).length > 0 ? (
-                        <Space wrap>
-                          {Object.entries(stats.pending_by_type).map(([type, count]) => (
-                            <Tag key={type} color="blue">
-                              {type}: {count}
-                            </Tag>
-                          ))}
-                        </Space>
-                      ) : (
-                        <Text type="secondary">暂无数据</Text>
-                      )}
-                    </Card>
-                  </Col>
-                </Row>
-                <Card size="small" title="审批总量按类型分布">
-                  {Object.entries(stats.type_counts).length > 0 ? (
-                    <Row gutter={16}>
-                      {Object.entries(stats.type_counts).map(([type, count]) => (
-                        <Col key={type} span={4}>
-                          <Statistic title={type} value={count} />
-                        </Col>
+                <div className="stat-strip" style={{ marginBottom: 20 }}>
+                  <StatCard label="本月审批总数" value={trend?.month_total ?? stats.total_approved ?? 0} {...mkDelta(trend?.month_delta_pct, '%')} />
+                  <StatCard label="通过率" value={trend?.pass_rate ?? 0} unit="%" {...mkDelta(trend?.pass_rate_delta, '%')} />
+                  <StatCard
+                    label="平均耗时"
+                    value={trend?.avg_processing_hours != null ? trend.avg_processing_hours : stats.avg_processing_hours != null ? stats.avg_processing_hours : '—'}
+                    unit={trend?.avg_processing_hours != null || stats.avg_processing_hours != null ? 'h' : ''}
+                    {...mkDelta(trend?.avg_hours_delta, 'h', true)}
+                  />
+                  <StatCard label="驳回率" value={trend?.reject_rate ?? 0} unit="%" {...mkDelta(trend?.reject_rate_delta, '%', true)} />
+                </div>
+                <Card size="small" title="审批类型分布" style={{ marginBottom: 24 }}>
+                  {byTypeList.length > 0 ? (
+                    <div className="bar-chart">
+                      {byTypeList.map((t, i) => (
+                        <div className="bar-chart-row" key={t.type}>
+                          <span className="bar-chart-label">{REQUEST_TYPE_LABELS[t.type] ?? t.type}</span>
+                          <div className="bar-chart-track">
+                            <div
+                              className="bar-chart-fill"
+                              style={{ width: `${Math.max(t.pct, 2)}%`, background: REQUEST_TYPE_COLORS[i % REQUEST_TYPE_COLORS.length] }}
+                            />
+                          </div>
+                          <div className="bar-chart-value">
+                            <span className="count">{t.count}</span>
+                            <span className="pct">{t.pct}%</span>
+                          </div>
+                        </div>
                       ))}
-                    </Row>
-                  ) : (
-                    <Text type="secondary">暂无数据</Text>
-                  )}
+                    </div>
+                  ) : <Text type="secondary">暂无数据</Text>}
+                </Card>
+                <Card size="small" title="近 30 天审批趋势">
+                  {trendLoading ? <Spin /> : trendSeries.some((d) => d.value > 0) ? (
+                    <div className="trend-chart-wrap">
+                      <div className="trend-legend">
+                        <div className="trend-legend-item"><span className="trend-legend-dot" style={{ background: '#2D3B5E' }} />提交数</div>
+                        <div className="trend-legend-item"><span className="trend-legend-dot" style={{ background: '#2D6A6A' }} />完成数</div>
+                      </div>
+                      <Line
+                        data={trendSeries}
+                        xField="date"
+                        yField="value"
+                        seriesField="指标"
+                        height={300}
+                        smooth
+                        legend={false}
+                        scale={{ color: { range: ['#2D3B5E', '#2D6A6A'] } }}
+                        axis={{ y: { title: null, grid: true }, x: { title: null, tickCount: 6 } }}
+                      />
+                    </div>
+                  ) : <Text type="secondary">暂无趋势数据</Text>}
                 </Card>
               </>
             )}
           </Card>
         </Tabs.TabPane>
-        <Tabs.TabPane tab={<span><KeyOutlined /> 租户申请</span>} key="tenant_apps">
+        <Tabs.TabPane tab="租户申请" key="tenant_apps">
           <Card size="small">
             <TenantApplicationsPanel />
           </Card>
@@ -510,6 +789,7 @@ export default function ApprovalPage() {
         itemLoading={itemLoading}
         qaDeletionData={qaDeletionPreview}
         qaDeletionLoading={qaDeletionLoading}
+        quickOpinions={quickOpinions}
         onSuccess={() => {
           setModalOpen(false);
           loadPending();

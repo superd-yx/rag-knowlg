@@ -270,6 +270,17 @@ export default function TenantManagement() {
 
   return (
     <div>
+      {/* 页头：标题 + 副标题 + 新建租户（对齐用户管理 settings-page-header） */}
+      <div className="settings-page-header">
+        <div>
+          <h1 className="settings-page-title">租户管理</h1>
+          <p className="settings-page-subtitle">租户详情与资源配额</p>
+        </div>
+        <div className="page-actions">
+          <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>新建租户</Button>
+        </div>
+      </div>
+
       {/* 统计概览卡片 */}
       <Row gutter={16} style={{ marginBottom: 16 }}>
         {statCards.map((s) => (
@@ -285,11 +296,7 @@ export default function TenantManagement() {
         ))}
       </Row>
 
-      <Card
-        extra={
-          <Button type="primary" icon={<PlusOutlined />} onClick={handleCreate}>新建租户</Button>
-        }
-      >
+      <Card>
         <div style={{ marginBottom: 16, display: 'flex', gap: 12 }}>
           <Input
             allowClear

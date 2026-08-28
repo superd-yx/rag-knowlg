@@ -1,0 +1,692 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>安全设置 — 企业智能助手</title>
+  <link rel="stylesheet" href="design-system.css">
+  <link rel="stylesheet" href="components.css">
+  <link rel="stylesheet" href="design-enhance.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <style>
+    /* ============ 设置页布局 ============ */
+    .settings-layout {
+      display: flex;
+      gap: var(--space-6);
+      align-items: flex-start;
+      animation: fadeUp 0.4s cubic-bezier(0.4, 0, 0.2, 1) both;
+    }
+
+    /* ============ 左侧设置导航 ============ */
+    .settings-nav {
+      width: 220px;
+      flex-shrink: 0;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-lg);
+      padding: var(--space-2);
+      position: sticky;
+      top: var(--space-6);
+    }
+    .settings-nav-title {
+      font-size: var(--text-xs);
+      font-weight: var(--font-semibold);
+      color: var(--text-tertiary);
+      letter-spacing: var(--tracking-wider);
+      text-transform: uppercase;
+      padding: var(--space-2) var(--space-3);
+    }
+    .settings-nav-item {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      padding: var(--space-2) var(--space-3);
+      border-radius: var(--radius-md);
+      color: var(--text-secondary);
+      font-size: var(--text-md);
+      font-weight: var(--font-medium);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+      margin-bottom: 2px;
+      text-decoration: none;
+    }
+    .settings-nav-item svg {
+      width: 17px;
+      height: 17px;
+      flex-shrink: 0;
+      stroke-width: 1.5;
+    }
+    .settings-nav-item:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+    .settings-nav-item.active {
+      background: var(--bg-active);
+      color: var(--accent-primary);
+      font-weight: var(--font-semibold);
+    }
+
+    /* ============ 右侧设置内容 ============ */
+    .settings-content {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: var(--card-gap);
+    }
+    .settings-content .card {
+      animation: fadeUp 0.4s cubic-bezier(0.4, 0, 0.2, 1) both;
+    }
+    .settings-content .card:nth-child(2) { animation-delay: var(--stagger-1); }
+    .settings-content .card:nth-child(3) { animation-delay: var(--stagger-2); }
+
+    .settings-card-title {
+      font-size: var(--text-lg);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      margin-bottom: var(--space-4);
+      padding-bottom: var(--space-3);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    /* ============ Section 1: MFA ============ */
+    .mfa-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: var(--space-5);
+      padding-bottom: var(--space-3);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .mfa-title {
+      font-size: var(--text-lg);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+    }
+    .mfa-body {
+      display: flex;
+      gap: var(--space-8);
+      align-items: flex-start;
+    }
+    .mfa-left {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: var(--space-3);
+      flex-shrink: 0;
+    }
+    .qr-box {
+      width: 128px;
+      height: 128px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      padding: 6px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .qr-box svg { width: 116px; height: 116px; display: block; }
+    .qr-hint {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+      line-height: 1.5;
+      text-align: center;
+    }
+    .mfa-right {
+      flex: 1;
+      min-width: 0;
+    }
+    .mfa-desc {
+      font-size: var(--text-base);
+      color: var(--text-secondary);
+      line-height: 1.65;
+      margin-bottom: var(--space-5);
+      max-width: 520px;
+    }
+    .recovery-title {
+      font-size: var(--text-md);
+      font-weight: var(--font-semibold);
+      color: var(--text-primary);
+      margin-bottom: var(--space-3);
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+    }
+    .recovery-title svg { width: 16px; height: 16px; color: var(--accent-gold); }
+    .recovery-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: var(--space-2);
+      margin-bottom: var(--space-6);
+      max-width: 560px;
+    }
+    .recovery-code {
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      letter-spacing: 0.04em;
+      color: var(--text-primary);
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      padding: var(--space-2) var(--space-3);
+      text-align: center;
+      white-space: nowrap;
+      user-select: all;
+    }
+
+    /* ============ Section 2: 设备会话 ============ */
+    .device-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--radius-md);
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-right: var(--space-3);
+      vertical-align: middle;
+    }
+    .device-icon svg { width: 16px; height: 16px; }
+    .device-name {
+      font-weight: var(--font-medium);
+      color: var(--text-primary);
+      display: inline-flex;
+      align-items: center;
+    }
+    .current-device {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px var(--space-2);
+      border-radius: var(--radius-sm);
+      background: var(--status-success-bg);
+      color: var(--status-success);
+      font-size: var(--text-xs);
+      font-weight: var(--font-medium);
+      white-space: nowrap;
+    }
+    .current-device svg { width: 12px; height: 12px; }
+    .btn-kick {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px var(--space-3);
+      border: 1px solid var(--status-error-border);
+      border-radius: var(--radius-sm);
+      background: var(--bg-surface);
+      color: var(--status-error);
+      font-size: var(--text-xs);
+      font-weight: var(--font-medium);
+      font-family: var(--font-body);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+      white-space: nowrap;
+    }
+    .btn-kick:hover {
+      background: var(--status-error-bg);
+      border-color: var(--status-error);
+    }
+    .btn-kick svg { width: 12px; height: 12px; }
+    .cell-dim { color: var(--text-tertiary); }
+    .cell-mono { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--text-secondary); }
+
+    /* ============ Section 3: 修改密码 ============ */
+    .pwd-form {
+      max-width: 480px;
+    }
+    .form-field { margin-bottom: var(--space-5); }
+    .form-label {
+      display: block;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 6px;
+      letter-spacing: var(--tracking-wide);
+    }
+    .form-input {
+      width: 100%;
+      height: 40px;
+      padding: 0 var(--space-3);
+      border: 1px solid var(--border-default);
+      border-radius: var(--radius-md);
+      font-size: var(--text-md);
+      font-family: var(--font-body);
+      color: var(--text-primary);
+      background: var(--bg-surface);
+      outline: none;
+      transition: all var(--transition-fast);
+    }
+    .form-input:hover { border-color: var(--border-strong); }
+    .form-input:focus { border-color: var(--border-focus); box-shadow: var(--shadow-focus); }
+    .form-input::placeholder { color: var(--text-tertiary); }
+    .field-input-wrap { position: relative; }
+    .field-input-wrap .form-input { padding-right: 36px; }
+    .pwd-toggle {
+      position: absolute;
+      right: 6px;
+      top: 50%;
+      transform: translateY(-50%);
+      background: none;
+      border: none;
+      padding: 4px;
+      color: var(--text-tertiary);
+      cursor: pointer;
+      border-radius: var(--radius-sm);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: color var(--transition-fast);
+    }
+    .pwd-toggle:hover { color: var(--text-primary); }
+    .pwd-toggle svg { width: 18px; height: 18px; }
+
+    /* 密码强度指示 */
+    .strength {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      margin-top: var(--space-2);
+    }
+    .strength-bar {
+      display: flex;
+      gap: 6px;
+      flex: 1;
+      max-width: 240px;
+    }
+    .strength-seg {
+      flex: 1;
+      height: 4px;
+      border-radius: var(--radius-full);
+      background: var(--border-default);
+      transition: background var(--transition-base);
+    }
+    .strength-seg.filled { background: var(--accent-gold); }
+    .strength-label {
+      font-size: var(--text-sm);
+      color: var(--accent-gold);
+      font-weight: var(--font-medium);
+      white-space: nowrap;
+    }
+    .strength-desc {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+      margin-top: 4px;
+    }
+
+    .form-actions {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      margin-top: var(--space-6);
+      padding-top: var(--space-5);
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    /* ============ 响应式 ============ */
+    @media (max-width: 1080px) {
+      .settings-layout { flex-direction: column; }
+      .settings-nav { width: 100%; position: static; display: flex; flex-wrap: wrap; gap: var(--space-1); }
+      .settings-nav-title { width: 100%; }
+    }
+    @media (max-width: 760px) {
+      .mfa-body { flex-direction: column; }
+      .recovery-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+
+    <!-- ===== 侧边栏（简化版：品牌 + 用户菜单） ===== -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="sidebar-brand-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/>
+          </svg>
+        </div>
+        <span class="sidebar-brand-text">企业智能助手</span>
+
+        <button class="sidebar-collapse-btn" type="button" title="折叠/展开侧边栏" aria-label="折叠侧边栏">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
+      </div>
+      <nav class="sidebar-nav">
+        <div class="sidebar-group">
+          <div class="sidebar-group-title">个人中心</div>
+          <a href="profile.html" class="sidebar-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.5-6 8-6s8 2 8 6"/></svg>
+            <span>个人资料</span>
+          </a>
+          <a href="security.html" class="sidebar-item active">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.5 5-3 .5 1.5 3 3 5 3a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+            <span>安全设置</span>
+          </a>
+          <a href="#" class="sidebar-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            <span>通知偏好</span>
+          </a>
+          <a href="#" class="sidebar-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+            <span>我的偏好</span>
+          </a>
+        </div>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="sidebar-tenant">
+          <div class="sidebar-tenant-avatar">张</div>
+          <div>
+            <div style="font-size: var(--text-sm); font-weight: var(--font-medium); color: var(--text-primary);">张明</div>
+            <div style="font-size: var(--text-xs); color: var(--text-tertiary);">技术研发部</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ===== 主区域 ===== -->
+    <div class="main-area">
+      <!-- 顶栏 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="topbar-breadcrumb">
+            <span>个人中心</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-disabled); flex-shrink: 0;"><path d="m9 18 6-6-6-6"/></svg>
+            <span class="topbar-breadcrumb-current">安全设置</span>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button class="icon-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+          </button>
+                    <button class="theme-toggle-btn" id="themeToggleBtn" type="button" title="切换深色/浅色模式" aria-label="切换主题">
+            <svg id="themeToggleIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
+<div class="user-avatar">
+            <div class="user-avatar-img">张</div>
+            <span class="user-avatar-name">张明</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- 内容区 -->
+      <main class="content-area">
+        <!-- 页面头部 -->
+        <div class="page-header">
+          <h1 class="page-title">安全设置</h1>
+          <div class="page-actions">
+            <span class="pill pill-success">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.5 5-3 .5 1.5 3 3 5 3a1 1 0 0 1 1 1z"/></svg>
+              安全评分 良好
+            </span>
+          </div>
+        </div>
+
+        <div class="settings-layout">
+
+          <!-- ===== 左侧设置导航 ===== -->
+          <nav class="settings-nav">
+            <div class="settings-nav-title">账号设置</div>
+            <a href="profile.html" class="settings-nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.5-6 8-6s8 2 8 6"/></svg>
+              个人资料
+            </a>
+            <a href="security.html" class="settings-nav-item active">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.5 5-3 .5 1.5 3 3 5 3a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+              安全设置
+            </a>
+            <a href="#" class="settings-nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+              通知偏好
+            </a>
+            <a href="#" class="settings-nav-item">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+              我的偏好
+            </a>
+          </nav>
+
+          <!-- ===== 右侧设置内容 ===== -->
+          <div class="settings-content">
+
+            <!-- ===== Section 1: MFA 设置 ===== -->
+            <div class="card">
+              <div class="mfa-header">
+                <h2 class="mfa-title">多因素认证 (MFA)</h2>
+                <span class="pill pill-error">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg>
+                  未启用
+                </span>
+              </div>
+              <div class="mfa-body">
+                <!-- 二维码占位 -->
+                <div class="mfa-left">
+                  <div class="qr-box">
+                    <svg viewBox="0 0 29 29" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="MFA 二维码占位"><rect x="0" y="0" width="29" height="29" fill="#FFFFFF"/><rect x="4" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="9" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="11" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="15" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="16" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="23" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="4" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="5" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="5" width="1" height="1" fill="#1A1A2E"/><rect x="13" y="5" width="1" height="1" fill="#1A1A2E"/><rect x="15" y="5" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="5" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="5" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="5" width="1" height="1" fill="#1A1A2E"/><rect x="23" y="5" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="5" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="15" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="6" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="11" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="13" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="15" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="7" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="13" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="16" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="23" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="8" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="9" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="9" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="9" width="1" height="1" fill="#1A1A2E"/><rect x="9" y="9" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="9" width="1" height="1" fill="#1A1A2E"/><rect x="12" y="9" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="9" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="9" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="9" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="9" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="9" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="9" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="12" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="13" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="16" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="23" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="10" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="11" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="11" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="11" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="11" width="1" height="1" fill="#1A1A2E"/><rect x="9" y="11" width="1" height="1" fill="#1A1A2E"/><rect x="12" y="11" width="1" height="1" fill="#1A1A2E"/><rect x="16" y="11" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="11" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="12" width="1" height="1" fill="#1A1A2E"/><rect x="9" y="12" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="12" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="12" width="1" height="1" fill="#1A1A2E"/><rect x="15" y="12" width="1" height="1" fill="#1A1A2E"/><rect x="16" y="12" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="12" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="12" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="12" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="12" width="1" height="1" fill="#1A1A2E"/><rect x="23" y="12" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="13" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="13" width="1" height="1" fill="#1A1A2E"/><rect x="13" y="13" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="13" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="13" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="13" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="14" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="14" width="1" height="1" fill="#1A1A2E"/><rect x="11" y="14" width="1" height="1" fill="#1A1A2E"/><rect x="12" y="14" width="1" height="1" fill="#1A1A2E"/><rect x="15" y="14" width="1" height="1" fill="#1A1A2E"/><rect x="16" y="14" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="14" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="14" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="14" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="14" width="1" height="1" fill="#1A1A2E"/><rect x="23" y="14" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="11" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="13" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="15" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="16" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="16" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="16" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="16" width="1" height="1" fill="#1A1A2E"/><rect x="16" y="16" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="16" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="16" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="16" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="16" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="16" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="16" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="17" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="17" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="17" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="17" width="1" height="1" fill="#1A1A2E"/><rect x="13" y="17" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="17" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="17" width="1" height="1" fill="#1A1A2E"/><rect x="23" y="17" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="9" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="13" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="18" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="12" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="15" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="16" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="23" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="19" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="20" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="20" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="20" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="20" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="20" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="20" width="1" height="1" fill="#1A1A2E"/><rect x="13" y="20" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="20" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="20" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="20" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="12" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="16" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="21" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="11" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="16" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="23" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="24" y="22" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="14" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="15" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="16" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="17" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="19" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="21" y="23" width="1" height="1" fill="#1A1A2E"/><rect x="4" y="24" width="1" height="1" fill="#1A1A2E"/><rect x="5" y="24" width="1" height="1" fill="#1A1A2E"/><rect x="6" y="24" width="1" height="1" fill="#1A1A2E"/><rect x="7" y="24" width="1" height="1" fill="#1A1A2E"/><rect x="8" y="24" width="1" height="1" fill="#1A1A2E"/><rect x="9" y="24" width="1" height="1" fill="#1A1A2E"/><rect x="10" y="24" width="1" height="1" fill="#1A1A2E"/><rect x="15" y="24" width="1" height="1" fill="#1A1A2E"/><rect x="18" y="24" width="1" height="1" fill="#1A1A2E"/><rect x="20" y="24" width="1" height="1" fill="#1A1A2E"/><rect x="22" y="24" width="1" height="1" fill="#1A1A2E"/></svg>
+                  </div>
+                  <p class="qr-hint">使用身份验证器应用<br>扫描二维码</p>
+                </div>
+
+                <!-- 右侧说明 + 恢复码 -->
+                <div class="mfa-right">
+                  <p class="mfa-desc">启用多因素认证后，登录时除密码外还需输入 6 位动态验证码，可显著降低账号被盗风险。建议使用 Google Authenticator、Microsoft Authenticator 等 TOTP 应用。</p>
+                  <div class="recovery-title">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+                    备用恢复码（请妥善保存）
+                  </div>
+                  <div class="recovery-grid">
+                    <div class="recovery-code">A7F3-C9D2-E5B1-8H4K</div>
+                    <div class="recovery-code">K2M8-X4P7-Q1W9-Z3N6</div>
+                    <div class="recovery-code">T5R2-V8J4-C6D9-L1H7</div>
+                    <div class="recovery-code">M9Q3-B7X2-K5W8-P4N1</div>
+                    <div class="recovery-code">D6S8-F2A4-G7J1-R9T3</div>
+                    <div class="recovery-code">H4V1-N7Z5-W2M6-Q8K3</div>
+                    <div class="recovery-code">B3C7-L5P9-X1R4-E6T2</div>
+                    <div class="recovery-code">Z9W4-Q8J3-F6N7-D2M5</div>
+                    <div class="recovery-code">G2R6-K8T1-V4H9-A3S7</div>
+                    <div class="recovery-code">N5X3-P7W1-C9M2-B4Q6</div>
+                  </div>
+                  <button class="btn btn-primary">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.5 5-3 .5 1.5 3 3 5 3a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+                    启用 MFA
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- ===== Section 2: 设备会话管理 ===== -->
+            <div class="card">
+              <h2 class="settings-card-title">登录设备</h2>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>设备</th>
+                    <th>IP</th>
+                    <th>浏览器</th>
+                    <th>最后活跃</th>
+                    <th>当前</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>
+                      <span class="device-icon">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="2" x2="22" y1="20" y2="20"/></svg>
+                      </span>
+                      <span class="device-name">MacBook Pro</span>
+                    </td>
+                    <td class="cell-mono">192.168.1.23</td>
+                    <td>Chrome 126</td>
+                    <td class="cell-dim">2026-08-23 14:20</td>
+                    <td><span class="current-device"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>当前设备</span></td>
+                    <td><span class="cell-dim">—</span></td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <span class="device-icon">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg>
+                      </span>
+                      <span class="device-name">iPhone 15</span>
+                    </td>
+                    <td class="cell-mono">10.0.0.8</td>
+                    <td>Safari</td>
+                    <td class="cell-dim">2026-08-22 20:15</td>
+                    <td><span class="cell-dim">—</span></td>
+                    <td><button class="btn-kick"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>踢出</button></td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <span class="device-icon">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="2" x2="22" y1="20" y2="20"/></svg>
+                      </span>
+                      <span class="device-name">Windows PC</span>
+                    </td>
+                    <td class="cell-mono">192.168.1.45</td>
+                    <td>Edge</td>
+                    <td class="cell-dim">2026-08-20 09:30</td>
+                    <td><span class="cell-dim">—</span></td>
+                    <td><button class="btn-kick"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>踢出</button></td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <span class="device-icon">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="12" x="2" y="4" rx="2"/><path d="M12 20h.01"/></svg>
+                      </span>
+                      <span class="device-name">iPad</span>
+                    </td>
+                    <td class="cell-mono">10.0.0.12</td>
+                    <td>Safari</td>
+                    <td class="cell-dim">2026-08-18 22:40</td>
+                    <td><span class="cell-dim">—</span></td>
+                    <td><button class="btn-kick"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>踢出</button></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- ===== Section 3: 修改密码 ===== -->
+            <div class="card">
+              <h2 class="settings-card-title">修改密码</h2>
+              <form class="pwd-form" onsubmit="return false;">
+                <div class="form-field">
+                  <label class="form-label" for="cur-pwd">当前密码</label>
+                  <div class="field-input-wrap">
+                    <input id="cur-pwd" class="form-input" type="password" placeholder="请输入当前密码" autocomplete="current-password">
+                    <button type="button" class="pwd-toggle" aria-label="显示密码" data-toggle="cur-pwd">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="new-pwd">新密码</label>
+                  <div class="field-input-wrap">
+                    <input id="new-pwd" class="form-input" type="password" placeholder="请输入新密码（8-20 位）" autocomplete="new-password">
+                    <button type="button" class="pwd-toggle" aria-label="显示密码" data-toggle="new-pwd">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </div>
+                  <div class="strength">
+                    <div class="strength-bar">
+                      <span class="strength-seg filled"></span>
+                      <span class="strength-seg filled"></span>
+                      <span class="strength-seg"></span>
+                    </div>
+                    <span class="strength-label">强度：中</span>
+                  </div>
+                  <div class="strength-desc">建议包含字母、数字与符号的组合</div>
+                </div>
+                <div class="form-field">
+                  <label class="form-label" for="confirm-pwd">确认新密码</label>
+                  <div class="field-input-wrap">
+                    <input id="confirm-pwd" class="form-input" type="password" placeholder="请再次输入新密码" autocomplete="new-password">
+                    <button type="button" class="pwd-toggle" aria-label="显示密码" data-toggle="confirm-pwd">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+                    </button>
+                  </div>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+                    修改密码
+                  </button>
+                </div>
+              </form>
+            </div>
+
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <script>
+    // 密码可见性切换
+    document.querySelectorAll('.pwd-toggle').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var input = document.getElementById(btn.dataset.toggle);
+        var show = input.type === 'password';
+        input.type = show ? 'text' : 'password';
+        btn.querySelector('svg').innerHTML = show
+          ? '<path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-10-8-10-8a18.45 18.45 0 0 1 5.06-5.94"/><path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 10 8 10 8a18.5 18.5 0 0 1-2.16 3.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="2" x2="22" y1="2" y2="22"/>'
+          : '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>';
+      });
+    });
+  </script>
+
+<script>
+(function () {
+  'use strict';
+  var sidebar = document.querySelector('.sidebar');
+  var btn = document.querySelector('.sidebar-collapse-btn');
+  if (!sidebar || !btn) return;
+  var STORAGE_KEY = 'rag-v2-sidebar-collapsed';
+  function setCollapsed(c) {
+    sidebar.classList.toggle('collapsed', c);
+    try { localStorage.setItem(STORAGE_KEY, c ? '1' : '0'); } catch (e) {}
+  }
+  btn.addEventListener('click', function () {
+    setCollapsed(!sidebar.classList.contains('collapsed'));
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === '1') setCollapsed(true);
+  } catch (e) {}
+})();
+</script>
+
+
+<script>
+(function () {
+  'use strict';
+  var btn = document.getElementById('themeToggleBtn');
+  var icon = document.getElementById('themeToggleIcon');
+  if (!btn) return;
+  var STORAGE_KEY = 'v2-theme';
+  function applyTheme(dark) {
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    document.documentElement.classList.add('theme-transition');
+    setTimeout(function () { document.documentElement.classList.remove('theme-transition'); }, 350);
+    if (icon) {
+      icon.innerHTML = dark
+        ? '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/>'
+        : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
+    }
+    btn.title = dark ? '切换浅色模式' : '切换深色模式';
+  }
+  btn.addEventListener('click', function () {
+    var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    applyTheme(!dark);
+    try { localStorage.setItem(STORAGE_KEY, dark ? 'light' : 'dark'); } catch (e) {}
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === 'dark') applyTheme(true);
+  } catch (e) {}
+})();
+</script>
+
+</body>
+</html>

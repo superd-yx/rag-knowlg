@@ -1,11 +1,13 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { Card, Table, Button, Input, Modal, Form, Select, Tag, Space, message, Upload, Popconfirm } from 'antd';
+import { Card, Button, Input, Modal, Form, Select, Tag, Space, message, Upload, Popconfirm, Spin } from 'antd';
 import { PlusOutlined, SearchOutlined, ThunderboltOutlined, UploadOutlined, EditOutlined, DeleteOutlined, DownloadOutlined } from '@ant-design/icons';
 import { knowledgeApi } from '@/services/api';
 import type { QAPair, KnowledgeItem, KnowledgeBase } from '@/types';
-import type { ColumnsType } from 'antd/es/table';
+
+const QA_TYPE_LABEL: Record<string, string> = { manual: '手动', auto: '自动', factual: '事实型', reasoning: '推理型', procedural: '流程型' };
+const QA_STATUS_LABEL: Record<string, string> = { pending_review: '待审核', approved: '已审核', rejected: '已驳回', pending_deletion: '待删除' };
 
 export default function QAPairsTab() {
   const [qaPairs, setQaPairs] = useState<QAPair[]>([]);
@@ -36,6 +38,16 @@ export default function QAPairsTab() {
   const [currentPage, setCurrentPage] = useState(1);
   const [total, setTotal] = useState(0);
   const [generating, setGenerating] = useState(false);
+  // 主从布局：右侧详情当前选中的问答对
+  const [selectedQA, setSelectedQA] = useState<QAPair | null>(null);
+
+  // 列表刷新后：若当前选中项已不在列表，则默认选中第一条
+  useEffect(() => {
+    setSelectedQA((cur) => {
+      if (cur && qaPairs.some((q) => q.id === cur.id)) return cur;
+      return qaPairs[0] ?? null;
+    });
+  }, [qaPairs]);
 
   useEffect(() => {
     loadItems();
@@ -212,6 +224,15 @@ export default function QAPairsTab() {
     ? items.filter(item => item.kb_id === selectedBaseId)
     : items;
 
+  // 详情面板：解析关联知识条目 / 知识库名称
+  const itemByQaId = (kid?: string) => items.find((i) => i.id === kid);
+  const relatedItemTitle = itemByQaId(selectedQA?.knowledge_id)?.title || '-';
+  const relatedKbName = (() => {
+    const it = itemByQaId(selectedQA?.knowledge_id);
+    if (!it?.kb_id) return '-';
+    return bases.find((b) => b.id === it.kb_id)?.name || '-';
+  })();
+
   const handleBaseChange = (val: string | undefined) => {
     setSelectedBaseId(val);
     setSelectedItemId(undefined);
@@ -340,74 +361,6 @@ export default function QAPairsTab() {
     }
   };
 
-  const columns: ColumnsType<QAPair> = [
-    {
-      title: '问题',
-      dataIndex: 'question',
-      key: 'question',
-      ellipsis: true,
-      width: 300,
-    },
-    {
-      title: '答案',
-      dataIndex: 'answer',
-      key: 'answer',
-      ellipsis: true,
-      width: 350,
-    },
-    {
-      title: '类型',
-      dataIndex: 'qa_type',
-      key: 'qa_type',
-      width: 100,
-      render: (text: string) => {
-        if (text === 'manual') return <Tag>手动</Tag>;
-        if (text === 'auto') return <Tag color="blue">自动</Tag>;
-        return text ? <Tag>{text}</Tag> : '-';
-      },
-    },
-    {
-      title: '状态',
-      dataIndex: 'status',
-      key: 'status',
-      width: 100,
-      render: (text: string) => {
-        if (text === 'pending_review') return <Tag color="orange">待审核</Tag>;
-        if (text === 'approved') return <Tag color="green">已审核</Tag>;
-        if (text === 'rejected') return <Tag color="red">已驳回</Tag>;
-        return <Tag>{text}</Tag>;
-      },
-    },
-    {
-      title: '被问次数',
-      dataIndex: 'ask_count',
-      key: 'ask_count',
-      width: 100,
-      sorter: (a, b) => a.ask_count - b.ask_count,
-      render: (count: number) => <span style={{ fontVariantNumeric: 'tabular-nums', fontWeight: count > 5 ? 'bold' : 'normal', color: count > 5 ? '#1677ff' : undefined }}>{count || 0}</span>,
-    },
-    {
-      title: '创建时间',
-      dataIndex: 'created_at',
-      key: 'created_at',
-      width: 180,
-      render: (text: string) => new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(text)),
-    },
-    {
-      title: '操作',
-      key: 'actions',
-      width: 120,
-      render: (_: any, record: QAPair) => (
-        <Space>
-          <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑问答对" onClick={() => handleEdit(record)} />
-          <Popconfirm title="确定删除此问答对？" onConfirm={() => handleDelete(record.id)}>
-            <Button type="text" size="small" danger icon={<DeleteOutlined />} aria-label="删除问答对" />
-          </Popconfirm>
-        </Space>
-      ),
-    },
-  ];
-
   return (
     <div style={{ overscrollBehavior: 'contain' }}>
       <Card>
@@ -481,33 +434,78 @@ export default function QAPairsTab() {
           </Space>
         </div>
 
-        <Table
-          columns={columns}
-          dataSource={qaPairs}
-          rowKey="id"
-          loading={loading}
-          rowSelection={{
-            selectedRowKeys,
-            onChange: (keys) => setSelectedRowKeys(keys as string[]),
-          }}
-          pagination={{
-            current: currentPage,
-            pageSize: pageSize,
-            total: total,
-            showSizeChanger: true,
-            pageSizeOptions: ['10', '20', '50', '100'],
-            showTotal: (t) => `共 ${t} 条`,
-            onShowSizeChange: (_current, size) => {
-              setPageSize(size);
-              setCurrentPage(1);
-            },
-            onChange: (page, size) => {
-              setCurrentPage(page);
-              setPageSize(size);
-            },
-          }}
-          scroll={{ x: 1200 }}
-        />
+        {/* 主从布局：左问答列表 + 右详情（对齐设计稿） */}
+        <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
+          {/* 左：问答对列表 */}
+          <div style={{ width: '42%', flexShrink: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {loading ? (
+              <div style={{ padding: 40, textAlign: 'center' }}><Spin /></div>
+            ) : qaPairs.length === 0 ? (
+              <div style={{ padding: 40, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 13 }}>暂无问答对</div>
+            ) : qaPairs.map((qa) => {
+              const active = selectedQA?.id === qa.id;
+              return (
+                <div
+                  key={qa.id}
+                  onClick={() => setSelectedQA(qa)}
+                  style={{ padding: 14, cursor: 'pointer', borderRadius: 'var(--radius-card)', border: '1px solid ' + (active ? 'var(--accent-primary-border)' : 'var(--border-default)'), borderLeft: '3px solid ' + (active ? 'var(--accent-primary)' : 'transparent'), background: active ? 'var(--accent-primary-soft)' : 'var(--bg-surface)', transition: 'background 120ms, border-color 120ms' }}
+                >
+                  <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--text-primary)', marginBottom: 6, lineHeight: 1.55, display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{qa.question}</div>
+                  <div style={{ fontSize: 12, color: 'var(--text-tertiary)', marginBottom: 8, lineHeight: 1.6, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{qa.answer}</div>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <Tag style={{ marginInlineEnd: 0 }}>{QA_TYPE_LABEL[qa.qa_type] || qa.qa_type || '-'}</Tag>
+                    <Tag style={{ marginInlineEnd: 0 }} color={qa.status === 'approved' ? '#2D6A4F' : qa.status === 'rejected' ? '#B91C1C' : '#B7791F'}>{QA_STATUS_LABEL[qa.status] || qa.status || '-'}</Tag>
+                  </div>
+                </div>
+              );
+            })}
+            {/* 列表分页 */}
+            {qaPairs.length > 0 && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <span style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>共 {total} 条记录，第 {currentPage} / {Math.max(1, Math.ceil(total / pageSize))} 页</span>
+                <Space>
+                  <Button size="small" disabled={currentPage <= 1} onClick={() => setCurrentPage((p) => p - 1)}>上一页</Button>
+                  <Button size="small" disabled={currentPage >= Math.ceil(total / pageSize)} onClick={() => setCurrentPage((p) => p + 1)}>下一页</Button>
+                  <Select size="small" style={{ width: 96 }} value={pageSize} onChange={(s) => { setPageSize(s); setCurrentPage(1); }} options={[{ label: '10 条/页', value: 10 }, { label: '20 条/页', value: 20 }, { label: '50 条/页', value: 50 }]} />
+                </Space>
+              </div>
+            )}
+          </div>
+
+          {/* 右：问答详情 */}
+          <div style={{ flex: 1, minWidth: 0, border: '1px solid var(--border-default)', borderRadius: 'var(--radius-card)', padding: 24, display: 'flex', flexDirection: 'column' }}>
+            {selectedQA ? (
+              <>
+                <div style={{ marginBottom: 20 }}>
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 6 }}>问题</div>
+                  <div style={{ fontSize: 16, fontWeight: 600, color: 'var(--text-primary)' }}>{selectedQA.question}</div>
+                </div>
+                <div style={{ marginBottom: 20 }}>
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 6 }}>答案</div>
+                  <div style={{ fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.7, whiteSpace: 'pre-wrap' }}>{selectedQA.answer}</div>
+                </div>
+                {/* 关联知识 */}
+                <div style={{ marginBottom: 20 }}>
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 8 }}>关联知识</div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 12px', border: '1px solid var(--border-default)', borderRadius: 8 }}>
+                      <span style={{ fontSize: 13, color: 'var(--text-primary)', fontWeight: 500 }}>{relatedItemTitle}</span>
+                      <span style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>{relatedKbName}</span>
+                    </div>
+                  </div>
+                </div>
+                <div style={{ marginTop: 'auto', display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                  <Button onClick={() => handleEdit(selectedQA)} icon={<EditOutlined />}>编辑</Button>
+                  <Popconfirm title="确定删除此问答对？" onConfirm={() => handleDelete(selectedQA.id)}>
+                    <Button danger icon={<DeleteOutlined />}>删除</Button>
+                  </Popconfirm>
+                </div>
+              </>
+            ) : (
+              <div style={{ padding: 40, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 13 }}>请在左侧选择一条问答对查看详情</div>
+            )}
+          </div>
+        </div>
       </Card>
 
       {/* 新增问答对 Modal */}

@@ -427,7 +427,7 @@ export default function RetentionTab() {
           rowKey="id"
           dataSource={holds}
           loading={holdsLoading}
-          pagination={{ pageSize: 10, size: 'small' }}
+          pagination={{ pageSize: 10, size: 'small', showSizeChanger: true, showQuickJumper: true, showTotal: (total, range) => `共 ${total} 条，第 ${Math.ceil(range[1]/10)}/${Math.ceil(total/10)} 页`, pageSizeOptions: ['10', '20', '50'] }}
           columns={[
             {
               title: '类型',
@@ -563,7 +563,7 @@ export default function RetentionTab() {
           rowKey="id"
           dataSource={archives}
           loading={archivesLoading}
-          pagination={{ pageSize: 20, size: 'small' }}
+          pagination={{ pageSize: 20, size: 'small', showSizeChanger: true, showQuickJumper: true, showTotal: (total, range) => `共 ${total} 条，第 ${Math.ceil(range[1]/10)}/${Math.ceil(total/10)} 页`, pageSizeOptions: ['10', '20', '50'] }}
           columns={[
             {
               title: '归档时间',

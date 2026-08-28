@@ -4,7 +4,7 @@ import {
   Badge, Popover, Button, List, Typography, Empty, Spin, Tag, Space, message,
 } from 'antd';
 import {
-  BellOutlined, CheckCircleOutlined, MailOutlined, InfoCircleOutlined,
+  MailOutlined, InfoCircleOutlined,
 } from '@ant-design/icons';
 import api from '@/services/api';
 
@@ -234,14 +234,23 @@ export default function NotificationCenter() {
       placement="bottomRight"
       overlayStyle={{ maxWidth: 400 }}
     >
-      <Badge count={unreadCount} size="small" offset={[-2, 2]}>
-        <Button
-          type="text"
-          icon={<BellOutlined style={{ fontSize: 18 }} />}
-          aria-label="通知中心"
-          style={{ display: 'flex', alignItems: 'center' }}
-        />
-      </Badge>
+      {/* 对齐设计稿 .icon-btn：32px 透明圆角、铃铛描边图标 + 右上红色圆点徽标 */}
+      <button
+        className="icon-btn"
+        aria-label="通知中心"
+        style={{
+          width: 32, height: 32, border: 'none', background: 'transparent', borderRadius: 8,
+          display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: 'pointer',
+          color: 'var(--text-secondary, #5A5A6E)', position: 'relative', transition: 'all 120ms',
+        }}
+        onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--bg-hover, #F0EFEB)'; e.currentTarget.style.color = 'var(--text-primary, #1A1A2E)'; }}
+        onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = 'var(--text-secondary, #5A5A6E)'; }}
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+        {unreadCount > 0 && (
+          <span style={{ position: 'absolute', top: 6, right: 6, width: 8, height: 8, borderRadius: '50%', background: 'var(--status-error, #B91C1C)', border: '2px solid var(--bg-surface, #fff)', boxSizing: 'content-box' }} />
+        )}
+      </button>
     </Popover>
   );
 }

@@ -37,3 +37,31 @@ class AuditLog(Base):
     ip_address: Mapped[str] = mapped_column(String(50), nullable=True)
     user_agent: Mapped[str] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+
+
+class WeeklyReport(Base):
+    """运营周报（v2）
+
+    report_type: daily|weekly|monthly
+    status: pending|generating|success|failed
+    format: docx|pptx|pdf|png
+    summary: KPI/趋势/排行快照（JSON）
+    """
+
+    __tablename__ = "weekly_reports"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    report_type: Mapped[str] = mapped_column(String(20), default="weekly", nullable=False)
+    period_start: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    period_end: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    summary: Mapped[dict] = mapped_column(JSON, default=dict)
+    template_name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    format: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    file_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    generated_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )

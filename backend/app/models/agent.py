@@ -56,6 +56,8 @@ class AgentTemplate(Base):
     # 状态
     status: Mapped[str] = mapped_column(String(20), default="published", nullable=False)
     version: Mapped[str] = mapped_column(String(20), default="1.0", nullable=False)
+    # 运行控制：暂停后定时调度跳过（不影响发布可见性）
+    is_paused: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     usage_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     rating_avg: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     rating_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -68,6 +70,9 @@ class AgentTemplate(Base):
     sessions: Mapped[list["AgentSession"]] = relationship(back_populates="template")
     ratings: Mapped[list["AgentRating"]] = relationship(back_populates="template", cascade="all, delete-orphan")
     members: Mapped[list["AgentMember"]] = relationship(
+        back_populates="template", cascade="all, delete-orphan"
+    )
+    favorites: Mapped[list["AgentFavorite"]] = relationship(
         back_populates="template", cascade="all, delete-orphan"
     )
 
@@ -94,6 +99,8 @@ class AgentSession(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False, index=True)
     task_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     input_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # 触发方式：定时 | API | 手动
+    trigger: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
 
     # 计划与结果
     plan: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
@@ -275,3 +282,20 @@ class AgentReportArtifact(Base):
     )
     created_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
+class AgentFavorite(Base):
+    """Agent 收藏：用户收藏的 Agent 模板（用于「我的收藏」Tab）"""
+    __tablename__ = "agent_favorites"
+    __table_args__ = (
+        UniqueConstraint("agent_template_id", "user_id", name="uq_agent_favorite"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    agent_template_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("agent_templates.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    template: Mapped["AgentTemplate"] = relationship(back_populates="favorites")

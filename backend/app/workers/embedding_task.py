@@ -144,6 +144,18 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
         logger.error(f"向量化失败: {knowledge_id}, 错误: {e}")
         _mark_item_failed(item_id)
         return {"status": "error", "error": str(e)}
+    finally:
+        # 全量重建期间每个子任务完成后累计进度
+        _mark_rebuild_done()
+
+
+def _mark_rebuild_done():
+    """全量重建期间子任务完成回调：更新共享进度"""
+    try:
+        from app.services import rebuild_state
+        rebuild_state.mark_done()
+    except Exception:
+        pass
 
 
 @celery_app.task(name="rebuild_index")
@@ -234,9 +246,16 @@ def rebuild_all_embeddings_task(kb_id: str = None):
             items = query.all()
             item_ids = [str(i.id) for i in items]
 
+        # 记录共享进度（供 /admin/rebuild-embeddings/status 轮询）
+        from app.services import rebuild_state
+        rebuild_state.start(kb_id, total=len(item_ids))
+
         triggered = 0
         failed = 0
         for item_id in item_ids:
+            if rebuild_state.snapshot()["status"] == "paused":
+                logger.info("A6: 重建已暂停，停止派发新任务")
+                break
             try:
                 embed_chunks_task.delay(item_id, force=True)
                 triggered += 1
@@ -248,6 +267,15 @@ def rebuild_all_embeddings_task(kb_id: str = None):
             f"A6: 全量重向量任务已提交: 触发 {triggered}/{len(item_ids)} 个文档"
             f"（失败 {failed}），预计 30-60 分钟完成（BGE-M3 CPU 推理）"
         )
+        rebuild_state.finish()
+        rebuild_state.add_history({
+            "kind": "embeddings",
+            "kb_id": kb_id,
+            "total": len(item_ids),
+            "triggered": triggered,
+            "failed": failed,
+            "status": "completed",
+        })
         return {
             "status": "success",
             "kb_id": kb_id,

@@ -12,6 +12,7 @@ Agent API 接口 - Phase 1 MVP
 """
 import os
 import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
 from fastapi.responses import StreamingResponse, FileResponse
@@ -21,7 +22,7 @@ from app.core.database import get_db
 from app.core.security import get_current_user, PermissionChecker
 from app.models.agent import (
     AgentTemplate, AgentSession, AgentStep, AgentRating, AgentMember, AgentTaskType,
-    AgentDataSource, AgentDocxTemplate, AgentReportArtifact,
+    AgentDataSource, AgentDocxTemplate, AgentReportArtifact, AgentFavorite,
 )
 from app.models.user import User
 from app.schemas import (
@@ -107,6 +108,103 @@ def _get_tenant_filter(tenant_id: Optional[uuid.UUID]):
     if tenant_id is None:
         return None
     return or_(AgentTemplate.tenant_id == tenant_id, AgentTemplate.tenant_id.is_(None))
+
+
+# 运行中状态的会话状态集合（用于卡片「运行中/空闲」判定）
+_RUNNING_STATUSES = {"pending", "running", "planning", "executing"}
+
+
+async def _enrich_templates(templates: list, current_user: dict, db: AsyncSession) -> List[AgentTemplateResponse]:
+    """批量填充 Agent 卡片聚合字段（收藏/运行统计/最近步骤/数据源/任务类型），避免 N+1。"""
+    if not templates:
+        return []
+    user_id = uuid.UUID(current_user["user_id"])
+    tids = [t.id for t in templates]
+
+    # 收藏状态
+    fav_ids: dict = {}
+    if tids:
+        fav_r = await db.execute(
+            select(AgentFavorite.agent_template_id).where(
+                AgentFavorite.user_id == user_id,
+                AgentFavorite.agent_template_id.in_(tids),
+            )
+        )
+        fav_ids = {r[0]: True for r in fav_r.all()}
+
+    # 会话运行统计
+    run_map: dict = {}   # template_id -> {"run": n, "success": n, "last": <AgentSession>, "status": latest}
+    if tids:
+        sess_r = await db.execute(
+            select(AgentSession)
+            .where(AgentSession.agent_template_id.in_(tids))
+            .order_by(AgentSession.created_at.desc())
+        )
+        for s in sess_r.scalars().all():
+            info = run_map.get(s.agent_template_id)
+            if info is None:
+                run_map[s.agent_template_id] = {
+                    "run": 1,
+                    "success": 1 if s.status == "completed" else 0,
+                    "last": s,
+                }
+            else:
+                info["run"] += 1
+                if s.status == "completed":
+                    info["success"] += 1
+
+    # 最近一次会话的步骤（供执行流程预览）
+    step_sess_ids = [info["last"].id for info in run_map.values()]
+    steps_map: dict = {}  # session_id -> [step_name,status]
+    if step_sess_ids:
+        step_r = await db.execute(
+            select(AgentStep.agent_session_id, AgentStep.step_name, AgentStep.status)
+            .where(AgentStep.agent_session_id.in_(step_sess_ids))
+            .order_by(AgentStep.step_index)
+        )
+        for sid, sname, sstatus in step_r.all():
+            steps_map.setdefault(sid, []).append({"step_name": sname, "status": sstatus})
+
+    # 数据源名称
+    ds_id_set = {dsid for t in templates for dsid in (t.data_source_ids or [])}
+    ds_names: dict = {}
+    if ds_id_set:
+        ds_r = await db.execute(
+            select(AgentDataSource.id, AgentDataSource.display_name).where(
+                AgentDataSource.id.in_(list(ds_id_set))
+            )
+        )
+        ds_names = {r[0]: r[1] for r in ds_r.all()}
+
+    # 任务类型标签
+    tt_values = {t.task_type for t in templates if t.task_type}
+    tt_labels: dict = {}
+    if tt_values:
+        tt_r = await db.execute(
+            select(AgentTaskType.value, AgentTaskType.label).where(
+                AgentTaskType.value.in_(list(tt_values)), AgentTaskType.status == "active"
+            )
+        )
+        tt_labels = {r[0]: r[1] for r in tt_r.all()}
+
+    out: List[AgentTemplateResponse] = []
+    for t in templates:
+        model = AgentTemplateResponse.model_validate(t)
+        model.is_paused = bool(t.is_paused)
+        model.is_favorited = bool(fav_ids.get(t.id, False))
+        model.task_type_label = tt_labels.get(t.task_type) or t.task_type
+        model.data_source_names = [ds_names.get(dsid, "") for dsid in (t.data_source_ids or []) if dsid in ds_names]
+        info = run_map.get(t.id)
+        if info:
+            model.run_count = info["run"]
+            model.success_count = info["success"]
+            model.success_rate = round(info["success"] / info["run"] * 100, 2) if info["run"] else 0.0
+            last = info["last"]
+            model.last_run_at = last.created_at
+            model.latest_status = "running" if last.status in _RUNNING_STATUSES else "idle"
+            model.recent_steps = steps_map.get(last.id, [])
+        out.append(model)
+    return out
 
 
 async def _knowledge_item_visible_to_user(item, current_user: dict, db: AsyncSession) -> bool:
@@ -614,7 +712,8 @@ async def list_market_templates(
     query = query.offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(query)
     items = result.scalars().all()
-    items_out = [AgentTemplateResponse.model_validate(t).model_dump(mode="json") for t in items]
+    enriched = await _enrich_templates(items, current_user, db)
+    items_out = [m.model_dump(mode="json") for m in enriched]
     return ApiResponse(data={"items": items_out, "total": total, "page": page, "page_size": page_size})
 
 
@@ -628,7 +727,8 @@ async def list_my_templates(
         AgentTemplate.owner_id == uuid.UUID(current_user["user_id"])
     ).order_by(AgentTemplate.created_at.desc())
     result = await db.execute(query)
-    return result.scalars().all()
+    templates = result.scalars().all()
+    return await _enrich_templates(templates, current_user, db)
 
 
 @router.get("/templates/all", response_model=List[AgentTemplateResponse])
@@ -639,7 +739,8 @@ async def list_all_templates(
     """获取所有模板（仅 admin，Agent 模板页签）"""
     query = select(AgentTemplate).order_by(AgentTemplate.created_at.desc())
     result = await db.execute(query)
-    return result.scalars().all()
+    templates = result.scalars().all()
+    return await _enrich_templates(templates, current_user, db)
 
 
 @router.post("/templates/{template_id}/publish", response_model=AgentTemplateResponse)
@@ -673,6 +774,88 @@ async def unpublish_template(
         raise HTTPException(status_code=403, detail="系统模板不可下架")
     template.status = "archived"
     template.visibility = "private"
+    await db.commit()
+    await db.refresh(template)
+    return template
+
+
+# ==================== 收藏 ====================
+
+@router.post("/templates/{template_id}/favorite", response_model=ApiResponse)
+async def toggle_template_favorite(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """收藏/取消收藏 Agent 模板（切换）"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    user_id = uuid.UUID(current_user["user_id"])
+    fav_r = await db.execute(
+        select(AgentFavorite).where(
+            AgentFavorite.agent_template_id == template_id,
+            AgentFavorite.user_id == user_id,
+        )
+    )
+    fav = fav_r.scalar_one_or_none()
+    if fav:
+        await db.delete(fav)
+        await db.commit()
+        return ApiResponse(message="已取消收藏", data={"favorited": False})
+    db.add(AgentFavorite(agent_template_id=template_id, user_id=user_id))
+    await db.commit()
+    return ApiResponse(message="已收藏", data={"favorited": True})
+
+
+@router.get("/templates/favorites", response_model=List[AgentTemplateResponse])
+async def list_favorite_templates(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取当前用户收藏的 Agent 模板（我的收藏 Tab）"""
+    user_id = uuid.UUID(current_user["user_id"])
+    fav_r = await db.execute(
+        select(AgentTemplate)
+        .join(AgentFavorite, AgentFavorite.agent_template_id == AgentTemplate.id)
+        .where(AgentFavorite.user_id == user_id)
+        .order_by(AgentFavorite.created_at.desc())
+    )
+    templates = fav_r.scalars().all()
+    return await _enrich_templates(list(templates), current_user, db)
+
+
+# ==================== 暂停/恢复（运行控制） ====================
+
+@router.post("/templates/{template_id}/pause", response_model=AgentTemplateResponse)
+async def pause_template(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """暂停 Agent：定时调度将跳过该 Agent（不影响市场可见性）"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_agent_modify(template, current_user, db)
+    template.is_paused = True
+    await db.commit()
+    await db.refresh(template)
+    return template
+
+
+@router.post("/templates/{template_id}/resume", response_model=AgentTemplateResponse)
+async def resume_template(
+    template_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """恢复 Agent 运行"""
+    template = await db.get(AgentTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_agent_modify(template, current_user, db)
+    template.is_paused = False
     await db.commit()
     await db.refresh(template)
     return template
@@ -999,24 +1182,70 @@ async def execute_agent(
 
 @router.get("/sessions", response_model=List[AgentSessionResponse])
 async def list_sessions(
-    limit: int = Query(20, ge=1, le=100),
+    limit: int = Query(30, ge=1, le=200),
     offset: int = Query(0, ge=0),
     template_id: Optional[uuid.UUID] = Query(None, description="按 Agent 模板 ID 筛选"),
-    status: Optional[str] = Query(None, description="按状态筛选：pending|running|success|failed"),
+    status: Optional[str] = Query(None, description="按状态筛选: completed|failed|running|pending|planning|executing|cancelled"),
+    keyword: Optional[str] = Query(None, description="会话ID/名称/Agent名称关键词"),
+    days: Optional[int] = Query(None, description="最近 N 天（按创建时间）"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取当前用户的 Agent 会话列表"""
+    """获取当前用户的 Agent 会话列表（支持关键词、状态、时间范围过滤）"""
     conditions = [AgentSession.user_id == uuid.UUID(current_user["user_id"])]
     if template_id:
-        conditions.append(AgentSession.template_id == template_id)
+        conditions.append(AgentSession.agent_template_id == template_id)
     if status:
         conditions.append(AgentSession.status == status)
+    if keyword:
+        k = f"%{keyword}%"
+        conditions.append(AgentSession.name.ilike(k))
+    if days is not None and days > 0:
+        cutoff = datetime.utcnow() - timedelta(days=days)
+        conditions.append(AgentSession.created_at >= cutoff)
     query = select(AgentSession).where(*conditions).order_by(
         AgentSession.created_at.desc()
     ).limit(limit).offset(offset)
     result = await db.execute(query)
     return result.scalars().all()
+
+
+@router.get("/sessions/stats", response_model=ApiResponse)
+async def get_session_stats(
+    days: Optional[int] = Query(None, description="最近 N 天统计，缺省为全部"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """会话记录 Tab 顶部统计：总会话数/今日会话/成功率/平均耗时"""
+    user_id = uuid.UUID(current_user["user_id"])
+    cond = [AgentSession.user_id == user_id]
+    if days is not None and days > 0:
+        cutoff = datetime.utcnow() - timedelta(days=days)
+        cond.append(AgentSession.created_at >= cutoff)
+
+    total_q = select(func.count()).select_from(AgentSession).where(*cond)
+    total = (await db.execute(total_q)).scalar() or 0
+
+    today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    today_q = select(func.count()).select_from(AgentSession).where(
+        AgentSession.user_id == user_id, AgentSession.created_at >= today_start
+    )
+    today_count = (await db.execute(today_q)).scalar() or 0
+
+    success_q = select(func.count()).select_from(AgentSession).where(*cond, AgentSession.status == "completed")
+    success_count = (await db.execute(success_q)).scalar() or 0
+    success_rate = round(success_count / total * 100, 2) if total > 0 else 0.0
+
+    avg_q = select(func.avg(AgentSession.total_duration_ms)).select_from(AgentSession).where(*cond)
+    avg_ms = (await db.execute(avg_q)).scalar() or 0
+
+    return ApiResponse(data={
+        "total": total,
+        "today_count": today_count,
+        "success_count": success_count,
+        "success_rate": success_rate,
+        "avg_duration_ms": int(avg_ms or 0),
+    })
 
 
 @router.get("/sessions/{session_id}", response_model=AgentSessionDetailResponse)
@@ -1114,6 +1343,7 @@ async def retry_session(
         name=template.display_name,
         task_type=template.task_type,
         status="running",
+        trigger="API",  # API 触发重试
     )
     db.add(new_session)
     await db.commit()

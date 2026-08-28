@@ -6,20 +6,23 @@ import csv
 import json
 import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_
+from sqlalchemy import select, func, or_, Text, true as sqlalchemy_true
 from app.core.database import get_db
 from app.core.security import get_current_user, hash_password, PermissionChecker, ROLE_PERMISSIONS, PERMISSION_LABELS, ROLE_LABELS
 from app.models.user import User
 from app.models.analytics import AuditLog
 from app.models.tenant_config import TenantConfig, TenantQuota  # noqa: F401  确保 SQLite create_all 注册新表
+from app.models.department import Department  # noqa: F401  部门组织（SQLite create_all 注册）
+from app.models.integration import Integration  # noqa: F401  集成管理（SQLite create_all 注册）
+from app.models.role import CustomRole  # noqa: F401  自定义角色（SQLite create_all 注册）
 from app.schemas import UserCreate, UserResponse, ApiResponse, to_utc_iso
 
 router = APIRouter()
@@ -78,6 +81,8 @@ DEFAULT_TENANT_QUOTA = {
 
 # 全局系统配置默认值（持久化于 system_configs 表，返回/取值时的回落默认）
 DEFAULT_SYSTEM_CONFIG = {
+    "app_name": "企业智能助手",
+    "version": "v1.0.0",  # 版本号（登录页展示；由基础配置维护，流水线发布时动态替换）
     "max_upload_size": "50MB",
     "session_timeout": 3600,
     "auto_approve_enabled": False,
@@ -85,6 +90,53 @@ DEFAULT_SYSTEM_CONFIG = {
     "backup_retention_days": 30,
     "log_level": "INFO",
     "max_concurrent_executions": 5,
+    # ---- 基础配置-系统信息（admin 设计稿 B5） ----
+    "deployment_mode": "single",            # 部署模式：single / cluster / cloud
+    "timezone": "Asia/Shanghai",            # 时区
+    # ---- 基础配置-存储配置 ----
+    "document_storage_path": "/data/rag-knowlg/documents",   # 文档存储路径
+    "vector_db_address": "localhost:19530",                  # 向量库地址
+    "allowed_file_types": ["pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "txt", "csv", "png", "jpg", "jpeg"],  # 允许的文件类型
+    # ---- 基础配置-检索配置 ----
+    "default_top_k": 5,                     # 默认 top_k
+    "similarity_threshold": 0.6,            # 相似度阈值
+    "rerank_strategy": "rrf",               # 重排序策略：none / rrf / cross_encoder
+    "vector_model": "BAAI/bge-m3",          # 向量模型
+    # ---- 基础配置-对话配置 ----
+    "max_context_length": 8000,             # 最大上下文长度
+    "temperature": 0.7,                     # 温度
+    "history_rounds": 10,                   # 历史轮次
+    "stream_output": True,                  # 流式输出
+}
+
+# 安全策略默认值（持久化于 system_configs.config["security"]，可通过 /admin/security-policy 读取与保存）
+DEFAULT_SECURITY_POLICY = {
+    # 密码策略
+    "password_min_length": 8,               # 密码最小长度
+    "password_expire_days": 90,             # 密码有效期天数（0 = 永不过期）
+    "password_complexity": "medium",        # 密码复杂度：low / medium / high
+    "password_history_check": 5,            # 历史密码检查条数（0 = 不检查）
+    "password_complexity_requirements": ["lowercase", "digit"],  # 复杂度要求 checkbox：uppercase/lowercase/digit/special/forbid_weak
+    "forbid_weak_passwords": True,          # 禁止弱密码
+    # 登录策略
+    "max_login_failures": 5,                # 最大失败次数（0 = 不锁定）
+    "lock_duration_minutes": 30,            # 锁定时长（分钟）
+    "session_timeout": 3600,                # 会话超时（秒）
+    "max_concurrent_sessions": 1,           # 并发会话数上限
+    "allow_concurrent_login": False,        # 允许并发登录 toggle（True 时覆盖 max_concurrent_sessions=0）
+    # 密级策略
+    "default_classification": "internal",   # 默认密级：public / internal / confidential / secret
+    "classification_change_approval": True, # 密级变更是否需要审批
+    "classification_label_colors": {        # 密级标签颜色（4 色展示）
+        "public": "green",
+        "internal": "blue",
+        "confidential": "orange",
+        "secret": "red",
+    },
+    # 审计策略
+    "audit_log_retention_days": 180,        # 审计日志保留天数
+    "login_log_retention_days": 90,         # 登录日志保留天数（设计稿 B6 新增）
+    "sensitive_operations": ["user:delete", "tenant:delete", "export", "config:change"],  # 敏感操作列表
 }
 
 
@@ -133,6 +185,15 @@ def _ensure_tenant_access(scope_tid: Optional[uuid.UUID], tenant_id: uuid.UUID):
         raise HTTPException(status_code=403, detail="无权访问其他租户的配置")
 
 
+def _ensure_admin_tenant_access(current_user: dict, tenant_id: uuid.UUID):
+    """管理员端租户管理作用域：全局管理员/超管可管理任意租户（不受切换租户作用域限制），
+    仅租户管理员等受限角色按本租户作用域校验。用于租户管理（列表以外）的详情/成员/配置/配额等操作，
+    避免前端携带 X-Tenant-Id 切换租户头时，跨租户的租户管理操作被误拦截返回 403。"""
+    if current_user.get("role") in ("super_admin", "admin"):
+        return
+    _ensure_admin_tenant_access(current_user, tenant_id)
+
+
 def _load_role_permissions_overrides() -> dict:
     """加载自定义角色权限覆盖"""
     if not _ROLE_PERMISSIONS_CONFIG_PATH.exists():
@@ -169,11 +230,15 @@ async def list_users(
     page_size: int = Query(20, ge=1, le=100),
     role: Optional[str] = None,
     status: Optional[str] = None,
+    department: Optional[str] = Query(None, description="按部门名称筛选"),
     keyword: Optional[str] = None,
     current_user: dict = Depends(PermissionChecker(["user:manage", "tenant:user:manage"], any_of=True)),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
-    """获取用户列表（租户作用域隔离：非全局管理员仅可见本租户用户）"""
+    """获取用户列表（租户作用域隔离：非全局管理员仅可见本租户用户）
+
+    设计稿增强：支持部门筛选；返回项补充 department 与 is_online（最近 5 分钟有活跃会话即在线）。
+    """
     query = select(User)
     count_query = select(func.count()).select_from(User)
 
@@ -188,6 +253,9 @@ async def list_users(
     if status:
         query = query.where(User.status == status)
         count_query = count_query.where(User.status == status)
+    if department:
+        query = query.where(User.department == department)
+        count_query = count_query.where(User.department == department)
     if keyword:
         kw = f"%{keyword}%"
         query = query.where(or_(
@@ -209,6 +277,19 @@ async def list_users(
     )
     users = result.scalars().all()
 
+    # 批量计算在线状态：最近 5 分钟内有活跃且未吊销会话的用户视为在线
+    from app.models.user import UserSession
+    online_ids: set[uuid.UUID] = set()
+    if users:
+        recent = (await db.execute(
+            select(UserSession.user_id).where(
+                UserSession.user_id.in_([u.id for u in users]),
+                UserSession.is_revoked == False,  # noqa: E712
+                UserSession.last_active_at >= datetime.utcnow() - timedelta(minutes=5),
+            ).distinct()
+        )).scalars().all()
+        online_ids = set(recent)
+
     return ApiResponse(data={
         "items": [{
             "id": str(u.id),
@@ -218,6 +299,8 @@ async def list_users(
             "status": u.status,
             "display_name": u.display_name,
             "employee_no": u.employee_no,
+            "department": u.department,
+            "is_online": u.id in online_ids,
             "tenant_id": str(u.tenant_id) if u.tenant_id else None,
             "last_login_at": to_utc_iso(u.last_login_at),
             "created_at": to_utc_iso(u.created_at),
@@ -226,6 +309,45 @@ async def list_users(
         "page": page,
         "page_size": page_size,
         "total_pages": max(1, (total + page_size - 1) // page_size),
+    })
+
+
+@router.get("/users/stats", response_model=ApiResponse)
+async def get_user_stats(
+    current_user: dict = Depends(PermissionChecker(["user:manage", "tenant:user:manage"], any_of=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """用户统计：总用户 / 总启用 / 今日在线 / 今日新增 / 本月活跃（租户作用域隔离）"""
+    scope_tid = _get_tenant_scope(current_user)
+    cond = (User.tenant_id == scope_tid) if scope_tid is not None else sqlalchemy_true()
+
+    now = datetime.utcnow()
+    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    month_start = today_start.replace(day=1)
+
+    base = select(func.count(User.id)).where(cond)
+    total = (await db.execute(base)).scalar() or 0
+    total_active = (await db.execute(
+        select(func.count(User.id)).where(cond, User.status == "active")
+    )).scalar() or 0
+    online_today = (await db.execute(
+        select(func.count(User.id)).where(cond, User.last_login_at >= today_start)
+    )).scalar() or 0
+    today_new = (await db.execute(
+        select(func.count(User.id)).where(cond, User.created_at >= today_start)
+    )).scalar() or 0
+    month_active = (await db.execute(
+        select(func.count(User.id)).where(cond, User.last_login_at >= month_start)
+    )).scalar() or 0
+
+    online_pct = round(online_today * 100 / total, 1) if total else 0
+    return ApiResponse(data={
+        "total_users": total,
+        "total_active": total_active,
+        "online_today": online_today,
+        "online_pct": online_pct,
+        "today_new": today_new,
+        "month_active": month_active,
     })
 
 
@@ -331,6 +453,10 @@ async def update_user(
         if field in data and data[field] is not None:
             setattr(user, field, data[field])
 
+    # 部门：支持设置与清空（留空表示无部门）
+    if "department" in data:
+        user.department = data["department"] or None
+
     # 所属租户：支持显式设置（含清空）。租户管理员不能跨租户移动本租户用户
     if "tenant_id" in data:
         tid = data["tenant_id"]
@@ -373,6 +499,89 @@ async def delete_user(
         raise HTTPException(status_code=403, detail="无权操作其他租户的用户")
     await db.delete(user)
     return ApiResponse(message="用户已删除")
+
+
+class UserBatchAction(BaseModel):
+    user_ids: list[str]
+    action: str  # reset_password / disable / enable
+    password: Optional[str] = None
+
+
+@router.post("/users/batch-action", response_model=ApiResponse)
+async def batch_user_action(
+    body: UserBatchAction,
+    current_user: dict = Depends(PermissionChecker(["user:manage", "tenant:user:manage"], any_of=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """用户批量操作：重置密码 / 批量停用 / 批量启用（设计稿用户管理-批量操作条）"""
+    scope_tid = _get_tenant_scope(current_user)
+    if not body.user_ids:
+        raise HTTPException(status_code=400, detail="未选择用户")
+    ids: list[uuid.UUID] = []
+    for raw in body.user_ids:
+        try:
+            ids.append(uuid.UUID(raw))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"无效的用户ID: {raw}")
+    rows = (await db.execute(select(User).where(User.id.in_(ids)))).scalars().all()
+    found = {u.id for u in rows}
+    if not found:
+        raise HTTPException(status_code=404, detail="未找到任何用户")
+    # 租户管理员不能越权操作其他租户用户
+    for u in rows:
+        if scope_tid is not None and u.tenant_id != scope_tid:
+            raise HTTPException(status_code=403, detail="无权操作其他租户的用户")
+
+    if body.action == "disable":
+        for u in rows:
+            u.status = "disabled"
+        message = f"已停用 {len(rows)} 个用户"
+    elif body.action == "enable":
+        for u in rows:
+            u.status = "active"
+        message = f"已启用 {len(rows)} 个用户"
+    elif body.action == "reset_password":
+        password = body.password or f"Reset@{datetime.now().strftime('%Y%m%d')}"
+        for u in rows:
+            u.hashed_password = hash_password(password)
+        message = f"已重置 {len(rows)} 个用户的密码"
+    else:
+        raise HTTPException(status_code=400, detail=f"不支持的操作: {body.action}")
+
+    await db.flush()
+    return ApiResponse(message=message, data={"affected": len(rows), "action": body.action})
+
+
+@router.post("/users/{user_id}/reset-password", response_model=ApiResponse)
+async def reset_user_password(
+    user_id: uuid.UUID,
+    data: dict = Body(default={}),
+    current_user: dict = Depends(PermissionChecker(["user:manage", "tenant:user:manage"], any_of=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """重置用户密码：提供 password 时使用指定密码，否则生成随机临时密码并返回"""
+    scope_tid = _get_tenant_scope(current_user)
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if scope_tid is not None and user.tenant_id != scope_tid:
+        raise HTTPException(status_code=403, detail="无权操作其他租户的用户")
+
+    password = (data or {}).get("password")
+    if not password:
+        import secrets
+        import string as _string
+        alphabet = _string.ascii_letters + _string.digits
+        password = "".join(secrets.choice(alphabet) for _ in range(10))
+        generated = True
+    else:
+        generated = False
+    user.hashed_password = hash_password(password)
+    await db.flush()
+    return ApiResponse(
+        message=f"密码已重置{'(临时密码: ' + password + ')' if generated else ''}",
+        data={"user_id": str(user.id), "temporary_password": password if generated else None},
+    )
 
 
 # ==================== 多租户授权（用户可访问租户） ====================
@@ -618,6 +827,74 @@ async def reject_tenant_application(
     return ApiResponse(message="已驳回该租户申请")
 
 
+@router.post("/tenant-applications/batch", response_model=ApiResponse)
+async def batch_tenant_application_action(
+    data: dict,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """批量通过/驳回租户申请（对齐设计稿单表 checkbox 批量审批）。
+    body: {app_ids: [...], action: "approve" | "reject", comment?: str}
+    仅处理 status=pending 的申请；跳过无权限/已处理的项。
+    """
+    from app.models.user import User, UserTenantAccess
+    from app.models.tenant_config import TenantAccessApplication
+    ids_str = data.get("app_ids") or []
+    action = data.get("action")
+    if action not in ("approve", "reject"):
+        raise HTTPException(status_code=400, detail="action 仅支持 approve/reject")
+    if not ids_str:
+        raise HTTPException(status_code=400, detail="app_ids 不能为空")
+    try:
+        app_ids = [uuid.UUID(str(i)) for i in ids_str]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="app_ids 包含非法 ID")
+
+    apps = (await db.execute(select(TenantAccessApplication).where(
+        TenantAccessApplication.id.in_(app_ids)
+    ))).scalars().all()
+    uid = uuid.UUID(current_user["user_id"])
+    is_super = current_user.get("role") == "super_admin"
+
+    # 预取审批人可审批的租户集合（super_admin 不限）
+    allowed_tids: set[uuid.UUID] = set()
+    if not is_super:
+        if current_user.get("tenant_id"):
+            allowed_tids.add(uuid.UUID(current_user["tenant_id"]))
+        acc = (await db.execute(select(UserTenantAccess.tenant_id).where(UserTenantAccess.user_id == uid))).scalars().all()
+        allowed_tids.update(acc)
+
+    approved = skipped = failed = 0
+    for app in apps:
+        if app.status != "pending":
+            skipped += 1
+            continue
+        if not is_super and app.tenant_id not in allowed_tids:
+            skipped += 1
+            continue
+        if action == "approve":
+            existing = (await db.execute(select(UserTenantAccess).where(
+                UserTenantAccess.user_id == app.requester_id,
+                UserTenantAccess.tenant_id == app.tenant_id,
+            ))).scalar_one_or_none()
+            if existing is None:
+                db.add(UserTenantAccess(user_id=app.requester_id, tenant_id=app.tenant_id))
+            app.status = "approved"
+            approved += 1
+        else:
+            app.status = "rejected"
+            approved += 1
+        app.approver_id = uid
+        app.approver_comment = (data.get("comment") or "").strip() or None
+        app.reviewed_at = datetime.utcnow()
+        try:
+            await db.flush()
+        except Exception:
+            failed += 1
+            continue
+    return ApiResponse(message=f"批量处理完成：成功 {approved}、跳过 {skipped}" + (f"、失败 {failed}" if failed else ""))
+
+
 # ==================== 用户批量导入/导出 ====================
 
 @router.get("/users/export")
@@ -828,20 +1105,75 @@ class RolePermissionsUpdate(BaseModel):
     permissions: list[str]
 
 
+class RoleCreate(BaseModel):
+    name: str
+    code: Optional[str] = None
+    description: Optional[str] = None
+    permissions: list[str] = []
+    copy_from: Optional[str] = None  # 复制源角色（内置或自定义）
+
+
+def _role_code(name: str, existing_codes: set[str]) -> str:
+    """由中文名生成唯一 role code：custom_<pinyin/ascii> 兜底"""
+    base = "".join(ch for ch in name if ch.isalnum() and ord(ch) < 128).lower() or "custom_role"
+    code = f"custom_{base}"
+    n = 1
+    while code in existing_codes:
+        code = f"custom_{base}_{n}"
+        n += 1
+    return code
+
+
 @router.get("/roles", response_model=ApiResponse)
-async def list_roles(current_user: dict = Depends(PermissionChecker(["user:manage"]))):  # S-3: 管理接口强制授权
-    """获取角色列表（含权限/角色中文说明）"""
+async def list_roles(
+    status: Optional[str] = Query(None, description="active/disabled，为空返回全部"),
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),  # S-3: 管理接口强制授权
+    db: AsyncSession = Depends(get_db),
+):
+    """获取角色列表（内置角色 + 自定义角色），含权限/中文说明/状态/描述（设计稿角色权限区）"""
     effective = _get_effective_roles()
-    return ApiResponse(data=[
-        {
+    items = []
+    for role, perms in effective.items():
+        if status and status not in ("active",):
+            continue
+        items.append({
             "role": role,
             "role_label": ROLE_LABELS.get(role, role),
+            "description": _builtin_role_desc(role),
             "permissions": perms,
             "permissions_label": [PERMISSION_LABELS.get(p, p) for p in perms],
+            "status": "active",
+            "is_custom": False,
             "is_customized": role in _load_role_permissions_overrides(),
-        }
-        for role, perms in effective.items()
-    ])
+        })
+    # 自定义角色（DB 持久化）
+    custom_rows = (await db.execute(select(CustomRole).order_by(CustomRole.created_at.asc()))).scalars().all()
+    for cr in custom_rows:
+        if status and cr.status != status:
+            continue
+        items.append({
+            "role": cr.code,
+            "role_label": cr.name,
+            "description": cr.description,
+            "permissions": cr.permissions or [],
+            "permissions_label": [PERMISSION_LABELS.get(p, p) for p in (cr.permissions or [])],
+            "status": cr.status,
+            "is_custom": True,
+            "is_customized": True,
+        })
+    return ApiResponse(data=items)
+
+
+def _builtin_role_desc(role: str) -> str:
+    """内置角色说明（设计稿角色行说明文字）"""
+    return {
+        "super_admin": "系统全权，含全部模块管理与数据导出",
+        "admin": "平台管理，覆盖知识/技能/Agent/审批/看板",
+        "editor": "知识资产维护，发布与编辑知识内容",
+        "viewer": "只读访问，浏览知识库与看板",
+        "tenant_admin": "租户管理员，管理本租户资源与成员",
+        "approver": "审批合规，负责知识发布与权限申请审批",
+    }.get(role, "")
 
 
 @router.get("/roles/permissions", response_model=ApiResponse)
@@ -853,20 +1185,144 @@ async def list_all_permissions(current_user: dict = Depends(PermissionChecker(["
     ])
 
 
+@router.post("/roles", response_model=ApiResponse)
+async def create_role(
+    body: RoleCreate,
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """新建角色（设计稿角色权限-新建角色）"""
+    # 权限码校验
+    perms = body.permissions or []
+    invalid = [p for p in perms if p not in PERMISSION_LABELS]
+    if invalid:
+        raise HTTPException(status_code=400, detail=f"无效的权限码: {', '.join(invalid)}")
+
+    existing_codes = set((await db.execute(select(CustomRole.code))).scalars().all())
+    code = body.code.strip() if body.code else None
+    if code:
+        if code in existing_codes or code in ROLE_PERMISSIONS:
+            raise HTTPException(status_code=400, detail=f"角色编码已存在: {code}")
+    else:
+        code = _role_code(body.name, existing_codes | set(ROLE_PERMISSIONS.keys()))
+
+    role = CustomRole(
+        code=code,
+        name=body.name,
+        description=body.description,
+        permissions=perms,
+        status="active",
+        created_by=uuid.UUID(current_user["user_id"]) if current_user.get("user_id") else None,
+    )
+    db.add(role)
+    await db.flush()
+    return ApiResponse(message=f"角色「{body.name}」已创建", data={
+        "role": code,
+        "role_label": body.name,
+        "description": body.description,
+        "permissions": perms,
+        "status": "active",
+        "is_custom": True,
+    })
+
+
+@router.post("/roles/{role}/copy", response_model=ApiResponse)
+async def copy_role(
+    role: str,
+    body: dict = Body(default={}),
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """复制角色：从内置角色或自定义角色复制权限，生成新自定义角色（设计稿-复制角色）"""
+    # 找到源角色权限
+    if role in ROLE_PERMISSIONS:
+        src_perms = _get_effective_roles().get(role, [])
+        src_label = ROLE_LABELS.get(role, role)
+    else:
+        src = (await db.execute(select(CustomRole).where(CustomRole.code == role))).scalar_one_or_none()
+        if not src:
+            raise HTTPException(status_code=404, detail=f"源角色 {role} 不存在")
+        src_perms = src.permissions or []
+        src_label = src.name
+
+    new_name = (body or {}).get("name") or f"{src_label}（副本）"
+    existing_codes = set((await db.execute(select(CustomRole.code))).scalars().all())
+    code = (body or {}).get("code") or _role_code(new_name, existing_codes | set(ROLE_PERMISSIONS.keys()))
+    if code in existing_codes or code in ROLE_PERMISSIONS:
+        raise HTTPException(status_code=400, detail=f"角色编码已存在: {code}")
+
+    cr = CustomRole(
+        code=code,
+        name=new_name,
+        description=(body or {}).get("description") or f"复制自 {src_label}",
+        permissions=list(src_perms),
+        status="active",
+        created_by=uuid.UUID(current_user["user_id"]) if current_user.get("user_id") else None,
+    )
+    db.add(cr)
+    await db.flush()
+    return ApiResponse(message=f"已复制为新角色「{new_name}」", data={
+        "role": code,
+        "role_label": new_name,
+        "permissions": list(src_perms),
+        "status": "active",
+        "is_custom": True,
+    })
+
+
+@router.put("/roles/{role}/status", response_model=ApiResponse)
+async def update_role_status(
+    role: str,
+    body: dict,
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """角色启停（仅自定义角色可启停；内置角色固定启用）"""
+    cr = (await db.execute(select(CustomRole).where(CustomRole.code == role))).scalar_one_or_none()
+    if not cr:
+        raise HTTPException(status_code=400, detail="内置角色不支持启停，仅自定义角色可操作")
+    status = (body or {}).get("status")
+    if status not in ("active", "disabled"):
+        raise HTTPException(status_code=400, detail="status 必须为 active / disabled")
+    cr.status = status
+    await db.flush()
+    return ApiResponse(message=f"角色已{'启用' if status == 'active' else '停用'}", data={"role": role, "status": status})
+
+
+@router.delete("/roles/{role}", response_model=ApiResponse)
+async def delete_role(
+    role: str,
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除自定义角色（内置角色不可删除）"""
+    cr = (await db.execute(select(CustomRole).where(CustomRole.code == role))).scalar_one_or_none()
+    if not cr:
+        raise HTTPException(status_code=400, detail="内置角色不可删除，仅自定义角色可删除")
+    await db.delete(cr)
+    return ApiResponse(message=f"角色「{cr.name}」已删除")
+
+
 @router.put("/roles/{role}", response_model=ApiResponse)
 async def update_role_permissions(
     role: str,
     body: RolePermissionsUpdate,
     current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
 ):
-    """更新角色权限配置"""
-    if role not in ROLE_PERMISSIONS:
-        raise HTTPException(status_code=404, detail=f"角色 {role} 不存在")
-
-    # 验证权限码有效性
+    """更新角色权限配置（内置角色走覆盖文件；自定义角色写 DB）"""
     invalid = [p for p in body.permissions if p not in PERMISSION_LABELS]
     if invalid:
         raise HTTPException(status_code=400, detail=f"无效的权限码: {', '.join(invalid)}")
+
+    cr = (await db.execute(select(CustomRole).where(CustomRole.code == role))).scalar_one_or_none()
+    if cr:
+        cr.permissions = body.permissions
+        await db.flush()
+        return ApiResponse(data={"role": role, "permissions": body.permissions, "is_custom": True})
+
+    if role not in ROLE_PERMISSIONS:
+        raise HTTPException(status_code=404, detail=f"角色 {role} 不存在")
 
     overrides = _load_role_permissions_overrides()
     overrides[role] = body.permissions
@@ -885,12 +1341,21 @@ async def list_audit_logs(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
     action: Optional[str] = None,
+    keyword: Optional[str] = Query(None, description="搜索操作人/资源类型/对象ID/详情"),
+    user_id: Optional[str] = Query(None, description="按操作人过滤"),
+    since: Optional[str] = Query(None, description="开始时间（ISO 8601）"),
+    until: Optional[str] = Query(None, description="结束时间（ISO 8601）"),
     current_user: dict = Depends(PermissionChecker(["audit:view", "tenant:analytics:view"], any_of=True)),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
-    """获取审计日志（租户作用域隔离：非全局管理员仅可见本租户）"""
-    query = select(AuditLog)
-    count_query = select(func.count()).select_from(AuditLog)
+    """获取全局审计日志（租户作用域隔离：非全局管理员仅可见本租户）
+
+    全局维度：操作人/操作类型/对象/详情/IP/时间，支持关键词/操作人/类型/时间范围过滤，
+    登录日志已并入（action='login' 过滤即得登录日志）。
+    """
+    user_join = User
+    query = select(AuditLog, User).join(user_join, AuditLog.user_id == User.id, isouter=True)
+    count_query = select(func.count(AuditLog.id)).join(user_join, AuditLog.user_id == User.id, isouter=True)
 
     scope_tid = _get_tenant_scope(current_user)
     if scope_tid is not None:
@@ -901,27 +1366,374 @@ async def list_audit_logs(
         query = query.where(AuditLog.action == action)
         count_query = count_query.where(AuditLog.action == action)
 
+    if user_id:
+        try:
+            uid = uuid.UUID(user_id)
+            query = query.where(AuditLog.user_id == uid)
+            count_query = count_query.where(AuditLog.user_id == uid)
+        except (TypeError, ValueError):
+            pass
+
+    if keyword:
+        kw = f"%{keyword.strip()}%"
+        cond = or_(
+            User.username.ilike(kw),
+            User.display_name.ilike(kw),
+            User.employee_no.ilike(kw),
+            AuditLog.resource_type.ilike(kw),
+            AuditLog.resource_id.cast(Text).ilike(kw),
+            AuditLog.detail.cast(Text).ilike(kw),
+        )
+        query = query.where(cond)
+        count_query = count_query.where(cond)
+
+    if since:
+        try:
+            from datetime import datetime as _dt
+            query = query.where(AuditLog.created_at >= _dt.fromisoformat(since.replace("Z", "+00:00")))
+            count_query = count_query.where(AuditLog.created_at >= _dt.fromisoformat(since.replace("Z", "+00:00")))
+        except ValueError:
+            pass
+
+    if until:
+        try:
+            from datetime import datetime as _dt
+            query = query.where(AuditLog.created_at <= _dt.fromisoformat(until.replace("Z", "+00:00")))
+            count_query = count_query.where(AuditLog.created_at <= _dt.fromisoformat(until.replace("Z", "+00:00")))
+        except ValueError:
+            pass
+
     total = (await db.execute(count_query)).scalar()
     result = await db.execute(
         query.order_by(AuditLog.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
     )
-    logs = result.scalars().all()
+    rows = result.all()
 
     return ApiResponse(data={
         "items": [{
             "id": str(log.id),
             "user_id": str(log.user_id) if log.user_id else None,
+            "username": usr.username if usr else None,
+            "display_name": usr.display_name if usr else None,
             "action": log.action,
             "resource_type": log.resource_type,
             "resource_id": str(log.resource_id) if log.resource_id else None,
             "detail": log.detail,
             "ip_address": log.ip_address,
+            "user_agent": log.user_agent,
             "created_at": to_utc_iso(log.created_at),
-        } for log in logs],
+        } for log, usr in rows],
         "total": total,
         "page": page,
         "page_size": page_size,
     })
+
+
+# ==================== 部门组织 ====================
+
+class DepartmentCreate(BaseModel):
+    name: str
+    parent_id: Optional[str] = None
+    leader_id: Optional[str] = None
+    description: Optional[str] = None
+    sort_order: int = 0
+
+
+class DepartmentUpdate(BaseModel):
+    name: Optional[str] = None
+    parent_id: Optional[str] = None
+    leader_id: Optional[str] = None
+    description: Optional[str] = None
+    sort_order: Optional[int] = None
+
+
+class DepartmentMemberAssign(BaseModel):
+    user_ids: List[str] = Field(default_factory=list, description="要分配到该部门的用户 ID 列表")
+
+
+def _dept_payload(d: Department, counts: dict) -> dict:
+    return {
+        "id": str(d.id),
+        "name": d.name,
+        "parent_id": str(d.parent_id) if d.parent_id else None,
+        "leader_id": str(d.leader_id) if d.leader_id else None,
+        "description": d.description,
+        "sort_order": d.sort_order,
+        "member_count": counts.get(d.name, 0),
+        "created_at": to_utc_iso(d.created_at),
+    }
+
+
+async def _dept_member_counts(db: AsyncSession) -> dict:
+    """部门成员计数：按 User.department 名称匹配（存量用户为字符串字段）"""
+    rows = await db.execute(
+        select(User.department, func.count(User.id))
+        .where(User.department.isnot(None))
+        .group_by(User.department)
+    )
+    return {name: cnt for name, cnt in rows.all()}
+
+
+@router.get("/departments", response_model=ApiResponse)
+async def list_departments(
+    current_user: dict = Depends(PermissionChecker(["user:manage", "tenant:user:manage"], any_of=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """部门组织列表（扁平 + member_count，前端构建层级树）"""
+    # 部门为全局共享组织架构（无租户归属），有权限(用户管理/租户用户管理)即返回完整列表，
+    # 保证租户管理员新建部门后前端能正常展示。明文权限在白名单之内，无需租户隔离。
+    depts = (await db.execute(select(Department).order_by(Department.sort_order, Department.name))).scalars().all()
+    counts = await _dept_member_counts(db)
+    items = [_dept_payload(d, counts) for d in depts]
+    return ApiResponse(data={"items": items, "tenant_scoped": False})
+
+
+@router.post("/departments", response_model=ApiResponse)
+async def create_department(
+    body: DepartmentCreate,
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """新建部门"""
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="部门名称不能为空")
+    exists = (await db.execute(select(Department).where(Department.name == name))).scalar_one_or_none()
+    if exists:
+        raise HTTPException(status_code=400, detail=f"部门「{name}」已存在")
+    parent_id = uuid.UUID(body.parent_id) if body.parent_id else None
+    if parent_id:
+        parent = (await db.execute(select(Department).where(Department.id == parent_id))).scalar_one_or_none()
+        if not parent:
+            raise HTTPException(status_code=400, detail="上级部门不存在")
+    dept = Department(
+        name=name,
+        parent_id=parent_id,
+        leader_id=uuid.UUID(body.leader_id) if body.leader_id else None,
+        description=body.description,
+        sort_order=body.sort_order or 0,
+    )
+    db.add(dept)
+    await db.flush()
+    counts = await _dept_member_counts(db)
+    return ApiResponse(message="部门已创建", data=_dept_payload(dept, counts))
+
+
+@router.put("/departments/{dept_id}", response_model=ApiResponse)
+async def update_department(
+    dept_id: str,
+    body: DepartmentUpdate,
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新部门（重命名/调整上级/负责人/描述/排序）"""
+    try:
+        did = uuid.UUID(dept_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="部门 ID 无效")
+    dept = (await db.execute(select(Department).where(Department.id == did))).scalar_one_or_none()
+    if not dept:
+        raise HTTPException(status_code=404, detail="部门不存在")
+    if body.name is not None:
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="部门名称不能为空")
+        dup = (await db.execute(select(Department).where(Department.name == name, Department.id != did))).scalar_one_or_none()
+        if dup:
+            raise HTTPException(status_code=400, detail=f"部门「{name}」已存在")
+        dept.name = name
+    if body.parent_id is not None:
+        parent_id = uuid.UUID(body.parent_id) if body.parent_id else None
+        if parent_id == dept.id:
+            raise HTTPException(status_code=400, detail="上级部门不能是自身")
+        if parent_id:
+            parent = (await db.execute(select(Department).where(Department.id == parent_id))).scalar_one_or_none()
+            if not parent:
+                raise HTTPException(status_code=400, detail="上级部门不存在")
+            # 防止形成环：上级不能是自己的子孙
+            cur = parent
+            seen = {did}
+            while cur and cur.parent_id:
+                if cur.parent_id in seen:
+                    raise HTTPException(status_code=400, detail="不能移动到自己的子孙部门下")
+                seen.add(cur.parent_id)
+                cur = (await db.execute(select(Department).where(Department.id == cur.parent_id))).scalar_one_or_none()
+        dept.parent_id = parent_id
+    if body.leader_id is not None:
+        dept.leader_id = uuid.UUID(body.leader_id) if body.leader_id else None
+    if body.description is not None:
+        dept.description = body.description
+    if body.sort_order is not None:
+        dept.sort_order = body.sort_order
+    await db.flush()
+    counts = await _dept_member_counts(db)
+    return ApiResponse(message="部门已更新", data=_dept_payload(dept, counts))
+
+
+@router.delete("/departments/{dept_id}", response_model=ApiResponse)
+async def delete_department(
+    dept_id: str,
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除部门（存在子部门时拒绝）"""
+    try:
+        did = uuid.UUID(dept_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="部门 ID 无效")
+    dept = (await db.execute(select(Department).where(Department.id == did))).scalar_one_or_none()
+    if not dept:
+        raise HTTPException(status_code=404, detail="部门不存在")
+    children = (await db.execute(select(Department).where(Department.parent_id == did))).scalars().all()
+    if children:
+        raise HTTPException(status_code=400, detail="该部门下存在子部门，请先删除或移动子部门")
+    await db.delete(dept)
+    await db.flush()
+    return ApiResponse(message="部门已删除")
+
+
+@router.get("/departments/{dept_id}/members", response_model=ApiResponse)
+async def list_department_members(
+    dept_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(PermissionChecker(["user:manage", "tenant:user:manage"], any_of=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """部门成员列表（按 User.department == 部门名 匹配）"""
+    try:
+        did = uuid.UUID(dept_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="部门 ID 无效")
+    dept = (await db.execute(select(Department).where(Department.id == did))).scalar_one_or_none()
+    if not dept:
+        raise HTTPException(status_code=404, detail="部门不存在")
+    query = select(User).where(User.department == dept.name)
+    count_q = select(func.count(User.id)).where(User.department == dept.name)
+    total = (await db.execute(count_q)).scalar()
+    users = (await db.execute(
+        query.order_by(User.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
+    )).scalars().all()
+    return ApiResponse(data={
+        "department": dept.name,
+        "items": [{
+            "id": str(u.id),
+            "username": u.username,
+            "display_name": u.display_name,
+            "employee_no": u.employee_no,
+            "email": u.email,
+            "role": u.role,
+            "status": u.status,
+        } for u in users],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    })
+
+
+@router.post("/departments/{dept_id}/members", response_model=ApiResponse)
+async def assign_department_members(
+    dept_id: str,
+    body: DepartmentMemberAssign,
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """添加部门成员：将指定用户的 department 置为部门名（部门成员按 User.department 名称匹配）"""
+    try:
+        did = uuid.UUID(dept_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="部门 ID 无效")
+    dept = (await db.execute(select(Department).where(Department.id == did))).scalar_one_or_none()
+    if not dept:
+        raise HTTPException(status_code=404, detail="部门不存在")
+    if not body.user_ids:
+        raise HTTPException(status_code=400, detail="未选择用户")
+
+    ids: list[uuid.UUID] = []
+    for raw in body.user_ids:
+        try:
+            ids.append(uuid.UUID(raw))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"无效的用户ID: {raw}")
+    users = (await db.execute(select(User).where(User.id.in_(ids)))).scalars().all()
+    found = {u.id for u in users}
+    missing = [str(i) for i in ids if i not in found]
+    if missing:
+        raise HTTPException(status_code=404, detail=f"用户不存在: {', '.join(missing)}")
+
+    for u in users:
+        u.department = dept.name
+    await db.flush()
+    counts = await _dept_member_counts(db)
+    return ApiResponse(
+        message=f"已将 {len(users)} 位用户加入部门「{dept.name}」",
+        data={"assigned": len(users), "department": _dept_payload(dept, counts)},
+    )
+
+
+@router.delete("/departments/{dept_id}/members/{user_id}", response_model=ApiResponse)
+async def remove_department_member(
+    dept_id: str,
+    user_id: str,
+    current_user: dict = Depends(PermissionChecker(["user:manage"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """移除部门成员：将该用户的 department 置空"""
+    try:
+        did = uuid.UUID(dept_id)
+        uid = uuid.UUID(user_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="部门 ID 或用户 ID 无效")
+    dept = (await db.execute(select(Department).where(Department.id == did))).scalar_one_or_none()
+    if not dept:
+        raise HTTPException(status_code=404, detail="部门不存在")
+    user = (await db.execute(select(User).where(User.id == uid))).scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if user.department == dept.name:
+        user.department = None
+        await db.flush()
+    counts = await _dept_member_counts(db)
+    return ApiResponse(
+        message=f"已将用户「{user.username}」移出部门「{dept.name}」",
+        data={"removed": True, "department": _dept_payload(dept, counts)},
+    )
+
+
+# ==================== 安全策略 ====================
+
+@router.get("/security-policy", response_model=ApiResponse)
+async def get_security_policy(
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取安全策略（密码/登录/密级/审计），持久化于 system_configs.config['security']"""
+    cfg = await _get_or_create_system_config(db)
+    merged = dict(DEFAULT_SECURITY_POLICY)
+    merged.update((cfg.config or {}).get("security", {}) or {})
+    return ApiResponse(data=merged)
+
+
+@router.put("/security-policy", response_model=ApiResponse)
+async def update_security_policy(
+    data: dict,
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """保存安全策略"""
+    cfg = await _get_or_create_system_config(db)
+    merged_cfg = dict(DEFAULT_SYSTEM_CONFIG)
+    merged_cfg.update(cfg.config or {})
+    policy = dict(DEFAULT_SECURITY_POLICY)
+    policy.update((cfg.config or {}).get("security", {}) or {})
+    for k, v in data.items():
+        if k in DEFAULT_SECURITY_POLICY:
+            policy[k] = v
+    merged_cfg["security"] = policy
+    cfg.config = merged_cfg
+    cfg.updated_by = uuid.UUID(current_user["user_id"]) if current_user.get("user_id") else None
+    await db.flush()
+    return ApiResponse(message="安全策略已保存", data=policy)
 
 
 # ==================== 系统设置 ====================
@@ -1184,7 +1996,7 @@ async def list_tenant_users(
 ):
     """租户成员列表（租户管理员仅可查看本租户）"""
     from app.models.user import Tenant
-    _ensure_tenant_access(_get_tenant_scope(current_user), tenant_id)
+    _ensure_admin_tenant_access(current_user, tenant_id)
 
     tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
     if not tenant:
@@ -1225,7 +2037,7 @@ async def assign_tenant_user(
 ):
     """分配用户到租户（支持单个 user_id 或批量 user_ids），租户管理员仅可分配无租户的全局用户"""
     from app.models.user import Tenant
-    _ensure_tenant_access(_get_tenant_scope(current_user), tenant_id)
+    _ensure_admin_tenant_access(current_user, tenant_id)
 
     tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
     if not tenant:
@@ -1255,7 +2067,7 @@ async def remove_tenant_user(
     db: AsyncSession = Depends(get_db),
 ):
     """将用户移出租户（租户管理员仅可操作本租户）"""
-    _ensure_tenant_access(_get_tenant_scope(current_user), tenant_id)
+    _ensure_admin_tenant_access(current_user, tenant_id)
     user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
@@ -1279,7 +2091,7 @@ async def get_tenant_stats(
     from app.models.knowledge import KnowledgeBase, KnowledgeItem
     from app.models.skill import Skill
     from app.models.approval import ApprovalWorkflow
-    _ensure_tenant_access(_get_tenant_scope(current_user), tenant_id)
+    _ensure_admin_tenant_access(current_user, tenant_id)
 
     tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
     if not tenant:
@@ -1324,7 +2136,7 @@ async def get_tenant_config(
 ):
     """获取租户级配置（租户管理员仅可查看本租户）"""
     from app.models.user import Tenant
-    _ensure_tenant_access(_get_tenant_scope(current_user), tenant_id)
+    _ensure_admin_tenant_access(current_user, tenant_id)
     tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
     if not tenant:
         raise HTTPException(status_code=404, detail="租户不存在")
@@ -1349,7 +2161,7 @@ async def update_tenant_config(
 ):
     """更新租户级配置（白名单字段，防止注入任意键）"""
     from app.models.user import Tenant
-    _ensure_tenant_access(_get_tenant_scope(current_user), tenant_id)
+    _ensure_admin_tenant_access(current_user, tenant_id)
     tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
     if not tenant:
         raise HTTPException(status_code=404, detail="租户不存在")
@@ -1394,7 +2206,7 @@ async def get_tenant_quota(
     """获取租户资源配额及当前使用量（租户管理员仅可查看本租户）"""
     from app.models.user import Tenant
     from app.models.knowledge import KnowledgeBase, KnowledgeItem
-    _ensure_tenant_access(_get_tenant_scope(current_user), tenant_id)
+    _ensure_admin_tenant_access(current_user, tenant_id)
     tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
     if not tenant:
         raise HTTPException(status_code=404, detail="租户不存在")
@@ -1406,10 +2218,32 @@ async def get_tenant_quota(
     kb_count = (await db.execute(
         select(func.count(KnowledgeBase.id)).where(KnowledgeBase.tenant_id == tenant_id)
     )).scalar() or 0
+    kb_ids = select(KnowledgeBase.id).where(KnowledgeBase.tenant_id == tenant_id)
     item_count = (await db.execute(
-        select(func.count(KnowledgeItem.id)).where(KnowledgeItem.kb_id.in_(
-            select(KnowledgeBase.id).where(KnowledgeBase.tenant_id == tenant_id)
-        ))
+        select(func.count(KnowledgeItem.id)).where(KnowledgeItem.kb_id.in_(kb_ids))
+    )).scalar() or 0
+
+    # 设计稿增强：补存储 / 技能 / Agent / 对话用量（配额进度条）
+    storage_bytes = (await db.execute(
+        select(func.coalesce(func.sum(KnowledgeItem.file_size), 0)).where(KnowledgeItem.kb_id.in_(kb_ids))
+    )).scalar() or 0
+    storage_mb = round((storage_bytes or 0) / (1024 * 1024), 2)
+
+    from app.models.skill import Skill
+    from app.models.agent import AgentTemplate
+    from app.models.chat import ChatSession
+    skill_count = (await db.execute(
+        select(func.count(Skill.id)).where(Skill.tenant_id == tenant_id)
+    )).scalar() or 0
+    agent_count = (await db.execute(
+        select(func.count(AgentTemplate.id)).where(AgentTemplate.tenant_id == tenant_id)
+    )).scalar() or 0
+    chat_count = (await db.execute(
+        select(func.count(ChatSession.id)).where(ChatSession.tenant_id == tenant_id)
+    )).scalar() or 0
+    today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    chat_today = (await db.execute(
+        select(func.count(ChatSession.id)).where(ChatSession.tenant_id == tenant_id, ChatSession.created_at >= today_start)
     )).scalar() or 0
 
     return ApiResponse(data={
@@ -1426,6 +2260,11 @@ async def get_tenant_quota(
             "users": user_count,
             "knowledge_bases": kb_count,
             "knowledge_items": item_count,
+            "storage_mb": storage_mb,
+            "skills": skill_count,
+            "agents": agent_count,
+            "chats": chat_count,
+            "chats_today": chat_today,
         },
         "updated_at": to_utc_iso(quota.updated_at),
     })
@@ -1508,14 +2347,15 @@ async def update_hot_questions_config(
     - 同时传：先覆盖 manual，再切换策略
     - 任意写操作都会清空 Redis 结果缓存，下次请求重新加载
     """
-    from app.services.hot_questions import set_strategy, replace_manual_config, invalidate_cache
+    from app.services.hot_questions import set_strategy, replace_manual_config, invalidate_cache, set_count
 
     tenant_id = _resolve_tenant_id(current_user)
     strategy = data.get("strategy")
     manual_questions = data.get("manual_questions")
+    count = data.get("count")
 
-    if strategy is None and manual_questions is None:
-        raise HTTPException(status_code=400, detail="至少需要传入 strategy 或 manual_questions")
+    if strategy is None and manual_questions is None and count is None:
+        raise HTTPException(status_code=400, detail="至少需要传入 strategy 或 manual_questions 或 count")
 
     # 1. 校验 strategy
     if strategy is not None and strategy not in ("manual", "auto"):
@@ -1540,7 +2380,13 @@ async def update_hot_questions_config(
     if strategy is not None:
         await set_strategy(tenant_id, strategy)
 
-    # 4. 兜底清空缓存（replace_manual_config / set_strategy 内部已清过，这里幂等）
+    # 3.1 保存自动模式展示数量（影响首页自动列表条数）
+    if count is not None:
+        if not isinstance(count, int) or isinstance(count, bool) or not (1 <= count <= 12):
+            raise HTTPException(status_code=400, detail="count 必须为 1~12 的整数")
+        await set_count(tenant_id, count)
+
+    # 4. 兜底清空缓存（replace_manual_config / set_strategy / set_count 内部已清过，这里幂等）
     await invalidate_cache(tenant_id)
 
     return ApiResponse(
@@ -1555,22 +2401,32 @@ async def update_hot_questions_config(
 
 @router.post("/chat-config/hot-questions/refresh", response_model=ApiResponse)
 async def refresh_auto_hot_questions(
+    data: dict = Body(default={}),
     current_user: dict = Depends(PermissionChecker(["system:config"])),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
     """手动触发自动排名刷新（异步执行，立即返回 task_id）
 
     场景：管理员从 manual 切到 auto 后，希望立即看到统计结果，无需等待 Celery beat 整点触发
+    可携带 count 指定展示条数，并同步刷新首页热门问题数量
     """
-    from app.services.hot_questions import trigger_auto_refresh, set_strategy
+    from app.services.hot_questions import trigger_auto_refresh, set_strategy, set_count
     tenant_id = _resolve_tenant_id(current_user)
 
-    # 切换到 auto 策略（管理员手动触发意味着希望走自动排名）
+    # 切换/保持 auto 策略（管理员手动触发意味着希望走自动排名）
     await set_strategy(tenant_id, "auto")
 
+    # 保存展示数量（可选，影响首页自动列表条数，设置(count)会清空结果缓存）
+    count = data.get("count") if isinstance(data, dict) else None
+    if count is not None:
+        if not isinstance(count, int) or isinstance(count, bool) or not (1 <= count <= 12):
+            raise HTTPException(status_code=400, detail="count 必须为 1~12 的整数")
+        await set_count(tenant_id, count)
+
+    # 触发自动排名刷新（异步执行，写库后会清空缓存，首页下次请求即为最新）
     task_id = await trigger_auto_refresh(tenant_id)
     return ApiResponse(
-        message="自动排名刷新任务已提交" if task_id else "刷新任务提交失败（请检查 Celery worker）",
+        message="已立即生效，自动排名刷新任务已提交" if task_id else "立即生效失败（请检查 Celery worker）",
         data={"task_id": task_id, "tenant_id": str(tenant_id) if tenant_id else None},
     )
 
@@ -1683,10 +2539,12 @@ async def get_system_config(
     merged = dict(DEFAULT_SYSTEM_CONFIG)
     merged.update(cfg.config or {})
     return ApiResponse(data={
-        "app_name": "企业知识库Agent",
-        "version": "1.0.0",
+        "app_name": merged.get("app_name", "企业知识库Agent"),
+        "version": merged.get("version", "v1.0.0"),
+        "deployment_mode": merged["deployment_mode"],
+        "timezone": merged["timezone"],
         "max_upload_size": merged["max_upload_size"],
-        "allowed_extensions": list(app_settings.ALLOWED_EXTENSIONS),
+        "allowed_extensions": merged["allowed_file_types"] or list(app_settings.ALLOWED_EXTENSIONS),
         "llm_model": app_settings.LLM_MODEL,
         "embedding_model": app_settings.EMBEDDING_MODEL,
         "session_timeout": merged["session_timeout"],
@@ -1695,6 +2553,18 @@ async def get_system_config(
         "backup_retention_days": merged["backup_retention_days"],
         "log_level": merged["log_level"],
         "max_concurrent_executions": merged["max_concurrent_executions"],
+        # ---- 基础配置扩展字段（设计稿 B5） ----
+        "document_storage_path": merged["document_storage_path"],
+        "vector_db_address": merged["vector_db_address"],
+        "allowed_file_types": merged["allowed_file_types"],
+        "default_top_k": merged["default_top_k"],
+        "similarity_threshold": merged["similarity_threshold"],
+        "rerank_strategy": merged["rerank_strategy"],
+        "vector_model": merged["vector_model"],
+        "max_context_length": merged["max_context_length"],
+        "temperature": merged["temperature"],
+        "history_rounds": merged["history_rounds"],
+        "stream_output": merged["stream_output"],
     })
 
 
@@ -1705,11 +2575,7 @@ async def update_system_config(
     db: AsyncSession = Depends(get_db),
 ):
     """更新系统配置（全局默认），持久化到 system_configs，供租户配置回落取用"""
-    allowed_keys = {
-        "max_upload_size", "session_timeout", "auto_approve_enabled",
-        "notification_enabled", "backup_retention_days", "log_level",
-        "max_concurrent_executions",
-    }
+    allowed_keys = set(DEFAULT_SYSTEM_CONFIG.keys())
     cfg = await _get_or_create_system_config(db)
     merged = dict(DEFAULT_SYSTEM_CONFIG)
     merged.update(cfg.config or {})
@@ -1720,3 +2586,174 @@ async def update_system_config(
     cfg.updated_by = uuid.UUID(current_user["user_id"]) if current_user.get("user_id") else None
     await db.flush()
     return ApiResponse(message="配置已更新（全局默认，已持久化）", data=merged)
+
+
+# ==================== 集成管理（设计稿 B7 / C） ====================
+
+# 预置集成清单（与设计稿 admin.html「集成管理」区对齐）
+INTEGRATION_PRESETS = [
+    {"type": "wecom", "name": "企业微信", "description": "企业微信组织架构与消息同步，支持应用消息推送与通讯录导入。"},
+    {"type": "dingtalk", "name": "钉钉", "description": "钉钉组织架构同步与工作通知，支持免登与机器人消息。"},
+    {"type": "sso", "name": "SSO 单点登录", "description": "基于 OIDC/SAML 的统一身份认证，支持企业自有账号体系对接。"},
+    {"type": "mail", "name": "邮件服务", "description": "SMTP 邮件网关，用于审批通知、报表订阅与密码找回邮件。"},
+    {"type": "object_storage", "name": "对象存储", "description": "对接 S3 兼容对象存储，用于文档附件与备份文件的持久化存储。"},
+    {"type": "vector_db", "name": "向量数据库", "description": "向量检索服务配置，管理 Milvus/Qdrant 连接与集合信息。"},
+]
+INTEGRATION_TYPE_LABELS = {p["type"]: p["name"] for p in INTEGRATION_PRESETS}
+
+
+def _integration_payload(db_row: Optional[Integration], ptype: str) -> dict:
+    preset = next((p for p in INTEGRATION_PRESETS if p["type"] == ptype), {})
+    if not db_row:
+        return {
+            "type": preset["type"],
+            "name": preset["name"],
+            "description": preset.get("description", ""),
+            "status": "disconnected",
+            "configured": False,
+            "config": {},
+            "last_sync_at": None,
+        }
+    return {
+        "type": db_row.type,
+        "name": db_row.name or INTEGRATION_TYPE_LABELS.get(db_row.type, db_row.type),
+        "description": db_row.description or preset.get("description", ""),
+        "status": db_row.status,
+        "configured": bool(db_row.config),
+        "config": db_row.config or {},
+        "last_sync_at": to_utc_iso(db_row.last_sync_at),
+    }
+
+
+@router.get("/integrations", response_model=ApiResponse)
+async def list_integrations(
+    current_user: dict = Depends(PermissionChecker(["system:config", "integration:manage"], any_of=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取集成列表（预置 6 项 + DB 已配置状态/最近同步）"""
+    rows = (await db.execute(select(Integration))).scalars().all()
+    by_type = {r.type: r for r in rows}
+    items = [_integration_payload(by_type.get(p["type"]), p["type"]) for p in INTEGRATION_PRESETS]
+    return ApiResponse(data={"items": items, "presets": INTEGRATION_PRESETS})
+
+
+@router.put("/integrations/{itype}", response_model=ApiResponse)
+async def update_integration(
+    itype: str,
+    data: dict,
+    current_user: dict = Depends(PermissionChecker(["system:config", "integration:manage"], any_of=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """保存集成配置：写入 config 并将状态置为 connected（连通性校验后置）"""
+    if itype not in INTEGRATION_TYPE_LABELS:
+        raise HTTPException(status_code=404, detail=f"不支持的集成类型: {itype}")
+    row = (await db.execute(select(Integration).where(Integration.type == itype))).scalar_one_or_none()
+    if row is None:
+        row = Integration(
+            type=itype,
+            name=data.get("name") or INTEGRATION_TYPE_LABELS[itype],
+            description=data.get("description"),
+            config={},
+            status="disconnected",
+        )
+        db.add(row)
+    if data.get("name"):
+        row.name = data["name"]
+    if "description" in data:
+        row.description = data["description"]
+    row.config = data.get("config") or row.config or {}
+    if "status" in data and data["status"] in ("connected", "disconnected"):
+        row.status = data["status"]
+    elif data.get("config"):
+        row.status = "connected"
+    await db.flush()
+    return ApiResponse(message=f"{INTEGRATION_TYPE_LABELS[itype]} 配置已保存", data=_integration_payload(row, row.type))
+
+
+@router.post("/integrations/{itype}/disconnect", response_model=ApiResponse)
+async def disconnect_integration(
+    itype: str,
+    current_user: dict = Depends(PermissionChecker(["system:config", "integration:manage"], any_of=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """断开集成连接"""
+    if itype not in INTEGRATION_TYPE_LABELS:
+        raise HTTPException(status_code=404, detail=f"不支持的集成类型: {itype}")
+    row = (await db.execute(select(Integration).where(Integration.type == itype))).scalar_one_or_none()
+    if row is None:
+        row = Integration(type=itype, name=INTEGRATION_TYPE_LABELS[itype], status="disconnected")
+        db.add(row)
+    row.status = "disconnected"
+    await db.flush()
+    return ApiResponse(message=f"{INTEGRATION_TYPE_LABELS[itype]} 已断开", data=_integration_payload(row, row.type))
+
+
+@router.post("/integrations/{itype}/sync", response_model=ApiResponse)
+async def sync_integration(
+    itype: str,
+    current_user: dict = Depends(PermissionChecker(["system:config", "integration:manage"], any_of=True)),
+    db: AsyncSession = Depends(get_db),
+):
+    """手动触发集成同步（更新最近同步时间）"""
+    if itype not in INTEGRATION_TYPE_LABELS:
+        raise HTTPException(status_code=404, detail=f"不支持的集成类型: {itype}")
+    row = (await db.execute(select(Integration).where(Integration.type == itype))).scalar_one_or_none()
+    if row is None:
+        row = Integration(type=itype, name=INTEGRATION_TYPE_LABELS[itype], status="connected")
+        db.add(row)
+    if row.status != "connected":
+        raise HTTPException(status_code=400, detail="集成未连接，请先配置并连接")
+    row.last_sync_at = datetime.utcnow()
+    await db.flush()
+    return ApiResponse(message=f"{INTEGRATION_TYPE_LABELS[itype]} 同步成功", data=_integration_payload(row, row.type))
+
+
+# ==================== 向量索引重建：进度 / 暂停 / 历史（设计稿 B8） ====================
+
+@router.get("/rebuild-embeddings/status", response_model=ApiResponse)
+async def get_rebuild_embeddings_status(
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+):
+    """获取向量索引重建进度（轮询）"""
+    from app.services import rebuild_state
+    return ApiResponse(data=rebuild_state.snapshot())
+
+
+@router.post("/rebuild-embeddings/pause", response_model=ApiResponse)
+async def pause_rebuild_embeddings(
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+):
+    """暂停向量索引重建（阻止新任务派发）"""
+    from app.services import rebuild_state
+    rebuild_state.pause()
+    return ApiResponse(message="重建已暂停", data=rebuild_state.snapshot())
+
+
+@router.post("/rebuild-embeddings/resume", response_model=ApiResponse)
+async def resume_rebuild_embeddings(
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+):
+    """恢复向量索引重建"""
+    from app.services import rebuild_state
+    rebuild_state.resume()
+    return ApiResponse(message="重建已恢复", data=rebuild_state.snapshot())
+
+
+@router.get("/rebuild-embeddings/history", response_model=ApiResponse)
+async def list_rebuild_embeddings_history(
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+):
+    """向量索引重建历史"""
+    from app.services import rebuild_state
+    return ApiResponse(data={"items": rebuild_state.list_history(kind="embeddings", limit=limit)})
+
+
+@router.get("/rebuild-graphs/history", response_model=ApiResponse)
+async def list_rebuild_graphs_history(
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(PermissionChecker(["system:config"])),
+):
+    """知识图谱重建历史"""
+    from app.services import rebuild_state
+    return ApiResponse(data={"items": rebuild_state.list_history(kind="graphs", limit=limit)})

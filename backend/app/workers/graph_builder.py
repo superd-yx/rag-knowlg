@@ -119,6 +119,18 @@ def rebuild_all_graphs_task():
             f"[graph_builder] 全量重建已提交: 触发 {triggered}/{len(item_list)} 个知识条目"
             f"（失败 {failed}）"
         )
+        # 记录图谱重建历史（供 /admin/rebuild-graphs/history 查询）
+        try:
+            from app.services import rebuild_state
+            rebuild_state.add_history({
+                "kind": "graphs",
+                "total": len(item_list),
+                "triggered": triggered,
+                "failed": failed,
+                "status": "completed",
+            })
+        except Exception as e:
+            logger.warning(f"[graph_builder] 记录重建历史失败: {e}")
         return {
             "status": "success",
             "triggered": triggered,

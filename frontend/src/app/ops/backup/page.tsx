@@ -6,7 +6,7 @@ import {
 } from 'antd';
 import {
   SaveOutlined, ReloadOutlined, CloudUploadOutlined, SettingOutlined,
-  ClockCircleOutlined, DatabaseOutlined, RollbackOutlined,
+  ClockCircleOutlined, DatabaseOutlined, RollbackOutlined, DownloadOutlined,
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { opsApi } from '@/services/api';
@@ -52,8 +52,17 @@ function formatDuration(ms: number): string {
   return `${m} 分 ${rs} 秒`;
 }
 
+// 字节数 → {value, unit}（GB/MB，2 位小数）
+function splitSize(bytes: number): { value: string; unit: string } {
+  if (!bytes || bytes <= 0) return { value: '0', unit: 'B' };
+  const mb = bytes / 1024 / 1024;
+  if (mb >= 1024) return { value: (mb / 1024).toFixed(2), unit: 'GB' };
+  return { value: mb.toFixed(2), unit: 'MB' };
+}
+
 export default function BackupPage() {
   const [backups, setBackups] = useState<any[]>([]);
+  const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [config, setConfig] = useState<any>(null);
   const [tables, setTables] = useState<string[]>([]);
@@ -82,6 +91,7 @@ export default function BackupPage() {
       const res = await opsApi.getBackups();
       const data = res.data?.data || res.data || {};
       setBackups(data.items || []);
+      if (data.stats) setStats(data.stats);
       if (data.config) {
         const c = data.config;
         const time = `${String(c.hour ?? 2).padStart(2, '0')}:${String(c.minute ?? 0).padStart(2, '0')}`;
@@ -170,6 +180,24 @@ export default function BackupPage() {
     }
   };
 
+  const handleDownload = async (record: any) => {
+    try {
+      const res = await opsApi.downloadBackup(record.id);
+      const blob = res.data instanceof Blob ? res.data : new Blob([res.data]);
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = record.file_name || `backup-${record.id}.sql`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      message.success('备份文件已开始下载');
+    } catch (err: any) {
+      message.error(err?.response?.data?.detail || '下载失败');
+    }
+  };
+
   const handleSaveConfig = async () => {
     if (!config) return;
     setSaving(true);
@@ -205,13 +233,15 @@ export default function BackupPage() {
   const columns = [
     {
       title: '类型',
-      dataIndex: 'task_type',
-      key: 'task_type',
+      dataIndex: 'type',
+      key: 'type',
       width: 90,
-      render: (v: string) =>
-        v === 'scheduled' ? <Tag color="blue">定时</Tag>
-          : v === 'legacy' ? <Tag>历史</Tag>
-          : <Tag color="purple">手动</Tag>,
+      render: (_: any, record: any) => {
+        const t = record.type ?? (record.scope === 'full' ? 'full' : 'incremental');
+        return t === 'full'
+          ? <span className="tag-pill primary">全量</span>
+          : <span className="tag-pill default">增量</span>;
+      },
     },
     {
       title: '备份范围',
@@ -230,7 +260,7 @@ export default function BackupPage() {
       key: 'backup_type',
       width: 110,
       render: (v: string) =>
-        v === 'custom' ? <Tag color="orange">压缩快照</Tag> : <Tag color="green">SQL 普通</Tag>,
+        v === 'custom' ? <Tag color="#B7791F">压缩快照</Tag> : <Tag color="#2D6A4F">SQL 普通</Tag>,
     },
     {
       title: '状态 / 进度',
@@ -239,16 +269,20 @@ export default function BackupPage() {
       width: 170,
       render: (_: string, record: any) => {
         const meta = STATUS_META[record.status] || STATUS_META.pending;
+        const pillCls: Record<string, string> = {
+          success: 'success', failed: 'error', running: 'info', pending: 'muted',
+        };
         if (record.status === 'running') {
           return (
             <div style={{ width: 150 }}>
-              <Progress percent={record.progress || 0} size="small" status="active" strokeColor="#1677ff" />
+              <span className="pill-status info">备份中</span>
+              <Progress percent={record.progress || 0} size="small" status="active" strokeColor="#1677ff" style={{ marginTop: 4 }} />
             </div>
           );
         }
         return (
           <Space>
-            <Tag color={meta.color}>{meta.label}</Tag>
+            <span className={`pill-status ${pillCls[record.status] || 'muted'}`}>{meta.label}</span>
             {record.status === 'success' && <Text type="secondary" style={{ fontSize: 12 }}>{record.progress}%</Text>}
           </Space>
         );
@@ -311,28 +345,45 @@ export default function BackupPage() {
     {
       title: '操作',
       key: 'action',
-      width: 90,
+      width: 130,
       fixed: 'right' as const,
       render: (_: any, record: any) =>
         record.status === 'success' ? (
-          <Button
-            size="small"
-            type="link"
-            icon={<RollbackOutlined />}
-            disabled={hasActive()}
-            onClick={() => {
-              setRestoreRecord(record);
-              setRestoreTargets(Array.isArray(record.storage) && record.storage.includes('minio')
-                ? ['postgres', 'minio']
-                : ['postgres']);
-              setRestoreRebuild([]);
-            }}
-          >
-            恢复
-          </Button>
+          <Space size={0}>
+            <Button
+              size="small"
+              type="link"
+              icon={<RollbackOutlined />}
+              disabled={hasActive()}
+              onClick={() => {
+                setRestoreRecord(record);
+                setRestoreTargets(Array.isArray(record.storage) && record.storage.includes('minio')
+                  ? ['postgres', 'minio']
+                  : ['postgres']);
+                setRestoreRebuild([]);
+              }}
+            >
+              恢复
+            </Button>
+            <Button
+              size="small"
+              type="link"
+              className="btn-text"
+              icon={<DownloadOutlined />}
+              onClick={() => handleDownload(record)}
+            >
+              下载
+            </Button>
+          </Space>
         ) : null,
     },
   ];
+
+  // 顶部统计（优先后端全量 stats，缺失时从已加载备份计算）
+  const successCount = stats?.success ?? backups.filter((b) => b.status === 'success').length;
+  const failedCount = stats?.failed ?? backups.filter((b) => b.status === 'failed').length;
+  const totalBytes = stats?.total_size_bytes ?? backups.reduce((s, b) => s + (Number(b.file_size) || 0), 0);
+  const sizeSplit = splitSize(totalBytes);
 
   return (
     <div>
@@ -354,6 +405,28 @@ export default function BackupPage() {
             手动备份
           </Button>
         </Space>
+      </div>
+
+      {/* 顶部统计（对齐设计稿 .stat-row） */}
+      <div className="stat-row" style={{ marginBottom: 16 }}>
+        <div className="stat-card-block">
+          <div className="stat-block-label">备份总数</div>
+          <div className="stat-block-value">{stats?.total ?? backups.length}</div>
+          <div className="stat-block-sub">备份记录数</div>
+        </div>
+        <div className="stat-card-block">
+          <div className="stat-block-label"><span className="status-dot ok sm" />成功</div>
+          <div className="stat-block-value" style={{ color: 'var(--status-success)' }}>{successCount}</div>
+        </div>
+        <div className="stat-card-block">
+          <div className="stat-block-label"><span className="status-dot error sm" />失败</div>
+          <div className="stat-block-value" style={{ color: 'var(--status-error)' }}>{failedCount}</div>
+        </div>
+        <div className="stat-card-block">
+          <div className="stat-block-label">总大小</div>
+          <div className="stat-block-value">{sizeSplit.value}</div>
+          <div className="stat-block-sub">{sizeSplit.unit}</div>
+        </div>
       </div>
 
       {hasActive() && (
@@ -523,7 +596,7 @@ export default function BackupPage() {
           rowKey={(r) => r.id || r.file_name}
           loading={loading}
           size="small"
-          pagination={{ pageSize: 10, showTotal: (t) => `共 ${t} 条` }}
+          pagination={{ pageSize: 10, showSizeChanger: true, showQuickJumper: true, showTotal: (total, range) => `共 ${total} 条，第 ${Math.ceil(range[1]/10)}/${Math.ceil(total/10)} 页`, pageSizeOptions: ['10', '20', '50'] }}
           locale={{ emptyText: '暂无备份记录，点击"手动备份"创建第一个备份' }}
         />
       </Card>

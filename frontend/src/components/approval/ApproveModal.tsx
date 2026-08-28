@@ -1,6 +1,6 @@
 'use client';
 import React, { useState, useEffect } from 'react';
-import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button, Divider, message, Empty, Timeline, Watermark, Alert, Space } from 'antd';
+import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button, Divider, message, Empty, Timeline, Watermark, Alert, Space, Drawer } from 'antd';
 import { SwapOutlined } from '@ant-design/icons';
 import { ApprovalRequest, VersionDiff, QAPair, ApprovalRecordItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
 import { useAuthStore } from '@/stores';
@@ -11,8 +11,35 @@ const FilePreview = dynamic(() => import('@/components/knowledge/FilePreview'), 
 import UserSelect from '@/components/common/UserSelect';
 import { approvalApi } from '@/services/api';
 import { fmtTime } from '@/lib/time';
+import { APPROVAL_TYPE_META } from '@/components/approval/ApprovalTable';
 
 const { Text, Paragraph } = Typography;
+
+// 状态：中文 + 语义色（对齐设计稿）
+const STATUS_META: Record<string, { text: string; color: string }> = {
+  pending: { text: '待审', color: 'pending' },
+  approved: { text: '已通过', color: 'success' },
+  rejected: { text: '已驳回', color: 'failed' },
+  recalled: { text: '已召回', color: 'cancelled' },
+  withdrawn: { text: '已撤回', color: 'cancelled' },
+};
+const PRIORITY_META = { high: ['error', '高'] as const, medium: ['warning', '中'] as const, low: ['default', '低'] as const };
+const approvalTitleOf = (r: ApprovalRequest): string => {
+  if (r.request_type === 'document_access') return r.doc_item_title || r.knowledge_title || '-';
+  const base = r.knowledge_title || r.knowledge_id || '-';
+  if (r.request_type === 'qa_pairs' && r.qa_count != null) return `${base}（${r.qa_count} 条）`;
+  return base;
+};
+// 审批类型 · 圆形图标徽章（对齐设计稿 .type-badge）
+function TypeBadgeMini({ type }: { type: string }) {
+  const meta = APPROVAL_TYPE_META[type] || APPROVAL_TYPE_META.knowledge_item;
+  return (
+    <span className="type-badge">
+      <span className="type-badge-icon" data-tone={meta.color}>{meta.icon}</span>
+      <span>{meta.label}</span>
+    </span>
+  );
+}
 
 export interface KnowledgeItemPreview {
   id: string;
@@ -68,6 +95,8 @@ export interface ApproveModalProps {
   // Task 17: 转审成功回调（刷新列表 + 关闭主 Modal）
   onSuccess?: () => void;
   readOnly?: boolean;  // NEW: for history detail viewing
+  // design-remediation-plan 审批：快捷意见（点击填充审批意见框）
+  quickOpinions?: string[];
 }
 
 /**
@@ -103,6 +132,7 @@ export default function ApproveModal({
   qaDeletionLoading,
   onSuccess,
   readOnly,
+  quickOpinions,
 }: ApproveModalProps) {
   // 当前登录用户（用于文件预览水印）
   const currentUser = useAuthStore((s) => s.user);
@@ -212,13 +242,14 @@ export default function ApproveModal({
 
   return (
     <>
-    <Modal
+    <Drawer
       title={modalTitle}
       open={open}
-      onOk={onOk}
-      onCancel={onCancel}
-      width={isQaPairs || isQaDeletion ? 900 : (isDocumentAccess ? 720 : (action === 'approve' ? 900 : 520))}
-      styles={{ body: { maxHeight: '65vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
+      placement="right"
+      width={isQaPairs || isQaDeletion ? 900 : (isDocumentAccess ? 720 : (action === 'approve' ? 900 : 560))}
+      onClose={onCancel}
+      // 对齐设计稿 .drawer-body：body 占满抽屉高度滚动，footer 固定在底部
+      styles={{ body: { overflow: 'auto', overscrollBehavior: 'contain' } }}
       footer={readOnly ? [
         <Button key="close" onClick={onCancel}>关闭</Button>
       ] : [
@@ -235,11 +266,54 @@ export default function ApproveModal({
         >
           转审
         </Button>,
-        <Button key="ok" type="primary" onClick={onOk}>
+        <Button
+          key="ok"
+          type="primary"
+          className={action === 'approve' ? 'btn-confirm-approve' : undefined}
+          onClick={onOk}
+        >
           {action === 'approve' ? '确认通过' : '确认驳回'}
         </Button>,
       ]}
     >
+      {/* 高保真设计稿：抽屉顶部基础信息区（承接列表收敛列：类型/标题/申请人/提交时间/优先级/状态） */}
+      {request && (
+        <div className="approval-basic-info">
+          <div className="approval-basic-info-item">
+            <span className="approval-basic-info-label">审批类型</span>
+            <TypeBadgeMini type={request.request_type || 'knowledge_item'} />
+          </div>
+          <div className="approval-basic-info-item">
+            <span className="approval-basic-info-label">标题</span>
+            <span className="approval-basic-info-value">{approvalTitleOf(request)}</span>
+          </div>
+          <div className="approval-basic-info-item">
+            <span className="approval-basic-info-label">申请人</span>
+            <span className="approval-basic-info-value">{request.submitter_name || '-'}</span>
+          </div>
+          <div className="approval-basic-info-item">
+            <span className="approval-basic-info-label">提交时间</span>
+            <span className="approval-basic-info-value">{fmtTime(request.created_at, 'MM-DD HH:mm')}</span>
+          </div>
+          <div className="approval-basic-info-item">
+            <span className="approval-basic-info-label">优先级</span>
+            {(() => {
+              const meta = APPROVAL_TYPE_META[request.request_type || 'knowledge_item'];
+              const p: 'high' | 'medium' | 'low' = (request as any).priority || meta?.priority || 'medium';
+              const [color, label] = PRIORITY_META[p];
+              return <Tag color={color}>{label}</Tag>;
+            })()}
+          </div>
+          <div className="approval-basic-info-item">
+            <span className="approval-basic-info-label">状态</span>
+            {(() => {
+              const meta = STATUS_META[request.status] || { text: request.status || '-', color: 'default' };
+              return <Tag className={`history-status-tag ${meta.color}`} bordered={false}>{meta.text}</Tag>;
+            })()}
+          </div>
+        </div>
+      )}
+
       {/* Task 12.4: 审批流程进度条 */}
       {request && (
         <div style={{ marginBottom: 16 }}>
@@ -247,6 +321,7 @@ export default function ApproveModal({
             审批流程{request.workflow_name ? `：${request.workflow_name}` : ''}
           </div>
           <Steps
+            direction="vertical"
             size="small"
             current={currentStepIndex}
             items={stepsItems}
@@ -609,14 +684,32 @@ export default function ApproveModal({
       )}
 
       {!readOnly && (
-        <Input.TextArea
-          placeholder="审批意见（选填）…"
-          value={comment}
-          onChange={(e) => onCommentChange(e.target.value)}
-          rows={3}
-        />
+        <>
+          {quickOpinions && quickOpinions.length > 0 && (
+            <div style={{ marginBottom: 12 }}>
+              <div style={{ marginBottom: 6, color: '#666', fontSize: 12 }}>快捷意见</div>
+              <Space wrap>
+                {quickOpinions.map((opt) => (
+                  <Button
+                    key={opt}
+                    size="small"
+                    onClick={() => onCommentChange(opt)}
+                  >
+                    {opt}
+                  </Button>
+                ))}
+              </Space>
+            </div>
+          )}
+          <Input.TextArea
+            placeholder="审批意见（选填）…"
+            value={comment}
+            onChange={(e) => onCommentChange(e.target.value)}
+            rows={3}
+          />
+        </>
       )}
-    </Modal>
+    </Drawer>
 
     {/* Task 17: 转审二级 Modal */}
     <Modal

@@ -48,12 +48,15 @@ class TestRun(Base):
 
     status 取值：pending|running|success|failed|skipped
     - skipped：test_cases 模式下无可执行脚本（所有用例 auto=false 或 script_path 为空）
+    - baseline_id：关联的版本基线（可空）。非空表示该次运行归属某个基线，
+      用于“多基线并存”——每个基线独立维护自己的执行历史，互不继承。
     """
 
     __tablename__ = "ops_test_runs"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     scope: Mapped[str] = mapped_column(String(20), nullable=False)  # backend|frontend|all|test_cases
+    baseline_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("ops_test_baselines.id"), nullable=True)
     triggered_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="pending")  # pending|running|success|failed|skipped
     total: Mapped[int] = mapped_column(Integer, default=0)
@@ -64,6 +67,57 @@ class TestRun(Base):
     report_json: Mapped[dict] = mapped_column(JSON, default=dict)  # 完整 JUnit 解析结果
     started_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     finished_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+
+
+class TestSuite(Base):
+    """测试套件
+
+    用于将一组测试用例组织为可复用的执行集合，供版本基线引用。
+    一个套件可绑定一个业务模块（module）作为内置筛选，也可通过 case_ids
+    显式圈定用例集合（优先级更高）。
+    - module: 关联模块（chat/knowledge/...），套件执行时默认取该模块下全部 auto+active 用例
+    - case_ids: 显式圈定的用例 id 列表；为空时退化为按 module 筛选
+    - status: active（启用）/ disabled（禁用）
+    """
+
+    __tablename__ = "ops_test_suites"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=True)
+    module: Mapped[str] = mapped_column(String(50), nullable=True, default="general")
+    case_ids: Mapped[list] = mapped_column(JSON, default=list)  # 显式圈定用例，优先级高于 module
+    status: Mapped[str] = mapped_column(String(10), nullable=False, default="active")  # active|disabled
+    created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class TestBaseLine(Base):
+    """版本基线
+
+    独立的管理对象，互不继承执行历史：
+    - 新建基线时无任何执行记录（新建即是“空基线”）
+    - 每个基线可独立配置其覆盖范围：绑定一个测试套件（suite_id）或显式圈定用例（case_ids）
+    - 执行历史通过 TestRun.baseline_id 关联，按基线隔离查询
+
+    suite_id 与 case_ids 二选一：
+    - case_ids 非空 → 以 case_ids 为准
+    - 否则若 suite_id 存在 → 取套件覆盖范围（套件 case_ids，否则套件 module 下 auto+active 用例）
+    - 都为空 → 执行全部 auto+active 用例
+    """
+
+    __tablename__ = "ops_test_baselines"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=True)
+    suite_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("ops_test_suites.id"), nullable=True)
+    case_ids: Mapped[list] = mapped_column(JSON, default=list)  # 显式圈定用例，优先级高于 suite
+    status: Mapped[str] = mapped_column(String(10), nullable=False, default="active")  # active|disabled
+    created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
 class TestCase(Base):

@@ -39,6 +39,14 @@ export default function TenantAdminSelfDashboard() {
 
   return (
     <div>
+      {/* 页头：标题 + 副标题（对齐用户管理 settings-page-header） */}
+      <div className="settings-page-header">
+        <div>
+          <h1 className="settings-page-title">租户管理</h1>
+          <p className="settings-page-subtitle">本租户详情与资源配额</p>
+        </div>
+      </div>
+
       <Card style={{ marginBottom: 16 }}>
         <Space>
           <ApartmentOutlined style={{ color: '#4B3FE3', fontSize: 18 }} />

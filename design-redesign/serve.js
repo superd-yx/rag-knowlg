@@ -3,7 +3,7 @@ const fs = require('fs');
 const path = require('path');
 
 const ROOT = 'd:\\trae-code-proj\\rag-knowlg\\design-redesign';
-const PORT = 8765;
+const PORT = 9999;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',

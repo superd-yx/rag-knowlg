@@ -8,6 +8,7 @@
     <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap"></noscript>
   <link rel="stylesheet" href="design-system.css">
   <link rel="stylesheet" href="components.css">
+  <link rel="stylesheet" href="design-enhance.css">
   <style>
     /* ===== 过滤栏 ===== */
     .filter-bar {
@@ -221,17 +222,21 @@
       background: rgba(26, 26, 46, 0.28);
       backdrop-filter: blur(2px);
       z-index: 50;
+      display: none;
       animation: fadeIn 0.3s ease both;
     }
+    .drawer-backdrop.open { display: block; }
     .drawer {
       position: fixed; top: 0; right: 0; bottom: 0;
       width: 480px; max-width: 92vw;
       background: var(--bg-surface);
       box-shadow: var(--shadow-xl);
       z-index: 51;
-      display: flex; flex-direction: column;
+      display: none;
+      flex-direction: column;
       animation: drawerIn 0.32s cubic-bezier(0.4, 0, 0.2, 1) both;
     }
+    .drawer.open { display: flex; }
     @keyframes drawerIn {
       from { transform: translateX(100%); }
       to { transform: translateX(0); }
@@ -350,6 +355,174 @@
 
     /* 顶栏通知 */
     .topbar .search-box { width: 220px; }
+
+    /* ===== 任务类型标签（Agent 卡片头部） ===== */
+    .task-type-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 9999px;
+      font-size: 11px;
+      font-weight: var(--font-medium);
+      line-height: 1.6;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .task-type-tag--chat { background: rgba(45, 106, 106, 0.12); color: #2D6A6A; }
+    .task-type-tag--data-report { background: rgba(45, 59, 94, 0.12); color: #2D3B5E; }
+    .task-type-tag--summary { background: rgba(183, 121, 31, 0.12); color: #B7791F; }
+    .task-type-tag--extraction { background: rgba(45, 106, 79, 0.12); color: #2D6A4F; }
+    .task-type-tag--qa-generation { background: rgba(185, 28, 28, 0.12); color: #B91C1C; }
+    .task-type-tag--email-writer { background: rgba(107, 78, 161, 0.12); color: #6B4EA1; }
+    .task-type-tag--translation { background: rgba(13, 148, 136, 0.12); color: #0D9488; }
+
+    /* ===== 数据源类型行（抽屉 · 数据源配置） ===== */
+    .ds-type-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: var(--space-2) 0;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .ds-type-row:last-child { border-bottom: none; }
+    .ds-type-icon {
+      width: 24px; height: 24px;
+      border-radius: 6px;
+      display: flex; align-items: center; justify-content: center;
+      flex-shrink: 0;
+      color: #fff;
+    }
+    .ds-type-icon svg { width: 14px; height: 14px; stroke: #fff; }
+    .ds-type-icon--file { background: #2563EB; font-size: 8px; font-weight: 700; letter-spacing: 0.02em; }
+    .ds-type-icon--db { background: #6D28D9; }
+    .ds-type-icon--api { background: #0D9488; }
+    .ds-type-icon--link { background: #2D6A6A; }
+    .ds-type-body { min-width: 0; }
+    .ds-type-name { font-size: 13px; font-weight: var(--font-medium); color: var(--text-primary); line-height: 1.4; }
+    .ds-type-path {
+      font-size: 11px; color: var(--text-tertiary); font-family: var(--font-mono);
+      margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+
+    /* ===== 调度配置（抽屉） ===== */
+    .schedule-config-head {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-bottom: var(--space-3);
+    }
+    .schedule-config-title {
+      font-size: 14px; font-weight: 600; color: var(--text-primary);
+      display: flex; align-items: center; gap: 6px;
+    }
+    .schedule-config-title svg { width: 14px; height: 14px; color: var(--text-tertiary); }
+    .toggle-switch { position: relative; display: inline-flex; cursor: pointer; }
+    .toggle-switch input {
+      position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer;
+    }
+    .toggle-slider {
+      width: 36px; height: 20px;
+      background: var(--border-strong);
+      border-radius: 9999px;
+      position: relative;
+      transition: background var(--transition-fast);
+    }
+    .toggle-slider::after {
+      content: ''; position: absolute; top: 2px; left: 2px;
+      width: 16px; height: 16px; border-radius: 50%;
+      background: #fff; box-shadow: var(--shadow-xs);
+      transition: transform var(--transition-fast);
+    }
+    .toggle-switch input:checked + .toggle-slider { background: var(--accent-primary); }
+    .toggle-switch input:checked + .toggle-slider::after { transform: translateX(16px); }
+    .sched-field {
+      display: flex; align-items: center; justify-content: space-between; gap: var(--space-3);
+      padding: var(--space-2) 0;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    .sched-field:last-child { border-bottom: none; }
+    .sched-field-label { font-size: 13px; color: var(--text-secondary); flex-shrink: 0; }
+    .week-selector { display: flex; gap: 6px; }
+    .week-day {
+      width: 28px; height: 28px; border-radius: 50%;
+      border: 1px solid var(--border-default);
+      background: var(--bg-surface);
+      color: var(--text-secondary);
+      font-size: 12px; font-weight: var(--font-medium);
+      display: flex; align-items: center; justify-content: center;
+      cursor: pointer;
+      transition: all var(--transition-fast);
+    }
+    .week-day.active {
+      background: var(--accent-primary);
+      border-color: var(--accent-primary);
+      color: #fff;
+    }
+    .time-input {
+      height: 32px;
+      border: 1px solid var(--border-default);
+      border-radius: 6px;
+      padding: 0 8px;
+      font-size: 13px;
+      font-family: var(--font-mono);
+      color: var(--text-primary);
+      background: var(--bg-surface);
+      width: 96px;
+    }
+    .time-input:focus { outline: none; border-color: var(--accent-primary); box-shadow: var(--shadow-focus); }
+    .sched-status-on {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 13px; font-weight: var(--font-medium);
+      color: var(--status-success);
+    }
+    .sched-status-on::before {
+      content: ''; width: 6px; height: 6px; border-radius: 50%;
+      background: var(--status-success); flex-shrink: 0;
+    }
+    .sched-next { font-size: 12px; color: var(--text-tertiary); margin-top: 3px; text-align: right; }
+    .sched-live {
+      display: flex; align-items: center; gap: 6px;
+      padding: var(--space-2) 0;
+      font-size: 13px; font-weight: var(--font-medium);
+      color: var(--status-success);
+    }
+    .sched-live::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--status-success); }
+
+    /* ===== Docx 模板选择（抽屉 · data_report 类 Agent） ===== */
+    .docx-template-list { display: flex; flex-direction: column; gap: var(--space-2); }
+    .docx-template-card {
+      display: flex; align-items: center; gap: 8px;
+      border: 1px solid var(--border-default);
+      border-radius: 8px;
+      padding: 10px 12px;
+      cursor: pointer;
+      background: var(--bg-surface);
+      transition: border-color var(--transition-fast), background var(--transition-fast);
+    }
+    .docx-template-card.selected {
+      border-color: var(--accent-primary);
+      background: rgba(45, 59, 94, 0.04);
+    }
+    .docx-file-icon {
+      width: 32px; height: 32px; border-radius: 6px;
+      background: #2563EB; color: #fff;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 9px; font-weight: 700; letter-spacing: 0.02em;
+      flex-shrink: 0;
+    }
+    .docx-template-body { flex: 1; min-width: 0; }
+    .docx-template-name { font-size: 13px; font-weight: 600; color: var(--text-primary); line-height: 1.4; }
+    .docx-template-meta { font-size: 11px; color: var(--text-tertiary); margin-top: 2px; }
+    .radio-dot {
+      width: 14px; height: 14px; border-radius: 50%;
+      border: 1.5px solid var(--border-strong);
+      flex-shrink: 0;
+      box-sizing: border-box;
+      transition: border-color var(--transition-fast), border-width var(--transition-fast);
+    }
+    .docx-template-card.selected .radio-dot {
+      border-color: var(--accent-primary);
+      border-width: 4px;
+    }
+    .docx-upload-btn { margin-top: var(--space-2); }
   </style>
 </head>
 <body>
@@ -359,6 +532,10 @@
       <div class="sidebar-brand">
         <div class="sidebar-brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></div>
         <span class="sidebar-brand-text">企业智能助手</span>
+
+        <button class="sidebar-collapse-btn" type="button" title="折叠/展开侧边栏" aria-label="折叠侧边栏">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
       </div>
       <nav class="sidebar-nav">
         <div class="sidebar-group">
@@ -411,6 +588,10 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
             <span class="icon-btn-badge"></span>
           </button>
+
+          <button class="theme-toggle-btn" id="themeToggleBtn" type="button" title="切换深色/浅色模式" aria-label="切换主题">
+            <svg id="themeToggleIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
           <div class="user-avatar">
             <div class="user-avatar-img">张</div>
             <span class="user-avatar-name">张明</span>
@@ -440,11 +621,13 @@
 
         <!-- Tab 栏 -->
         <div class="tabs">
-          <div class="tab-item active">Agent 市场</div>
-          <div class="tab-item">我的 Agent</div>
-          <div class="tab-item">会话记录</div>
+          <div class="tab-item active" data-tab="market">Agent 市场</div>
+          <div class="tab-item" data-tab="mine">我的 Agent</div>
+          <div class="tab-item" data-tab="sessions">会话记录</div>
         </div>
 
+        <!-- ============ Tab 1: Agent 市场 ============ -->
+        <div class="tab-panel" data-panel="market">
         <!-- 过滤栏 -->
         <div class="filter-bar">
           <div class="filter-chips">
@@ -477,6 +660,7 @@
                   <div class="agent-name">日报自动生成</div>
                   <div class="agent-version">v2.1.0</div>
                 </div>
+                <span class="task-type-tag task-type-tag--data-report">数据报表</span>
               </div>
               <div class="agent-card-top-right">
                 <span class="agent-status agent-status--running"><span class="status-pulse-dot"></span>运行中</span>
@@ -555,6 +739,7 @@
                   <div class="agent-name">客户咨询回复</div>
                   <div class="agent-version">v1.8.2</div>
                 </div>
+                <span class="task-type-tag task-type-tag--chat">智能问答</span>
               </div>
               <div class="agent-card-top-right">
                 <span class="agent-status agent-status--idle"><span class="status-pulse-dot" style="background:var(--text-tertiary)"></span>空闲</span>
@@ -627,6 +812,7 @@
                   <div class="agent-name">质量报告分析</div>
                   <div class="agent-version">v3.0.0</div>
                 </div>
+                <span class="task-type-tag task-type-tag--data-report">数据报表</span>
               </div>
               <div class="agent-card-top-right">
                 <span class="agent-status agent-status--running"><span class="status-pulse-dot"></span>运行中</span>
@@ -704,6 +890,7 @@
                   <div class="agent-name">合同审核助手</div>
                   <div class="agent-version">v1.5.0</div>
                 </div>
+                <span class="task-type-tag task-type-tag--extraction">信息提取</span>
               </div>
               <div class="agent-card-top-right">
                 <span class="agent-status agent-status--idle"><span class="status-pulse-dot" style="background:var(--text-tertiary)"></span>空闲</span>
@@ -781,6 +968,7 @@
                   <div class="agent-name">供应商评估</div>
                   <div class="agent-version">v2.3.0</div>
                 </div>
+                <span class="task-type-tag task-type-tag--summary">摘要生成</span>
               </div>
               <div class="agent-card-top-right">
                 <span class="agent-status agent-status--idle"><span class="status-pulse-dot" style="background:var(--text-tertiary)"></span>空闲</span>
@@ -853,6 +1041,7 @@
                   <div class="agent-name">知识库巡检</div>
                   <div class="agent-version">v1.2.0</div>
                 </div>
+                <span class="task-type-tag task-type-tag--summary">摘要生成</span>
               </div>
               <div class="agent-card-top-right">
                 <span class="agent-status agent-status--running"><span class="status-pulse-dot"></span>运行中</span>
@@ -919,17 +1108,420 @@
           </article>
 
         </div>
+
+        <!-- 分页 -->
+        <div class="pagination">
+          <div class="pagination-info">共 <strong>48</strong> 条记录，第 <strong>1</strong> / <strong>5</strong> 页</div>
+          <div class="pagination-controls">
+            <select class="page-size-select">
+              <option value="10" selected>10 条/页</option>
+              <option value="20">20 条/页</option>
+              <option value="50">50 条/页</option>
+            </select>
+            <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+            <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+            <button class="page-btn active">1</button>
+            <button class="page-btn">2</button>
+            <button class="page-btn">3</button>
+            <button class="page-btn">4</button>
+            <button class="page-btn">5</button>
+            <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+            <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+            <div class="page-jumper">跳至<input type="text" value="1">页</div>
+          </div>
+        </div>
+        </div><!-- /tab-panel: market -->
+
+        <!-- ============ Tab 2: 我的 Agent ============ -->
+        <div class="tab-panel" data-panel="mine" style="display:none">
+          <div class="filter-bar">
+            <div class="filter-chips">
+              <span class="filter-chip active">全部<span class="filter-chip-count">5</span></span>
+              <span class="filter-chip">运行中<span class="filter-chip-count">3</span></span>
+              <span class="filter-chip">已暂停<span class="filter-chip-count">1</span></span>
+              <span class="filter-chip">错误<span class="filter-chip-count">1</span></span>
+            </div>
+            <div class="filter-tools">
+              <select class="select">
+                <option>按创建时间排序</option>
+                <option>按运行次数排序</option>
+                <option>按成功率排序</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid grid-3">
+
+            <!-- ===== 我的 Agent 1: 日报自动生成 ===== -->
+            <article class="agent-card">
+              <div class="agent-card-header">
+                <div class="agent-card-title-wrap">
+                  <div class="agent-icon agent-icon--primary">
+                    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
+                  </div>
+                  <div>
+                    <div class="agent-name">日报自动生成</div>
+                    <div class="agent-version">v2.1.0</div>
+                  </div>
+                </div>
+                <div class="agent-card-top-right">
+                  <span class="agent-status agent-status--running"><span class="status-pulse-dot"></span>运行中</span>
+                </div>
+              </div>
+              <p class="agent-desc">自动采集每日工作数据，生成结构化日报并推送至相关责任人。</p>
+              <div class="agent-sources">
+                <span class="source-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/></svg>PostgreSQL</span>
+                <span class="source-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/></svg>日志库</span>
+              </div>
+              <div class="agent-footer">
+                <div class="footer-meta">
+                  <div class="footer-meta-item">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
+                    创建：<strong>2026-08-10</strong>
+                  </div>
+                  <div class="footer-meta-item">
+                    <span class="status-dot-success"></span>
+                    运行 <strong>156 次</strong> · 成功率 <strong>98%</strong>
+                  </div>
+                </div>
+              </div>
+              <div class="agent-actions">
+                <button class="btn btn-primary btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>暂停</button>
+                <button class="btn btn-ghost btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>配置</button>
+                <button class="btn btn-text btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>查看日志</button>
+              </div>
+            </article>
+
+            <!-- ===== 我的 Agent 2: 客户咨询回复 ===== -->
+            <article class="agent-card">
+              <div class="agent-card-header">
+                <div class="agent-card-title-wrap">
+                  <div class="agent-icon agent-icon--teal">
+                    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+                  </div>
+                  <div>
+                    <div class="agent-name">客户咨询回复</div>
+                    <div class="agent-version">v1.8.2</div>
+                  </div>
+                </div>
+                <div class="agent-card-top-right">
+                  <span class="agent-status agent-status--running"><span class="status-pulse-dot"></span>运行中</span>
+                </div>
+              </div>
+              <p class="agent-desc">自动分析客户咨询内容，匹配知识库生成专业回复，经质检后下发。</p>
+              <div class="agent-sources">
+                <span class="source-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/></svg>客服库</span>
+                <span class="source-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>CRM</span>
+              </div>
+              <div class="agent-footer">
+                <div class="footer-meta">
+                  <div class="footer-meta-item">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
+                    创建：<strong>2026-08-05</strong>
+                  </div>
+                  <div class="footer-meta-item">
+                    <span class="status-dot-success"></span>
+                    运行 <strong>3,420 次</strong> · 成功率 <strong>95%</strong>
+                  </div>
+                </div>
+              </div>
+              <div class="agent-actions">
+                <button class="btn btn-primary btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>暂停</button>
+                <button class="btn btn-ghost btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>配置</button>
+                <button class="btn btn-text btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>查看日志</button>
+              </div>
+            </article>
+
+            <!-- ===== 我的 Agent 3: 质量报告分析 ===== -->
+            <article class="agent-card">
+              <div class="agent-card-header">
+                <div class="agent-card-title-wrap">
+                  <div class="agent-icon agent-icon--gold">
+                    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
+                  </div>
+                  <div>
+                    <div class="agent-name">质量报告分析</div>
+                    <div class="agent-version">v3.0.0</div>
+                  </div>
+                </div>
+                <div class="agent-card-top-right">
+                  <span class="agent-status" style="background: var(--status-warning-bg); color: var(--status-warning);"><svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>已暂停</span>
+                </div>
+              </div>
+              <p class="agent-desc">定期分析产品质量数据，生成检验报告和趋势分析，提交审批流程。</p>
+              <div class="agent-sources">
+                <span class="source-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/></svg>MES</span>
+                <span class="source-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/></svg>质量库</span>
+              </div>
+              <div class="agent-footer">
+                <div class="footer-meta">
+                  <div class="footer-meta-item">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
+                    创建：<strong>2026-07-28</strong>
+                  </div>
+                  <div class="footer-meta-item">
+                    <span class="status-dot-success" style="background:var(--status-warning);box-shadow:0 0 0 2px var(--status-warning-bg);"></span>
+                    运行 <strong>24 次</strong> · 成功率 <strong>100%</strong>
+                  </div>
+                </div>
+              </div>
+              <div class="agent-actions">
+                <button class="btn btn-primary btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>启动</button>
+                <button class="btn btn-ghost btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>配置</button>
+                <button class="btn btn-text btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>查看日志</button>
+              </div>
+            </article>
+
+            <!-- ===== 我的 Agent 4: 合同审核助手 ===== -->
+            <article class="agent-card">
+              <div class="agent-card-header">
+                <div class="agent-card-title-wrap">
+                  <div class="agent-icon agent-icon--primary">
+                    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="m9 14 2 2 4-4"/></svg>
+                  </div>
+                  <div>
+                    <div class="agent-name">合同审核助手</div>
+                    <div class="agent-version">v1.5.0</div>
+                  </div>
+                </div>
+                <div class="agent-card-top-right">
+                  <span class="agent-status agent-status--running"><span class="status-pulse-dot"></span>运行中</span>
+                </div>
+              </div>
+              <p class="agent-desc">智能审查合同条款，识别风险点和合规问题，输出审核意见报告。</p>
+              <div class="agent-sources">
+                <span class="source-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/></svg>文档库</span>
+                <span class="source-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>法规库</span>
+              </div>
+              <div class="agent-footer">
+                <div class="footer-meta">
+                  <div class="footer-meta-item">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
+                    创建：<strong>2026-07-20</strong>
+                  </div>
+                  <div class="footer-meta-item">
+                    <span class="status-dot-success"></span>
+                    运行 <strong>89 次</strong> · 成功率 <strong>92%</strong>
+                  </div>
+                </div>
+              </div>
+              <div class="agent-actions">
+                <button class="btn btn-primary btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>暂停</button>
+                <button class="btn btn-ghost btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>配置</button>
+                <button class="btn btn-text btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>查看日志</button>
+              </div>
+            </article>
+
+            <!-- ===== 我的 Agent 5: 知识库巡检 ===== -->
+            <article class="agent-card">
+              <div class="agent-card-header">
+                <div class="agent-card-title-wrap">
+                  <div class="agent-icon agent-icon--gold">
+                    <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="m9 12 2 2 4-4"/></svg>
+                  </div>
+                  <div>
+                    <div class="agent-name">知识库巡检</div>
+                    <div class="agent-version">v1.2.0</div>
+                  </div>
+                </div>
+                <div class="agent-card-top-right">
+                  <span class="agent-status" style="background: var(--status-error-bg); color: var(--status-error);"><svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>错误</span>
+                </div>
+              </div>
+              <p class="agent-desc">定期检查知识库内容时效性和准确性，标记过期条目并推送通知。</p>
+              <div class="agent-sources">
+                <span class="source-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/></svg>知识库</span>
+              </div>
+              <div class="agent-footer">
+                <div class="footer-meta">
+                  <div class="footer-meta-item">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg>
+                    创建：<strong>2026-07-15</strong>
+                  </div>
+                  <div class="footer-meta-item">
+                    <span class="status-dot-success" style="background:var(--status-error);box-shadow:0 0 0 2px var(--status-error-bg);"></span>
+                    运行 <strong>45 次</strong> · 成功率 <strong>87%</strong>
+                  </div>
+                </div>
+              </div>
+              <div class="agent-actions">
+                <button class="btn btn-primary btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>启动</button>
+                <button class="btn btn-ghost btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>配置</button>
+                <button class="btn btn-text btn-sm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="width:14px;height:14px;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>查看日志</button>
+              </div>
+            </article>
+
+          </div>
+        </div><!-- /tab-panel: mine -->
+
+        <!-- ============ Tab 3: 会话记录 ============ -->
+        <div class="tab-panel" data-panel="sessions" style="display:none">
+          <!-- 顶部统计行 -->
+          <div class="grid grid-4 mb-6">
+            <div class="stat-card">
+              <div class="stat-card-label">总会话数</div>
+              <div class="stat-card-value">3,856</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-card-label">今日会话</div>
+              <div class="stat-card-value">42</div>
+              <div class="stat-card-delta up">↑ 较昨日 +8</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-card-label">成功率</div>
+              <div class="stat-card-value">96.2%</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-card-label">平均耗时</div>
+              <div class="stat-card-value">4.7s</div>
+            </div>
+          </div>
+
+          <!-- 过滤栏 -->
+          <div class="filter-bar">
+            <div class="filter-chips">
+              <span class="filter-chip active">全部<span class="filter-chip-count">3,856</span></span>
+              <span class="filter-chip">成功<span class="filter-chip-count">3,710</span></span>
+              <span class="filter-chip">失败<span class="filter-chip-count">146</span></span>
+              <span class="filter-chip">运行中<span class="filter-chip-count">12</span></span>
+            </div>
+            <div class="filter-tools">
+              <div class="search-box" style="width:220px;">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" style="color: var(--text-tertiary);"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                <input type="text" placeholder="搜索会话ID或Agent">
+              </div>
+              <select class="select">
+                <option>最近 7 天</option>
+                <option>今天</option>
+                <option>最近 30 天</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- 会话表格 -->
+          <div class="card" style="padding:0;overflow:hidden;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>会话ID</th>
+                  <th>Agent 名称</th>
+                  <th>触发方式</th>
+                  <th>状态</th>
+                  <th>开始时间</th>
+                  <th>耗时</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="font-mono">AGT-20260822-001</td>
+                  <td>日报自动生成</td>
+                  <td><span class="tag tag-default">定时</span></td>
+                  <td><span class="tag tag-success">成功</span></td>
+                  <td>2026-08-22 09:00</td>
+                  <td class="font-mono">8.2s</td>
+                  <td><div style="display:flex;gap:4px;"><button class="btn btn-text btn-sm">查看详情</button><button class="btn btn-text btn-sm">重新执行</button></div></td>
+                </tr>
+                <tr>
+                  <td class="font-mono">AGT-20260822-002</td>
+                  <td>客户咨询回复</td>
+                  <td><span class="tag tag-info">API</span></td>
+                  <td><span class="tag tag-success">成功</span></td>
+                  <td>2026-08-22 08:45</td>
+                  <td class="font-mono">2.1s</td>
+                  <td><div style="display:flex;gap:4px;"><button class="btn btn-text btn-sm">查看详情</button><button class="btn btn-text btn-sm">重新执行</button></div></td>
+                </tr>
+                <tr>
+                  <td class="font-mono">AGT-20260822-003</td>
+                  <td>日报自动生成</td>
+                  <td><span class="tag tag-default">定时</span></td>
+                  <td><span class="tag tag-info"><span class="status-pulse-dot" style="width:5px;height:5px;"></span>运行中</span></td>
+                  <td>2026-08-22 09:00</td>
+                  <td class="font-mono">5.3s</td>
+                  <td><div style="display:flex;gap:4px;"><button class="btn btn-text btn-sm">查看详情</button><button class="btn btn-text btn-sm">重新执行</button></div></td>
+                </tr>
+                <tr>
+                  <td class="font-mono">AGT-20260821-045</td>
+                  <td>质量报告分析</td>
+                  <td><span class="tag tag-primary">手动</span></td>
+                  <td><span class="tag tag-success">成功</span></td>
+                  <td>2026-08-21 16:30</td>
+                  <td class="font-mono">12.5s</td>
+                  <td><div style="display:flex;gap:4px;"><button class="btn btn-text btn-sm">查看详情</button><button class="btn btn-text btn-sm">重新执行</button></div></td>
+                </tr>
+                <tr>
+                  <td class="font-mono">AGT-20260821-044</td>
+                  <td>合同审核助手</td>
+                  <td><span class="tag tag-primary">手动</span></td>
+                  <td><span class="tag tag-success">成功</span></td>
+                  <td>2026-08-21 14:20</td>
+                  <td class="font-mono">6.8s</td>
+                  <td><div style="display:flex;gap:4px;"><button class="btn btn-text btn-sm">查看详情</button><button class="btn btn-text btn-sm">重新执行</button></div></td>
+                </tr>
+                <tr>
+                  <td class="font-mono">AGT-20260821-043</td>
+                  <td>客户咨询回复</td>
+                  <td><span class="tag tag-info">API</span></td>
+                  <td><span class="tag tag-error">失败</span></td>
+                  <td>2026-08-21 11:15</td>
+                  <td class="font-mono">15.2s</td>
+                  <td><div style="display:flex;gap:4px;"><button class="btn btn-text btn-sm">查看详情</button><button class="btn btn-text btn-sm">重新执行</button></div></td>
+                </tr>
+                <tr>
+                  <td class="font-mono">AGT-20260820-038</td>
+                  <td>知识库巡检</td>
+                  <td><span class="tag tag-default">定时</span></td>
+                  <td><span class="tag tag-success">成功</span></td>
+                  <td>2026-08-20 02:00</td>
+                  <td class="font-mono">45.3s</td>
+                  <td><div style="display:flex;gap:4px;"><button class="btn btn-text btn-sm">查看详情</button><button class="btn btn-text btn-sm">重新执行</button></div></td>
+                </tr>
+                <tr>
+                  <td class="font-mono">AGT-20260820-037</td>
+                  <td>日报自动生成</td>
+                  <td><span class="tag tag-default">定时</span></td>
+                  <td><span class="tag tag-success">成功</span></td>
+                  <td>2026-08-20 09:00</td>
+                  <td class="font-mono">7.6s</td>
+                  <td><div style="display:flex;gap:4px;"><button class="btn btn-text btn-sm">查看详情</button><button class="btn btn-text btn-sm">重新执行</button></div></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 分页 -->
+          <div class="pagination">
+            <div class="pagination-info">共 <strong>156</strong> 条记录，第 <strong>1</strong> / <strong>16</strong> 页</div>
+            <div class="pagination-controls">
+              <select class="page-size-select">
+                <option value="10" selected>10 条/页</option>
+                <option value="20">20 条/页</option>
+                <option value="50">50 条/页</option>
+              </select>
+              <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+              <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+              <button class="page-btn active">1</button>
+              <button class="page-btn">2</button>
+              <button class="page-btn">3</button>
+              <button class="page-btn">4</button>
+              <button class="page-btn">5</button>
+              <span class="page-ellipsis">…</span>
+              <button class="page-btn">16</button>
+              <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+              <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+              <div class="page-jumper">跳至<input type="text" value="1">页</div>
+            </div>
+          </div>
+        </div><!-- /tab-panel: sessions -->
       </main>
     </div>
 
     <!-- ====================================================================
          右侧详情抽屉（Agent 详情）
-         默认状态：display:none 隐藏；点击 Agent 卡片「详情」按钮后，
-         为 .drawer-backdrop / .drawer 添加可见类并从右侧滑入。
-         此处为评审目的默认展开展示（日报自动生成 Agent 详情）。
+         默认隐藏，点击 Agent 卡片「详情」按钮后从右侧滑入。
          ==================================================================== -->
-    <div class="drawer-backdrop"></div>
-    <aside class="drawer" aria-label="Agent 详情抽屉">
+    <div class="drawer-backdrop" id="drawerBackdrop"></div>
+    <aside class="drawer" id="agentDrawer" aria-label="Agent 详情抽屉">
       <!-- 抽屉头部 -->
       <div class="drawer-header">
         <div class="drawer-header-title-wrap">
@@ -1014,25 +1606,47 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
             数据源配置
           </div>
-          <div class="ds-config-item">
-            <div class="ds-config-left">
-              <div class="ds-config-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></div>
-              <div>
-                <div class="ds-config-name">PostgreSQL · 业务库</div>
-                <div class="ds-config-meta">10.12.3.8:5432/erp_work</div>
-              </div>
+          <div class="ds-type-row">
+            <div class="ds-type-icon ds-type-icon--db"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></div>
+            <div class="ds-type-body">
+              <div class="ds-type-name">PostgreSQL · 业务库</div>
+              <div class="ds-type-path">10.12.3.8:5432/erp_work</div>
             </div>
-            <span class="pill pill-success"><span class="status-dot-success"></span>已连接</span>
           </div>
-          <div class="ds-config-item">
-            <div class="ds-config-left">
-              <div class="ds-config-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg></div>
-              <div>
-                <div class="ds-config-name">日志库 · ELK</div>
-                <div class="ds-config-meta">elk-cluster.internal:9200/logs</div>
-              </div>
+          <div class="ds-type-row">
+            <div class="ds-type-icon ds-type-icon--db"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></div>
+            <div class="ds-type-body">
+              <div class="ds-type-name">日志库 · ELK</div>
+              <div class="ds-type-path">elk-cluster.internal:9200/logs</div>
             </div>
-            <span class="pill pill-success"><span class="status-dot-success"></span>已连接</span>
+          </div>
+          <div class="ds-type-row">
+            <div class="ds-type-icon ds-type-icon--file">PDF</div>
+            <div class="ds-type-body">
+              <div class="ds-type-name">产品质量文档库</div>
+              <div class="ds-type-path">backend/docs/quality/</div>
+            </div>
+          </div>
+          <div class="ds-type-row">
+            <div class="ds-type-icon ds-type-icon--db"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg></div>
+            <div class="ds-type-body">
+              <div class="ds-type-name">客户资料库</div>
+              <div class="ds-type-path">mysql://10.0.0.5:3306/crm</div>
+            </div>
+          </div>
+          <div class="ds-type-row">
+            <div class="ds-type-icon ds-type-icon--api"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></div>
+            <div class="ds-type-body">
+              <div class="ds-type-name">供应商 API</div>
+              <div class="ds-type-path">https://api.vendor.com/v2</div>
+            </div>
+          </div>
+          <div class="ds-type-row">
+            <div class="ds-type-icon ds-type-icon--link"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></div>
+            <div class="ds-type-body">
+              <div class="ds-type-name">官网资料</div>
+              <div class="ds-type-path">https://www.company.com/docs</div>
+            </div>
           </div>
         </section>
 
@@ -1061,31 +1675,81 @@
           </div>
         </section>
 
-        <!-- 调度设置 -->
+        <!-- Docx 模板（仅 data_report 类 Agent 显示） -->
         <section class="drawer-section">
           <div class="drawer-section-title">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-            调度设置
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+            Docx 模板
           </div>
-          <div class="schedule-row">
-            <span class="schedule-row-label">Cron 表达式</span>
-            <span class="schedule-row-value mono">0 9 * * *</span>
+          <div class="docx-template-list">
+            <div class="docx-template-card selected">
+              <div class="docx-file-icon">DOCX</div>
+              <div class="docx-template-body">
+                <div class="docx-template-name">标准日报模板.docx</div>
+                <div class="docx-template-meta">已上传 · 2026-08-01</div>
+              </div>
+              <div class="radio-dot"></div>
+            </div>
+            <div class="docx-template-card">
+              <div class="docx-file-icon">DOCX</div>
+              <div class="docx-template-body">
+                <div class="docx-template-name">运营日报精简版.docx</div>
+                <div class="docx-template-meta">已上传 · 2026-07-15</div>
+              </div>
+              <div class="radio-dot"></div>
+            </div>
+            <div class="docx-template-card">
+              <div class="docx-file-icon">DOCX</div>
+              <div class="docx-template-body">
+                <div class="docx-template-name">管理层周报模板.docx</div>
+                <div class="docx-template-meta">已上传 · 2026-06-30</div>
+              </div>
+              <div class="radio-dot"></div>
+            </div>
           </div>
-          <div class="schedule-row">
-            <span class="schedule-row-label">下次运行</span>
-            <span class="schedule-row-value">
-              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-              2026-08-23 09:00:00
-            </span>
+          <button class="btn btn-ghost btn-sm docx-upload-btn">
+            <svg style="width:14px;height:14px;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="M17 8l-5-5-5 5"/><path d="M12 3v12"/></svg>
+            上传新模板
+          </button>
+        </section>
+
+        <!-- 调度配置 -->
+        <section class="drawer-section">
+          <div class="schedule-config-head">
+            <div class="schedule-config-title">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              调度配置
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" checked>
+              <span class="toggle-slider"></span>
+            </label>
           </div>
-          <div class="schedule-row">
-            <span class="schedule-row-label">超时设置</span>
-            <span class="schedule-row-value">30 分钟</span>
+          <div class="sched-field">
+            <span class="sched-field-label">执行周期</span>
+            <div class="week-selector">
+              <button class="week-day active" type="button">一</button>
+              <button class="week-day active" type="button">二</button>
+              <button class="week-day active" type="button">三</button>
+              <button class="week-day active" type="button">四</button>
+              <button class="week-day active" type="button">五</button>
+              <button class="week-day active" type="button">六</button>
+              <button class="week-day" type="button">日</button>
+            </div>
           </div>
-          <div class="schedule-row">
-            <span class="schedule-row-label">失败重试</span>
-            <span class="schedule-row-value">3 次 / 间隔 5 分钟</span>
+          <div class="sched-field">
+            <span class="sched-field-label">执行时间</span>
+            <input type="time" class="time-input" value="09:00">
           </div>
+          <div class="sched-field">
+            <span class="sched-field-label">调度状态</span>
+            <div>
+              <div class="sched-status-on">已开启</div>
+              <div class="sched-next">下次执行: 2026-08-24 09:00</div>
+            </div>
+          </div>
+          <!-- chat 型 Agent 变体：不显示调度，仅展示实时对话 -->
+          <div class="sched-live" style="display:none;">实时对话</div>
         </section>
 
       </div>
@@ -1099,5 +1763,90 @@
     <!-- ========================== 抽屉结束 ========================== -->
 
   </div>
+
+  <!-- Tab 切换交互 -->
+  <script>
+    document.querySelectorAll('.tab-item').forEach(tab => {
+      tab.addEventListener('click', function() {
+        document.querySelectorAll('.tab-item').forEach(t => t.classList.remove('active'));
+        this.classList.add('active');
+        const target = this.getAttribute('data-tab');
+        document.querySelectorAll('.tab-panel').forEach(p => {
+          p.style.display = p.getAttribute('data-panel') === target ? 'block' : 'none';
+        });
+      });
+    });
+
+    // 抽屉开关
+    const drawer = document.getElementById('agentDrawer');
+    const backdrop = document.getElementById('drawerBackdrop');
+    document.querySelectorAll('.btn-text').forEach(btn => {
+      if (btn.textContent.trim() === '详情') {
+        btn.addEventListener('click', function() {
+          drawer.classList.add('open');
+          backdrop.classList.add('open');
+        });
+      }
+    });
+    document.querySelector('.drawer-close').addEventListener('click', function() {
+      drawer.classList.remove('open');
+      backdrop.classList.remove('open');
+    });
+    backdrop.addEventListener('click', function() {
+      drawer.classList.remove('open');
+      backdrop.classList.remove('open');
+    });
+  </script>
+
+<script>
+(function () {
+  'use strict';
+  var sidebar = document.querySelector('.sidebar');
+  var btn = document.querySelector('.sidebar-collapse-btn');
+  if (!sidebar || !btn) return;
+  var STORAGE_KEY = 'rag-v2-sidebar-collapsed';
+  function setCollapsed(c) {
+    sidebar.classList.toggle('collapsed', c);
+    try { localStorage.setItem(STORAGE_KEY, c ? '1' : '0'); } catch (e) {}
+  }
+  btn.addEventListener('click', function () {
+    setCollapsed(!sidebar.classList.contains('collapsed'));
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === '1') setCollapsed(true);
+  } catch (e) {}
+})();
+</script>
+
+
+<script>
+(function () {
+  'use strict';
+  var btn = document.getElementById('themeToggleBtn');
+  var icon = document.getElementById('themeToggleIcon');
+  if (!btn) return;
+  var STORAGE_KEY = 'v2-theme';
+  function applyTheme(dark) {
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    document.documentElement.classList.add('theme-transition');
+    setTimeout(function () { document.documentElement.classList.remove('theme-transition'); }, 350);
+    if (icon) {
+      icon.innerHTML = dark
+        ? '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/>'
+        : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
+    }
+    btn.title = dark ? '切换浅色模式' : '切换深色模式';
+  }
+  btn.addEventListener('click', function () {
+    var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    applyTheme(!dark);
+    try { localStorage.setItem(STORAGE_KEY, dark ? 'light' : 'dark'); } catch (e) {}
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === 'dark') applyTheme(true);
+  } catch (e) {}
+})();
+</script>
+
 </body>
 </html>

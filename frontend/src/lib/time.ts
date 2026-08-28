@@ -44,3 +44,24 @@ export const toBeijingDayjs = (v?: string | null | Date): dayjs.Dayjs | null => 
 
 // 当前北京时间
 export const nowBeijing = (): dayjs.Dayjs => dayjs.utc().tz(TARGET_TZ);
+
+/**
+ * 相对时间格式化（对齐设计稿 .applicant-cell 时间展示）：
+ * <1分钟→刚刚；<60分钟→N分钟前；<24h→N小时前；<48h→昨天；<7天→N天前；否则 MM-DD（跨年带年份）
+ */
+export const fmtRelative = (v?: string | null | Date): string => {
+  if (!v) return '-';
+  const d = toBeijingDayjs(v);
+  if (!d || !d.isValid()) return '-';
+  const now = nowBeijing();
+  const diffMin = now.diff(d, 'minute');
+  if (diffMin < 1) return '刚刚';
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHours = now.diff(d, 'hour');
+  if (diffHours < 24) return `${diffHours} 小时前`;
+  if (diffHours < 48) return '昨天';
+  const diffDays = now.diff(d, 'day');
+  if (diffDays < 7) return `${diffDays} 天前`;
+  // 跨年时带年份，否则 MM-DD
+  return d.year() === now.year() ? d.format('MM-DD') : d.format('YYYY-MM-DD');
+};

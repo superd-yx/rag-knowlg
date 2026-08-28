@@ -1,7 +1,7 @@
 'use client';
 import React, { useEffect, useState } from 'react';
-import { Select, Spin, Space, Divider, Button, Modal, Form, Input, message } from 'antd';
-import { ApartmentOutlined, KeyOutlined } from '@ant-design/icons';
+import { Select, Spin, Divider, Button, Modal, Form, Input, message } from 'antd';
+import { KeyOutlined } from '@ant-design/icons';
 import { useAuthStore } from '@/stores';
 import { authApi, adminApi } from '@/services/api';
 
@@ -20,6 +20,8 @@ export default function TenantSwitcher() {
   const [applyOptions, setApplyOptions] = useState<{ label: string; value: string }[]>([]);
   const [applyForm] = Form.useForm();
   const [applying, setApplying] = useState(false);
+  // 下拉展开态（用于旋转 caret）
+  const [open, setOpen] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -85,38 +87,56 @@ export default function TenantSwitcher() {
   const selected = currentTenantId ?? tenants[0]?.value;
 
   return (
-    <Space size={6}>
-      <ApartmentOutlined style={{ color: '#4B3FE3' }} />
-      <Select
-        style={{ width: 190 }}
-        placeholder="选择租户"
-        value={selected}
-        onChange={handleChange}
-        loading={loading}
-        options={tenants}
-        showSearch
-        optionFilterProp="label"
-        popupMatchSelectWidth={false}
-        notFoundContent={loading ? <Spin size="small" /> : '暂无可用租户'}
-        aria-label="切换租户"
-        dropdownRender={(menu) => (
-          <>
-            {menu}
-            <Divider style={{ margin: '8px 0' }} />
-            <div style={{ padding: '0 8px 6px' }}>
-              <Button
-                type="link"
-                size="small"
-                icon={<KeyOutlined />}
-                style={{ padding: 0 }}
-                onClick={openApply}
-              >
-                申请其他租户权限
-              </Button>
-            </div>
-          </>
-        )}
-      />
+    <>
+      {/* 租户切换器：对齐设计稿 .ts-trigger —— 默认透明底/透明边框，悬浮显示 --bg-hover，
+          前置 16px 楼盘 building 图标(accent-primary)，后缀 caret 展开时旋转 180°，整体无显式边框 */}
+      <span
+        className="topbar-tenant-select"
+        onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--bg-hover, #F0EFEB)'; e.currentTarget.style.borderColor = 'var(--border-default, #E8E6E1)'; }}
+        onMouseLeave={(e) => { if (!open) { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.borderColor = 'transparent'; } }}
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 8, width: 180, padding: '4px 10px', height: 36, borderRadius: 8, background: 'transparent', border: '1px solid transparent', cursor: 'pointer', transition: 'background 120ms, border-color 120ms' }}
+      >
+        {/* 设计稿楼盘 building 图标 */}
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--accent-primary, #2D3B5E)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}><path d="M3 21h18M5 21V7l8-4v18M19 21V11l-6-4"/><path d="M9 9v.01M9 12v.01M9 15v.01M9 18v.01"/></svg>
+        <Select
+          style={{ flex: 1, minWidth: 0, fontSize: 13, color: 'var(--text-primary, #1A1A2E)', background: 'transparent' }}
+          variant="borderless"
+          placeholder="选择租户"
+          value={selected}
+          onChange={handleChange}
+          open={open}
+          onDropdownVisibleChange={setOpen}
+          loading={loading}
+          options={tenants}
+          showSearch
+          optionFilterProp="label"
+          popupMatchSelectWidth={false}
+          popupClassName="topbar-tenant-popup"
+          notFoundContent={loading ? <Spin size="small" /> : '暂无可用租户'}
+          aria-label="切换租户"
+          dropdownRender={(menu) => (
+            <>
+              {/* 下拉选中/悬浮项高亮为 --bg-active(232,234,240)，对齐设计稿 */}
+              <style>{`.topbar-tenant-popup .ant-select-item-option-selected, .topbar-tenant-popup .ant-select-item-option-active { background-color: var(--bg-active, #E8EAF0) !important; }`}</style>
+              {menu}
+              <Divider style={{ margin: '8px 0' }} />
+              <div style={{ padding: '0 8px 6px' }}>
+                <Button
+                  type="link"
+                  size="small"
+                  icon={<KeyOutlined />}
+                  style={{ padding: 0 }}
+                  onClick={openApply}
+                >
+                  申请其他租户权限
+                </Button>
+              </div>
+            </>
+          )}
+        />
+        {/* 展开旋转 180° 的 caret */}
+        <svg className="ts-caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0, transform: open ? 'rotate(180deg)' : 'none', transition: 'transform 150ms', color: 'var(--text-secondary, #5A5A6E)' }}><path d="m6 9 6 6 6-6"/></svg>
+      </span>
 
       <Modal
         title="申请租户访问权限"
@@ -136,6 +156,6 @@ export default function TenantSwitcher() {
           </Form.Item>
         </Form>
       </Modal>
-    </Space>
+    </>
   );
 }

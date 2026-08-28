@@ -1,10 +1,11 @@
 'use client';
 import React, { useState, useEffect, useRef } from 'react';
+import { useRouter } from 'next/navigation';
 import { Button, message, Typography } from 'antd';
 import { CloseOutlined, MessageOutlined, RobotOutlined } from '@ant-design/icons';
-import { chatApi, analyticsApi } from '@/services/api';
+import { chatApi, analyticsApi, skillApi } from '@/services/api';
 import { ChatSession, ChatMessage, HotQuestion } from '@/types';
-import { useChatStore } from '@/stores';
+import { useChatStore, useAuthStore } from '@/stores';
 import { showErrorMessage } from '@/utils/errorMessage';
 import SessionList from '@/components/chat/SessionList';
 import MessageList from '@/components/chat/MessageList';
@@ -19,6 +20,7 @@ const { Text } = Typography;
 const CHAT_CONTENT_HEIGHT = 'calc(100vh - 160px)';
 
 export default function ChatPage() {
+  const router = useRouter();
   // 输入区状态（inputValue/attachments/selectedSkill/selectedKnowledgeItems/quotedMessage）放入全局 store，
   // 切换菜单时组件卸载也不会丢失，返回时仍可恢复输入上下文与附件预览
   const {
@@ -32,6 +34,12 @@ export default function ChatPage() {
     quotedMessage, setQuotedMessage,
     clearInputContext,
   } = useChatStore();
+  const { user } = useAuthStore();
+  // P2 聊天头：当前会话标题 + 参与者首字（AI 机器人 + 当前用户）
+  const currentSession = sessions.find((s) => s.id === activeSessionId);
+  const chatTitle = currentSession?.title || '新对话';
+  const userName = user?.display_name || user?.username || '';
+  const userChar = (userName || '我').charAt(0).toUpperCase();
   const [loading, setLoading] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
@@ -447,6 +455,55 @@ export default function ChatPage() {
     setSourceDrawerOpen(true);
   };
 
+  // P2 聊天头「溯源」：打开最近一条含溯源来源的助手回答
+  const handleTraceOpen = () => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.sources && m.sources.length > 0) {
+        handleSourceClick(m.sources[0]);
+        return;
+      }
+    }
+    message.info('当前会话暂无可溯源的回答');
+  };
+
+  // 定位并聚焦输入框（欢迎页卡片点击时滚动到搜索框）
+  const focusChatInput = () => {
+    const el = document.querySelector<HTMLTextAreaElement>('[data-chat-input]');
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setTimeout(() => el?.focus(), 350);
+  };
+
+  // 知识检索卡片：定位到搜索框
+  const handleKnowledgeCardClick = () => {
+    focusChatInput();
+  };
+
+  // Agent 任务卡片：跳转 Agent 市场
+  const handleAgentCardClick = () => {
+    router.push('/agent-market');
+  };
+
+  // 文档摘要卡片：定位到搜索框并自动填充"文档摘要"技能
+  const handleDocSummaryCardClick = async () => {
+    focusChatInput();
+    try {
+      const res = await skillApi.listMySkills();
+      const skills = res.data || [];
+      const docSkill = skills.find(
+        (s: any) => s.display_name === '文档摘要' || s.skill_name === 'document_summary'
+      );
+      if (docSkill) {
+        setSelectedSkill(docSkill);
+        message.success(`已选择技能「${docSkill.display_name}」，请添加附件后发送`);
+      } else {
+        message.warning('未找到「文档摘要」技能，请先在技能市场启用');
+      }
+    } catch {
+      message.error('加载技能失败');
+    }
+  };
+
   // 引用对话：再次点击同一条消息则取消引用
   const handleQuote = (msg: ChatMessage) => {
     const current = useChatStore.getState().quotedMessage;
@@ -483,30 +540,312 @@ export default function ChatPage() {
 
       <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', height: '100%', overflow: 'hidden' }}>
         {!activeSessionId ? (
-          <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: 24, minWidth: 0 }}>
-            <div style={{ textAlign: 'center', marginBottom: 32 }}>
+          <div className="no-scrollbar" style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', display: 'flex', flexDirection: 'column', alignItems: 'center', padding: 24, minWidth: 0, width: '100%' }}>
+            {/* 内层用 margin:auto 实现居中：内容超高时 margin 塌缩为 0，可完整滚动到顶部 */}
+            <div style={{ margin: 'auto', width: '100%', maxWidth: 720, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+            {/* ===== 品牌区 ===== */}
+            <div
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                textAlign: 'center',
+                opacity: 0,
+                animation: 'fadeInUp 0.5s ease 0s forwards',
+              }}
+            >
+              {/* 48px 品牌图标 */}
               <div
                 style={{
-                  width: 56,
-                  height: 56,
-                  borderRadius: 16,
-                  background: CHAT_THEME.primaryWeak,
+                  width: 48,
+                  height: 48,
+                  borderRadius: 'var(--radius-lg, 12px)',
+                  background: 'var(--accent-primary, #2D3B5E)',
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'center',
-                  margin: '0 auto 16px',
+                  boxShadow: 'var(--shadow-md, 0 4px 12px rgba(26,26,46,0.06))',
+                  marginBottom: 16,
+                }}
+                aria-hidden="true"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" style={{ width: 24, height: 24, color: 'var(--accent-on-primary, #FFFFFF)' }}>
+                  <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+                </svg>
+              </div>
+              <div
+                style={{
+                  fontFamily: 'var(--font-display)',
+                  fontSize: 'var(--text-2xl, 22px)',
+                  fontWeight: 'var(--font-semibold, 600)',
+                  color: 'var(--text-primary, #1A1A2E)',
+                  lineHeight: 1.3,
+                  letterSpacing: 'var(--tracking-tight, -0.01em)',
+                  marginBottom: 8,
                 }}
               >
-                <RobotOutlined style={{ fontSize: 28, color: CHAT_THEME.primary }} />
-              </div>
-              <div style={{ fontSize: 22, fontWeight: 600, color: CHAT_THEME.textPrimary, marginBottom: 8 }}>
                 企业智能助手
               </div>
-              <Text style={{ fontSize: 14, color: CHAT_THEME.textSecondary }}>
-                基于 RAG 技术，为您提供专业的企业知识问答服务
-              </Text>
+              <div
+                style={{
+                  fontSize: 'var(--text-md, 14px)',
+                  color: 'var(--text-secondary, #5A5A6E)',
+                }}
+              >
+                {userName ? `您好，${userName}，有什么可以帮您？` : '您好，有什么可以帮您？'}
+              </div>
             </div>
+
+            {/* ===== 快捷入口 2×2 网格 ===== */}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(2, 1fr)',
+                gap: 16,
+                width: '100%',
+                marginTop: 32,
+                marginBottom: 40,
+              }}
+            >
+              {[
+                {
+                  icon: (
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={{ width: 18, height: 18 }}>
+                      <circle cx="11" cy="11" r="8"/>
+                      <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                    </svg>
+                  ),
+                  iconBg: 'var(--accent-primary-soft, #E8EAF0)',
+                  iconColor: 'var(--accent-primary, #2D3B5E)',
+                  title: '知识检索',
+                  desc: '精准检索企业知识库内容',
+                  delay: '0s',
+                  action: handleKnowledgeCardClick,
+                },
+                {
+                  icon: (
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={{ width: 18, height: 18 }}>
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                      <polyline points="14 2 14 8 20 8"/>
+                      <line x1="8" y1="13" x2="16" y2="13"/>
+                      <line x1="8" y1="17" x2="13" y2="17"/>
+                    </svg>
+                  ),
+                  iconBg: 'var(--accent-teal-soft, #E0EDED)',
+                  iconColor: 'var(--accent-teal, #2D6A6A)',
+                  title: '文档摘要',
+                  desc: '快速生成文档摘要和要点提取',
+                  delay: '0.05s',
+                  action: handleDocSummaryCardClick,
+                },
+                {
+                  icon: (
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={{ width: 18, height: 18 }}>
+                      <line x1="12" y1="20" x2="12" y2="10"/>
+                      <line x1="18" y1="20" x2="18" y2="4"/>
+                      <line x1="6" y1="20" x2="6" y2="16"/>
+                    </svg>
+                  ),
+                  iconBg: 'var(--accent-gold-soft, #FEF6E4)',
+                  iconColor: 'var(--accent-gold, #B7791F)',
+                  title: '数据分析',
+                  desc: '基于知识库的智能数据查询分析',
+                  delay: '0.1s',
+                },
+                {
+                  icon: (
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={{ width: 18, height: 18 }}>
+                      <rect x="3" y="11" width="18" height="10" rx="2"/>
+                      <circle cx="12" cy="5" r="2"/>
+                      <path d="M12 7v4"/>
+                      <line x1="8" y1="16" x2="8" y2="16"/>
+                      <line x1="16" y1="16" x2="16" y2="16"/>
+                    </svg>
+                  ),
+                  iconBg: 'var(--status-success-bg, #E8F5EE)',
+                  iconColor: 'var(--status-success, #2D6A4F)',
+                  title: 'Agent 任务',
+                  desc: '调用专业 Agent 执行复杂任务',
+                  delay: '0.25s',
+                  action: handleAgentCardClick,
+                },
+              ].map((item) => (
+                <div
+                  key={item.title}
+                  onClick={item.action}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 12,
+                    height: 100,
+                    background: 'var(--bg-surface, #FFFFFF)',
+                    border: '1px solid var(--border-default, #E8E6E1)',
+                    borderRadius: 'var(--radius-card, 10px)',
+                    padding: 20,
+                    cursor: 'pointer',
+                    opacity: 0,
+                    animation: `fadeInUp 0.5s ease ${item.delay} forwards`,
+                    transition: 'transform 200ms cubic-bezier(0.4, 0, 0.2, 1), box-shadow 200ms cubic-bezier(0.4, 0, 0.2, 1), border-color 200ms cubic-bezier(0.4, 0, 0.2, 1)',
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.transform = 'translateY(-2px)';
+                    e.currentTarget.style.boxShadow = 'var(--shadow-md, 0 4px 12px rgba(26,26,46,0.06))';
+                    e.currentTarget.style.borderColor = 'var(--accent-primary, #2D3B5E)';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.transform = 'translateY(0)';
+                    e.currentTarget.style.boxShadow = 'none';
+                    e.currentTarget.style.borderColor = 'var(--border-default, #E8E6E1)';
+                  }}
+                >
+                  <div
+                    style={{
+                      width: 32,
+                      height: 32,
+                      borderRadius: 'var(--radius-full, 9999px)',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      flexShrink: 0,
+                      background: item.iconBg,
+                      color: item.iconColor,
+                    }}
+                    aria-hidden="true"
+                  >
+                    {item.icon}
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontSize: 'var(--text-md, 14px)',
+                        fontWeight: 'var(--font-semibold, 600)',
+                        color: 'var(--text-primary, #1A1A2E)',
+                        lineHeight: 1.3,
+                      }}
+                    >
+                      {item.title}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 'var(--text-sm, 12px)',
+                        color: 'var(--text-tertiary, #8E8E9E)',
+                        lineHeight: 1.5,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {item.desc}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+
             <HotQuestions questions={hotQuestions} onSelect={handleHotQuestion} />
+
+            {/* ===== 底部提示 ===== */}
+            <div
+              style={{
+                marginTop: 32,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                gap: 16,
+                width: '100%',
+                opacity: 0,
+                animation: 'fadeInUp 0.5s ease 0.7s forwards',
+              }}
+            >
+              <div
+                style={{
+                  fontSize: 'var(--text-base, 13px)',
+                  color: 'var(--text-tertiary, #8E8E9E)',
+                  textAlign: 'center',
+                }}
+              >
+                💡 您可以输入问题，或选择技能/Agent 开始智能对话
+              </div>
+              <div style={{ display: 'flex', gap: 12 }}>
+                <button
+                  type="button"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '8px 20px',
+                    fontSize: 'var(--text-md, 14px)',
+                    fontWeight: 'var(--font-medium, 500)',
+                    fontFamily: 'var(--font-body)',
+                    color: 'var(--accent-primary, #2D3B5E)',
+                    background: 'transparent',
+                    border: '1px solid var(--accent-primary, #2D3B5E)',
+                    borderRadius: 'var(--radius-btn, 8px)',
+                    cursor: 'pointer',
+                    transition: 'background 200ms cubic-bezier(0.4, 0, 0.2, 1), color 200ms cubic-bezier(0.4, 0, 0.2, 1), box-shadow 200ms cubic-bezier(0.4, 0, 0.2, 1)',
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.background = 'var(--accent-primary, #2D3B5E)';
+                    e.currentTarget.style.color = 'var(--accent-on-primary, #FFFFFF)';
+                    e.currentTarget.style.boxShadow = 'var(--shadow-sm, 0 1px 3px rgba(26,26,46,0.04))';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.background = 'transparent';
+                    e.currentTarget.style.color = 'var(--accent-primary, #2D3B5E)';
+                    e.currentTarget.style.boxShadow = 'none';
+                  }}
+                  onClick={() => {
+                    // 触发技能选择器
+                    document.querySelector<HTMLButtonElement>('[data-trigger="skill"]')?.click();
+                  }}
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={{ width: 16, height: 16 }}>
+                    <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>
+                  </svg>
+                  选择技能
+                </button>
+                <button
+                  type="button"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '8px 20px',
+                    fontSize: 'var(--text-md, 14px)',
+                    fontWeight: 'var(--font-medium, 500)',
+                    fontFamily: 'var(--font-body)',
+                    color: 'var(--accent-primary, #2D3B5E)',
+                    background: 'transparent',
+                    border: '1px solid var(--accent-primary, #2D3B5E)',
+                    borderRadius: 'var(--radius-btn, 8px)',
+                    cursor: 'pointer',
+                    transition: 'background 200ms cubic-bezier(0.4, 0, 0.2, 1), color 200ms cubic-bezier(0.4, 0, 0.2, 1), box-shadow 200ms cubic-bezier(0.4, 0, 0.2, 1)',
+                  }}
+                  onMouseEnter={(e) => {
+                    e.currentTarget.style.background = 'var(--accent-primary, #2D3B5E)';
+                    e.currentTarget.style.color = 'var(--accent-on-primary, #FFFFFF)';
+                    e.currentTarget.style.boxShadow = 'var(--shadow-sm, 0 1px 3px rgba(26,26,46,0.04))';
+                  }}
+                  onMouseLeave={(e) => {
+                    e.currentTarget.style.background = 'transparent';
+                    e.currentTarget.style.color = 'var(--accent-primary, #2D3B5E)';
+                    e.currentTarget.style.boxShadow = 'none';
+                  }}
+                  onClick={() => {
+                    // 触发 Agent 选择器
+                    document.querySelector<HTMLButtonElement>('[data-trigger="agent"]')?.click();
+                  }}
+                >
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" style={{ width: 16, height: 16 }}>
+                    <rect x="3" y="11" width="18" height="10" rx="2"/>
+                    <circle cx="12" cy="5" r="2"/>
+                    <path d="M12 7v4"/>
+                  </svg>
+                  选择 Agent
+                </button>
+              </div>
+            </div>
+
             <div style={{ width: '100%', maxWidth: 720, marginTop: 24 }}>
               <ChatInputBar
                 inputValue={inputValue}
@@ -527,9 +866,38 @@ export default function ChatPage() {
                 placeholder="您的问题，按 Enter 发送…"
               />
             </div>
+            </div>
           </div>
         ) : (
           <>
+            {/* P2 聊天头：标题 + 参与者头像堆叠 + 溯源按钮（对齐 chat.html .chat-header） */}
+            <div style={{ height: 52, flexShrink: 0, display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 20px', borderBottom: `1px solid ${CHAT_THEME.divider}`, background: 'var(--bg-surface, #FFFFFF)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+                <span style={{ fontSize: 14, fontWeight: 600, color: CHAT_THEME.textPrimary, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {chatTitle}
+                </span>
+                {/* 参与者头像堆叠：AI 机器人 + 当前用户首字（margin-left -6 环形叠放） */}
+                <div style={{ display: 'flex', alignItems: 'center' }}>
+                  <div title="企业智能助手" style={{ width: 22, height: 22, borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', background: CHAT_THEME.primary, color: '#fff', border: '2px solid var(--bg-surface, #fff)', flexShrink: 0 }}>
+                    <RobotOutlined style={{ fontSize: 12 }} />
+                  </div>
+                  <div title={userName || '我'} style={{ width: 22, height: 22, borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center', marginLeft: -6, background: 'var(--accent-teal, #2D6A6A)', color: '#fff', border: '2px solid var(--bg-surface, #fff)', flexShrink: 0, fontSize: 12, fontWeight: 600 }}>
+                    {userChar}
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <Button
+                  size="small"
+                  type="text"
+                  onClick={handleTraceOpen}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '4px 10px', borderRadius: 8, height: 28, color: CHAT_THEME.textSecondary, fontSize: 12, fontWeight: 500 }}
+                >
+                  <span role="img" aria-hidden="true" style={{ fontSize: 13 }}>🔗</span>
+                  溯源
+                </Button>
+              </div>
+            </div>
             <MessageList
               messages={messages}
               loading={loading}

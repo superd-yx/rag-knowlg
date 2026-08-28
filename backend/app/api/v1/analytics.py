@@ -6,8 +6,9 @@ import json
 import uuid
 import hashlib
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, cast, Integer, or_, text, distinct
 from sqlalchemy.orm import aliased
@@ -16,7 +17,7 @@ from app.core.security import get_current_user
 from app.core.config import settings
 from app.models.analytics import TrackingEvent, AuditLog
 from app.models.approval import ApprovalRequest, ApprovalWorkflow
-from app.models.chat import ChatSession, ChatMessage, ChatFeedback
+from app.models.chat import ChatSession, ChatMessage, ChatFeedback, ChatAttachment
 from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk
 from app.models.user import User
 from app.schemas import ApiResponse, to_utc_iso
@@ -300,7 +301,63 @@ async def get_overview(
     )).scalar()
     avg_ttft = round(avg_ttft, 2) if avg_ttft else 0
 
+    # --- 高保真 KPI 口径对齐补充指标 ---
+    # 平均轮次 avg_rounds = 时间范围内消息总数 / 出现消息的会话数
+    range_session_query = (
+        select(func.count(func.distinct(ChatSession.id)))
+        .select_from(ChatMessage)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        range_session_query = range_session_query.where(ChatMessage.created_at < until)
+    range_session_count = (await db.execute(
+        _tenant_or_empty(range_session_query, ChatSession.tenant_id, current_user)
+    )).scalar() or 0
+    avg_rounds = round(range_messages / range_session_count, 2) if range_session_count > 0 else 0
+
+    # 满意度分制（0-5）：有评分的反馈平均分
+    rating_ov_query = (
+        select(func.avg(ChatFeedback.rating)).join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatFeedback.rating.isnot(None), ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        rating_ov_query = rating_ov_query.where(ChatMessage.created_at < until)
+    _rating_avg = (await db.execute(
+        _tenant_or_empty(rating_ov_query, ChatSession.tenant_id, current_user)
+    )).scalar()
+    satisfaction_score = round(float(_rating_avg), 2) if _rating_avg else 0
+
+    # DAU / WAU / MAU：截至 until（或 since）的 1/7/30 天活跃去重用户数
+    async def _active_in_days(n: int) -> int:
+        end = until if until is not None else since
+        start = end - timedelta(days=n - 1)
+        q = (
+            select(func.count(func.distinct(ChatSession.user_id)))
+            .select_from(ChatSession)
+            .where(ChatSession.created_at >= start, ChatSession.user_id.isnot(None))
+        )
+        if until is not None:
+            q = q.where(ChatSession.created_at < until)
+        return (await db.execute(
+            _tenant_or_empty(q, ChatSession.tenant_id, current_user)
+        )).scalar() or 0
+
+    dau = await _active_in_days(1)
+    wau = await _active_in_days(7)
+    mau = await _active_in_days(30)
+
+    # 数据作用域提示：供前端区分「无权限/无租户」与「本周期无数据」
+    # - global   ：super_admin 全局视角
+    # - tenant   ：普通用户，仅可见本租户数据
+    # - no_tenant：非超管且无租户 → 所有查询返回空集
+    _scope = "global"
+    if current_user.get("role") != "super_admin":
+        _scope = "tenant" if _user_tenant_filter(current_user) is not None else "no_tenant"
+
     result = {
+        "_scope": _scope,
         "knowledge": {
             "total_bases": kb_count,
             "total_items": item_count,
@@ -309,11 +366,16 @@ async def get_overview(
         "chat": {
             "total_sessions": session_count,
             "today_messages": range_messages,  # 模块 B：实际为时间范围内消息数，保留字段名兼容前端
+            "avg_rounds": avg_rounds,          # 平均轮次（消息/会话）
+            "avg_rating": satisfaction_score,  # 满意度分制（0-5）
             "range_start": to_utc_iso(since),
             "range_end": to_utc_iso(until),
         },
         "users": {
             "total_users": user_count,
+            "dau": dau,
+            "wau": wau,
+            "mau": mau,
         },
         "quality": {
             "recall_rate": recall_rate,
@@ -322,6 +384,18 @@ async def get_overview(
             "accuracy_rate": accuracy_rate,
             "avg_latency_ms": avg_latency,
             "avg_ttft_ms": avg_ttft,
+            "adoption_rate": accuracy_rate,      # 采纳率=有帮助反馈占比（同准确率）
+            "coverage_rate": hit_rate,           # 溯源覆盖率=有来源 assistant 消息占比（同命中率）
+            "hallucination_rate": round(1 - hit_rate, 4),  # 幻觉率=无引用来源的 assistant 消息占比（近似评估）
+            "satisfaction_score": satisfaction_score,  # 满意度分制（0-5）
+            # 质量雷达五维（0-100，可解释映射，均基于真实统计）
+            "quality_radar": [
+                {"dim": "准确性", "value": round(accuracy_rate * 100, 1)},
+                {"dim": "完整性", "value": round(hit_rate * 100, 1)},
+                {"dim": "相关性", "value": round(hit_rate * 100, 1)},
+                {"dim": "时效性", "value": round(max(0.0, min(100.0, 100 - avg_latency / 40)), 1) if avg_latency else 0},
+                {"dim": "可读性", "value": round(satisfaction_rate * 100, 1)},
+            ],
         },
     }
     await set_cache(result)
@@ -429,6 +503,26 @@ async def get_chat_analytics(
     )
     daily_messages = [{"date": str(r.date), "count": r.count} for r in daily_chat.all()]
 
+    # 每日智能对话量（AI 回答消息，role=assistant）—— 对话趋势双线（总对话 vs 智能对话）
+    daily_ai_query = (
+        select(
+            func.date(ChatMessage.created_at).label("date"),
+            func.count().label("count")
+        ).join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.role == "assistant", ChatMessage.created_at >= since)
+    )
+    if until is not None:
+        daily_ai_query = daily_ai_query.where(ChatMessage.created_at < until)
+    daily_ai_query = daily_ai_query.group_by(func.date(ChatMessage.created_at)).order_by("date")
+    daily_ai = await db.execute(
+        _tenant_or_empty(daily_ai_query, ChatSession.tenant_id, current_user)
+    )
+    ai_counts = {str(r.date): r.count for r in daily_ai.all()}
+    daily_ai_messages = [
+        {"date": d["date"], "count": ai_counts.get(d["date"], 0)}
+        for d in daily_messages
+    ]
+
     # 平均响应时间（模块 B：加时间过滤）
     avg_lat_query = (
         select(func.avg(ChatMessage.latency_ms))
@@ -473,6 +567,7 @@ async def get_chat_analytics(
 
     result = {
         "daily_messages": daily_messages,
+        "daily_ai_messages": daily_ai_messages,
         "total_messages": sum(d["count"] for d in daily_messages),
         "avg_latency_ms": round(avg_latency, 2),
         "avg_rating": round(avg_rating, 2),
@@ -670,12 +765,55 @@ async def get_user_analytics(
             "retention_rate": rate,
         })
 
+    # 每日 DAU / MAU 活跃趋势（活跃趋势双折线；最多计算最近 30 天，避免逐日扫描大范围）
+    active_trend = []
+    try:
+        # DAU：按日去重用户数（一次 group by）
+        dau_rows = (await db.execute(
+            _tenant_or_empty(
+                select(
+                    func.date(ChatSession.created_at).label("date"),
+                    func.count(func.distinct(ChatSession.user_id)).label("dau"),
+                )
+                .where(ChatSession.created_at >= since, ChatSession.user_id.isnot(None))
+                .group_by(func.date(ChatSession.created_at)).order_by("date"),
+                ChatSession.tenant_id, current_user
+            )
+        )).all()
+        dau_by_date = {str(r[0]): r[1] for r in dau_rows}
+        # MAU：最近 30 天窗口逐日去重用户数（滑动窗口）
+        trend_end = until if until is not None else datetime.utcnow()
+        for i in range(min(days, 31) - 1, -1, -1):
+            d = trend_end - timedelta(days=i)
+            d_start = d.replace(hour=0, minute=0, second=0, microsecond=0)
+            d_end = d_start + timedelta(days=1)
+            mau_start = d_start - timedelta(days=29)
+            q = (
+                select(func.count(func.distinct(ChatSession.user_id)))
+                .select_from(ChatSession)
+                .where(
+                    ChatSession.created_at >= mau_start,
+                    ChatSession.created_at < d_end,
+                    ChatSession.user_id.isnot(None),
+                )
+            )
+            mau = (await db.execute(_tenant_or_empty(q, ChatSession.tenant_id, current_user))).scalar() or 0
+            active_trend.append({
+                "date": d_start.strftime("%Y-%m-%d"),
+                "dau": dau_by_date.get(d_start.strftime("%Y-%m-%d"), 0),
+                "mau": mau,
+            })
+        active_trend = list(reversed(active_trend))
+    except Exception:
+        active_trend = []
+
     result = {
         "total_users": total_users,
         "active_users": active_users,
         "role_distribution": role_distribution,
         "dept_activity": dept_activity,
         "retention_trend": retention_trend,
+        "active_trend": active_trend,
     }
     await set_cache(result)
     return ApiResponse(data=result)
@@ -810,15 +948,38 @@ async def get_quality_trend(
     )
     sat_map = {str(r.date): {"feedback": r.feedback, "satisfied": int(r.satisfied or 0)} for r in daily_sat.all()}
 
-    all_dates = sorted(set(list(hit_map.keys()) + list(sat_map.keys())))
+    # 按日采纳率（每日 helpful 反馈数 / 反馈总数）—— 质量三线趋势（准确率/采纳率/幻觉率）用
+    daily_adopt_query = (
+        select(
+            func.date(ChatMessage.created_at).label("date"),
+            func.count().label("feedback"),
+            func.sum(cast(ChatFeedback.is_helpful == True, Integer)).label("helpful"),
+        )
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatMessage.created_at >= since, ChatFeedback.is_helpful.isnot(None))
+    )
+    if until is not None:
+        daily_adopt_query = daily_adopt_query.where(ChatMessage.created_at < until)
+    daily_adopt_query = daily_adopt_query.group_by(func.date(ChatMessage.created_at)).order_by("date")
+    daily_adopt = await db.execute(
+        _tenant_or_empty(daily_adopt_query, ChatSession.tenant_id, current_user)
+    )
+    adopt_map = {str(r.date): {"feedback": r.feedback, "helpful": int(r.helpful or 0)} for r in daily_adopt.all()}
+
+    all_dates = sorted(set(list(hit_map.keys()) + list(sat_map.keys()) + list(adopt_map.keys())))
     items = []
     for d in all_dates:
         h = hit_map.get(d, {"total": 0, "hit": 0})
         s = sat_map.get(d, {"feedback": 0, "satisfied": 0})
+        a = adopt_map.get(d, {"feedback": 0, "helpful": 0})
+        hit_rate_d = round(h["hit"] / h["total"], 4) if h["total"] > 0 else 0
         items.append({
             "date": d,
-            "hit_rate": round(h["hit"] / h["total"], 4) if h["total"] > 0 else 0,
+            "hit_rate": hit_rate_d,
             "satisfaction_rate": round(s["satisfied"] / s["feedback"], 4) if s["feedback"] > 0 else 0,
+            "adoption_rate": round(a["helpful"] / a["feedback"], 4) if a["feedback"] > 0 else 0,
+            "hallucination_rate": round(1 - hit_rate_d, 4),
         })
     result = {"items": items, "total": len(items)}
     await set_cache(result)
@@ -841,52 +1002,74 @@ async def get_missed_questions(
     if cached:
         return ApiResponse(data=cached)
 
-    # 取所有 sources 为空的 assistant 消息，关联同会话上一条 user 消息
-    result = await db.execute(
+    # 取最近 N 条 user 消息（intent/attachments 用于判定来源渠道）
+    user_rows = (await db.execute(
         _tenant_or_empty(
-            select(ChatMessage.content, ChatMessage.session_id, ChatMessage.created_at)
+            select(ChatMessage.id, ChatMessage.content, ChatMessage.session_id, ChatMessage.intent, ChatMessage.attachments, ChatMessage.created_at)
             .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(
-                ChatMessage.role == "assistant",
-                func.json_array_length(ChatMessage.sources) == 0,
-            )
+            .where(ChatMessage.role == "user")
             .order_by(ChatMessage.created_at.desc())
-            .limit(500),  # 取最近 500 条做聚合，避免全表扫描
+            .limit(1000),
             ChatSession.tenant_id, current_user
         )
-    )
-    missed = result.all()
+    )).all()
 
-    # 应用层聚合：按问题文本分组统计出现次数 + 记录最近一次出现时间
-    question_stats: dict = {}
-    for content, session_id, created_at in missed:
-        user_msg = await db.execute(
-            select(ChatMessage.content)
-            .where(
-                ChatMessage.session_id == session_id,
-                ChatMessage.role == "user",
-                ChatMessage.created_at < created_at,
+    # 批量取这些会话的全部 assistant 消息，用于判断每个问题是否命中（有来源）
+    session_ids = {r[2] for r in user_rows}
+    asst_map: dict = {}
+    if session_ids:
+        asst_rows = (await db.execute(
+            _tenant_or_empty(
+                select(ChatMessage.session_id, ChatMessage.created_at, func.json_array_length(ChatMessage.sources))
+                .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+                .where(ChatMessage.role == "assistant", ChatMessage.session_id.in_(session_ids))
+                .order_by(ChatMessage.created_at),
+                ChatSession.tenant_id, current_user
             )
-            .order_by(ChatMessage.created_at.desc())
-            .limit(1)
-        )
-        question = user_msg.scalar_one_or_none() or "(未找到问题)"
+        )).all()
+        for sid, created_at, src_len in asst_rows:
+            asst_map.setdefault(str(sid), []).append((created_at, src_len or 0))
+
+    def _channel_of(intent, atts):
+        if atts:
+            return "文件问答"
+        if intent in ("skill", "skill_not_found", "skill_permission_denied"):
+            return "技能调用"
+        if intent == "agent":
+            return "Agent 执行"
+        if not intent:
+            return "智能助手"
+        return "其他"
+
+    # 应用层聚合：按问题文本分组统计出现次数 / 命中数 / 最近出现时间 / 来源渠道
+    question_stats: dict = {}
+    for msg_id, content, session_id, intent, atts, created_at in user_rows:
+        question = content or "(空问题)"
+        # 找该会话中晚于当前 user 消息的第一条 assistant 消息
+        hit = 0
+        for a_created, a_src_len in asst_map.get(str(session_id), []):
+            if a_created > created_at:
+                hit = 1 if a_src_len > 0 else 0
+                break
         if question not in question_stats:
             question_stats[question] = {
                 "question": question,
                 "count": 0,
+                "hit_count": 0,
                 "last_seen_at": to_utc_iso(created_at),
-                "latest_answer": content,
+                "source": _channel_of(intent, atts),
             }
         question_stats[question]["count"] += 1
-        # 更新最近一次出现时间（missed 已按 created_at desc 排序，首次遇到即最新）
+        question_stats[question]["hit_count"] += hit
         if created_at:
             existing = question_stats[question].get("last_seen_at")
             if existing is None or to_utc_iso(created_at) > existing:
                 question_stats[question]["last_seen_at"] = to_utc_iso(created_at)
 
-    # 按出现次数倒序取 TOP N
+    # 按出现次数倒序取 TOP N，计算命中率
     items = sorted(question_stats.values(), key=lambda x: x["count"], reverse=True)[:limit]
+    for it in items:
+        it["hit_rate"] = round(it["hit_count"] / it["count"], 4) if it["count"] > 0 else 0
     result = {"items": items, "total": len(items)}
     await set_cache(result)
     return ApiResponse(data=result)
@@ -1113,6 +1296,344 @@ async def get_new_user_trend(
     return ApiResponse(data=result_data)
 
 
+# ==================== 补充图表数据集（高保真设计稿缺图补齐） ====================
+
+_DURATION_BUCKETS = [
+    ("<1分钟", 0, 60),
+    ("1-5分钟", 60, 300),
+    ("5-15分钟", 300, 900),
+    ("15-30分钟", 900, 1800),
+    ("30-60分钟", 1800, 3600),
+    (">1小时", 3600, None),
+]
+
+
+@router.get("/extra", response_model=ApiResponse)
+async def get_extra_analytics(
+    days: int = Query(30, ge=1, le=365),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """高保真设计稿缺失图表的补充数据集（一次下发，前端各 Tab 复用）
+
+    - search_keywords: 热门检索关键词/意图 TOP10（user 消息 intent 聚合）
+    - conversation_source: 对话来源分布（带附件=文件问答 / 纯文本问答）
+    - conversation_duration: 对话时长分布（会话 created_at→updated_at 时长分桶）
+    - activity_heatmap: 使用时段热力图（周一~周日 × 0~23 点，消息量）
+    - active_users: 活跃用户排名（会话数 + 消息数，TOP10）
+    - kb_quality_rank: 知识库质量排名（assistant 消息引用片段归属的知识库，按命中量/平均耗时）
+    """
+    cache_key = _make_cache_key("extra", days=days, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
+    cached, set_cache = await _cache_get_or_set(cache_key)
+    if cached:
+        return ApiResponse(data=cached)
+
+    since, until = _compute_range(days, start_date, end_date)
+    range_where = [ChatMessage.created_at >= since]
+    sess_where = [ChatSession.created_at >= since]
+    if until is not None:
+        range_where.append(ChatMessage.created_at < until)
+        sess_where.append(ChatSession.created_at < until)
+
+    # 1) 热门检索关键词/意图 TOP10（user 消息按 intent 聚合）
+    kw_rows = []
+    try:
+        kw_query = (
+            select(ChatMessage.intent, func.count())
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(ChatMessage.role == "user", ChatMessage.intent.isnot(None), *range_where)
+            .group_by(ChatMessage.intent)
+            .order_by(func.count().desc())
+            .limit(10)
+        )
+        kw_rows = (await db.execute(_tenant_or_empty(kw_query, ChatSession.tenant_id, current_user))).all()
+    except Exception:
+        kw_rows = []
+    search_keywords = [{"keyword": r[0], "count": r[1]} for r in kw_rows]
+
+    # 2) 对话来源分布：按渠道维度统计（智能助手/技能调用/Agent 执行/文件问答/其他）
+    #    依据 user 消息的 intent（skill/agent 等，见 chat.py）与 attachments（文件问答）归类
+    channel_buckets = {"智能助手": 0, "技能调用": 0, "Agent 执行": 0, "文件问答": 0, "其他": 0}
+    try:
+        ch_query = (
+            select(ChatMessage.intent, ChatMessage.attachments, func.count())
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(ChatMessage.role == "user", *range_where)
+            .group_by(ChatMessage.intent, ChatMessage.attachments)
+        )
+        ch_rows = (await db.execute(_tenant_or_empty(ch_query, ChatSession.tenant_id, current_user))).all()
+        for intent, atts, cnt in ch_rows:
+            cnt = int(cnt)
+            atts = atts or []
+            if atts:
+                channel_buckets["文件问答"] += cnt
+            elif intent in ("skill", "skill_not_found", "skill_permission_denied"):
+                channel_buckets["技能调用"] += cnt
+            elif intent == "agent":
+                channel_buckets["Agent 执行"] += cnt
+            elif not intent:
+                channel_buckets["智能助手"] += cnt
+            else:
+                channel_buckets["其他"] += cnt
+    except Exception:
+        channel_buckets = {}
+    conversation_source = [
+        {"name": k, "value": v}
+        for k, v in channel_buckets.items() if v > 0
+    ]
+
+    # 3) 对话时长分布（会话 created→updated 时长分桶）
+    duration_buckets = {label: 0 for label, _, _ in _DURATION_BUCKETS}
+    try:
+        dur_query = (
+            select(ChatSession.created_at, ChatSession.updated_at)
+            .where(*sess_where)
+        )
+        dur_rows = (await db.execute(_tenant_or_empty(dur_query, ChatSession.tenant_id, current_user))).all()
+        for cr, up in dur_rows:
+            secs = int((up - cr).total_seconds()) if up and cr and up > cr else 0
+            for label, lo, hi in _DURATION_BUCKETS:
+                if hi is None:
+                    if secs >= lo:
+                        duration_buckets[label] += 1
+                    break
+                if lo <= secs < hi:
+                    duration_buckets[label] += 1
+                    break
+    except Exception:
+        duration_buckets = {}
+    conversation_duration = [{"name": k, "count": v} for k, v in duration_buckets.items() if v > 0]
+
+    # 4) 使用时段热力图（day-of-week × hour，Mon=0 ~ Sun=6）
+    heat_rows = []
+    try:
+        hm_query = (
+            select(
+                func.extract("dow", ChatMessage.created_at).label("dow"),
+                func.extract("hour", ChatMessage.created_at).label("hour"),
+                func.count(),
+            )
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(*range_where)
+            .group_by("dow", "hour")
+        )
+        hm_rows = (await db.execute(_tenant_or_empty(hm_query, ChatSession.tenant_id, current_user))).all()
+        heat_rows = [
+            {"weekday": (int(r[0]) + 6) % 7, "hour": int(r[1]), "count": r[2]}
+            for r in hm_rows
+        ]
+    except Exception:
+        heat_rows = []
+
+    # 5) 活跃用户排名 TOP10（会话数 + 消息数 + 部门 + 活跃度）
+    active_users = []
+    try:
+        au_query = (
+            select(
+                User.id,
+                func.coalesce(User.display_name, User.username).label("name"),
+                User.department,
+                func.count(func.distinct(ChatSession.id)).label("sessions"),
+                func.count(ChatMessage.id).label("messages"),
+            )
+            .select_from(ChatSession)
+            .join(ChatMessage, ChatMessage.session_id == ChatSession.id)
+            .join(User, User.id == ChatSession.user_id)
+            .where(*sess_where)
+            .group_by(User.id, User.username, User.display_name, User.department)
+            .order_by(func.count(ChatMessage.id).desc())
+            .limit(10)
+        )
+        au_rows = (await db.execute(_tenant_or_empty(au_query, ChatSession.tenant_id, current_user))).all()
+        max_msg = max((r[4] or 0) for r in au_rows) if au_rows else 0
+        active_users = [
+            {
+                "id": str(r[0]),
+                "name": r[1] or "未知用户",
+                "department": r[2] or "-",
+                "sessions": r[3],
+                "messages": r[4],
+                "activity": round((r[4] or 0) / max_msg * 100, 1) if max_msg else 0,
+            }
+            for r in au_rows
+        ]
+    except Exception:
+        active_users = []
+
+    # 6) 知识库质量排名：从 assistant 消息 sources JSON 归集命中 KB，按命中量 + 平均耗时
+    kb_rank = {}
+    try:
+        kbq = (
+            select(ChatMessage.sources, ChatMessage.latency_ms)
+            .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+            .where(ChatMessage.role == "assistant", ChatMessage.sources.isnot(None), *range_where)
+        )
+        kb_rows = (await db.execute(_tenant_or_empty(kbq, ChatSession.tenant_id, current_user))).all()
+        kb_ids = set()
+        hits_by_kb = {}
+        for src, lat in kb_rows:
+            if not src:
+                continue
+            src_list = src if isinstance(src, list) else (json.loads(src) if isinstance(src, str) else [])
+            for s in src_list:
+                if not isinstance(s, dict):
+                    continue
+                kb_id = s.get("kb_id") or s.get("knowledge_base_id") or s.get("knowledge_id")
+                if not kb_id:
+                    continue
+                kb_key = str(kb_id)
+                kb_ids.add(kb_key)
+                hits_by_kb.setdefault(kb_key, []).append(lat)
+        if kb_ids:
+            kb_meta = (await db.execute(
+                select(KnowledgeBase.id, KnowledgeBase.name).where(KnowledgeBase.id.in_([uuid.UUID(k) for k in kb_ids if _is_uuid(k)]))
+            )).all()
+            name_by_id = {str(r[0]): r[1] for r in kb_meta}
+        else:
+            name_by_id = {}
+        # 全局采纳率（helpful 反馈占比）作为各 KB 采纳率近似
+        adopt_total = (await db.execute(
+            _tenant_or_empty(
+                select(func.count()).select_from(ChatFeedback)
+                .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+                .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+                .where(ChatMessage.created_at >= since, ChatFeedback.is_helpful.isnot(None)),
+                ChatSession.tenant_id, current_user
+            )
+        )).scalar() or 0
+        adopt_help = (await db.execute(
+            _tenant_or_empty(
+                select(func.count()).select_from(ChatFeedback)
+                .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+                .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+                .where(ChatMessage.created_at >= since, ChatFeedback.is_helpful == True),
+                ChatSession.tenant_id, current_user
+            )
+        )).scalar() or 0
+        global_adoption = round(adopt_help / adopt_total * 100, 1) if adopt_total > 0 else 0
+        total_hits = sum(len(v) for v in hits_by_kb.values()) or 1
+        for kb_key, lats in hits_by_kb.items():
+            valid_lats = [x for x in lats if x]
+            avg_lat = round(sum(valid_lats) / len(valid_lats), 1) if valid_lats else 0
+            items_count = len(lats)
+            # 检索率 = 该 KB 命中次数 / 全部命中次数（反映被检索/采纳频率）
+            retrieval_rate = round(items_count / total_hits * 100, 1)
+            # 质量分 = 100 * 耗时因子(响应越快越高) * 样本量因子(样本少惩罚)，0-100
+            latency_factor = max(0.0, 1 - min(1.0, avg_lat / 10000))
+            sample_factor = min(1.0, items_count / 5)
+            quality_score = round(100 * latency_factor * (0.6 + 0.4 * sample_factor), 1)
+            kb_rank[kb_key] = {
+                "kb_name": name_by_id.get(kb_key, kb_key[:8]),
+                "items": items_count,
+                "avg_latency_ms": avg_lat,
+                "quality_score": quality_score,
+                "retrieval_rate": retrieval_rate,
+                "adoption_rate": global_adoption,
+            }
+        kb_quality_rank = sorted(kb_rank.values(), key=lambda x: x["items"], reverse=True)[:10]
+    except Exception:
+        kb_quality_rank = []
+
+    result_data = {
+        "search_keywords": search_keywords,
+        "conversation_source": conversation_source,
+        "conversation_duration": conversation_duration,
+        "activity_heatmap": heat_rows,
+        "active_users": active_users,
+        "kb_quality_rank": kb_quality_rank,
+    }
+    await set_cache(result_data)
+    return ApiResponse(data=result_data)
+
+
+@router.get("/ops/dist", response_model=ApiResponse)
+async def get_ops_distribution(
+    current_user: dict = Depends(get_current_user),
+):
+    """系统服务调用分布 + 错误类型分布（Prometheus http_requests_total）
+
+    - service_dist: 按请求路径聚合的调用分布 TOP10（柱状）
+    - error_types: 按状态码分类的错误分布（2xx/3xx/4xx/5xx，横向条形）
+    Prometheus 不可达时返回空列表（前端空态占位）。
+    """
+    import httpx as _httpx
+
+    async def _q(query: str) -> list:
+        try:
+            async with _httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.get(
+                    f"{settings.PROMETHEUS_URL}/api/v1/query",
+                    params={"query": query},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                if data.get("status") != "success":
+                    return []
+                return data["data"].get("result", [])
+        except Exception:
+            return []
+
+    # 1) 服务调用分布：按请求路径聚合（5 分钟速率）
+    service_dist = []
+    try:
+        svc_result = await _q(
+            'topk(10, sum by (path) (rate(http_requests_total[5m])))'
+        )
+        for item in svc_result:
+            metric = item.get("metric", {})
+            try:
+                value = float(item.get("value", [0, 0])[1])
+            except (ValueError, TypeError, IndexError):
+                value = 0.0
+            path = metric.get("path") or metric.get("handler") or "unknown"
+            service_dist.append({"service": path, "count": round(value, 2)})
+        service_dist.sort(key=lambda x: x["count"], reverse=True)
+    except Exception:
+        service_dist = []
+
+    # 2) 错误类型分布：按业务归因分类（超时/参数校验/权限不足/服务不可用/其他）
+    error_types = []
+    try:
+        err_result = await _q(
+            'sum by (status) (rate(http_requests_total[5m]))'
+        )
+        buckets = {"超时": 0.0, "参数校验失败": 0.0, "权限不足": 0.0, "服务不可用": 0.0, "其他": 0.0}
+        _ATTRIBUTION_MAP = {
+            "408": "超时", "504": "超时",
+            "400": "参数校验失败", "422": "参数校验失败",
+            "401": "权限不足", "403": "权限不足",
+            "500": "服务不可用", "502": "服务不可用", "503": "服务不可用",
+        }
+        for item in err_result:
+            try:
+                value = float(item.get("value", [0, 0])[1])
+            except (ValueError, TypeError, IndexError):
+                continue
+            status = str(item.get("metric", {}).get("status", ""))
+            buckets[_ATTRIBUTION_MAP.get(status, "其他")] += value
+        error_types = [
+            {"type": k, "count": round(v, 2)}
+            for k, v in buckets.items() if v > 0
+        ]
+    except Exception:
+        error_types = []
+
+    return ApiResponse(data={
+        "service_dist": service_dist,
+        "error_types": error_types,
+    })
+
+
+def _is_uuid(s: str) -> bool:
+    try:
+        uuid.UUID(s)
+        return True
+    except Exception:
+        return False
+
+
 # ==================== 埋点追踪 ====================
 
 @router.post("/events", response_model=ApiResponse)
@@ -1337,7 +1858,7 @@ async def drilldown_metric(
         ]
 
     # ---- 质量指标 ----
-    elif metric == "quality_hit_rate":
+    elif metric in ("quality_hit_rate", "knowledge_hit_rate"):
         asst_query = (
             select(func.count()).select_from(ChatMessage)
             .join(ChatSession, ChatMessage.session_id == ChatSession.id)
@@ -1363,7 +1884,7 @@ async def drilldown_metric(
             {"title": "数量", "dataIndex": "count", "key": "count", "width": 100},
         ]
 
-    elif metric == "quality_accuracy":
+    elif metric in ("quality_accuracy", "quality_adoption"):
         result = await db.execute(
             _tenant_or_empty(
                 select(ChatFeedback.is_helpful, ChatFeedback.rating, ChatFeedback.comment, ChatFeedback.created_at, User.display_name)
@@ -1386,7 +1907,7 @@ async def drilldown_metric(
             {"title": "时间", "dataIndex": "created_at", "key": "created_at", "width": 170},
         ]
 
-    elif metric == "quality_satisfaction":
+    elif metric in ("quality_satisfaction", "chat_satisfaction"):
         # 按日统计满意度
         result = await db.execute(
             _tenant_or_empty(
@@ -1510,6 +2031,89 @@ async def drilldown_metric(
             {"title": "角色", "dataIndex": "role", "key": "role", "width": 100},
             {"title": "状态", "dataIndex": "status", "key": "status", "width": 80},
             {"title": "注册时间", "dataIndex": "created_at", "key": "created_at", "width": 170},
+        ]
+
+    # ---- 溯源覆盖率（有来源的 assistant 消息明细） ----
+    elif metric == "quality_coverage":
+        result = await db.execute(
+            _tenant_or_empty(
+                select(ChatMessage.id, ChatMessage.content, ChatMessage.created_at, ChatSession.title)
+                .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+                .where(ChatMessage.role == "assistant", func.json_array_length(ChatMessage.sources) > 0, ChatMessage.created_at >= since)
+                .order_by(ChatMessage.created_at.desc())
+                .limit(limit),
+                ChatSession.tenant_id, current_user
+            )
+        )
+        items = [{"id": str(r[0]), "content": (r[1] or "")[:100], "session_title": r[3] or "未命名", "created_at": to_utc_iso(r[2])} for r in result.all()]
+        columns = [
+            {"title": "回答摘要", "dataIndex": "content", "key": "content", "ellipsis": True},
+            {"title": "会话", "dataIndex": "session_title", "key": "session_title", "width": 120},
+            {"title": "时间", "dataIndex": "created_at", "key": "created_at", "width": 170},
+        ]
+
+    # ---- 本月新增知识条目（D 批补充） ----
+    elif metric == "knowledge_month_new":
+        month_start = datetime.utcnow().replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        result = await db.execute(
+            _tenant_or_empty(
+                select(KnowledgeItem.id, KnowledgeItem.title, KnowledgeItem.status, KnowledgeItem.file_type, KnowledgeItem.created_at)
+                .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+                .where(KnowledgeItem.created_at >= month_start)
+                .order_by(KnowledgeItem.created_at.desc())
+                .limit(limit),
+                KnowledgeBase.tenant_id, current_user
+            )
+        )
+        items = [{"id": str(r[0]), "title": r[1], "status": r[2], "file_type": r[3] or "manual", "created_at": to_utc_iso(r[4])} for r in result.all()]
+        columns = [
+            {"title": "标题", "dataIndex": "title", "key": "title", "ellipsis": True},
+            {"title": "状态", "dataIndex": "status", "key": "status", "width": 100},
+            {"title": "类型", "dataIndex": "file_type", "key": "file_type", "width": 100},
+            {"title": "创建时间", "dataIndex": "created_at", "key": "created_at", "width": 170},
+        ]
+
+    # ---- 知识库列表（D 批补充） ----
+    elif metric == "knowledge_total_bases":
+        result = await db.execute(
+            _tenant_or_empty(
+                select(KnowledgeBase.id, KnowledgeBase.name, KnowledgeBase.description, KnowledgeBase.created_at,
+                       func.count(KnowledgeItem.id).label("item_count"))
+                .outerjoin(KnowledgeItem, KnowledgeItem.kb_id == KnowledgeBase.id)
+                .group_by(KnowledgeBase.id)
+                .order_by(KnowledgeBase.created_at.desc())
+                .limit(limit),
+                KnowledgeBase.tenant_id, current_user
+            )
+        )
+        items = [{"id": str(r[0]), "name": r[1], "description": r[2] or "-", "item_count": r[4], "created_at": to_utc_iso(r[3])} for r in result.all()]
+        columns = [
+            {"title": "知识库", "dataIndex": "name", "key": "name", "ellipsis": True},
+            {"title": "描述", "dataIndex": "description", "key": "description", "ellipsis": True},
+            {"title": "条目数", "dataIndex": "item_count", "key": "item_count", "width": 100},
+            {"title": "创建时间", "dataIndex": "created_at", "key": "created_at", "width": 170},
+        ]
+
+    # ---- 会话轮次明细（D 批补充） ----
+    elif metric == "chat_avg_rounds":
+        result = await db.execute(
+            _tenant_or_empty(
+                select(ChatSession.id, ChatSession.title, func.count(ChatMessage.id).label("msg_count"), User.display_name, ChatSession.created_at)
+                .join(ChatMessage, ChatMessage.session_id == ChatSession.id)
+                .outerjoin(User, ChatSession.user_id == User.id)
+                .where(ChatMessage.created_at >= since)
+                .group_by(ChatSession.id, ChatSession.title, User.display_name, ChatSession.created_at)
+                .order_by(func.count(ChatMessage.id).desc())
+                .limit(limit),
+                ChatSession.tenant_id, current_user
+            )
+        )
+        items = [{"id": str(r[0]), "title": r[1] or "未命名会话", "msg_count": r[2], "user_name": r[3] or "未知", "created_at": to_utc_iso(r[4])} for r in result.all()]
+        columns = [
+            {"title": "会话标题", "dataIndex": "title", "key": "title", "ellipsis": True},
+            {"title": "消息数", "dataIndex": "msg_count", "key": "msg_count", "width": 100},
+            {"title": "用户", "dataIndex": "user_name", "key": "user_name", "width": 120},
+            {"title": "创建时间", "dataIndex": "created_at", "key": "created_at", "width": 170},
         ]
 
     else:
@@ -1934,3 +2538,162 @@ async def get_compare(
             "new_users": _delta(result_a["new_users"], result_b["new_users"]),
         },
     })
+
+
+# ==================== 运营周报导出（v2） ====================
+
+def _report_to_dict(r) -> dict:
+    return {
+        "id": str(r.id),
+        "report_type": r.report_type,
+        "period_start": to_utc_iso(r.period_start),
+        "period_end": to_utc_iso(r.period_end),
+        "summary": r.summary or {},
+        "template_name": r.template_name,
+        "format": r.format,
+        "file_path": r.file_path,
+        "status": r.status,
+        "error_message": r.error_message,
+        "created_at": to_utc_iso(r.created_at),
+    }
+
+
+@router.post("/reports/generate", response_model=ApiResponse)
+async def generate_weekly_report(
+    report_type: str = Query("weekly", description="daily|weekly|monthly"),
+    start_date: str = Query(..., description="YYYY-MM-DD"),
+    end_date: str = Query(..., description="YYYY-MM-DD"),
+    template_name: Optional[str] = Query(None, description="模板名 simple|standard|detailed"),
+    format: str = Query("docx", description="docx|pptx|pdf|png"),
+    scope: Optional[str] = Query(None, description="数据范围多选，逗号分隔：knowledge,chat,quality,user,system"),
+    include: Optional[str] = Query(None, description="包含内容勾选，逗号分隔：kpi,charts,top,detail"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """创建运营周报生成任务（异步 Celery 执行）
+
+    - 记录到 weekly_reports 表（status=pending）
+    - scope/include/template 记录于 summary._config，生成任务据此筛选内容
+    - 派发 celery 任务 weekly_report_generate
+    - 前端轮询列表接口查看状态
+    """
+    from app.models.analytics import WeeklyReport
+    from app.workers.analytics_task import generate_weekly_report_task
+
+    try:
+        since = datetime.strptime(start_date, "%Y-%m-%d")
+        until = datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="日期格式应为 YYYY-MM-DD")
+    if until <= since:
+        raise HTTPException(status_code=400, detail="结束日期需晚于起始日期")
+    if format not in ("docx", "pptx", "pdf", "png", "xlsx"):
+        raise HTTPException(status_code=400, detail="format 仅支持 docx/pptx/pdf/png/xlsx")
+    if report_type not in ("daily", "weekly", "monthly"):
+        raise HTTPException(status_code=400, detail="report_type 仅支持 daily/weekly/monthly")
+
+    # 模板决定数据范围与内容深度（优先于手工 scope/include）：
+    # - simple 简洁版：仅含 知识分析/对话分析/质量评估/用户活跃 4 个标签页的主要指标
+    # - standard 标准版：上述 4 个 + 系统指标，包含主要指标与列表数据
+    if template_name == "simple":
+        _scope = ["knowledge", "chat", "quality", "user"]
+        _include = ["kpi"]
+    elif template_name == "standard":
+        _scope = ["knowledge", "chat", "quality", "user", "system"]
+        _include = ["kpi", "detail"]
+    else:
+        _scope = [s.strip() for s in (scope or "").split(",") if s.strip()] or ["knowledge", "chat", "quality", "user", "system"]
+        _include = [s.strip() for s in (include or "").split(",") if s.strip()] or ["kpi", "charts", "top", "detail"]
+    report = WeeklyReport(
+        report_type=report_type,
+        period_start=since,
+        period_end=until - timedelta(days=1),
+        template_name=template_name or "standard",
+        format=format,
+        status="pending",
+        generated_by=uuid.UUID(current_user["user_id"]) if current_user.get("user_id") else None,
+        summary={"_config": {"scope": _scope, "include": _include, "template": template_name or "standard"}},
+    )
+    db.add(report)
+    await db.commit()
+    await db.refresh(report)
+
+    # 派发异步任务
+    generate_weekly_report_task.delay(str(report.id))
+
+    return ApiResponse(data={"report_id": str(report.id), "status": "pending"})
+
+
+@router.get("/reports", response_model=ApiResponse)
+async def list_weekly_reports(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    report_type: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """运营周报历史列表"""
+    from app.models.analytics import WeeklyReport
+
+    q = select(WeeklyReport)
+    count_q = select(func.count()).select_from(WeeklyReport)
+    if report_type:
+        q = q.where(WeeklyReport.report_type == report_type)
+        count_q = count_q.where(WeeklyReport.report_type == report_type)
+
+    total = (await db.execute(count_q)).scalar() or 0
+    rows = (
+        await db.execute(
+            q.order_by(WeeklyReport.created_at.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).scalars().all()
+
+    return ApiResponse(data={
+        "items": [_report_to_dict(r) for r in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    })
+
+
+@router.get("/reports/{report_id}/download")
+async def download_weekly_report(
+    report_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """下载运营周报文件"""
+    from fastapi.responses import FileResponse
+    from app.models.analytics import WeeklyReport
+
+    try:
+        rid = uuid.UUID(report_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="无效的 report_id")
+
+    report = (await db.execute(
+        select(WeeklyReport).where(WeeklyReport.id == rid)
+    )).scalar_one_or_none()
+    if not report:
+        raise HTTPException(status_code=404, detail="周报不存在")
+    if report.status != "success" or not report.file_path:
+        raise HTTPException(status_code=400, detail="周报尚未生成完成")
+
+    fpath = Path(report.file_path)
+    if not fpath.exists():
+        raise HTTPException(status_code=404, detail="周报文件不存在")
+
+    media_map = {
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "pdf": "application/pdf",
+        "png": "image/png",
+        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    }
+    return FileResponse(
+        str(fpath),
+        media_type=media_map.get(report.format, "application/octet-stream"),
+        filename=fpath.name,
+    )

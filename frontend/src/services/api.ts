@@ -94,7 +94,7 @@ export const authApi = {
   logout: () => api.post('/auth/logout'),
   changePassword: (data: { old_password: string; new_password: string }) =>
     api.put('/auth/me/password', data),
-  updateProfile: (data: { display_name?: string; email?: string }) =>
+  updateProfile: (data: { display_name?: string; email?: string; phone?: string; department?: string; position?: string }) =>
     api.put('/auth/me/profile', data),
   uploadAvatar: (file: File) => {
     const formData = new FormData();
@@ -108,6 +108,8 @@ export const authApi = {
   mfaVerify: (code: string) => api.post('/auth/mfa/verify', { code }),
   mfaDisable: (code: string) => api.post('/auth/mfa/disable', { code }),
   mfaStatus: () => api.get('/auth/mfa/status'),
+  // 公开应用信息（登录/注册页展示版本号）
+  appInfo: () => api.get('/auth/app-info'),
   // Task 16: SSO
   ssoConfig: () => api.get('/auth/sso/config'),
   ssoLoginUrl: (provider: string) => `${API_BASE}/api/v1/auth/sso/${provider}`,
@@ -115,6 +117,9 @@ export const authApi = {
     api.post('/auth/sso/callback', { SAMLResponse, RelayState }),
   // Task 6.1: 短期文件访问 token
   getFileToken: () => api.post('/auth/file-token'),
+  // design-remediation-plan 安全设置：当前用户设备会话管理
+  listMySessions: () => api.get('/auth/me/sessions'),
+  revokeSession: (sessionId: string) => api.post(`/auth/me/sessions/${sessionId}/revoke`),
 };
 
 // ========== 知识库 ==========
@@ -257,6 +262,8 @@ export const approvalApi = {
     api.post(`/approval/${requestId}/withdraw`, { comment }),
   // 新增：统计
   getStats: () => api.get('/approval/stats'),
+  // 新增：统计增强（月度总量+环比、通过率/驳回率、近 N 天趋势、类型分布）——对齐设计稿独立统计 Tab
+  getStatsTrend: (params?: { days?: number }) => api.get('/approval/stats/trend', { params }),
   // 新增：通知
   listNotifications: (params?: { page?: number; page_size?: number; unread_only?: boolean }) =>
     api.get('/approval/notifications', { params }),
@@ -297,6 +304,10 @@ export const analyticsApi = {
   getMissedQuestions: (limit?: number) => api.get('/analytics/chat/missed', { params: { limit } }),
   getLowQualityDist: (params?: AnalyticsTimeParams) => api.get('/analytics/quality/low_dist', { params }),
   getNewUserTrend: (params?: AnalyticsTimeParams) => api.get('/analytics/users/new_trend', { params }),
+  // 高保真设计稿缺失图表的补充数据集（对话来源/时长、活跃用户、时段热力、热门关键词、知识库质量排名等）
+  getExtra: (params?: AnalyticsTimeParams) => api.get('/analytics/extra', { params }),
+  // 系统：服务调用分布 + 错误类型分布（Prometheus）
+  getOpsDist: () => api.get('/analytics/ops/dist'),
   // 首 token 耗时 TOP20 排行（质量分析）
   getTtftTop: (limit?: number) => api.get('/analytics/quality/ttft_top', { params: { limit } }),
   // 点踩反馈意见列表（质量分析）
@@ -310,14 +321,33 @@ export const analyticsApi = {
   // 时段对比
   getCompare: (params: { start_a: string; end_a: string; start_b: string; end_b: string }) =>
     api.get('/analytics/compare', { params }),
+  // v2 运营周报导出
+  generateReport: (params: {
+    report_type?: string;
+    start_date: string;
+    end_date: string;
+    template_name?: string;
+    format: string;
+    scope?: string;
+    include?: string;
+  }) => api.post('/analytics/reports/generate', null, { params }),
+  listReports: (params?: any) => api.get('/analytics/reports', { params }),
+  downloadReport: (reportId: string) =>
+    api.get(`/analytics/reports/${reportId}/download`, { responseType: 'blob' }),
 };
 
 // ========== 管理 ==========
 export const adminApi = {
   listUsers: (params?: any) => api.get('/admin/users', { params }),
+  getUserStats: () => api.get('/admin/users/stats'),
   createUser: (data: any) => api.post('/admin/users', data),
   updateUser: (id: string, data: any) => api.put(`/admin/users/${id}`, data),
   deleteUser: (id: string) => api.delete(`/admin/users/${id}`),
+  // 批量操作 / 重置密码（设计稿用户管理）
+  batchUserAction: (userIds: string[], action: 'reset_password' | 'disable' | 'enable', password?: string) =>
+    api.post('/admin/users/batch-action', { user_ids: userIds, action, password }),
+  resetUserPassword: (id: string, password?: string) => api.post(`/admin/users/${id}/reset-password`, { password }),
+  // 部门筛选数据（复用 listDepartments）
   // 多租户授权：用户可访问租户
   getUserTenantAccess: (id: string) => api.get(`/admin/users/${id}/tenant-access`),
   setUserTenantAccess: (id: string, tenantIds: string[]) => api.post(`/admin/users/${id}/tenant-access`, { tenant_ids: tenantIds }),
@@ -326,6 +356,8 @@ export const adminApi = {
   listTenantApplications: (params?: any) => api.get('/admin/tenant-applications', { params }),
   approveTenantApplication: (id: string, comment?: string) => api.post(`/admin/tenant-applications/${id}/approve`, { comment }),
   rejectTenantApplication: (id: string, comment?: string) => api.post(`/admin/tenant-applications/${id}/reject`, { comment }),
+  batchTenantApplicationAction: (appIds: string[], action: 'approve' | 'reject', comment?: string) =>
+    api.post('/admin/tenant-applications/batch', { app_ids: appIds, action, comment }),
   // 批量导入/导出
   exportUsers: (params?: any) => api.get('/admin/users/export', { params, responseType: 'blob' }),
   importUsers: (file: File) => {
@@ -335,9 +367,17 @@ export const adminApi = {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
   },
-  listRoles: () => api.get('/admin/roles'),
+  listRoles: (params?: any) => api.get('/admin/roles', { params }),
   listAllPermissions: () => api.get('/admin/roles/permissions'),
   updateRolePermissions: (role: string, permissions: string[]) => api.put(`/admin/roles/${role}`, { permissions }),
+  // 角色创建 / 复制 / 启停 / 删除（设计稿角色权限）
+  createRole: (data: { name: string; code?: string; description?: string; permissions?: string[]; copy_from?: string }) =>
+    api.post('/admin/roles', data),
+  copyRole: (role: string, data?: { name?: string; code?: string; description?: string }) =>
+    api.post(`/admin/roles/${role}/copy`, data || {}),
+  updateRoleStatus: (role: string, status: 'active' | 'disabled') =>
+    api.put(`/admin/roles/${role}/status`, { status }),
+  deleteRole: (role: string) => api.delete(`/admin/roles/${role}`),
   // ========== 租户管理 ==========
   listTenants: (params?: any) => api.get('/admin/tenants', { params }),
   getTenant: (id: string) => api.get(`/admin/tenants/${id}`),
@@ -366,11 +406,39 @@ export const adminApi = {
   updateSystemConfig: (data: any) => api.put('/admin/config', data),
   // ========== 对话配置：热门问题 ==========
   getHotQuestionsConfig: () => api.get('/admin/chat-config/hot-questions'),
-  updateHotQuestionsConfig: (data: { strategy?: 'manual' | 'auto'; manual_questions?: Array<{ question: string; category?: string; role_scope?: string[] }> }) =>
+  updateHotQuestionsConfig: (data: { strategy?: 'manual' | 'auto'; manual_questions?: Array<{ question: string; category?: string; role_scope?: string[] }>; count?: number }) =>
     api.put('/admin/chat-config/hot-questions', data),
-  refreshAutoHotQuestions: () => api.post('/admin/chat-config/hot-questions/refresh'),
+  refreshAutoHotQuestions: (data?: { count?: number }) => api.post('/admin/chat-config/hot-questions/refresh', data || {}),
   // 数据维护：全量重建知识图谱（Neo4j 丢失后一键重建）
   rebuildGraphs: () => api.post('/admin/rebuild-graphs'),
+  // 向量索引重建：触发重建
+  rebuildEmbeddings: () => api.post('/admin/rebuild-embeddings'),
+  // 向量索引重建：进度 / 暂停 / 历史（设计稿基础配置-重建卡）
+  getRebuildEmbeddingsStatus: () => api.get('/admin/rebuild-embeddings/status'),
+  pauseRebuildEmbeddings: () => api.post('/admin/rebuild-embeddings/pause'),
+  resumeRebuildEmbeddings: () => api.post('/admin/rebuild-embeddings/resume'),
+  getRebuildEmbeddingsHistory: (limit: number = 50) => api.get('/admin/rebuild-embeddings/history', { params: { limit } }),
+  getRebuildGraphsHistory: (limit: number = 50) => api.get('/admin/rebuild-graphs/history', { params: { limit } }),
+  // ========== 集成管理（设计稿集成管理区） ==========
+  listIntegrations: () => api.get('/admin/integrations'),
+  updateIntegration: (type: string, data: any) => api.put(`/admin/integrations/${type}`, data),
+  disconnectIntegration: (type: string) => api.post(`/admin/integrations/${type}/disconnect`),
+  syncIntegration: (type: string) => api.post(`/admin/integrations/${type}/sync`),
+  // ========== 部门组织 ==========
+  listDepartments: () => api.get('/admin/departments'),
+  createDepartment: (data: { name: string; parent_id?: string | null; leader_id?: string | null; description?: string; sort_order?: number }) =>
+    api.post('/admin/departments', data),
+  updateDepartment: (id: string, data: any) => api.put(`/admin/departments/${id}`, data),
+  deleteDepartment: (id: string) => api.delete(`/admin/departments/${id}`),
+  getDepartmentMembers: (id: string, params?: { page?: number; page_size?: number }) =>
+    api.get(`/admin/departments/${id}/members`, { params }),
+  assignDepartmentMembers: (id: string, userIds: string[]) =>
+    api.post(`/admin/departments/${id}/members`, { user_ids: userIds }),
+  removeDepartmentMember: (id: string, userId: string) =>
+    api.delete(`/admin/departments/${id}/members/${userId}`),
+  // ========== 安全策略 ==========
+  getSecurityPolicy: () => api.get('/admin/security-policy'),
+  updateSecurityPolicy: (data: any) => api.put('/admin/security-policy', data),
 };
 
 // ========== 运维管控（Ops Console）==========
@@ -384,7 +452,8 @@ export const opsApi = {
     api.get('/ops/monitoring/resources', { params }),
   getServices: () => api.get('/ops/monitoring/services'),
   getGrafanaDashboards: () => api.get('/ops/monitoring/grafana-dashboards'),
-  testAlert: () => api.post('/ops/monitoring/test-alert'),
+  testAlert: (data?: { severity?: string; title?: string; content?: string; source_service?: string }) =>
+    api.post('/ops/monitoring/test-alert', data || {}),
   // 统一告警中心
   getAlertCenter: (params?: any) => api.get('/ops/alerts/center', { params }),
   resolveAlert: (alertId: string, data: { action: string; comment?: string; labels?: Record<string, string> }) =>
@@ -396,6 +465,11 @@ export const opsApi = {
     `${API_BASE}/api/v1/ops/monitoring/services/${encodeURIComponent(serviceName)}/logs?tail=${tail}`,
   diagnoseServiceStreamUrl: (serviceName: string, tail: number = 500) =>
     `${API_BASE}/api/v1/ops/monitoring/services/${encodeURIComponent(serviceName)}/diagnose?tail=${tail}`,
+  // 结构式服务诊断 + 重启
+  getStructuredDiagnose: (serviceName: string, tail: number = 200) =>
+    api.get(`/ops/monitoring/services/${encodeURIComponent(serviceName)}/structured`, { params: { tail } }),
+  restartService: (serviceName: string) =>
+    api.post(`/ops/monitoring/services/${encodeURIComponent(serviceName)}/restart`),
   // 拓扑图 + 诊断报告
   getTopology: () => api.get('/ops/monitoring/topology'),
   generateDiagnoseReport: () => api.post('/ops/monitoring/diagnose-report'),
@@ -406,6 +480,8 @@ export const opsApi = {
   getBackupConfig: () => api.get('/ops/backup/config'),
   updateBackupConfig: (data: any) => api.put('/ops/backup/config', data),
   getBackupTables: () => api.get('/ops/backup/tables'),
+  downloadBackup: (recordId: string) =>
+    api.get(`/ops/backup/${recordId}/download`, { responseType: 'blob' }),
   // P2-37: 事件管理
   getIncidents: (params?: any) => api.get('/ops/incidents', { params }),
   getIncident: (id: string) => api.get(`/ops/incidents/${id}`),
@@ -447,11 +523,24 @@ export const opsApi = {
     `${API_BASE}/api/v1/ops/test-cases/export?format=${format}${params ? '&' + new URLSearchParams(params).toString() : ''}`,
   exportTestCases: (params?: any, format: 'json' | 'csv' = 'json') =>
     api.get('/ops/test-cases/export', { params: { ...(params || {}), format }, responseType: 'blob' }),
+  // 测试套件（后端存储，供基线配置）
+  getTestSuites: () => api.get('/ops/test-suites'),
+  createTestSuite: (data: any) => api.post('/ops/test-suites', data),
+  updateTestSuite: (id: string, data: any) => api.put(`/ops/test-suites/${id}`, data),
+  deleteTestSuite: (id: string) => api.delete(`/ops/test-suites/${id}`),
+  // 版本基线（多基线并存，互不继承历史）
+  getTestBaselines: () => api.get('/ops/test-baselines'),
+  createTestBaseline: (data: any) => api.post('/ops/test-baselines', data),
+  updateTestBaseline: (id: string, data: any) => api.put(`/ops/test-baselines/${id}`, data),
+  deleteTestBaseline: (id: string) => api.delete(`/ops/test-baselines/${id}`),
+  executeTestBaseline: (id: string) => api.post(`/ops/test-baselines/${id}/execute`),
+  getTestBaselineRuns: (id: string, params?: any) => api.get(`/ops/test-baselines/${id}/runs`, { params }),
   // 配置
   getMonitoringConfig: () => api.get('/ops/config/monitoring'),
   updateMonitoringConfig: (data: any) => api.put('/ops/config/monitoring', data),
   getPipelineConfig: () => api.get('/ops/config/pipeline'),
   updatePipelineConfig: (data: any) => api.put('/ops/config/pipeline', data),
+  getConfigList: (params?: any) => api.get('/ops/config/list', { params }),
   // Prompt 模板配置
   getPromptTemplates: () => api.get('/ops/config/prompts'),
   updatePromptTemplate: (key: string, template: string) =>
@@ -569,6 +658,7 @@ export const skillApi = {
   deleteSkill: (id: string) => api.delete(`/skill/${id}`),
   publishSkill: (id: string) => api.post(`/skill/${id}/publish`),
   unpublishSkill: (id: string) => api.post(`/skill/${id}/unpublish`),
+  installSkill: (id: string) => api.post(`/skill/${id}/install`),
   // 执行
   executeSkill: (id: string, data: { input_text: string; input_params?: Record<string, any> }) =>
     api.post(`/skill/${id}/execute`, data),
@@ -638,9 +728,30 @@ export const agentApi = {
   executeStreamUrl: () => `${API_BASE}/api/v1/agent/execute/stream`,
   execute: (data: { agent_template_id?: string; input_text: string; chat_session_id?: string; knowledge_item_ids?: string[]; attachment_ids?: string[] }) =>
     api.post('/agent/execute', data),
-  // 会话
-  listSessions: (params?: { limit?: number; offset?: number }) =>
+  // ----- 高保真整改新增 -----
+  // 收藏（toggle）
+  toggleTemplateFavorite: (templateId: string) =>
+    api.post(`/agent/templates/${templateId}/favorite`),
+  // 我的收藏列表
+  listFavoriteTemplates: () => api.get('/agent/templates/favorites'),
+  // 暂停 / 恢复
+  pauseTemplate: (templateId: string) =>
+    api.post(`/agent/templates/${templateId}/pause`),
+  resumeTemplate: (templateId: string) =>
+    api.post(`/agent/templates/${templateId}/resume`),
+  // 会话列表（增强过滤）
+  listSessions: (params?: {
+    limit?: number;
+    offset?: number;
+    template_id?: string;
+    status?: string;
+    keyword?: string;
+    days?: number;
+  }) =>
     api.get('/agent/sessions', { params }),
+  // 会话统计（会话记录 Tab 顶部 4 卡）
+  getSessionStats: (params?: { days?: number }) =>
+    api.get('/agent/sessions/stats', { params }),
   getSession: (id: string) => api.get(`/agent/sessions/${id}`),
   getSessionSteps: (id: string) => api.get(`/agent/sessions/${id}/steps`),
   cancelSession: (id: string) => api.post(`/agent/sessions/${id}/cancel`),

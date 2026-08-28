@@ -1,5 +1,6 @@
 'use client';
 import React, { useState, useEffect } from 'react';
+import { useRouter } from 'next/navigation';
 import {
   Card, Row, Col, Statistic, Button, Space, message, Modal, Input, Select,
   Tag, Empty, Spin, Switch, Dropdown, Typography, Popconfirm, Progress,
@@ -9,6 +10,7 @@ import {
   DeleteOutlined, SettingOutlined, FullscreenOutlined, MoreOutlined,
   ClockCircleOutlined, CloudServerOutlined, DatabaseOutlined,
   ApiOutlined, ThunderboltOutlined, CheckCircleOutlined, WarningOutlined,
+  BarChartOutlined,
 } from '@ant-design/icons';
 import { Line } from '@ant-design/charts';
 import { opsApi } from '@/services/api';
@@ -157,6 +159,7 @@ const WidgetCard: React.FC<{
 };
 
 export default function CustomMonitorPage() {
+  const router = useRouter();
   const [panels, setPanels] = useState<any[]>([]);
   const [activePanel, setActivePanel] = useState<any>(null);
   const [loading, setLoading] = useState(false);
@@ -285,6 +288,9 @@ export default function CustomMonitorPage() {
           自定义监控面板
         </h1>
         <Space>
+          <Button icon={<BarChartOutlined />} onClick={() => router.push('/analytics?tab=custom')}>
+            前往业务自定义看板
+          </Button>
           <Button icon={<ReloadOutlined />} onClick={loadPanels} loading={loading}>
             刷新
           </Button>

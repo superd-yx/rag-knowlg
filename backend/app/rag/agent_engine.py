@@ -793,6 +793,7 @@ class AgentOrchestrator:
                 description=template.description,
                 input_text=user_input,
                 status="pending",
+                trigger="手动",
             )
             db.add(session)
             await db.commit()

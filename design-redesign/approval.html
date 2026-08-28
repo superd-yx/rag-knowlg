@@ -8,6 +8,7 @@
     <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Noto+Serif+SC:wght@400;600;700&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap"></noscript>
   <link rel="stylesheet" href="design-system.css">
   <link rel="stylesheet" href="components.css">
+  <link rel="stylesheet" href="design-enhance.css">
   <style>
     /* ===== 审批工作台页面级样式 ===== */
 
@@ -334,6 +335,83 @@
     .btn-reject:hover { background: var(--status-error-bg); border-color: var(--status-error); }
     .btn-approve { background: var(--status-success); color: white; border-color: var(--status-success); }
     .btn-approve:hover { filter: brightness(1.1); box-shadow: var(--shadow-sm); }
+
+    /* ===== Tab 面板 ===== */
+    .tab-panel { animation: fadeIn 0.3s ease both; }
+
+    /* ===== 我的提交 / 历史筛选条 ===== */
+    .history-filters {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      margin-bottom: var(--space-4);
+      flex-wrap: wrap;
+    }
+    .history-filter-group {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+    }
+    .history-filter-label {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+      font-weight: var(--font-medium);
+      white-space: nowrap;
+    }
+    .history-filters .search-box { flex: 1; max-width: 280px; margin-left: auto; }
+    .history-filters .input[type="date"] { width: 140px; padding: var(--space-2) var(--space-3); font-size: var(--text-sm); }
+    .history-filters .select { font-size: var(--text-sm); padding: var(--space-2) var(--space-6) var(--space-2) var(--space-3); }
+
+    /* ===== 水平条形图 ===== */
+    .bar-chart { display: flex; flex-direction: column; gap: var(--space-4); }
+    .bar-chart-row { display: flex; align-items: center; gap: var(--space-3); }
+    .bar-chart-label {
+      width: 96px; flex-shrink: 0;
+      font-size: var(--text-sm); font-weight: var(--font-medium);
+      color: var(--text-secondary); white-space: nowrap;
+    }
+    .bar-chart-track {
+      flex: 1; height: 28px;
+      background: var(--bg-subtle);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+    .bar-chart-fill {
+      height: 100%; border-radius: var(--radius-sm);
+      transition: width 0.8s cubic-bezier(0.4, 0, 0.2, 1);
+    }
+    .bar-chart-value {
+      width: 90px; flex-shrink: 0;
+      display: flex; align-items: baseline; gap: var(--space-1);
+      font-variant-numeric: tabular-nums;
+    }
+    .bar-chart-value .count {
+      font-size: var(--text-md); font-weight: var(--font-semibold); color: var(--text-primary);
+    }
+    .bar-chart-value .pct {
+      font-size: var(--text-xs); color: var(--text-tertiary); font-weight: var(--font-normal);
+    }
+
+    /* ===== 趋势图图例 ===== */
+    .trend-legend { display: flex; gap: var(--space-5); margin-bottom: var(--space-3); }
+    .trend-legend-item {
+      display: flex; align-items: center; gap: var(--space-2);
+      font-size: var(--text-sm); color: var(--text-secondary); font-weight: var(--font-medium);
+    }
+    .trend-legend-dot { width: 10px; height: 10px; border-radius: var(--radius-full); flex-shrink: 0; }
+    .trend-chart-wrap { position: relative; }
+    .trend-chart-wrap svg { width: 100%; height: auto; display: block; }
+
+    /* ===== 租户申请 Tab ===== */
+    .card-sub {
+      font-size: var(--text-sm);
+      color: var(--text-tertiary);
+      margin-top: var(--space-1);
+    }
+    .pill-pending { background: rgba(183,121,31,0.12); color: #B7791F; }
+    .pill-approved { background: rgba(45,106,79,0.12); color: #2D6A4F; }
+    .pill-rejected { background: rgba(185,28,28,0.12); color: #B91C1C; }
+    .tab-panel[data-panel="tenant"] .data-table { min-width: 960px; }
   </style>
 </head>
 <body>
@@ -343,6 +421,10 @@
       <div class="sidebar-brand">
         <div class="sidebar-brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg></div>
         <span class="sidebar-brand-text">企业智能助手</span>
+
+        <button class="sidebar-collapse-btn" type="button" title="折叠/展开侧边栏" aria-label="折叠侧边栏">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+        </button>
       </div>
       <nav class="sidebar-nav">
         <div class="sidebar-group">
@@ -395,6 +477,10 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
             <span class="icon-btn-badge"></span>
           </button>
+
+          <button class="theme-toggle-btn" id="themeToggleBtn" type="button" title="切换深色/浅色模式" aria-label="切换主题">
+            <svg id="themeToggleIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
           <div class="user-avatar">
             <div class="user-avatar-img">张</div>
             <span class="user-avatar-name">张明</span>
@@ -417,12 +503,15 @@
 
         <!-- Tab 栏 -->
         <div class="tabs">
-          <div class="tab-item active">待审批<span class="tab-badge tab-badge-active">12</span></div>
-          <div class="tab-item">我的提交<span class="tab-badge tab-badge-inactive">5</span></div>
-          <div class="tab-item">审批历史</div>
-          <div class="tab-item">审批统计</div>
+          <div class="tab-item active" data-tab="pending">待审批<span class="tab-badge tab-badge-active">12</span></div>
+          <div class="tab-item" data-tab="mine">我的提交<span class="tab-badge tab-badge-inactive">5</span></div>
+          <div class="tab-item" data-tab="history">审批历史</div>
+          <div class="tab-item" data-tab="stats">审批统计</div>
+          <div class="tab-item" data-tab="tenant">租户申请</div>
         </div>
 
+        <!-- ===== Tab 1: 待审批 ===== -->
+        <div class="tab-panel" data-panel="pending">
         <!-- 审批布局：表格 + 抽屉 -->
         <div class="approval-layout">
           <!-- 表格主区 -->
@@ -685,6 +774,24 @@
                   </tbody>
                 </table>
               </div>
+              <div class="pagination">
+                <div class="pagination-info">共 <strong>23</strong> 条记录，第 <strong>1</strong> / <strong>3</strong> 页</div>
+                <div class="pagination-controls">
+                  <select class="page-size-select">
+                    <option value="10" selected>10 条/页</option>
+                    <option value="20">20 条/页</option>
+                    <option value="50">50 条/页</option>
+                  </select>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+                  <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+                  <button class="page-btn active">1</button>
+                  <button class="page-btn">2</button>
+                  <button class="page-btn">3</button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                  <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+                  <div class="page-jumper">跳至<input type="text" value="1">页</div>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -859,97 +966,876 @@
             </div>
           </aside>
         </div>
+        </div><!-- /tab-panel pending -->
 
-        <!-- ===== Tab 4: 审批统计（注释标记，不显示） =====
-        <div class="approval-stats" style="display:none;">
+        <!-- ===== Tab 2: 我的提交 ===== -->
+        <div class="tab-panel" data-panel="mine" style="display:none;">
+          <!-- 统计概览条 -->
+          <div class="stat-strip">
+            <div class="stat-compact">
+              <div class="stat-compact-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+                已提交
+              </div>
+              <div class="stat-compact-value">28<span class="stat-compact-unit"> 件</span></div>
+            </div>
+            <div class="stat-compact">
+              <div class="stat-compact-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                审批中
+              </div>
+              <div class="stat-compact-value">5<span class="stat-compact-unit"> 件</span></div>
+            </div>
+            <div class="stat-compact">
+              <div class="stat-compact-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+                已通过
+              </div>
+              <div class="stat-compact-value">21<span class="stat-compact-unit"> 件</span></div>
+            </div>
+            <div class="stat-compact">
+              <div class="stat-compact-label">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" x2="9" y1="9" y2="15"/><line x1="9" x2="15" y1="9" y2="15"/></svg>
+                已驳回
+              </div>
+              <div class="stat-compact-value">2<span class="stat-compact-unit"> 件</span></div>
+            </div>
+          </div>
+
+          <!-- 提交表格 -->
+          <div class="approval-table-card card">
+            <div class="table-toolbar">
+              <div class="table-count">共 <strong>6</strong> 条提交记录</div>
+              <div class="table-toolbar-right">
+                <button class="filter-btn">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+                  全部类型
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+                <button class="filter-btn">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" x2="4" y1="22" y2="15"/></svg>
+                  全部状态
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>类型</th>
+                    <th>标题</th>
+                    <th>审批人</th>
+                    <th>提交时间</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <!-- Row 1: 知识发布 - 审核中 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-book"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></div>
+                        <span class="type-name">知识发布</span>
+                      </div>
+                    </td>
+                    <td>客户服务话术指南 v2.1 发布申请</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-teal">李</div>
+                        <span class="applicant-name">李华</span>
+                        <span style="font-size:var(--text-xs);color:var(--text-tertiary);">主管</span>
+                      </div>
+                    </td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-21 15:00</div></td>
+                    <td><span class="tag tag-info">审核中</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看</button>
+                      <button class="row-action-btn row-action-reject"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>撤回</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 2: 技能上架 - 已通过 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-zap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg></div>
+                        <span class="type-name">技能上架</span>
+                      </div>
+                    </td>
+                    <td>报告模板填充 v3.0.0 上架审核</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-gold">王</div>
+                        <span class="applicant-name">王芳</span>
+                        <span style="font-size:var(--text-xs);color:var(--text-tertiary);">审核</span>
+                      </div>
+                    </td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-18 09:45</div></td>
+                    <td><span class="tag tag-success">已通过</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 3: Agent 部署 - 审核中 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-bot"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="10" x="3" y="11" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><line x1="8" x2="8" y1="16" y2="16"/><line x1="16" x2="16" y1="16" y2="16"/></svg></div>
+                        <span class="type-name">Agent 部署</span>
+                      </div>
+                    </td>
+                    <td>合同审核助手 测试环境部署申请</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-primary">刘</div>
+                        <span class="applicant-name">刘洋</span>
+                        <span style="font-size:var(--text-xs);color:var(--text-tertiary);">主管</span>
+                      </div>
+                    </td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-19 11:30</div></td>
+                    <td><span class="tag tag-info">审核中</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看</button>
+                      <button class="row-action-btn row-action-reject"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>撤回</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 4: 配置变更 - 已通过 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg></div>
+                        <span class="type-name">配置变更</span>
+                      </div>
+                    </td>
+                    <td>检索引擎 top_k 参数调整 (10→20)</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-teal">陈</div>
+                        <span class="applicant-name">陈静</span>
+                        <span style="font-size:var(--text-xs);color:var(--text-tertiary);">审批</span>
+                      </div>
+                    </td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-17 10:00</div></td>
+                    <td><span class="tag tag-success">已通过</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 5: 权限申请 - 已驳回 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-shield"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
+                        <span class="type-name">权限申请</span>
+                      </div>
+                    </td>
+                    <td>数据导出权限申请</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-primary">赵</div>
+                        <span class="applicant-name">赵磊</span>
+                        <span style="font-size:var(--text-xs);color:var(--text-tertiary);">主管</span>
+                      </div>
+                    </td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-15 14:20</div></td>
+                    <td><span class="tag tag-error">已驳回</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 6: 知识发布 - 已撤回 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-book"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></div>
+                        <span class="type-name">知识发布</span>
+                      </div>
+                    </td>
+                    <td>代码审查规范 v1.0 发布申请</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-gold">孙</div>
+                        <span class="applicant-name">孙伟</span>
+                        <span style="font-size:var(--text-xs);color:var(--text-tertiary);">审核</span>
+                      </div>
+                    </td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-12 16:00</div></td>
+                    <td><span class="tag tag-default">已撤回</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看</button>
+                    </div></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="pagination">
+              <div class="pagination-info">共 <strong>45</strong> 条记录，第 <strong>1</strong> / <strong>5</strong> 页</div>
+              <div class="pagination-controls">
+                <select class="page-size-select">
+                  <option value="10" selected>10 条/页</option>
+                  <option value="20">20 条/页</option>
+                  <option value="50">50 条/页</option>
+                </select>
+                <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+                <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+                <button class="page-btn active">1</button>
+                <button class="page-btn">2</button>
+                <button class="page-btn">3</button>
+                <button class="page-btn">4</button>
+                <button class="page-btn">5</button>
+                <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+                <div class="page-jumper">跳至<input type="text" value="1">页</div>
+              </div>
+            </div>
+          </div>
+        </div><!-- /tab-panel mine -->
+
+        <!-- ===== Tab 3: 审批历史 ===== -->
+        <div class="tab-panel" data-panel="history" style="display:none;">
+          <!-- 筛选条 -->
+          <div class="history-filters">
+            <div class="history-filter-group">
+              <span class="history-filter-label">日期</span>
+              <input type="date" class="input" value="2026-07-20">
+              <span style="color:var(--text-tertiary);font-size:var(--text-sm);">—</span>
+              <input type="date" class="input" value="2026-08-22">
+            </div>
+            <div class="history-filter-group">
+              <span class="history-filter-label">类型</span>
+              <select class="select">
+                <option>全部类型</option>
+                <option>知识发布</option>
+                <option>技能上架</option>
+                <option>Agent 部署</option>
+                <option>配置变更</option>
+                <option>权限申请</option>
+              </select>
+            </div>
+            <div class="history-filter-group">
+              <span class="history-filter-label">结果</span>
+              <select class="select">
+                <option>全部结果</option>
+                <option>通过</option>
+                <option>驳回</option>
+                <option>撤回</option>
+              </select>
+            </div>
+            <div class="search-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/></svg>
+              <input type="text" placeholder="搜索审批标题、申请人…">
+            </div>
+          </div>
+
+          <!-- 历史表格 -->
+          <div class="approval-table-card card">
+            <div class="table-toolbar">
+              <div class="table-count">共 <strong>8</strong> 条审批记录</div>
+              <div class="table-toolbar-right">
+                <button class="filter-btn">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+                  导出 CSV
+                </button>
+              </div>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>类型</th>
+                    <th>标题</th>
+                    <th>申请人</th>
+                    <th>审批人</th>
+                    <th>提交时间</th>
+                    <th>完成时间</th>
+                    <th>结果</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <!-- Row 1: 知识发布 - 通过 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-book"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></div>
+                        <span class="type-name">知识发布</span>
+                      </div>
+                    </td>
+                    <td>产品质量检验标准SOP v2.9</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-primary">张</div>
+                        <span class="applicant-name">张明</span>
+                      </div>
+                    </td>
+                    <td><span style="font-size:var(--text-sm);color:var(--text-secondary);">李华</span></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-10</div></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>2026-08-11</div></td>
+                    <td><span class="tag tag-success">通过</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看详情</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 2: 技能上架 - 通过 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-zap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg></div>
+                        <span class="type-name">技能上架</span>
+                      </div>
+                    </td>
+                    <td>邮件自动回复 v2.3.1</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-gold">王</div>
+                        <span class="applicant-name">王芳</span>
+                      </div>
+                    </td>
+                    <td><span style="font-size:var(--text-sm);color:var(--text-secondary);">刘洋</span></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-08</div></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>2026-08-09</div></td>
+                    <td><span class="tag tag-success">通过</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看详情</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 3: Agent 部署 - 通过 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-bot"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="10" x="3" y="11" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><line x1="8" x2="8" y1="16" y2="16"/><line x1="16" x2="16" y1="16" y2="16"/></svg></div>
+                        <span class="type-name">Agent 部署</span>
+                      </div>
+                    </td>
+                    <td>日报自动生成 生产环境部署</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-primary">刘</div>
+                        <span class="applicant-name">刘洋</span>
+                      </div>
+                    </td>
+                    <td><span style="font-size:var(--text-sm);color:var(--text-secondary);">陈静</span></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-05</div></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>2026-08-06</div></td>
+                    <td><span class="tag tag-success">通过</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看详情</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 4: 配置变更 - 通过 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg></div>
+                        <span class="type-name">配置变更</span>
+                      </div>
+                    </td>
+                    <td>向量索引重建</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-teal">陈</div>
+                        <span class="applicant-name">陈静</span>
+                      </div>
+                    </td>
+                    <td><span style="font-size:var(--text-sm);color:var(--text-secondary);">李华</span></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-03</div></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>2026-08-04</div></td>
+                    <td><span class="tag tag-success">通过</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看详情</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 5: 权限申请 - 驳回 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-shield"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div>
+                        <span class="type-name">权限申请</span>
+                      </div>
+                    </td>
+                    <td>财务数据查看权限申请</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-primary">赵</div>
+                        <span class="applicant-name">赵磊</span>
+                      </div>
+                    </td>
+                    <td><span style="font-size:var(--text-sm);color:var(--text-secondary);">孙伟</span></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-01</div></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>2026-08-02</div></td>
+                    <td><span class="tag tag-error">驳回</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看详情</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 6: 知识发布 - 通过 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-book"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></div>
+                        <span class="type-name">知识发布</span>
+                      </div>
+                    </td>
+                    <td>安全管理规定 v3.0</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-primary">张</div>
+                        <span class="applicant-name">张明</span>
+                      </div>
+                    </td>
+                    <td><span style="font-size:var(--text-sm);color:var(--text-secondary);">李华</span></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-07-28</div></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>2026-07-29</div></td>
+                    <td><span class="tag tag-success">通过</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看详情</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 7: Agent 部署 - 通过 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-bot"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="10" x="3" y="11" rx="2"/><circle cx="12" cy="5" r="2"/><path d="M12 7v4"/><line x1="8" x2="8" y1="16" y2="16"/><line x1="16" x2="16" y1="16" y2="16"/></svg></div>
+                        <span class="type-name">Agent 部署</span>
+                      </div>
+                    </td>
+                    <td>客户咨询回复 测试环境部署</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-gold">王</div>
+                        <span class="applicant-name">王芳</span>
+                      </div>
+                    </td>
+                    <td><span style="font-size:var(--text-sm);color:var(--text-secondary);">刘洋</span></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-07-25</div></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>2026-07-26</div></td>
+                    <td><span class="tag tag-success">通过</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看详情</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 8: 技能上架 - 通过 -->
+                  <tr>
+                    <td>
+                      <div class="type-cell">
+                        <div class="type-badge type-badge-zap"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg></div>
+                        <span class="type-name">技能上架</span>
+                      </div>
+                    </td>
+                    <td>PDF格式转换 v2.0.1</td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-teal">周</div>
+                        <span class="applicant-name">周婷</span>
+                      </div>
+                    </td>
+                    <td><span style="font-size:var(--text-sm);color:var(--text-secondary);">孙伟</span></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-07-20</div></td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>2026-07-21</div></td>
+                    <td><span class="tag tag-success">通过</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-detail"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>查看详情</button>
+                    </div></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="pagination">
+              <div class="pagination-info">共 <strong>189</strong> 条记录，第 <strong>1</strong> / <strong>19</strong> 页</div>
+              <div class="pagination-controls">
+                <select class="page-size-select">
+                  <option value="10" selected>10 条/页</option>
+                  <option value="20">20 条/页</option>
+                  <option value="50">50 条/页</option>
+                </select>
+                <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+                <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+                <button class="page-btn active">1</button>
+                <button class="page-btn">2</button>
+                <button class="page-btn">3</button>
+                <button class="page-btn">4</button>
+                <button class="page-btn">5</button>
+                <span class="page-ellipsis">…</span>
+                <button class="page-btn">19</button>
+                <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+                <div class="page-jumper">跳至<input type="text" value="1">页</div>
+              </div>
+            </div>
+          </div>
+        </div><!-- /tab-panel history -->
+
+        <!-- ===== Tab 4: 审批统计 ===== -->
+        <div class="tab-panel" data-panel="stats" style="display:none;">
+          <!-- 统计概览 -->
           <div class="grid grid-4 mb-6">
             <div class="stat-card">
               <div class="stat-card-label">本月审批总数</div>
-              <div class="stat-card-value">186</div>
+              <div class="stat-card-value">156</div>
               <div class="stat-card-delta up">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>
                 +12.4% 较上月
               </div>
             </div>
             <div class="stat-card">
-              <div class="stat-card-label">平均耗时</div>
-              <div class="stat-card-value">2.3<span style="font-size:var(--text-lg);color:var(--text-tertiary);">h</span></div>
-              <div class="stat-card-delta down">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 18 13.5 8.5 8.5 13.5 1 6"/><polyline points="17 18 23 18 23 12"/></svg>
-                -0.5h 较上月
-              </div>
-            </div>
-            <div class="stat-card">
               <div class="stat-card-label">通过率</div>
-              <div class="stat-card-value">87.2<span style="font-size:var(--text-lg);color:var(--text-tertiary);">%</span></div>
+              <div class="stat-card-value">94.2<span style="font-size:var(--text-lg);color:var(--text-tertiary);">%</span></div>
               <div class="stat-card-delta up">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/></svg>
                 +2.1% 较上月
               </div>
             </div>
             <div class="stat-card">
+              <div class="stat-card-label">平均耗时</div>
+              <div class="stat-card-value">2.3<span style="font-size:var(--text-lg);color:var(--text-tertiary);">h</span></div>
+              <div class="stat-card-delta" style="color:var(--status-success);">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 18 13.5 8.5 8.5 13.5 1 6"/><polyline points="17 18 23 18 23 12"/></svg>
+                -0.4h 较上月
+              </div>
+            </div>
+            <div class="stat-card">
               <div class="stat-card-label">驳回率</div>
-              <div class="stat-card-value">8.6<span style="font-size:var(--text-lg);color:var(--text-tertiary);">%</span></div>
-              <div class="stat-card-delta flat">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" x2="19" y1="12" y2="12"/></svg>
-                持平 较上月
+              <div class="stat-card-value">5.8<span style="font-size:var(--text-lg);color:var(--text-tertiary);">%</span></div>
+              <div class="stat-card-delta" style="color:var(--status-success);">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 18 13.5 8.5 8.5 13.5 1 6"/><polyline points="17 18 23 18 23 12"/></svg>
+                -1.2% 较上月
               </div>
             </div>
           </div>
 
+          <!-- 审批类型分布 -->
           <div class="card mb-6">
             <div class="card-header">
-              <div class="card-title">各类型审批数量分布</div>
+              <div class="card-title">审批类型分布</div>
             </div>
             <div class="bar-chart">
               <div class="bar-chart-row">
                 <span class="bar-chart-label">知识发布</span>
-                <div class="bar-chart-track"><div class="bar-chart-fill" style="width:72%;background:var(--status-info);"></div></div>
-                <span class="bar-chart-value">62</span>
+                <div class="bar-chart-track"><div class="bar-chart-fill" style="width:40%;background:var(--accent-primary);"></div></div>
+                <div class="bar-chart-value"><span class="count">62</span><span class="pct">40%</span></div>
               </div>
               <div class="bar-chart-row">
                 <span class="bar-chart-label">技能上架</span>
-                <div class="bar-chart-track"><div class="bar-chart-fill" style="width:55%;background:#C2680A;"></div></div>
-                <span class="bar-chart-value">48</span>
+                <div class="bar-chart-track"><div class="bar-chart-fill" style="width:22%;background:var(--accent-teal);"></div></div>
+                <div class="bar-chart-value"><span class="count">35</span><span class="pct">22%</span></div>
               </div>
               <div class="bar-chart-row">
                 <span class="bar-chart-label">Agent 部署</span>
-                <div class="bar-chart-track"><div class="bar-chart-fill" style="width:40%;background:var(--accent-teal);"></div></div>
-                <span class="bar-chart-value">34</span>
+                <div class="bar-chart-track"><div class="bar-chart-fill" style="width:18%;background:var(--accent-gold);"></div></div>
+                <div class="bar-chart-value"><span class="count">28</span><span class="pct">18%</span></div>
               </div>
               <div class="bar-chart-row">
                 <span class="bar-chart-label">配置变更</span>
-                <div class="bar-chart-track"><div class="bar-chart-fill" style="width:28%;background:#6B5B95;"></div></div>
-                <span class="bar-chart-value">24</span>
+                <div class="bar-chart-track"><div class="bar-chart-fill" style="width:12%;background:var(--status-info);"></div></div>
+                <div class="bar-chart-value"><span class="count">18</span><span class="pct">12%</span></div>
               </div>
               <div class="bar-chart-row">
                 <span class="bar-chart-label">权限申请</span>
-                <div class="bar-chart-track"><div class="bar-chart-fill" style="width:20%;background:var(--accent-gold);"></div></div>
-                <span class="bar-chart-value">18</span>
+                <div class="bar-chart-track"><div class="bar-chart-fill" style="width:8%;background:var(--text-tertiary);"></div></div>
+                <div class="bar-chart-value"><span class="count">13</span><span class="pct">8%</span></div>
               </div>
             </div>
           </div>
 
+          <!-- 近 30 天审批趋势 -->
           <div class="card">
             <div class="card-header">
               <div class="card-title">近 30 天审批趋势</div>
             </div>
-            <svg viewBox="0 0 600 200" style="width:100%;height:auto;">
-              <defs>
-                <linearGradient id="trendGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stop-color="var(--accent-primary)" stop-opacity="0.15"/>
-                  <stop offset="100%" stop-color="var(--accent-primary)" stop-opacity="0"/>
-                </linearGradient>
-              </defs>
-              <path d="M0,140 L20,120 L40,130 L60,100 L80,110 L100,80 L120,90 L140,70 L160,85 L180,60 L200,75 L220,50 L240,65 L260,45 L280,55 L300,40 L320,50 L340,35 L360,45 L380,30 L400,40 L420,25 L440,35 L460,20 L480,30 L500,15 L520,25 L540,10 L560,20 L580,5 L600,15 L600,200 L0,200 Z" fill="url(#trendGrad)"/>
-              <path d="M0,140 L20,120 L40,130 L60,100 L80,110 L100,80 L120,90 L140,70 L160,85 L180,60 L200,75 L220,50 L240,65 L260,45 L280,55 L300,40 L320,50 L340,35 L360,45 L380,30 L400,40 L420,25 L440,35 L460,20 L480,30 L500,15 L520,25 L540,10 L560,20 L580,5 L600,15" fill="none" stroke="var(--accent-primary)" stroke-width="2" stroke-linejoin="round"/>
-            </svg>
+            <div class="trend-chart-wrap">
+              <div class="trend-legend">
+                <div class="trend-legend-item"><span class="trend-legend-dot" style="background:var(--accent-primary);"></span>提交数</div>
+                <div class="trend-legend-item"><span class="trend-legend-dot" style="background:var(--accent-teal);"></span>完成数</div>
+              </div>
+              <svg viewBox="0 0 600 240" preserveAspectRatio="xMidYMid meet">
+                <defs>
+                  <linearGradient id="trendGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="#2D3B5E" stop-opacity="0.18"/>
+                    <stop offset="100%" stop-color="#2D3B5E" stop-opacity="0"/>
+                  </linearGradient>
+                </defs>
+                <!-- 水平网格线 -->
+                <line x1="40" y1="40" x2="580" y2="40" stroke="var(--border-subtle)" stroke-width="1" stroke-dasharray="3 3"/>
+                <line x1="40" y1="110" x2="580" y2="110" stroke="var(--border-subtle)" stroke-width="1" stroke-dasharray="3 3"/>
+                <line x1="40" y1="180" x2="580" y2="180" stroke="var(--border-default)" stroke-width="1"/>
+                <!-- Y 轴 -->
+                <line x1="40" y1="30" x2="40" y2="180" stroke="var(--border-default)" stroke-width="1"/>
+                <!-- Y 轴标签 -->
+                <text x="32" y="44" text-anchor="end" font-size="11" fill="var(--text-tertiary)" font-family="var(--font-mono)">10</text>
+                <text x="32" y="114" text-anchor="end" font-size="11" fill="var(--text-tertiary)" font-family="var(--font-mono)">5</text>
+                <text x="32" y="184" text-anchor="end" font-size="11" fill="var(--text-tertiary)" font-family="var(--font-mono)">0</text>
+                <!-- X 轴标签 -->
+                <text x="40" y="200" text-anchor="middle" font-size="11" fill="var(--text-tertiary)" font-family="var(--font-mono)">7/24</text>
+                <text x="170" y="200" text-anchor="middle" font-size="11" fill="var(--text-tertiary)" font-family="var(--font-mono)">7/31</text>
+                <text x="300" y="200" text-anchor="middle" font-size="11" fill="var(--text-tertiary)" font-family="var(--font-mono)">8/07</text>
+                <text x="430" y="200" text-anchor="middle" font-size="11" fill="var(--text-tertiary)" font-family="var(--font-mono)">8/14</text>
+                <text x="562" y="200" text-anchor="middle" font-size="11" fill="var(--text-tertiary)" font-family="var(--font-mono)">8/22</text>
+                <!-- 提交数面积填充 -->
+                <path d="M40,138 L58,124 L76,110 L94,124 L112,96 L130,110 L148,82 L166,96 L184,68 L202,110 L220,96 L238,82 L256,68 L274,96 L292,54 L310,82 L328,68 L346,96 L364,54 L382,82 L400,68 L418,40 L436,96 L454,54 L472,68 L490,82 L508,54 L526,68 L544,40 L562,68 L562,180 L40,180 Z" fill="url(#trendGrad)"/>
+                <!-- 提交数折线 -->
+                <path d="M40,138 L58,124 L76,110 L94,124 L112,96 L130,110 L148,82 L166,96 L184,68 L202,110 L220,96 L238,82 L256,68 L274,96 L292,54 L310,82 L328,68 L346,96 L364,54 L382,82 L400,68 L418,40 L436,96 L454,54 L472,68 L490,82 L508,54 L526,68 L544,40 L562,68" fill="none" stroke="#2D3B5E" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+                <!-- 完成数折线 -->
+                <path d="M40,152 L58,138 L76,124 L94,124 L112,110 L130,124 L148,96 L166,110 L184,82 L202,110 L220,110 L238,96 L256,82 L274,110 L292,68 L310,96 L328,82 L346,110 L364,68 L382,96 L400,82 L418,54 L436,110 L454,68 L472,82 L490,96 L508,68 L526,82 L544,54 L562,82" fill="none" stroke="#2D6A6A" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="0"/>
+                <!-- 提交数端点 -->
+                <circle cx="562" cy="68" r="3" fill="#2D3B5E"/>
+                <!-- 完成数端点 -->
+                <circle cx="562" cy="82" r="3" fill="#2D6A6A"/>
+              </svg>
+            </div>
           </div>
-        </div>
-        -->
+        </div><!-- /tab-panel stats -->
+
+        <!-- ===== Tab 5: 租户申请 ===== -->
+        <div class="tab-panel" data-panel="tenant" style="display:none;">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3>租户申请</h3>
+                <p class="card-sub">共 12 条租户权限申请</p>
+              </div>
+              <button class="btn btn-primary btn-sm">批量审批</button>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th><input type="checkbox"></th>
+                    <th>申请人</th>
+                    <th>目标租户</th>
+                    <th>申请角色</th>
+                    <th>申请理由</th>
+                    <th>申请时间</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <!-- Row 1: 待审批 -->
+                  <tr>
+                    <td><input type="checkbox"></td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-primary">王</div>
+                        <span class="applicant-name">王磊</span>
+                      </div>
+                    </td>
+                    <td>产品运营部</td>
+                    <td>运营管理员</td>
+                    <td>需要管理运营数据看板</td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-23 10:20</div></td>
+                    <td><span class="pill pill-pending">待审批</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-approve"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>通过</button>
+                      <button class="row-action-btn row-action-reject"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" x2="6" y1="6" y2="18"/><line x1="6" x2="18" y1="6" y2="18"/></svg>拒绝</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 2: 待审批 -->
+                  <tr>
+                    <td><input type="checkbox"></td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-teal">孙</div>
+                        <span class="applicant-name">孙丽</span>
+                      </div>
+                    </td>
+                    <td>客户服务部</td>
+                    <td>知识管理员</td>
+                    <td>需要维护客服知识库</td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-23 09:45</div></td>
+                    <td><span class="pill pill-pending">待审批</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-approve"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>通过</button>
+                      <button class="row-action-btn row-action-reject"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" x2="6" y1="6" y2="18"/><line x1="6" x2="18" y1="6" y2="18"/></svg>拒绝</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 3: 待审批 -->
+                  <tr>
+                    <td><input type="checkbox"></td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-gold">周</div>
+                        <span class="applicant-name">周涛</span>
+                      </div>
+                    </td>
+                    <td>供应链管理部</td>
+                    <td>普通成员</td>
+                    <td>查询供应商数据</td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-22 16:30</div></td>
+                    <td><span class="pill pill-pending">待审批</span></td>
+                    <td><div class="row-actions-cell">
+                      <button class="row-action-btn row-action-approve"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>通过</button>
+                      <button class="row-action-btn row-action-reject"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" x2="6" y1="6" y2="18"/><line x1="6" x2="18" y1="6" y2="18"/></svg>拒绝</button>
+                    </div></td>
+                  </tr>
+                  <!-- Row 4: 已通过 -->
+                  <tr>
+                    <td><input type="checkbox"></td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-primary">刘</div>
+                        <span class="applicant-name">刘洋</span>
+                      </div>
+                    </td>
+                    <td>市场部</td>
+                    <td>普通成员</td>
+                    <td>市场数据分析需求</td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-22 14:15</div></td>
+                    <td><span class="pill pill-approved">已通过</span></td>
+                    <td style="color: var(--text-tertiary);">—</td>
+                  </tr>
+                  <!-- Row 5: 已通过 -->
+                  <tr>
+                    <td><input type="checkbox"></td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-teal">陈</div>
+                        <span class="applicant-name">陈杰</span>
+                      </div>
+                    </td>
+                    <td>财务部</td>
+                    <td>普通成员</td>
+                    <td>财务报表生成</td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-21 11:00</div></td>
+                    <td><span class="pill pill-approved">已通过</span></td>
+                    <td style="color: var(--text-tertiary);">—</td>
+                  </tr>
+                  <!-- Row 6: 已拒绝 -->
+                  <tr>
+                    <td><input type="checkbox"></td>
+                    <td>
+                      <div class="applicant-cell">
+                        <div class="applicant-avatar a-gold">赵</div>
+                        <span class="applicant-name">赵敏</span>
+                      </div>
+                    </td>
+                    <td>人力资源部</td>
+                    <td>普通成员</td>
+                    <td>员工手册查询</td>
+                    <td><div class="time-cell"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>2026-08-20 17:25</div></td>
+                    <td><span class="pill pill-rejected">已拒绝</span></td>
+                    <td style="color: var(--text-tertiary);">—</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="pagination">
+              <div class="pagination-info">共 <strong>12</strong> 条记录，第 <strong>1</strong> / <strong>2</strong> 页</div>
+              <div class="pagination-controls">
+                <select class="page-size-select">
+                  <option value="10" selected>10 条/页</option>
+                  <option value="20">20 条/页</option>
+                  <option value="50">50 条/页</option>
+                </select>
+                <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m11 17-5-5 5-5"/><path d="m18 17-5-5 5-5"/></svg></button>
+                <button class="page-btn" disabled><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+                <button class="page-btn active">1</button>
+                <button class="page-btn">2</button>
+                <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+                <button class="page-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="m13 17 5-5-5-5"/><path d="m6 17 5-5-5-5"/></svg></button>
+                <div class="page-jumper">跳至<input type="text" value="1">页</div>
+              </div>
+            </div>
+          </div>
+        </div><!-- /tab-panel tenant -->
 
       </div>
     </div>
   </div>
+
+  <script>
+    /* ===== Tab 切换交互 ===== */
+    (function () {
+      var tabs = document.querySelectorAll('.tab-item');
+      var panels = document.querySelectorAll('.tab-panel');
+
+      tabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          var target = tab.dataset.tab;
+          if (!target) return;
+
+          /* 切换 Tab 激活态 + 徽章样式 */
+          tabs.forEach(function (t) {
+            t.classList.remove('active');
+            var badge = t.querySelector('.tab-badge');
+            if (badge) {
+              badge.classList.remove('tab-badge-active');
+              badge.classList.add('tab-badge-inactive');
+            }
+          });
+          tab.classList.add('active');
+          var activeBadge = tab.querySelector('.tab-badge');
+          if (activeBadge) {
+            activeBadge.classList.remove('tab-badge-inactive');
+            activeBadge.classList.add('tab-badge-active');
+          }
+
+          /* 切换面板显示 */
+          panels.forEach(function (panel) {
+            if (panel.dataset.panel === target) {
+              panel.style.display = '';
+              /* 重播淡入动画 */
+              panel.classList.remove('animate-fade-in');
+              void panel.offsetWidth;
+              panel.classList.add('animate-fade-in');
+            } else {
+              panel.style.display = 'none';
+            }
+          });
+        });
+      });
+    })();
+  </script>
+
+<script>
+(function () {
+  'use strict';
+  var sidebar = document.querySelector('.sidebar');
+  var btn = document.querySelector('.sidebar-collapse-btn');
+  if (!sidebar || !btn) return;
+  var STORAGE_KEY = 'rag-v2-sidebar-collapsed';
+  function setCollapsed(c) {
+    sidebar.classList.toggle('collapsed', c);
+    try { localStorage.setItem(STORAGE_KEY, c ? '1' : '0'); } catch (e) {}
+  }
+  btn.addEventListener('click', function () {
+    setCollapsed(!sidebar.classList.contains('collapsed'));
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === '1') setCollapsed(true);
+  } catch (e) {}
+})();
+</script>
+
+
+<script>
+(function () {
+  'use strict';
+  var btn = document.getElementById('themeToggleBtn');
+  var icon = document.getElementById('themeToggleIcon');
+  if (!btn) return;
+  var STORAGE_KEY = 'v2-theme';
+  function applyTheme(dark) {
+    document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    document.documentElement.classList.add('theme-transition');
+    setTimeout(function () { document.documentElement.classList.remove('theme-transition'); }, 350);
+    if (icon) {
+      icon.innerHTML = dark
+        ? '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2"/>'
+        : '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>';
+    }
+    btn.title = dark ? '切换浅色模式' : '切换深色模式';
+  }
+  btn.addEventListener('click', function () {
+    var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+    applyTheme(!dark);
+    try { localStorage.setItem(STORAGE_KEY, dark ? 'light' : 'dark'); } catch (e) {}
+  });
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === 'dark') applyTheme(true);
+  } catch (e) {}
+})();
+</script>
+
 </body>
 </html>
