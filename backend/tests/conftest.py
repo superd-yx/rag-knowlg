@@ -1,5 +1,7 @@
 """全局测试 fixtures"""
 import asyncio
+import os
+import subprocess
 import pytest
 import pytest_asyncio
 from httpx import AsyncClient, ASGITransport
@@ -10,15 +12,35 @@ from app.main import app
 # 测试用 SQLite 内存数据库
 TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 
+# 真实 Postgres 模式（CI）：仅当显式设置 DATABASE_URL 且 RAG_TEST_PG=1 时启用，
+# 否则默认 SQLite 保证本地/现有用例的隔离与稳定性。
+USE_PG = (
+    os.getenv("DATABASE_URL", "").startswith("postgresql")
+    and os.getenv("RAG_TEST_PG") == "1"
+)
+
+
+@pytest.fixture(scope="session", autouse=USE_PG)
+def _pg_alembic_upgrade():
+    """真实 Postgres 模式下，先在空库执行全量迁移（Alembic upgrade head）。"""
+    if USE_PG:
+        subprocess.run(["alembic", "upgrade", "head"], check=True)
+    yield
+
 
 @pytest_asyncio.fixture
 async def test_engine():
-    engine = create_async_engine(TEST_DATABASE_URL, echo=False)
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    if USE_PG:
+        # schema 由 alembic 迁移生成，不再用 Base.metadata.create_all
+        engine = create_async_engine(os.getenv("DATABASE_URL"), echo=False)
+    else:
+        engine = create_async_engine(TEST_DATABASE_URL, echo=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
     yield engine
     async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
+        if not USE_PG:
+            await conn.run_sync(Base.metadata.drop_all)
     await engine.dispose()
 
 

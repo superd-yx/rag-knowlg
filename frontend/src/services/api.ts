@@ -99,8 +99,13 @@ export const authApi = {
   uploadAvatar: (file: File) => {
     const formData = new FormData();
     formData.append('file', file);
+    // 关键：ax-form 体必须 multipart 且含 boundary。axios 1.x 若沿用实例默认
+    // Content-Type: application/json 会把 FormData 以 JSON 发送→后端 422 收不到 file。
+    // 显式置 multipart/form-data，并交由浏览器/axios 追加 boundary。
     return api.post('/auth/me/avatar', formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
+      // 关闭实例默认 JSON 序列化，原样发送 FormData，让 axios 自动补 boundary
+      transformRequest: [(data) => data],
     });
   },
   // Task 15: MFA 管理
@@ -227,7 +232,8 @@ export const chatApi = {
   deleteSession: (id: string) => api.delete(`/chat/sessions/${id}`),
   renameSession: (id: string, title: string) =>
     api.put(`/chat/sessions/${id}`, { title }),
-  getHotQuestions: () => api.get('/chat/hot-questions'),
+  getHotQuestions: (params?: { start_date?: string; end_date?: string; limit?: number }) =>
+    api.get('/chat/hot-questions', { params: params || {} }),
   getChatStreamUrl: (sessionId: string) => `${API_BASE}/api/v1/chat/sessions/${sessionId}/messages`,
   submitFeedback: (data: any) => api.post('/chat/feedback', data),
   // 上传对话附件（服务端解析，返回 attachment_id）
@@ -301,7 +307,7 @@ export const analyticsApi = {
   // B5: 扩展指标（真实 DB 数据）
   getHotKnowledge: (limit?: number) => api.get('/analytics/knowledge/hot', { params: { limit } }),
   getQualityTrend: (params?: AnalyticsTimeParams) => api.get('/analytics/quality/trend', { params }),
-  getMissedQuestions: (limit?: number) => api.get('/analytics/chat/missed', { params: { limit } }),
+  getMissedQuestions: (params?: AnalyticsTimeParams & { limit?: number }) => api.get('/analytics/chat/missed', { params }),
   getLowQualityDist: (params?: AnalyticsTimeParams) => api.get('/analytics/quality/low_dist', { params }),
   getNewUserTrend: (params?: AnalyticsTimeParams) => api.get('/analytics/users/new_trend', { params }),
   // 高保真设计稿缺失图表的补充数据集（对话来源/时长、活跃用户、时段热力、热门关键词、知识库质量排名等）
@@ -309,9 +315,9 @@ export const analyticsApi = {
   // 系统：服务调用分布 + 错误类型分布（Prometheus）
   getOpsDist: () => api.get('/analytics/ops/dist'),
   // 首 token 耗时 TOP20 排行（质量分析）
-  getTtftTop: (limit?: number) => api.get('/analytics/quality/ttft_top', { params: { limit } }),
+  getTtftTop: (params?: AnalyticsTimeParams & { limit?: number }) => api.get('/analytics/quality/ttft_top', { params }),
   // 点踩反馈意见列表（质量分析）
-  getNegativeFeedback: (limit?: number) => api.get('/analytics/feedback/negative', { params: { limit } }),
+  getNegativeFeedback: (params?: AnalyticsTimeParams & { limit?: number }) => api.get('/analytics/feedback/negative', { params }),
   // 数据导出（Excel）
   exportData: (params?: AnalyticsTimeParams & { tabs?: string }) =>
     api.get('/analytics/export', { params, responseType: 'blob' }),
@@ -501,6 +507,10 @@ export const opsApi = {
   rerunPipeline: (runId: number) => api.post(`/ops/pipeline/runs/${runId}/rerun`),
   deploy: (data: { env: string; image_tag: string }) => api.post('/ops/pipeline/deploy', data),
   getDeployHistory: (params?: any) => api.get('/ops/pipeline/deploy/history', { params }),
+  // 整改新增：DORA 四指标 / 一键回滚（回滚复用部署接口，env 固定 prod，image_tag 传上一版本）
+  getDoraMetrics: (params?: { days?: number }) => api.get('/ops/dora', { params }),
+  rollbackDeploy: (imageTag: string) =>
+    api.post('/ops/pipeline/deploy', { env: 'prod', image_tag: imageTag }),
   // 测试
   getTestRuns: (params?: any) => api.get('/ops/tests/runs', { params }),
   getTestRun: (runId: string) => api.get(`/ops/tests/runs/${runId}`),
@@ -775,6 +785,14 @@ export const agentApi = {
   // 按当前配置试运行（不落库，供新增/编辑表单保存前验证）
   testDataSourceConfig: (data: { source_type: string; config: Record<string, any>; inject?: Record<string, any> }) =>
     api.post('/agent/data-sources/test-config', data),
+  // 数据源成员权限
+  listDataSourceMembers: (id: string) => api.get(`/agent/data-sources/${id}/members`),
+  addDataSourceMember: (id: string, data: { user_id: string; role: string }) =>
+    api.post(`/agent/data-sources/${id}/members`, data),
+  updateDataSourceMemberRole: (id: string, userId: string, data: { user_id: string; role: string }) =>
+    api.put(`/agent/data-sources/${id}/members/${userId}`, data),
+  removeDataSourceMember: (id: string, userId: string) =>
+    api.delete(`/agent/data-sources/${id}/members/${userId}`),
   // docx 报告模板管理
   listDocxTemplates: () => api.get('/agent/docx-templates'),
   uploadDocxTemplate: (data: FormData) =>

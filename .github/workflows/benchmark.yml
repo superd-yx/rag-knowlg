@@ -1,0 +1,63 @@
+# 夜间性能基准 —— 不阻断主 CI，用多运行稳定值与上次基线比较，退化超阈值才告警
+name: Benchmark
+
+on:
+  schedule:
+    - cron: '0 3 * * *'   # 每天 03:00
+  workflow_dispatch:
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        ports: ['5432:5432']
+        env:
+          POSTGRES_USER: rag_user
+          POSTGRES_PASSWORD: rag_pass
+          POSTGRES_DB: rag_test
+        options: >-
+          --health-cmd "pg_isready -U rag_user"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql+asyncpg://rag_user:rag_pass@localhost:5432/rag_test
+      DB_PASSWORD: rag_pass
+      REDIS_URL: redis://localhost:6379/0
+      JWT_SECRET_KEY: ci-jwt-secret-32-bytes-minimum-ok
+      ENCRYPTION_KEY: ci-encryption-key-32-bytes-min
+      LLM_API_KEY: test-key
+      TESTING: '1'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements-dev.txt
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt
+          pip install -r backend/requirements-dev.txt
+      # 将上次基准 JSON 缓存恢复，用于与本次对比
+      - name: Restore benchmark baseline
+        uses: actions/cache/restore@v4
+        with:
+          path: backend/.benchmarks
+          key: bench-${{ github.ref }}-${{ github.run_number }}-${{ github.run_attempt }}
+          restore-keys: bench-${{ github.ref }}
+      - name: Run benchmarks
+        working-directory: backend
+        run: python -m pytest -m benchmark --benchmark-only --benchmark-autosave
+      - name: Compare with baseline & alert on regression
+        working-directory: backend
+        run: python .ci/benchmark_compare.py || exit 1
+      - name: Save benchmark baseline
+        uses: actions/cache/save@v4
+        with:
+          path: backend/.benchmarks
+          key: bench-${{ github.ref }}-${{ github.run_number }}-${{ github.run_attempt }}

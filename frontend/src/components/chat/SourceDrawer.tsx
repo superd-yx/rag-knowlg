@@ -77,15 +77,13 @@ export default function SourceDrawer({ open, source, onClose }: SourceDrawerProp
               {(source.source === 'document' || (source.source !== 'vector' && source.source !== 'keyword' && source.source !== 'qa_pair')) && <Tag style={{ fontSize: 11, margin: 0, background: 'var(--bg-subtle, #F0EFEB)', border: 'none', color: 'var(--text-secondary, #5A5A6E)', borderRadius: 'var(--radius-sm, 4px)' }}>文档检索</Tag>}
             </div>
 
-            {/* 内容片段预览 */}
+            {/* 内容片段预览（超出可竖向滚动查看剩余内容） */}
             <div style={{
               fontSize: 'var(--text-sm, 12px)',
               color: 'var(--text-secondary, #5A5A6E)',
               lineHeight: 1.5,
-              display: '-webkit-box',
-              WebkitLineClamp: 3,
-              WebkitBoxOrient: 'vertical',
-              overflow: 'hidden',
+              maxHeight: 220,
+              overflowY: 'auto',
               background: 'var(--bg-subtle, #F0EFEB)',
               borderRadius: 'var(--radius-sm, 4px)',
               padding: 'var(--space-2, 8px)',

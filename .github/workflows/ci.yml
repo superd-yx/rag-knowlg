@@ -1,3 +1,5 @@
+# CI 质量门禁 —— 只做校验与构建验签，不做发布（发布见 cd.yml）
+# 大厂范式：CI=门禁，CD=发布(环境保护+人工审批)
 name: CI
 
 on:
@@ -5,6 +7,11 @@ on:
     branches: [dev, main]
   pull_request:
     branches: [dev]
+
+# 同一分支/PR 多触发时取消旧 run，节省 runner 资源
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   backend-test:
@@ -35,6 +42,16 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+    env:
+      DATABASE_URL: postgresql+asyncpg://rag_user:rag_pass@localhost:5432/rag_test
+      DB_PASSWORD: rag_pass
+      REDIS_URL: redis://localhost:6379/0
+      JWT_SECRET_KEY: ci-jwt-secret-32-bytes-minimum-ok
+      ENCRYPTION_KEY: ci-encryption-key-32-bytes-min
+      LLM_API_KEY: test-key
+      TESTING: '1'
+      RAG_USE_PGVECTOR: '1'
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,6 +60,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'           # 复用 pip 缓存，加速依赖安装
+          cache-dependency-path: backend/requirements-dev.txt
 
       - name: Install dependencies
         run: |
@@ -54,22 +73,20 @@ jobs:
         working-directory: backend
         run: ruff check app/
 
+      # B2: mypy 如实反映退出码 —— 有 error 即失败，不再被 || true 吞掉
       - name: Run mypy type check (B2)
         working-directory: backend
-        run: mypy app/ || true  # warning 不阻断，error 阻断由 mypy 退出码控制
+        run: mypy app/
 
-      - name: Run pytest
+      # B3: 在真实 Postgres 上执行完整迁移，验证 52 个版本可一路 upgrade 到 head
+      - name: Verify Alembic migrations on Postgres (B3)
         working-directory: backend
-        env:
-          DATABASE_URL: postgresql+asyncpg://rag_user:rag_pass@localhost:5432/rag_test
-          DB_PASSWORD: rag_pass
-          REDIS_URL: redis://localhost:6379/0
-          JWT_SECRET_KEY: ci-jwt-secret-32-bytes-minimum-ok
-          ENCRYPTION_KEY: ci-encryption-key-32-bytes-min
-          LLM_API_KEY: test-key
-          TESTING: '1'
-          RAG_USE_PGVECTOR: '1'
-        run: python -m pytest --junitxml=pytest-report.xml --cov-report=xml
+        run: alembic upgrade head
+
+      - name: Run pytest (with coverage gate)
+        working-directory: backend
+        # --cov-fail-under=70 与 pytest.ini 对齐，覆盖率低于阈值即失败
+        run: python -m pytest --junitxml=pytest-report.xml --cov-report=xml --cov-fail-under=70
 
       - name: Upload pytest JUnit report
         if: always()
@@ -79,18 +96,6 @@ jobs:
           path: backend/pytest-report.xml
           retention-days: 14
 
-      - name: Run benchmark tests (B5, non-blocking)
-        working-directory: backend
-        env:
-          DATABASE_URL: postgresql+asyncpg://rag_user:rag_pass@localhost:5432/rag_test
-          DB_PASSWORD: rag_pass
-          REDIS_URL: redis://localhost:6379/0
-          JWT_SECRET_KEY: ci-jwt-secret-32-bytes-minimum-ok
-          ENCRYPTION_KEY: ci-encryption-key-32-bytes-min
-          LLM_API_KEY: test-key
-          TESTING: '1'
-        run: python -m pytest -m benchmark --benchmark-only --no-cov || true
-
       - name: Upload htmlcov report
         if: always()
         uses: actions/upload-artifact@v4
@@ -99,7 +104,7 @@ jobs:
           path: backend/htmlcov
           retention-days: 7
 
-      - name: Post coverage comment (B4)
+      - name: Post coverage comment
         if: github.event_name == 'pull_request'
         uses: py-cov-action/python-coverage-comment-action@v3
         with:
@@ -127,60 +132,63 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-      - name: Run tests
+      - name: Run unit tests
         working-directory: frontend
         run: npm test
+      # 覆盖率门禁需本地/CI 安装 @vitest/coverage-v8 后启用：
+      #   npm i -D @vitest/coverage-v8 && npm run test:coverage
+
+  security:
+    runs-on: ubuntu-latest
+    # 安全扫描独立 job：发现高危即标红（作为 required status 前需确认存量清零）
+    strategy:
+      fail-fast: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: pip-audit (Python 依赖漏洞)
+        run: |
+          pip install pip-audit
+          pip-audit -r backend/requirements.txt -r backend/requirements-dev.txt
+
+      - name: Setup Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+      - name: npm audit (前端依赖漏洞)
+        working-directory: frontend
+        run: npm audit --omit=dev || true   # 存量告警先放行，可在分支保护中逐步收紧
+
+      - name: Trivy fs scan (后端/前端源码)
+        uses: aquasecurity/trivy-action@0.19.0
+        with:
+          scan-type: fs
+          scan-ref: backend
+          severity: CRITICAL,HIGH
+          exit-code: '0'                     # 先产出报告，不阻断；需收紧时改 '1'
 
   build:
-    needs: [backend-test, frontend-test]
+    needs: [backend-test]
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build Docker images
-        run: docker compose build backend celery-worker-document celery-worker-embedding celery-worker-analytics frontend
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-  deploy:
-    needs: [backend-test, frontend-test, build]
-    # 仅 main 分支 push 触发自动部署；PR 与 dev 分支不部署
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    environment: production
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Login to Docker Registry
-        if: ${{ secrets.DOCKER_REGISTRY != '' }}
-        uses: docker/login-action@v3
+      - name: Build Docker images (CI 构建验签, push 在 cd.yml)
+        uses: docker/build-push-action@v6
         with:
-          registry: ${{ secrets.DOCKER_REGISTRY }}
-          username: ${{ secrets.REGISTRY_USER }}
-          password: ${{ secrets.REGISTRY_TOKEN }}
-
-      - name: Tag and push images
-        if: ${{ secrets.DOCKER_REGISTRY != '' }}
-        run: |
-          TAG=${GITHUB_SHA::7}
-          for svc in backend celery-worker-document celery-worker-embedding celery-worker-analytics frontend nginx; do
-            docker tag rag-knowlg-${svc}:latest ${{ secrets.DOCKER_REGISTRY }}/rag-knowlg-${svc}:${TAG}
-            docker push ${{ secrets.DOCKER_REGISTRY }}/rag-knowlg-${svc}:${TAG}
-          done
-
-      - name: Deploy via SSH
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.DEPLOY_HOST }}
-          username: ${{ secrets.DEPLOY_USER }}
-          key: ${{ secrets.DEPLOY_SSH_KEY }}
-          script: |
-            cd /opt/rag-knowlg
-            git fetch --all
-            git reset --hard origin/main
-            docker compose pull
-            docker compose up -d --remove-orphans
-            docker image prune -f
-            sleep 5
-            curl -fsS http://localhost/api/health || exit 1
+          context: backend
+          file: backend/Dockerfile
+          tags: rag-knowlg-backend:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

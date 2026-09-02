@@ -1,0 +1,102 @@
+# CD 发布工作流 —— staging(自动) → production(人工审批)
+# 大厂范式：环境级保护 + 迁移前备份 + 多服务冒烟 + 失败自动回滚
+# 镜像策略：扫描/上线前构建并推送 sha 不可变 tag 到 registry；
+#          部署在服务器用 git reset 到 main + compose 重构建（与仓库既有机制一致），
+#          原部署镜像(rag-knowlg-*) 打 latest 作为回滚锚点。
+name: CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute short sha
+        id: tag
+        run: echo "sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to Docker Registry
+        if: ${{ secrets.DOCKER_REGISTRY != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.DOCKER_REGISTRY }}
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_TOKEN }}
+
+      - name: Build & push immutable images
+        if: ${{ secrets.DOCKER_REGISTRY != '' }}
+        run: |
+          docker compose build backend celery-worker-document celery-worker-embedding celery-worker-analytics frontend nginx
+          SHA=${{ steps.tag.outputs.sha }}
+          for svc in backend celery-worker-document celery-worker-embedding celery-worker-analytics frontend nginx; do
+            docker tag rag-knowlg-${svc}:latest "${{ secrets.DOCKER_REGISTRY }}/rag-knowlg-${svc}:sha.${SHA}"
+            docker push "${{ secrets.DOCKER_REGISTRY }}/rag-knowlg-${svc}:sha.${SHA}"
+          done
+
+  deploy-staging:
+    needs: [build-push]
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Deploy staging + smoke (自动发布)
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            cd /opt/rag-knowlg
+            git fetch --all && git reset --hard origin/main
+            docker compose up -d --remove-orphans
+            sleep 8
+            ./scripts/deploy_smoke.sh || exit 1
+
+  deploy-prod:
+    needs: [build-push, deploy-staging]
+    runs-on: ubuntu-latest
+    # production 环境配置了 required reviewers，远端审批后才执行
+    environment: production
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Deploy prod (backup → migrate → smoke → rollback-on-fail)
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            set -u
+            cd /opt/rag-knowlg
+            SHA=${{ github.sha }}
+            BK=pre_${SHA}_$(date +%Y%m%d_%H%M%S).dump
+
+            # 1) 迁移前备份（用当前运行容器做全量 dump）
+            docker compose exec -T postgres pg_dump -Fc -U rag_user rag_knowlg > ./backups/${BK} \
+              && echo "backup written: backups/${BK}" || exit 1
+
+            # 2) 拉取 main 源码并重建（触发 alembic upgrade + 冒烟）
+            git fetch --all && git reset --hard origin/main
+            docker compose up -d --build --remove-orphans
+            sleep 8
+
+            # 3) 多服务健康门禁 + 冒烟
+            if ./scripts/deploy_smoke.sh; then
+              echo "SMOKE OK: ${SHA}"
+            else
+              echo "SMOKE FAILED(${SHA}) → 自动回滚"
+              ./scripts/rollback.sh
+              exit 1   # 以失败结束，触发告警/监控
+            fi

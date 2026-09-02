@@ -2,9 +2,11 @@
 FastAPI 应用入口
 """
 import asyncio
+import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from app.core.config import settings
 from app.core.database import init_db
 from app.core.logging import logger
@@ -162,3 +164,8 @@ app.include_router(skill_router, prefix="/api/v1/skill", tags=["技能市场"])
 app.include_router(agent_router, prefix="/api/v1/agent", tags=["Agent"])
 app.include_router(search_router, prefix="/api/v1/search", tags=["搜索"])
 app.include_router(notification_router, prefix="/api/v1", tags=["通知"])
+
+# 头像等上传资源的静态服务（确保目录存在）
+_avatar_dir = os.path.join(os.getcwd(), "data", "avatars")
+os.makedirs(_avatar_dir, exist_ok=True)
+app.mount("/data/avatars", StaticFiles(directory=_avatar_dir), name="avatars")

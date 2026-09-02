@@ -828,6 +828,8 @@ class SkillEngine:
 
         返回 dict: {output_text, duration_ms, tokens_used, execution_id}
         """
+        from app.metrics import inc_service
+        inc_service("技能执行")
         start_time = time.time()
         params = input_params or {}
 

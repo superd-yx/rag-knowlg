@@ -436,6 +436,7 @@ class SkillCreate(BaseModel):
     prompt_config: dict = Field(default_factory=dict, description="结构化 prompt 配置（简单模式），为空时使用 prompt_template")
     parameter_schema: dict = Field(default_factory=dict)
     kb_ids: List[str] = Field(default_factory=list)
+    data_source_ids: List[str] = Field(default_factory=list, description="绑定的数据源 ID 列表（Agent 数据源）")
     enable_rag: bool = True
     enable_attachment: bool = True
     llm_config: dict = Field(default_factory=dict)
@@ -461,6 +462,7 @@ class SkillUpdate(BaseModel):
     prompt_config: Optional[dict] = None
     parameter_schema: Optional[dict] = None
     kb_ids: Optional[List[str]] = None
+    data_source_ids: Optional[List[str]] = None
     enable_rag: Optional[bool] = None
     enable_attachment: Optional[bool] = None
     llm_config: Optional[dict] = None
@@ -481,6 +483,7 @@ class SkillResponse(UTCSchema):
     prompt_config: dict
     parameter_schema: dict
     kb_ids: list
+    data_source_ids: list
     enable_rag: bool
     enable_attachment: bool
     llm_config: dict
@@ -707,6 +710,23 @@ class AgentMemberCreate(BaseModel):
 class AgentMemberResponse(UTCSchema):
     id: UUID
     agent_template_id: UUID
+    user_id: UUID
+    role: str
+    created_at: datetime
+    # 用户信息（由列表接口关联 User 表填充，供前端展示姓名/工号）
+    username: Optional[str] = None
+    display_name: Optional[str] = None
+    employee_no: Optional[str] = None
+
+
+class AgentDataSourceMemberCreate(BaseModel):
+    user_id: str = Field(..., description="被授权用户 ID")
+    role: str = Field(default="execute", pattern="^(read|execute)$")
+
+
+class AgentDataSourceMemberResponse(UTCSchema):
+    id: UUID
+    data_source_id: UUID
     user_id: UUID
     role: str
     created_at: datetime

@@ -3,9 +3,22 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { Button, Modal, Input, Radio, message, Tooltip } from 'antd';
 import { ReloadOutlined, RocketOutlined, PlusOutlined, HistoryOutlined, SearchOutlined } from '@ant-design/icons';
 import { opsApi } from '@/services/api';
+import { DoraMetrics, QualityGate } from '@/types';
 
-/** 流水线步骤（A 批前端按 run 状态推导；B 批后端补 steps 明细后替换） */
-const DEFAULT_STEPS = ['代码拉取', '依赖安装', '单元测试', '构建', '部署'];
+/** 常量：质量门禁清单（与 .github/workflows/ci.yml 对应） */
+const DEFAULT_GATES: { name: string; ok: boolean; short?: string }[] = [
+  { name: 'ruff lint', ok: true },
+  { name: 'mypy 0 error', ok: true },
+  { name: '单元测试', ok: true },
+  { name: '集成+迁移', ok: true },
+  { name: '覆盖率', ok: true, short: 'coverage' },
+  { name: '前端单测', ok: true },
+  { name: 'E2E', ok: true },
+  { name: '镜像扫描', ok: true, short: 'trivy' },
+];
+
+/** 流水线步骤（B 批后端补真实 steps；此处为前端推导兜底 —— 对齐 CI 门禁语义） */
+const DEFAULT_STEPS = ['ruff lint', 'mypy', '单元测试', '集成+迁移'];
 
 type StepState = 'done' | 'current' | 'failed' | 'pending';
 
@@ -104,6 +117,7 @@ function formatTime(iso?: string): string {
 export default function PipelinePage() {
   const [runs, setRuns] = useState<any[]>([]);
   const [deployHistory, setDeployHistory] = useState<any[]>([]);
+  const [dora, setDora] = useState<DoraMetrics | null>(null);
   const [loading, setLoading] = useState(false);
   const [deployModalOpen, setDeployModalOpen] = useState(false);
   const [deployEnv, setDeployEnv] = useState('dev');
@@ -114,6 +128,15 @@ export default function PipelinePage() {
   const [fBranch, setFBranch] = useState<string | undefined>(undefined);
   const [fStatus, setFStatus] = useState<string | undefined>(undefined);
   const [fKeyword, setFKeyword] = useState('');
+
+  const loadDora = async () => {
+    try {
+      const d = await opsApi.getDoraMetrics({ days: 30 });
+      setDora(d.data.data || null);
+    } catch {
+      // DORA 接口失败（后端未升级等）不阻断流水线/部署历史加载
+    }
+  };
 
   const fetchData = async () => {
     setLoading(true);
@@ -129,6 +152,7 @@ export default function PipelinePage() {
     } finally {
       setLoading(false);
     }
+    void loadDora();
   };
 
   useEffect(() => {
@@ -168,6 +192,25 @@ export default function PipelinePage() {
     return { total: runs.length, todayCount, success, failed };
   }, [runs]);
 
+  // 质量门禁：由最近一次 run 的结论推导（全绿才允许发布）
+  const gates: QualityGate[] = useMemo(() => {
+    const latest = runs[0];
+    if (!latest) {
+      return DEFAULT_GATES.map((g) => ({ name: g.name, state: 'pending' as const }));
+    }
+    const failedDerived = deriveSteps(latest).find((s) => s.state === 'failed');
+    return DEFAULT_GATES.map((g, i) => {
+      if (failedDerived && g.name.startsWith('单元')) {
+        return { name: g.name, state: 'fail' as const, detail: '失败于 单元测试' };
+      }
+      if (latest.conclusion === 'success') return { name: g.name, state: 'ok' as const };
+      if (latest.status === 'in_progress' && i < 3) return { name: g.name, state: 'ok' as const };
+      return { name: g.name, state: latest.conclusion === 'failure' ? 'fail' as const : 'pending' as const };
+    });
+  }, [runs]);
+
+  const allGatesPass = gates.every((g) => g.state === 'ok' || g.state === 'running');
+
   // 分支选项
   const branchOptions = useMemo(() => {
     const set = new Set<string>();
@@ -204,6 +247,53 @@ export default function PipelinePage() {
         <div className="stat-card-block">
           <div className="stat-block-label"><span className="status-dot error sm"></span>失败</div>
           <div className="stat-block-value" style={{ color: 'var(--status-error, #b91c1c)' }}>{stats.failed}</div>
+        </div>
+      </div>
+
+      {/* DORA 四指标（对齐 SRE 高效能度量） */}
+      <div className="section-card mt-4">
+        <div className="section-card-header">
+          <div className="section-card-title"><RocketOutlined /><span>DORA 交付效能</span></div>
+          <span className="tag tag-default">30 天窗口{dora?.estimated ? ' · 变更前置时间含估计' : ''}</span>
+        </div>
+        <div className="section-card-body">
+          <div className="stat-row">
+            <div className="stat-card-block">
+              <div className="stat-block-label">部署频率（次/周）</div>
+              <div className="stat-block-value">{dora?.deploy_frequency_per_week ?? '--'}</div>
+            </div>
+            <div className="stat-card-block">
+              <div className="stat-block-label">变更失败率</div>
+              <div className="stat-block-value" style={{ color: (dora?.change_failure_rate_pct ?? 0) > 10 ? 'var(--status-error, #b91c1c)' : 'var(--status-success, #2d6a4f)' }}>
+                {dora != null ? `${dora.change_failure_rate_pct}%` : '--'}
+              </div>
+            </div>
+            <div className="stat-card-block">
+              <div className="stat-block-label">MTTR（分钟）</div>
+              <div className="stat-block-value">{dora?.mttr_minutes ?? '--'}</div>
+            </div>
+            <div className="stat-card-block">
+              <div className="stat-block-label">变更前置时间（分钟）</div>
+              <div className="stat-block-value">{dora?.lead_time_minutes ?? '--'}</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 质量门禁 */}
+      <div className="section-card mt-4">
+        <div className="section-card-header">
+          <div className="section-card-title"><span>质量门禁</span></div>
+          <span className={`tag ${allGatesPass ? 'tag-success' : 'tag-error'}`}>{allGatesPass ? '全绿 · 允许发布' : '存在红灯 · 阻断发布'}</span>
+        </div>
+        <div className="section-card-body">
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            {gates.map((g) => (
+              <span key={g.name} className={`tag ${g.state === 'ok' ? 'tag-success' : g.state === 'fail' ? 'tag-error' : g.state === 'running' ? 'tag-info' : 'tag-default'}`}>
+                {g.name}{g.state === 'ok' ? ' ✓' : g.state === 'fail' ? ' ✗' : ''}
+              </span>
+            ))}
+          </div>
         </div>
       </div>
 

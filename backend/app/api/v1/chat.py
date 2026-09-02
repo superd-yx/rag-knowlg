@@ -1491,6 +1491,8 @@ async def send_message(
     # ===== Agent 执行路径（优先级最高）=====
     # 当请求携带 agent_template_id 时，走 Agent 编排路径，跳过技能/RAG
     if data.agent_template_id:
+        user_msg.intent = "agent"
+        await db.flush()
         return await _execute_agent_in_chat(
             agent_template_id=data.agent_template_id,
             input_text=query,
@@ -1507,6 +1509,8 @@ async def send_message(
     # 场景：对话中用户说"把多文档摘要Agent的定时调度改为每周一00:00"，
     # 无 agent_template_id，命中后解析目标 Agent 与字段，校验修改权限后更新配置
     if _detect_agent_config_modify(query):
+        user_msg.intent = "config_modify"
+        await db.flush()
         return await _handle_agent_config_modify(
             query=query,
             session_id=session_id,
@@ -1559,6 +1563,8 @@ async def send_message(
                 skill_not_found_name = skill_name
 
     if skill_to_execute:
+        user_msg.intent = "skill"
+        await db.flush()
         # 技能成员权限校验：owner/admin 或成员 execute/modify 可执行；
         # marketplace/shared 保持原可见性规则；无权限返回兜底话术，不执行检索
         from app.models.skill import SkillMember as SkillMemberModel
@@ -1579,6 +1585,8 @@ async def send_message(
             if not _sm or _sm.role not in ("execute", "modify"):
                 trace.user_query = data.content
                 trace.intent = "skill_permission_denied"
+                user_msg.intent = "skill_permission_denied"
+                await db.flush()
                 async def _skill_denied_stream():
                     yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': 'skill_permission_denied'})}\n\n"
                     denied_msg = (
@@ -1688,6 +1696,8 @@ async def send_message(
     if skill_not_found_name is not None:
         skill_name = skill_not_found_name
         trace.intent = "skill_not_found"
+        user_msg.intent = "skill_not_found"
+        await db.flush()
         async def _skill_not_found_stream():
             yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': 'skill_not_found'})}\n\n"
             not_found_msg = (
@@ -1899,6 +1909,10 @@ async def send_message(
     # 设置 trace 的 user_query 和 intent（供列表页展示与筛选）
     trace.user_query = data.content
     trace.intent = intent_label
+
+    # 意图落库到 user 消息：供数据看板"热门检索关键词/意图"按 intent 聚合统计
+    user_msg.intent = intent_label
+    await db.flush()
 
     # ===== chitchat/other 链路：跳过 RAG，直接返回固定兜底话术 =====
     # INTENT_OTHER 也走兜底：other 是模糊意图，走 RAG 风险大（可能返回不相关文档），
@@ -2417,6 +2431,10 @@ async def send_message(
                 "start_line": d.get("start_line"),
                 "end_line": d.get("end_line"),
                 "source": d.get("source", "document"),
+                # 携带知识库归属，供数据看板"知识库质量排名"直接使用；
+                # 历史数据缺失时看板侧会通过 chunk_id 反查补齐
+                "kb_id": d.get("knowledge_base_id") or d.get("kb_id"),
+                "kb_name": d.get("kb_name"),
             }
         )
     if dedup_removed > 0:
@@ -2882,6 +2900,9 @@ async def get_chat_history(
 
 @router.get("/hot-questions", response_model=ApiResponse)
 async def get_hot_questions(
+    start_date: Optional[str] = Query(None, description="按该日期起统计热门话题（YYYY-MM-DD）"),
+    end_date: Optional[str] = Query(None, description="按该日期止统计热门话题（YYYY-MM-DD），含当日"),
+    limit: int = Query(10, ge=1, le=50),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -2890,18 +2911,75 @@ async def get_hot_questions(
     策略：
     - manual（默认）：管理员手动维护的 6 条
     - auto：基于近 7 天 chat_messages 统计 Top 6（由 Celery 任务定期刷新）
+    - 传入 start_date/end_date：忽略缓存与策略，直接按指定日期范围从 chat_messages 实时统计
+      （供数据看板"热门话题 TOP10"随所选时间范围展示，避免显示历史/全量数据）
 
     缓存：Redis key=chat:hot_questions:{tenant_id}，TTL=600s
     失效：管理员修改配置 / Celery 任务刷新后主动 DEL
     """
-    from app.services.hot_questions import load_hot_questions
-
-    # super_admin 走全局视角（tenant_id=None）
     tenant_id = None
     if current_user.get("role") != "super_admin":
         tid = current_user.get("tenant_id")
         if tid:
             tenant_id = uuid.UUID(tid)
+
+    # 指定日期范围：从 chat_messages 实时统计，随看板时间范围联动
+    if start_date:
+        from datetime import datetime, timedelta
+        try:
+            since = datetime.strptime(start_date, "%Y-%m-%d")
+        except Exception:
+            since = None
+        if since is not None:
+            until = None
+            if end_date:
+                try:
+                    until = datetime.strptime(end_date, "%Y-%m-%d")
+                    # 含当日，补到次日 0 点
+                    until = until + timedelta(days=1)
+                except Exception:
+                    until = None
+            range_where = [ChatMessage.role == "user", ChatMessage.created_at >= since]
+            if until is not None:
+                range_where.append(ChatMessage.created_at < until)
+            q = (
+                select(ChatMessage.content, func.count().label("cnt"))
+                .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+                .where(*range_where)
+                .group_by(ChatMessage.content)
+                .order_by(func.count().desc())
+                .limit(limit)
+            )
+            if tenant_id is not None:
+                q = q.where(ChatSession.tenant_id == tenant_id)
+            rows = (await db.execute(q)).all()
+            # 按归一化文本合并：去除空白、多余标点，避免同一问题因标点/空格差异被拆成多行
+            def _norm(q: str) -> str:
+                s = (q or "").strip().replace("\n", " ")
+                s = re.sub(r"\s+", "", s)
+                return s.strip("？?。.！!；;、，,：: ")
+            merged: dict = {}
+            for qtext, cnt in rows:
+                question = (qtext or "").strip().replace("\n", " ")
+                key = _norm(question)
+                if not question or not key:
+                    continue
+                if key in merged:
+                    merged[key]["ask_count"] += int(cnt)
+                else:
+                    merged[key] = {"question": question[:200], "ask_count": int(cnt)}
+            ranked = sorted(merged.values(), key=lambda x: x["ask_count"], reverse=True)[:limit]
+            items = []
+            for i, it in enumerate(ranked):
+                items.append({
+                    "id": f"range-{i}",
+                    "question": it["question"],
+                    "category": "统计问题",
+                    "ask_count": it["ask_count"],
+                })
+            return ApiResponse(data={"items": items})
+
+    from app.services.hot_questions import load_hot_questions
 
     user_role = current_user.get("role", "viewer")
     items = await load_hot_questions(db, tenant_id, user_role)

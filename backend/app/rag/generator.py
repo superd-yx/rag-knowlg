@@ -128,6 +128,8 @@ class ResponseGenerator:
         intent: str = "knowledge_qa",
     ) -> str:
         """基于检索上下文生成完整回复（非流式，用于离线 QA 对生成等场景）"""
+        from app.metrics import inc_service, inc_error, classify_error
+        inc_service("对话引擎")
         prompt = await self._build_prompt(query, context, history, intent=intent)
 
         if self.api_key and self._llm is not None:
@@ -136,6 +138,7 @@ class ResponseGenerator:
                 return response.content
             except Exception as e:
                 logger.warning(f"LLM 调用失败: {e}")
+                inc_error(classify_error(e))
 
         return self._fallback_response(query, context)
 

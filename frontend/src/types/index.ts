@@ -151,6 +151,31 @@ export interface ChatMessage {
   } | null;
 }
 
+// ===== 研发质量与发布看板（CI/CD 整改引入） =====
+export interface DoraMetrics {
+  window_days: number;
+  total_deploys: number;
+  deploy_frequency_per_week: number;   // 次/周
+  change_failure_rate_pct: number;     // %
+  mttr_minutes: number | null;         // 分钟
+  lead_time_minutes: number | null;    // 分钟（代理估计）
+  estimated?: boolean;
+}
+
+export interface QualityGate {
+  name: string;          // ruff / mypy / 单测 / 集成+迁移 / 覆盖率 ...
+  state: 'ok' | 'fail' | 'running' | 'pending';
+  detail?: string;
+}
+
+export type PipelineStepState = 'done' | 'current' | 'failed' | 'pending';
+
+export interface PipelineStep {
+  name: string;
+  state: PipelineStepState;
+  dur: string;
+}
+
 export interface ApprovalRequest {
   id: string;
   ticket_id?: string;  // 审批电子流 ID（含时间戳，格式 APR{YYYYMMDDHHmmss}{6位hash}）

@@ -230,6 +230,8 @@ services:
     volumes:
       - hf_cache:/data/hf_cache
       - ./backend/data/uploads:/app/data/uploads
+      # 头像目录持久化（backend 静态挂载 /data/avatars 提供访问）
+      - ./backend/data/avatars:/app/data/avatars
       # 数据库备份目录（与 celery-worker-analytics 共享，后端展示/worker 写入）
       - ./backend/backups:/app/backups
       # 运营周报目录（与 celery-worker-analytics 共享，worker 生成/后端下载）

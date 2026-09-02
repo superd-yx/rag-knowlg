@@ -854,32 +854,44 @@ async def get_hot_knowledge(
         for s in sources:
             cid = s.get("chunk_id") if isinstance(s, dict) else None
             if cid:
-                chunk_counter[cid] = chunk_counter.get(cid, 0) + 1
+                chunk_counter[str(cid)] = chunk_counter.get(str(cid), 0) + 1
 
     if not chunk_counter:
         return ApiResponse(data={"items": [], "total": 0})
 
-    # 取 TOP N chunk_id 并回查文档标题
-    top_chunks = sorted(chunk_counter.items(), key=lambda x: x[1], reverse=True)[:limit]
-    top_ids = [cid for cid, _ in top_chunks]
+    # 将 chunk 引用聚合到知识条目（knowledge item）：同一文档的多个 chunk 归并为一个条目，
+    # 避免"热门知识排行"出现同一文档多 chunk 各自计次导致重复上榜
+    kid_map: dict = {}   # chunk_id -> knowledge_id
+    title_by_kid: dict = {}
     try:
-        import uuid as _uuid
-        uuid_ids = [_uuid.UUID(str(cid)) for cid in top_ids]
+        uuid_ids = {uuid.UUID(cid) for cid in chunk_counter}
     except Exception:
-        uuid_ids = []
-
-    title_map = {}
+        uuid_ids = set()
     if uuid_ids:
         rows = await db.execute(
-            select(DocumentChunk.id, KnowledgeItem.title)
+            select(DocumentChunk.id, DocumentChunk.knowledge_id, KnowledgeItem.title)
             .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
             .where(DocumentChunk.id.in_(uuid_ids))
         )
-        title_map = {str(r[0]): r[1] for r in rows.all()}
+        for cid, kid, title in rows.all():
+            kid_map[str(cid)] = str(kid)
+            title_by_kid[str(kid)] = title
 
+    item_counter: dict = {}
+    for cid, cnt in chunk_counter.items():
+        kid = kid_map.get(cid)
+        if kid:
+            item_counter[kid] = item_counter.get(kid, 0) + cnt
+
+    # 极端兜底：若 chunk 均为非 UUID 无法归并，则退回按 chunk 统计（标题去重展示）
+    if not item_counter:
+        item_counter = chunk_counter
+        title_by_kid = {}
+
+    top_items = sorted(item_counter.items(), key=lambda x: x[1], reverse=True)[:limit]
     items = [
-        {"chunk_id": cid, "title": title_map.get(cid, "未知文档"), "ref_count": cnt}
-        for cid, cnt in top_chunks
+        {"knowledge_id": kid, "title": title_by_kid.get(kid, "未知文档"), "ref_count": cnt}
+        for kid, cnt in top_items
     ]
     result = {"items": items, "total": len(items)}
     await set_cache(result)
@@ -989,25 +1001,37 @@ async def get_quality_trend(
 @router.get("/chat/missed", response_model=ApiResponse)
 async def get_missed_questions(
     limit: int = Query(20, ge=1, le=100),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """未命中问题 TOP20：assistant 消息 sources 为空时对应的 user 问题，按问题文本聚合统计出现次数
 
     返回 TOP N 个未命中问题（按出现次数倒序），每条包含：question / count / last_seen_at
+    支持 start_date/end_date 按时间段过滤。
     """
     # 缓存检查
-    cache_key = _make_cache_key("missed_questions", limit=limit, tenant_id=str(current_user.get("tenant_id", "")))
+    cache_key = _make_cache_key("missed_questions", limit=limit, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
     cached, set_cache = await _cache_get_or_set(cache_key, ttl=600)
     if cached:
         return ApiResponse(data=cached)
+
+    since = until = None
+    if start_date or end_date:
+        since, until = _compute_range(days=30, start_date=start_date, end_date=end_date)
+    missed_where = [ChatMessage.role == "user"]
+    if since is not None:
+        missed_where.append(ChatMessage.created_at >= since)
+    if until is not None:
+        missed_where.append(ChatMessage.created_at <= until)
 
     # 取最近 N 条 user 消息（intent/attachments 用于判定来源渠道）
     user_rows = (await db.execute(
         _tenant_or_empty(
             select(ChatMessage.id, ChatMessage.content, ChatMessage.session_id, ChatMessage.intent, ChatMessage.attachments, ChatMessage.created_at)
             .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(ChatMessage.role == "user")
+            .where(*missed_where)
             .order_by(ChatMessage.created_at.desc())
             .limit(1000),
             ChatSession.tenant_id, current_user
@@ -1115,28 +1139,37 @@ async def get_low_quality_distribution(
 @router.get("/quality/ttft_top", response_model=ApiResponse)
 async def get_ttft_top(
     limit: int = Query(20, ge=1, le=100),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """首 token 耗时 TOP20 排行：返回 ttft_ms 最大的 N 条 assistant 消息及其对应 user 问题
 
     用于质量分析定位"首 token 响应最慢"的问题，便于优化检索/生成链路。
+    支持 start_date/end_date 按时间段过滤。
     """
     # 缓存检查
-    cache_key = _make_cache_key("ttft_top", limit=limit, tenant_id=str(current_user.get("tenant_id", "")))
+    cache_key = _make_cache_key("ttft_top", limit=limit, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
     cached, set_cache = await _cache_get_or_set(cache_key, ttl=600)
     if cached:
         return ApiResponse(data=cached)
+
+    since = until = None
+    if start_date or end_date:
+        since, until = _compute_range(days=30, start_date=start_date, end_date=end_date)
+    ttft_where = [ChatMessage.role == "assistant", ChatMessage.ttft_ms.isnot(None)]
+    if since is not None:
+        ttft_where.append(ChatMessage.created_at >= since)
+    if until is not None:
+        ttft_where.append(ChatMessage.created_at <= until)
 
     # 取 ttft_ms 最大的 N 条 assistant 消息
     result = await db.execute(
         _tenant_or_empty(
             select(ChatMessage.id, ChatMessage.session_id, ChatMessage.content, ChatMessage.ttft_ms, ChatMessage.latency_ms, ChatMessage.rag_ms, ChatMessage.created_at)
             .join(ChatSession, ChatMessage.session_id == ChatSession.id)
-            .where(
-                ChatMessage.role == "assistant",
-                ChatMessage.ttft_ms.isnot(None),
-            )
+            .where(*ttft_where)
             .order_by(ChatMessage.ttft_ms.desc())
             .limit(limit),
             ChatSession.tenant_id, current_user
@@ -1176,19 +1209,37 @@ async def get_ttft_top(
 @router.get("/feedback/negative", response_model=ApiResponse)
 async def get_negative_feedback(
     limit: int = Query(100, ge=1, le=500),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """点踩/反馈意见列表：返回 is_helpful=false 或带 comment/correction 的反馈明细
 
     用于数据看板展示用户对回答的不满意见与文字反馈，便于持续优化 RAG 召回质量。
+    支持 start_date/end_date 按反馈时间过滤。
     返回字段：feedback_id / message_id / is_helpful / rating / comment / correction / question / answer / user_name / created_at
     """
     # 缓存检查
-    cache_key = _make_cache_key("negative_feedback", limit=limit, tenant_id=str(current_user.get("tenant_id", "")))
+    cache_key = _make_cache_key("negative_feedback", limit=limit, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
     cached, set_cache = await _cache_get_or_set(cache_key, ttl=600)
     if cached:
         return ApiResponse(data=cached)
+
+    since = until = None
+    if start_date or end_date:
+        since, until = _compute_range(days=30, start_date=start_date, end_date=end_date)
+    neg_where = [
+        or_(
+            ChatFeedback.is_helpful == False,
+            ChatFeedback.comment.isnot(None),
+            ChatFeedback.correction.isnot(None),
+        )
+    ]
+    if since is not None:
+        neg_where.append(ChatFeedback.created_at >= since)
+    if until is not None:
+        neg_where.append(ChatFeedback.created_at <= until)
 
     # JOIN ChatFeedback + ChatMessage（取 answer）+ ChatSession + User
     feedback_user = aliased(User)
@@ -1211,13 +1262,7 @@ async def get_negative_feedback(
             .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
             .join(ChatSession, ChatMessage.session_id == ChatSession.id)
             .outerjoin(feedback_user, ChatFeedback.user_id == feedback_user.id)
-            .where(
-                or_(
-                    ChatFeedback.is_helpful == False,
-                    ChatFeedback.comment.isnot(None),
-                    ChatFeedback.correction.isnot(None),
-                )
-            )
+            .where(*neg_where)
             .order_by(ChatFeedback.created_at.desc())
             .limit(limit),
             ChatSession.tenant_id, current_user
@@ -1355,28 +1400,30 @@ async def get_extra_analytics(
 
     # 2) 对话来源分布：按渠道维度统计（智能助手/技能调用/Agent 执行/文件问答/其他）
     #    依据 user 消息的 intent（skill/agent 等，见 chat.py）与 attachments（文件问答）归类
+    #    普通问答默认 intent=knowledge_qa（亦可能有 other/chitchat），归入"智能助手"
     channel_buckets = {"智能助手": 0, "技能调用": 0, "Agent 执行": 0, "文件问答": 0, "其他": 0}
+    _GENERAL_INTENTS = ("knowledge_qa", "other", "chitchat")
     try:
         ch_query = (
-            select(ChatMessage.intent, ChatMessage.attachments, func.count())
+            select(ChatMessage.intent, ChatMessage.attachments)
             .join(ChatSession, ChatMessage.session_id == ChatSession.id)
             .where(ChatMessage.role == "user", *range_where)
-            .group_by(ChatMessage.intent, ChatMessage.attachments)
+            # 直接取 (intent, attachments) 在内存聚合，避免对 json 列做 GROUP BY：
+            # PG 的 json 类型无等值/分组运算符，而 SQLite 又不支持 JSONB cast，故不走 SQL 分组
         )
         ch_rows = (await db.execute(_tenant_or_empty(ch_query, ChatSession.tenant_id, current_user))).all()
-        for intent, atts, cnt in ch_rows:
-            cnt = int(cnt)
-            atts = atts or []
+        for intent, atts in ch_rows:
+            atts = atts if isinstance(atts, list) else (json.loads(atts) if atts else [])
             if atts:
-                channel_buckets["文件问答"] += cnt
+                channel_buckets["文件问答"] += 1
             elif intent in ("skill", "skill_not_found", "skill_permission_denied"):
-                channel_buckets["技能调用"] += cnt
+                channel_buckets["技能调用"] += 1
             elif intent == "agent":
-                channel_buckets["Agent 执行"] += cnt
-            elif not intent:
-                channel_buckets["智能助手"] += cnt
+                channel_buckets["Agent 执行"] += 1
+            elif (not intent) or intent in _GENERAL_INTENTS:
+                channel_buckets["智能助手"] += 1
             else:
-                channel_buckets["其他"] += cnt
+                channel_buckets["其他"] += 1
     except Exception:
         channel_buckets = {}
     conversation_source = [
@@ -1471,8 +1518,11 @@ async def get_extra_analytics(
             .where(ChatMessage.role == "assistant", ChatMessage.sources.isnot(None), *range_where)
         )
         kb_rows = (await db.execute(_tenant_or_empty(kbq, ChatSession.tenant_id, current_user))).all()
-        kb_ids = set()
-        hits_by_kb = {}
+        # 归一化每个引用到知识库：优先取 sources 内嵌的 kb_id；
+        # 历史数据 sources 仅含 chunk_id，缺失 kb_id 时通过 chunk_id 反查 documents_chunks → kb
+        raw_groups = {}          # key: "kb:{id}" 或 "ck:{chunk_id}" -> {"kb_id","chunk_id","lats"}
+        explicit_kb_ids = set()
+        chunk_ids = set()
         for src, lat in kb_rows:
             if not src:
                 continue
@@ -1481,18 +1531,49 @@ async def get_extra_analytics(
                 if not isinstance(s, dict):
                     continue
                 kb_id = s.get("kb_id") or s.get("knowledge_base_id") or s.get("knowledge_id")
-                if not kb_id:
+                cid = s.get("chunk_id")
+                if kb_id:
+                    key = f"kb:{str(kb_id)}"
+                    explicit_kb_ids.add(str(kb_id))
+                    raw_groups.setdefault(key, {"kb_id": str(kb_id), "chunk_id": None, "lats": []})
+                elif cid:
+                    key = f"ck:{str(cid)}"
+                    chunk_ids.add(str(cid))
+                    raw_groups.setdefault(key, {"kb_id": None, "chunk_id": str(cid), "lats": []})
+                else:
                     continue
-                kb_key = str(kb_id)
-                kb_ids.add(kb_key)
-                hits_by_kb.setdefault(kb_key, []).append(lat)
-        if kb_ids:
+                raw_groups[key]["lats"].append(lat)
+
+        name_by_id = {}
+        # 1) sources 已内嵌 kb_id → 直接取知识库名称
+        if explicit_kb_ids:
             kb_meta = (await db.execute(
-                select(KnowledgeBase.id, KnowledgeBase.name).where(KnowledgeBase.id.in_([uuid.UUID(k) for k in kb_ids if _is_uuid(k)]))
+                select(KnowledgeBase.id, KnowledgeBase.name).where(
+                    KnowledgeBase.id.in_([uuid.UUID(k) for k in explicit_kb_ids if _is_uuid(k)]))
             )).all()
-            name_by_id = {str(r[0]): r[1] for r in kb_meta}
-        else:
-            name_by_id = {}
+            for rid, rname in kb_meta:
+                name_by_id[str(rid)] = rname
+        # 2) chunk_id → kb_id/kb_name 反查（覆盖历史未带 kb 字段的 sources）
+        chunk_kb_map: dict = {}
+        if chunk_ids:
+            ck_uuid = {uuid.UUID(c) for c in chunk_ids if _is_uuid(c)}
+            if ck_uuid:
+                ck_rows = (await db.execute(
+                    select(DocumentChunk.id, KnowledgeItem.kb_id, KnowledgeBase.name)
+                    .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
+                    .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+                    .where(DocumentChunk.id.in_(ck_uuid))
+                )).all()
+                for cid, kbid, kbname in ck_rows:
+                    chunk_kb_map[str(cid)] = str(kbid)
+                    name_by_id.setdefault(str(kbid), kbname)
+
+        hits_by_kb: dict = {}
+        for key, g in raw_groups.items():
+            kb_key = g["kb_id"] or chunk_kb_map.get(g["chunk_id"]) or None
+            if not kb_key:
+                continue
+            hits_by_kb.setdefault(kb_key, []).extend(g["lats"])
         # 全局采纳率（helpful 反馈占比）作为各 KB 采纳率近似
         adopt_total = (await db.execute(
             _tenant_or_empty(
@@ -1575,47 +1656,86 @@ async def get_ops_distribution(
         except Exception:
             return []
 
-    # 1) 服务调用分布：按请求路径聚合（5 分钟速率）
+    from app.metrics import ENGINE_LABELS, ERROR_CAUSE_LABELS
+
+    # 1) 服务调用分布：优先统计应用级 rag_service_calls_total（对话/检索/入库/向量/技能/Agent 6 维），
+    #    未采集时回退按 http_requests_total 的路径映射到 6 大引擎，保证面板有数据
     service_dist = []
     try:
-        svc_result = await _q(
-            'topk(10, sum by (path) (rate(http_requests_total[5m])))'
-        )
+        svc_result = await _q('sum by (engine) (rag_service_calls_total)')
+        buckets = {e: 0.0 for e in ENGINE_LABELS}
+        has_svc = False
         for item in svc_result:
-            metric = item.get("metric", {})
+            eng = str(item.get("metric", {}).get("engine", ""))
             try:
-                value = float(item.get("value", [0, 0])[1])
+                v = float(item.get("value", [0, 0])[1])
             except (ValueError, TypeError, IndexError):
-                value = 0.0
-            path = metric.get("path") or metric.get("handler") or "unknown"
-            service_dist.append({"service": path, "count": round(value, 2)})
+                v = 0.0
+            if eng and eng in buckets:
+                buckets[eng] += v
+                has_svc = True
+        if not has_svc:
+            _PATH_ENGINE = [
+                ("/api/v1/chat", "对话引擎"),
+                ("/api/v1/search", "检索引擎"),
+                ("/api/v1/knowledge/retri", "检索引擎"),
+                ("/api/v1/knowledge/search", "检索引擎"),
+                ("/api/v1/skill", "技能执行"),
+                ("/api/v1/agent", "Agent调度"),
+                ("/api/v1/knowledge", "知识入库"),
+            ]
+            http_result = await _q('sum by (handler) (http_requests_total)')
+            for item in http_result:
+                path = str(item.get("metric", {}).get("handler", "") or item.get("metric", {}).get("path", ""))
+                try:
+                    v = float(item.get("value", [0, 0])[1])
+                except (ValueError, TypeError, IndexError):
+                    v = 0.0
+                for part, eng in _PATH_ENGINE:
+                    if part in path:
+                        buckets[eng] += v
+                        break
+        service_dist = [{"service": k, "count": round(v, 2)} for k, v in buckets.items() if v > 0]
         service_dist.sort(key=lambda x: x["count"], reverse=True)
     except Exception:
         service_dist = []
 
-    # 2) 错误类型分布：按业务归因分类（超时/参数校验/权限不足/服务不可用/其他）
+    # 2) 错误类型分布：优先应用级 rag_errors_total（API超时/数据库连接失败/向量检索失败/服务不可用/权限不足/其他），
+    #    未采集时按 HTTP 状态码回退归因
     error_types = []
     try:
-        err_result = await _q(
-            'sum by (status) (rate(http_requests_total[5m]))'
-        )
-        buckets = {"超时": 0.0, "参数校验失败": 0.0, "权限不足": 0.0, "服务不可用": 0.0, "其他": 0.0}
-        _ATTRIBUTION_MAP = {
-            "408": "超时", "504": "超时",
-            "400": "参数校验失败", "422": "参数校验失败",
-            "401": "权限不足", "403": "权限不足",
-            "500": "服务不可用", "502": "服务不可用", "503": "服务不可用",
-        }
-        for item in err_result:
+        cause_result = await _q('sum by (cause) (rag_errors_total)')
+        ebuckets = {c: 0.0 for c in ERROR_CAUSE_LABELS}
+        has_err = False
+        for item in cause_result:
+            cause = str(item.get("metric", {}).get("cause", ""))
             try:
-                value = float(item.get("value", [0, 0])[1])
+                v = float(item.get("value", [0, 0])[1])
             except (ValueError, TypeError, IndexError):
-                continue
-            status = str(item.get("metric", {}).get("status", ""))
-            buckets[_ATTRIBUTION_MAP.get(status, "其他")] += value
+                v = 0.0
+            if cause and cause in ebuckets:
+                ebuckets[cause] += v
+                has_err = True
+        if not has_err:
+            _STATUS_CAUSE = {
+                "408": "API超时", "504": "API超时",
+                "500": "服务不可用", "502": "服务不可用", "503": "服务不可用",
+                "401": "权限不足", "403": "权限不足",
+            }
+            status_result = await _q('sum by (status) (http_requests_total)')
+            for item in status_result:
+                try:
+                    v = float(item.get("value", [0, 0])[1])
+                except (ValueError, TypeError, IndexError):
+                    continue
+                status = str(item.get("metric", {}).get("status", ""))
+                # 仅归类 4xx/5xx 错误，成功流量(2xx/3xx)不进入错误分布
+                if status[:1] not in ("4", "5"):
+                    continue
+                ebuckets[_STATUS_CAUSE.get(status, "其他")] = ebuckets.get(_STATUS_CAUSE.get(status, "其他"), 0.0) + v
         error_types = [
             {"type": k, "count": round(v, 2)}
-            for k, v in buckets.items() if v > 0
+            for k, v in ebuckets.items() if v > 0
         ]
     except Exception:
         error_types = []

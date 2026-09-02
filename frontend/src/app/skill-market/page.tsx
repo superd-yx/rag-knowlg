@@ -15,8 +15,9 @@ import {
   HeartOutlined, HeartFilled, SettingOutlined, DownloadOutlined,
   TeamOutlined, CloudUploadOutlined, CloudDownloadOutlined,
   ArrowUpOutlined, ArrowDownOutlined, FolderViewOutlined, FormOutlined,
+  DatabaseOutlined,
 } from '@ant-design/icons';
-import { skillApi, knowledgeApi } from '@/services/api';
+import { skillApi, knowledgeApi, agentApi } from '@/services/api';
 import {
   SkillTemplate, Skill, SkillExecution, SkillCategory, SkillDraft,
   SKILL_CATEGORY_LABELS, SKILL_CATEGORY_COLORS,
@@ -29,6 +30,7 @@ import CategorySelect from '@/components/skill/CategorySelect';
 import { showErrorMessage } from '@/utils/errorMessage';
 import EmptyGuide from '@/components/common/EmptyGuide';
 import MemberPermissionModal, { MemberItem } from '@/components/common/MemberPermissionModal';
+import DataSourceManagerModal from '@/components/agent/DataSourceManagerModal';
 import dayjs from 'dayjs';
 
 const { TextArea } = Input;
@@ -74,6 +76,8 @@ const KB_STRATEGY_LABELS: Record<string, string> = {
 
 export default function SkillMarketPage() {
   const [activeTab, setActiveTab] = useState('market');
+  // 数据源管理弹窗（复用 agent 数据源管理）
+  const [dsManagerOpen, setDsManagerOpen] = useState(false);
   // 数据
   const [marketSkills, setMarketSkills] = useState<Skill[]>([]);
   const [mySkills, setMySkills] = useState<Skill[]>([]);
@@ -81,6 +85,8 @@ export default function SkillMarketPage() {
   const [executions, setExecutions] = useState<SkillExecution[]>([]);
   const [categories, setCategories] = useState<SkillCategory[]>([]);
   const [knowledgeBases, setKnowledgeBases] = useState<Array<{ id: string; name: string }>>([]);
+  // 可选绑定的 Agent 数据源（技能配置）
+  const [dataSources, setDataSources] = useState<any[]>([]);
   // 加载状态
   const [marketLoading, setMarketLoading] = useState(false);
   const [myLoading, setMyLoading] = useState(false);
@@ -191,6 +197,7 @@ export default function SkillMarketPage() {
     Promise.allSettled([
       loadCategories(),
       loadKnowledgeBases(),
+      loadDataSourcesForSkill(),
       loadFavorites(),
       loadMarketSkills(),
       loadMySkills(),
@@ -212,6 +219,18 @@ export default function SkillMarketPage() {
       setKnowledgeBases((res.data.data.items || []).map((kb: any) => ({ id: kb.id, name: kb.name })));
     } catch {}
   };
+
+  const loadDataSourcesForSkill = async () => {
+    try {
+      const res = await agentApi.listDataSources();
+      setDataSources(res.data || []);
+    } catch { setDataSources([]); }
+  };
+
+  const dataSourceOptions = useMemo(
+    () => dataSources.map((d: any) => ({ value: d.id, label: `${d.display_name}（${d.source_type}）` })),
+    [dataSources]
+  );
 
   const loadMarketSkills = async () => {
     setMarketLoading(true);
@@ -442,6 +461,7 @@ export default function SkillMarketPage() {
       visibility: 'private',
       output_format: 'markdown',
       kb_ids: [],
+      data_source_ids: [],
       parameter_schema: {},
       llm_config: {},
       prompt_template: '你是企业知识库助手，请根据以下输入完成任务：\n\n用户输入：{{ input_text }}\n\n{{ rag_context }}\n\n请按需求输出结果：',
@@ -524,6 +544,7 @@ export default function SkillMarketPage() {
       prompt_template: skill.prompt_template,
       prompt_config: skill.prompt_config || {},
       kb_ids: skill.kb_ids,
+      data_source_ids: (skill as any).data_source_ids || [],
       enable_rag: skill.enable_rag,
       enable_attachment: skill.enable_attachment,
       visibility: skill.visibility,
@@ -1256,6 +1277,7 @@ export default function SkillMarketPage() {
                   <Space>
                     <Button type="primary" icon={<PlusOutlined />} onClick={handleOpenCreateSkill}>创建技能</Button>
                     <Button icon={<ThunderboltOutlined />} onClick={handleOpenAIGen}>AI 生成</Button>
+                    <Button icon={<DatabaseOutlined />} onClick={() => setDsManagerOpen(true)}>数据源</Button>
                   </Space>
                 </div>
                 {selectedIds.size > 0 && (
@@ -1662,6 +1684,15 @@ export default function SkillMarketPage() {
               placeholder="选择知识库（可选）"
               options={knowledgeBases.map(kb => ({ value: kb.id, label: kb.name }))}
               optionFilterProp="label"
+            />
+          </Form.Item>
+          <Form.Item name="data_source_ids" label="绑定数据源" tooltip="技能执行时可访问的 Agent 数据源（白名单成员制；配置后仅成员可调用）">
+            <Select
+              mode="multiple"
+              placeholder="选择数据源（可选）"
+              options={dataSourceOptions}
+              optionFilterProp="label"
+              notFoundContent={null}
             />
           </Form.Item>
           <Row gutter={16}>
@@ -2141,6 +2172,9 @@ export default function SkillMarketPage() {
           )}
         </Spin>
       </Modal>
+
+      {/* 数据源管理（复用 agent 数据源管理，含成员权限） */}
+      <DataSourceManagerModal open={dsManagerOpen} onClose={() => setDsManagerOpen(false)} />
     </div>
   );
 }

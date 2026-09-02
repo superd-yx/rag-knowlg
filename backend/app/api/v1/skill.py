@@ -718,6 +718,7 @@ async def create_skill(
         prompt_config=data.prompt_config,
         parameter_schema=data.parameter_schema,
         kb_ids=data.kb_ids,
+        data_source_ids=data.data_source_ids,
         enable_rag=data.enable_rag,
         enable_attachment=data.enable_attachment,
         llm_config=data.llm_config,
@@ -830,8 +831,8 @@ async def update_skill(
 
     # 按字段更新（仅非 None 值）
     update_fields = ["display_name", "description", "icon", "prompt_template",
-                     "prompt_config", "parameter_schema", "kb_ids", "enable_rag",
-                     "enable_attachment", "llm_config", "output_format", "visibility", "status"]
+                     "prompt_config", "parameter_schema", "kb_ids", "data_source_ids",
+                     "enable_rag", "enable_attachment", "llm_config", "output_format", "visibility", "status"]
     for field in update_fields:
         value = getattr(data, field)
         if value is not None:

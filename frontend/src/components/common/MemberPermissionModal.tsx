@@ -41,6 +41,8 @@ interface MemberPermissionModalProps {
   subtitle?: string;
   members: MemberItem[];
   loading?: boolean;
+  // 可选角色列表（默认 read/modify/execute）；数据源等仅支持 read/execute 时传入
+  roleOptions?: { value: string; label: string }[];
   onClose: () => void;
   onAdd: (userId: string, role: string) => Promise<void>;
   onUpdateRole: (userId: string, role: string) => Promise<void>;
@@ -72,11 +74,13 @@ export default function MemberPermissionModal({
   subtitle,
   members,
   loading,
+  roleOptions,
   onClose,
   onAdd,
   onUpdateRole,
   onRemove,
 }: MemberPermissionModalProps) {
+  const roles = roleOptions || ROLE_OPTIONS;
   const [selectedUser, setSelectedUser] = useState<string | undefined>();
   const [role, setRole] = useState('execute');
   const [adding, setAdding] = useState(false);
@@ -158,7 +162,7 @@ export default function MemberPermissionModal({
             value={role}
             onChange={setRole}
             style={{ width: 100 }}
-            options={ROLE_OPTIONS}
+            options={roles}
           />
           <Button type="primary" icon={<UserAddOutlined />} onClick={handleAdd} loading={adding}>
             添加
@@ -212,7 +216,7 @@ export default function MemberPermissionModal({
                       color={ROLE_TAG_COLORS[m.role] || 'default'}
                       style={{ borderRadius: 10, marginRight: 0, flexShrink: 0 }}
                     >
-                      {ROLE_OPTIONS.find((r) => r.value === m.role)?.label || m.role}
+                      {roles.find((r) => r.value === m.role)?.label || m.role}
                     </Tag>
                   </Tooltip>
                   <Select
@@ -221,7 +225,7 @@ export default function MemberPermissionModal({
                     loading={roleUpdatingId === m.user_id}
                     disabled={roleUpdatingId === m.user_id}
                     onChange={(v) => handleRoleChange(m.user_id, v)}
-                    options={ROLE_OPTIONS}
+                    options={roles}
                     style={{ width: 86, flexShrink: 0 }}
                     suffixIcon={<SwapOutlined />}
                   />

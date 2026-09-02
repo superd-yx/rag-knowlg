@@ -141,6 +141,8 @@ class HybridRetriever:
         - super_admin：无过滤
         - 普通 user：源头按 tenant_id 过滤，enrichment 后按 KB 成员资格过滤 confidential/secret
         """
+        from app.metrics import inc_service
+        inc_service("检索引擎")
         self._reset_trace()
 
         # A4: 构造权限过滤条件
@@ -648,6 +650,8 @@ class HybridRetriever:
         A4: 支持 filter_expr 参数进行密级权限过滤（传入 Milvus expr）。
         注：embedding 已由 retrieve() 上层测量，本方法不再重复测量。
         """
+        from app.metrics import inc_service
+        inc_service("向量库")
         try:
             # embedding 模型未加载时返回零向量，跳过向量检索避免无意义召回
             if query_embedding is None:

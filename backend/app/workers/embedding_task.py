@@ -35,6 +35,8 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
     indexed/approved 时跳过（内容未变，避免审批通过后重复向量化）；
     force=True：跳过哈希比对强制执行（索引重建/全量重向量场景）。
     """
+    from app.metrics import inc_service
+    inc_service("知识入库")
     logger.info(f"开始向量化: {knowledge_id}, 指定切片数: {len(chunk_ids) if chunk_ids else 0}")
     item_id = _to_uuid(knowledge_id)
     try:

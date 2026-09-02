@@ -32,6 +32,10 @@ export default function ProfilePage() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [avatarUrl, setAvatarUrl] = useState<string>('');
+  const [avatarVersion, setAvatarVersion] = useState(0);
+  const avatarDisplaySrc = avatarUrl
+    ? `${avatarUrl}${avatarUrl.includes('?') ? '&' : '?'}v=${avatarVersion}`
+    : undefined;
   const [form] = Form.useForm();
   const [mfaEnabled, setMfaEnabled] = useState(false);
   // Task 15: 启用 MFA 流程状态
@@ -123,8 +127,10 @@ export default function ProfilePage() {
     }
     try {
       const res = await authApi.uploadAvatar(file);
-      setAvatarUrl(res.data?.data?.avatar_url || '');
-      if (user) setUser({ ...user, avatar: res.data?.data?.avatar_url || user.avatar });
+      const url = res.data?.data?.avatar || res.data?.data?.avatar_url || '';
+      setAvatarUrl(url);
+      setAvatarVersion((v) => v + 1); // 同名文件缓存击穿，上传后立即刷新
+      if (user) setUser({ ...user, avatar: url || user.avatar });
       message.success('头像已更新');
     } catch (err: any) {
       message.error(err.response?.data?.detail || '头像上传失败');
@@ -287,7 +293,7 @@ export default function ProfilePage() {
               </Space>
             )} style={{ marginBottom: 16 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 24 }}>
-                <Avatar size={72} src={avatarUrl || null} icon={!avatarUrl ? <UserOutlined /> : undefined}
+                <Avatar size={72} src={avatarDisplaySrc} icon={!avatarUrl ? <UserOutlined /> : undefined}
                   style={{ background: 'var(--accent-primary, #2D3B5E)' }} />
                 <Upload showUploadList={false} beforeUpload={beforeUpload} accept="image/png,image/jpeg">
                   <Button icon={<UploadOutlined />}>上传头像</Button>

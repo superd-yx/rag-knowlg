@@ -27,7 +27,7 @@ from app.core.logging import logger
 from app.core.config import settings
 from app.core.database import async_session_factory
 from app.models.agent import AgentTemplate, AgentSession, AgentStep
-from app.models.skill import Skill
+from app.models.skill import Skill, SkillTemplate
 from app.rag.skill_engine import skill_engine, SkillProgressEvent
 
 
@@ -392,9 +392,34 @@ class ToolOrchestrator:
                 result = await db.execute(q)
                 skill = result.scalar_one_or_none()
 
+                # 兜底：未发布技能实例时，回退到系统技能模板（skill_templates）并按模板实例化可执行技能
+                if not skill:
+                    tpl_q = select(SkillTemplate).where(
+                        SkillTemplate.name == skill_name,
+                        SkillTemplate.status == "published",
+                    )
+                    tpl = (await db.execute(tpl_q)).scalar_one_or_none()
+                    if tpl:
+                        skill = Skill(
+                            skill_name=tpl.name,
+                            display_name=tpl.display_name,
+                            description=tpl.description,
+                            icon=tpl.icon,
+                            category=tpl.category,
+                            prompt_template=tpl.prompt_template,
+                            prompt_config=tpl.prompt_config,
+                            parameter_schema=tpl.parameter_schema,
+                            kb_ids=[],
+                            data_source_ids=[],
+                            enable_rag=tpl.enable_rag,
+                            enable_attachment=tpl.enable_attachment,
+                            llm_config=tpl.llm_config,
+                            output_format=tpl.output_format,
+                        )
+
             skill_desc = skill.skill_name if skill else (skill_id or skill_name)
             if not skill:
-                return f"[技能 {skill_desc} 不存在或未发布]"
+                raise ValueError(f"技能 {skill_desc} 不存在或未发布")
 
             # 构建增强输入：RAG 上下文 + 用户输入
             enhanced_input = input_text
@@ -650,6 +675,8 @@ class AgentOrchestrator:
         attachment_texts: Optional[List[str]] = None,
     ) -> AsyncGenerator[Union[str, AgentProgressEvent], None]:
         """Agent 流式执行主流程"""
+        from app.metrics import inc_service
+        inc_service("Agent调度")
         start_time = time.time()
 
         # 1. 创建 Agent 会话

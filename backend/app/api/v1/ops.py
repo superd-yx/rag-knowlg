@@ -1584,6 +1584,63 @@ async def deploy_history(
     })
 
 
+@router.get("/dora", response_model=ApiResponse)
+async def dora_metrics(
+    days: int = Query(30, ge=7, le=180),
+    current_user: dict = Depends(PermissionChecker(["ops:view"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """DORA 四指标（对齐 SRE 高效能度量）
+
+    数据源：ops_deploy_history 部署记录。窗口默认 30 天。
+    - 部署频率(次/周)   = 成功部署数 / 窗口周数
+    - 变更失败率(%)     = 失败数 / (成功+失败)
+    - MTTR(分钟)        = 相邻「失败→成功」部署的间隔均值（恢复时长）
+    - 变更前置时间(分钟) = 成功部署平均耗时（无提交→发布数据时作为代理估计，estimated=true）
+    """
+    window_start = datetime.utcnow() - timedelta(days=days)
+    rows = (
+        await db.execute(
+            select(DeployHistory)
+            .where(DeployHistory.started_at >= window_start)
+            .order_by(DeployHistory.started_at.asc())
+        )
+    ).scalars().all()
+
+    success = [r for r in rows if r.status == "success"]
+    failed = [r for r in rows if r.status == "failed"]
+    total = len(rows)
+
+    weeks = days / 7.0
+    deploy_freq = round(len(success) / weeks, 2) if weeks else 0.0
+    change_failure_rate = round(len(failed) / total * 100, 2) if total else 0.0
+
+    # MTTR：相邻「失败后成功」记录的时间间隔均值（分钟）
+    mttr_pairs = []
+    for i in range(1, len(rows)):
+        if rows[i - 1].status == "failed" and rows[i].status == "success":
+            if rows[i - 1].started_at and rows[i].started_at:
+                mttr_pairs.append((rows[i].started_at - rows[i - 1].started_at).total_seconds() / 60)
+    mttr = round(sum(mttr_pairs) / len(mttr_pairs), 1) if mttr_pairs else None
+
+    # 变更前置时间：用成功部署的平均耗时作为代理估计
+    durs = [
+        (r.finished_at - r.started_at).total_seconds() / 60
+        for r in success if r.started_at and r.finished_at
+    ]
+    lead_time = round(sum(durs) / len(durs), 1) if durs else None
+
+    return ApiResponse(data={
+        "window_days": days,
+        "total_deploys": total,
+        "deploy_frequency_per_week": deploy_freq,
+        "change_failure_rate_pct": change_failure_rate,
+        "mttr_minutes": mttr,
+        "lead_time_minutes": lead_time,
+        "estimated": True,   # lead_time 为代理估计，待接入提交→发布数据后替换
+    })
+
+
 # ==================== 3.1.3 自动化测试接口 ====================
 
 

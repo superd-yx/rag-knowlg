@@ -102,7 +102,7 @@ export default function CustomDashboardTab({ timeRange, refreshKey }: { timeRang
           analyticsApi.getChat(params),
           analyticsApi.getKnowledge(params),
           analyticsApi.getHotKnowledge(10),
-          analyticsApi.getMissedQuestions(10),
+          analyticsApi.getMissedQuestions({ ...params, limit: 10 }),
         ]);
         setData({
           overview: ov.data?.data || null,

@@ -74,6 +74,8 @@ class Skill(Base):
     parameter_schema: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     # 绑定的知识库 ID 列表 ["uuid1","uuid2"]
     kb_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    # 绑定的数据源 ID 列表 ["uuid1","uuid2"]（Agent 数据源）
+    data_source_ids: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     enable_rag: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     enable_attachment: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     llm_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)

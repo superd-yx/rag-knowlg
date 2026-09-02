@@ -16,6 +16,7 @@ import {
   DatabaseOutlined, FileWordOutlined, UploadOutlined, DownloadOutlined,
   CloudServerOutlined, ApiOutlined, TableOutlined, ReloadOutlined, ThunderboltOutlined,
   StarOutlined, ClockCircleOutlined, TeamOutlined, SettingOutlined,
+  RightOutlined,
 } from '@ant-design/icons';
 import { agentApi, skillApi, knowledgeApi } from '@/services/api';
 import {
@@ -214,6 +215,16 @@ export default function AgentMarketPage() {
   const [members, setMembers] = useState<MemberItem[]>([]);
   const [memberModalOpen, setMemberModalOpen] = useState(false);
   const [memberTemplate, setMemberTemplate] = useState<AgentTemplate | null>(null);
+  // 只读详情抽屉（v2 设计稿完整五块：执行流程/数据源/模板/调度）
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [detailTemplate, setDetailTemplate] = useState<AgentTemplate | null>(null);
+  // 详情抽屉：最近一次会话的详细步骤（含耗时/输出，用于"做了什么+耗时"描述）
+  const [detailSteps, setDetailSteps] = useState<any[]>([]);
+  const [detailStepsLoading, setDetailStepsLoading] = useState(false);
+  // 详情抽屉：输出模板真实预览（previewDocxTemplate 解析文本）
+  const [detailPreview, setDetailPreview] = useState('');
+  const [detailPreviewLoading, setDetailPreviewLoading] = useState(false);
+  const [detailPreviewError, setDetailPreviewError] = useState(false);
   // 数据源 + docx 模板（Agent 报告生成）
   const [dataSources, setDataSources] = useState<AgentDataSource[]>([]);
   const [docxTemplates, setDocxTemplates] = useState<AgentDocxTemplate[]>([]);
@@ -227,6 +238,10 @@ export default function AgentMarketPage() {
   const [dsTestTarget, setDsTestTarget] = useState<AgentDataSource | null>(null);
   const [dsTestResult, setDsTestResult] = useState<string>('');
   const [dsTestLoading, setDsTestLoading] = useState(false);
+  // 数据源成员权限（白名单：配置成员后仅成员可访问并调用）
+  const [dsMemberOpen, setDsMemberOpen] = useState(false);
+  const [dsMemberTarget, setDsMemberTarget] = useState<AgentDataSource | null>(null);
+  const [dsMembers, setDsMembers] = useState<MemberItem[]>([]);
   // 新增/编辑表单内「试运行」（保存前验证当前配置）
   const [dsFormTestResult, setDsFormTestResult] = useState<string>('');
   const [dsFormTestLoading, setDsFormTestLoading] = useState(false);
@@ -455,6 +470,19 @@ export default function AgentMarketPage() {
     loadSessions();
     loadSessionStats();
   }, [loadStats, loadMarketTemplates, loadMyTemplates, loadAllTemplates, loadSessions, loadSessionStats]);
+
+  // P2：卡片实时步骤进度轮询——当存在运行中的 Agent 时，周期性刷新市场/我的列表以推进卡片 step-flow
+  const pollingRunningRef = useRef(false);
+  pollingRunningRef.current = [...marketTemplates, ...myTemplates].some(t => t.latest_status === 'running');
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (pollingRunningRef.current) {
+        loadMarketTemplates();
+        loadMyTemplates();
+      }
+    }, 4000);
+    return () => window.clearInterval(id);
+  }, [loadMarketTemplates, loadMyTemplates]);
 
   // ====== 统计 ======
   const statsData = useMemo(() => {
@@ -758,6 +786,57 @@ export default function AgentMarketPage() {
     }
   };
 
+  // 卡片「详情」：按设计稿 btn-text → 打开只读详情抽屉（执行流程/数据源/模板/调度）
+  const renderDetailButton = (template: AgentTemplate) => (
+    <Button
+      key="detail"
+      size="small"
+      type="text"
+      icon={<RightOutlined />}
+      iconPosition="end"
+      onClick={() => handleOpenDetail(template)}
+      className="agent-detail-btn"
+    >
+      详情
+    </Button>
+  );
+
+  // 打开只读详情抽屉（对齐设计稿五块；并拉取最近会话步骤与输出模板真实预览）
+  const handleOpenDetail = (template: AgentTemplate) => {
+    setDetailTemplate(template);
+    setDetailOpen(true);
+    if (dataSources.length === 0) loadDataSources();
+    if (docxTemplates.length === 0) loadDocxTemplates();
+    // ① 最近一次会话的详细步骤（含耗时/输出）
+    setDetailStepsLoading(true);
+    setDetailSteps([]);
+    (async () => {
+      try {
+        const sessRes = await agentApi.listSessions({ template_id: template.id, limit: 1 });
+        const sess = (sessRes.data || [])[0];
+        if (sess) {
+          const stepRes = await agentApi.getSessionSteps(sess.id);
+          setDetailSteps(stepRes.data || []);
+        }
+      } catch { /* 忽略：无可展示时使用 card recent_steps 兜底 */ }
+      finally { setDetailStepsLoading(false); }
+    })();
+    // ② 输出模板真实预览（取第一个 docx 模板的解析文本）
+    setDetailPreviewLoading(true);
+    setDetailPreview('');
+    setDetailPreviewError(false);
+    (async () => {
+      const tplId = template.docx_template_ids?.[0];
+      if (!tplId) { setDetailPreviewLoading(false); return; }
+      try {
+        const res = await agentApi.previewDocxTemplate(tplId);
+        const data = res.data?.data || res.data || {};
+        setDetailPreview(data.content || '');
+      } catch { setDetailPreviewError(true); }
+      finally { setDetailPreviewLoading(false); }
+    })();
+  };
+
   // 打开配置抽屉（聚合：详情+编辑+上架下架+删除+成员）
   const handleOpenConfig = (template: AgentTemplate) => {
     setConfigTemplate(template);
@@ -1030,6 +1109,39 @@ export default function AgentMarketPage() {
     setDsTestTarget(ds);
     setDsTestResult('');
     setDsTestModalOpen(true);
+  };
+
+  // ====== 数据源成员权限 ======
+  const openDsMember = async (ds: AgentDataSource) => {
+    setDsMemberTarget(ds);
+    setDsMemberOpen(true);
+    try {
+      const res = await agentApi.listDataSourceMembers(ds.id);
+      setDsMembers(res.data || []);
+    } catch (e: any) {
+      showErrorMessage(e, '加载数据源成员失败');
+      setDsMembers([]);
+    }
+  };
+  const reloadDsMembers = async () => {
+    if (!dsMemberTarget) return;
+    const res = await agentApi.listDataSourceMembers(dsMemberTarget.id);
+    setDsMembers(res.data || []);
+  };
+  const handleDsAddMember = async (userId: string, role: string) => {
+    if (!dsMemberTarget) return;
+    await agentApi.addDataSourceMember(dsMemberTarget.id, { user_id: userId, role });
+    await reloadDsMembers();
+  };
+  const handleDsUpdateMemberRole = async (userId: string, role: string) => {
+    if (!dsMemberTarget) return;
+    await agentApi.updateDataSourceMemberRole(dsMemberTarget.id, userId, { user_id: userId, role });
+    await reloadDsMembers();
+  };
+  const handleDsRemoveMember = async (userId: string) => {
+    if (!dsMemberTarget) return;
+    await agentApi.removeDataSourceMember(dsMemberTarget.id, userId);
+    await reloadDsMembers();
   };
 
   const runDsTest = async () => {
@@ -1426,35 +1538,163 @@ export default function AgentMarketPage() {
     return <span className="agent-status idle"><span className="agent-status-dot" />空闲</span>;
   };
   // 执行流程水平步骤预览
+  const stepIconFor = (state: string) => {
+    if (state === 'done') return <CheckCircleOutlined />;
+    if (state === 'active') return <LoadingOutlined className="agent-step-loading" />;
+    if (state === 'failed') return <CloseCircleOutlined />;
+    return null; // pending：空心圆点，不打勾
+  };
+
   const renderStepFlow = (t: AgentTemplate) => {
     const steps = (t.recent_steps && t.recent_steps.length > 0)
       ? t.recent_steps
-      : ((t.plan_template?.steps as any[]) || []).map((s: any) => ({ step_name: s.step_name || s.step_name || '步骤', status: 'pending' }));
+      : ((t.plan_template?.steps as any[]) || []).map((s: any) => ({ step_name: s.step_name || '步骤', status: 'pending' }));
     if (steps.length === 0) return null;
     const doneCount = steps.filter(s => s.status === 'success' || s.status === 'completed').length;
+    const failedCount = steps.filter(s => s.status === 'failed' || s.status === 'error').length;
     const inFlight = steps.some(s => s.status === 'running' || s.status === 'active');
     // 展示进度：done 数 + （正在执行则 +1 active）
     const progress = inFlight ? doneCount + 1 : doneCount;
-    const statusFor = (s: any, idx: number) => {
+    const statusFor = (s: any) => {
       if (s.status === 'success' || s.status === 'completed') return 'done';
       if (s.status === 'running' || s.status === 'active') return 'active';
+      if (s.status === 'failed' || s.status === 'error') return 'failed';
       return 'pending';
     };
+    let titleText: string;
+    if (inFlight) {
+      titleText = `进度 ${Math.min(progress, steps.length)}/${steps.length}`;
+    } else if (doneCount === 0 && failedCount === 0) {
+      titleText = `未开始 0/${steps.length}`;
+    } else {
+      titleText = failedCount > 0 && doneCount === 0
+        ? `失败 ${Math.min(failedCount, steps.length)}/${steps.length}`
+        : `已完成 ${Math.min(doneCount, steps.length)}/${steps.length}`;
+    }
     return (
       <div>
-        <div className="step-flow-title">执行流程 · 进度 {Math.min(progress, steps.length)}/{steps.length}</div>
+        <div className="step-flow-title">
+          <ExperimentOutlined /> 执行流程 · {titleText}
+        </div>
         <div className="step-flow">
           {steps.map((s, idx) => (
             <React.Fragment key={idx}>
-              <span className={`step-node ${statusFor(s, idx)}`} title={s.step_name}>
-                <span className="step-ico">{statusFor(s, idx) === 'done' ? <CheckCircleOutlined /> : statusFor(s, idx) === 'active' ? <LoadingOutlined /> : <AppstoreOutlined />}</span>
-                {s.step_name}
-              </span>
+              <div className={`step-node ${statusFor(s)}`} title={s.step_name}>
+                <div className="step-node-circle">{stepIconFor(statusFor(s))}</div>
+                <div className="step-node-label">{s.step_name}</div>
+              </div>
               {idx < steps.length - 1 && <span className="step-arrow">›</span>}
             </React.Fragment>
           ))}
         </div>
       </div>
+    );
+  };
+  // 详情抽屉：纵向执行流程（对齐设计稿 vflow）
+  // 中文总结"做了什么"：按工具类型 + 步骤实际内容生成一句描述
+  const stepActionPhrase = (s: any, inputText?: string) => {
+    const tt = s.tool_type || '';
+    const name = (s.step_name || '').trim();
+    const input = (inputText || '').trim();
+    const out = (s.output_text || '').trim();
+    switch (tt) {
+      case 'data_source':
+        return '从数据源拉取数据并执行查询' + (input ? `（${input.slice(0, 30)}）` : '');
+      case 'rag_search':
+        return '在知识库中检索相关条目并召回上下文' + (input ? `（基于「${input.slice(0, 24)}」）` : '');
+      case 'prompt_skill':
+        return input ? `调用技能执行「${input.slice(0, 24)}」` : '调用技能执行处理并输出结果';
+      case 'docx_render':
+        return '基于分析结果套用输出模板生成结构化报告';
+      case 'function':
+        return name ? `执行函数「${name}」` : '执行函数调用';
+      default:
+        return name ? name : '执行处理步骤';
+    }
+  };
+  const drawStepDesc = (s: any) => {
+    const parts: string[] = [stepActionPhrase(s)];
+    if (typeof s.duration_ms === 'number') parts.push(`耗时 ${(s.duration_ms / 1000).toFixed(1)}s`);
+    const stable = parts.join(' · ');
+    const out = (s.output_text || '').trim();
+    return { stable, out };
+  };
+  const DrawerStepFlow = ({ template, stepsOverride }: { template: AgentTemplate; stepsOverride?: any[] }) => {
+    const steps = (stepsOverride && stepsOverride.length > 0)
+      ? stepsOverride
+      : (template.recent_steps && template.recent_steps.length > 0
+        ? template.recent_steps
+        : ((template.plan_template?.steps as any[]) || []).map((s: any) => ({ step_name: s.step_name || '步骤', status: 'pending' })));
+    if (steps.length === 0) return <Text type="secondary" style={{ fontSize: 13 }}>暂无执行步骤记录</Text>;
+    const sv = (s: any) => (s.status === 'success' || s.status === 'completed' ? 'done'
+      : (s.status === 'running' || s.status === 'active' ? 'active'
+        : (s.status === 'failed' || s.status === 'error' ? 'failed' : 'pending')));
+    const labelMap: Record<string, string> = { done: '已完成', active: '进行中', pending: '待执行', failed: '失败' };
+    return (
+      <Spin spinning={detailStepsLoading}>
+        <div className="agent-vflow">
+          {steps.map((s, idx) => {
+            const st = sv(s);
+            const last = idx === steps.length - 1;
+            const { stable, out } = drawStepDesc(s);
+            return (
+              <div className="agent-vflow-node" key={idx}>
+                <div className="agent-vflow-node-left">
+                  <div className={`agent-vflow-node-circle ${st}`}>{stepIconFor(st)}</div>
+                  {!last && <div className="agent-vflow-line" />}
+                </div>
+                <div className="agent-vflow-node-content">
+                  <div className="agent-vflow-step-title">
+                    {s.step_name}
+                    <span className={`agent-vflow-step-status ${st}`}> · {labelMap[st]}</span>
+                  </div>
+                  {stable && <div className="agent-vflow-step-desc">{stable}</div>}
+                  {out && (
+                    <div className="agent-vflow-step-output" title={out}>
+                      <Text type="secondary" style={{ fontSize: 11 }}>{out}</Text>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </Spin>
+    );
+  };
+  // 详情抽屉：调度配置（只读呈现，设计稿 schedule-config）
+  const DrawerSchedule = ({ schedule }: { schedule?: AgentTemplate['schedule'] }) => {
+    if (!schedule || schedule.type === undefined) {
+      return (
+        <>
+          <div className="agent-sched-field">
+            <span className="agent-sched-label">调度状态</span>
+            <span className="agent-sched-value off">未设置 · 实时执行</span>
+          </div>
+        </>
+      );
+    }
+    const t = schedule.type;
+    const weekNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+    const cycleLabel = t === 'daily' ? `每天 ${schedule.time || '00:00'}`
+      : t === 'weekly' ? `每周 ${weekNames[Number(schedule.weekday ?? 0)] || ''} ${schedule.time || '00:00'}`
+      : t === 'monthly' ? `每月 ${schedule.day_of_month ?? 1} 日 ${schedule.time || '00:00'}`
+      : '实时';
+    return (
+      <>
+        <div className="agent-sched-field">
+          <span className="agent-sched-label">执行周期</span>
+          <span className="agent-sched-value">{cycleLabel}</span>
+        </div>
+        <div className="agent-sched-field">
+          <span className="agent-sched-label">调度状态</span>
+          <span className="agent-sched-value">{schedule.enabled === false ? '已关闭' : '已开启'}</span>
+        </div>
+        <div className="agent-sched-field">
+          <span className="agent-sched-label">下次执行</span>
+          <span className="agent-sched-value">{t === 'daily' ? '每日 ' + (schedule.time || '00:00') : '(按周期自动触发)'}</span>
+        </div>
+      </>
     );
   };
   // 数据源药丸（优先用后端下发的名称，缺省时用前端数据源列表兜底）
@@ -1568,7 +1808,12 @@ export default function AgentMarketPage() {
                 <span className="agent-version">v{template.version}</span>
               </div>
               {showStatus ? (
-                <div style={{ marginTop: 4 }}>{agentStatusBadge(template)}</div>
+                <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  {agentStatusBadge(template)}
+                  {template.status === 'published' && (
+                    <span className="agent-status-list-tag"><CheckCircleOutlined /> 已上架</span>
+                  )}
+                </div>
               ) : (
                 <div style={{ marginTop: 4 }}>
                   <Tag color={taskTypeColor(template.task_type)} style={{ borderRadius: 10, margin: 0 }}>
@@ -1723,6 +1968,7 @@ export default function AgentMarketPage() {
                       {filteredMarketTemplates.map(t => renderAgentCard(t, [
                         <Button key="use" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecute(t)}>使用</Button>,
                         <Button key="config" size="small" icon={<EditOutlined />} onClick={() => handleOpenConfig(t)}>配置</Button>,
+                        renderDetailButton(t),
                       ]))}
                     </Row>
                   )}
@@ -1782,6 +2028,7 @@ export default function AgentMarketPage() {
                           {isAgentRunning(t) ? '停止' : '执行'}
                         </Button>,
                         <Button key="config" size="small" icon={<EditOutlined />} onClick={() => handleOpenConfig(t)}>配置</Button>,
+                        renderDetailButton(t),
                         <Button key="log" size="small" icon={<HistoryOutlined />} onClick={() => handleViewLogs(t)}>查看日志</Button>,
                       ], true))}
                     </Row>
@@ -1808,6 +2055,8 @@ export default function AgentMarketPage() {
                     <Row gutter={[24, 24]}>
                       {favorites.map(t => renderAgentCard(t, [
                         <Button key="unfav" size="small" icon={<StarOutlined />} onClick={() => handleToggleFavorite(t)}>取消收藏</Button>,
+                        <Button key="config" size="small" icon={<EditOutlined />} onClick={() => handleOpenConfig(t)}>配置</Button>,
+                        renderDetailButton(t),
                         <Button key="use-fav" type="primary" size="small" icon={<PlayCircleOutlined />} onClick={() => handleOpenExecConfirm(t)}>使用</Button>,
                       ]))}
                     </Row>
@@ -2497,6 +2746,110 @@ export default function AgentMarketPage() {
         )}
       </Drawer>
 
+      {/* ====== 只读详情抽屉（v2 设计稿：执行流程 / 数据源配置 / 输出模板预览 / Docx上传 / 调度配置） ====== */}
+      <Drawer
+        title={detailTemplate?.display_name ? `Agent 详情：${detailTemplate.display_name}` : 'Agent 详情'}
+        open={detailOpen}
+        onClose={() => setDetailOpen(false)}
+        width={480}
+        destroyOnClose
+      >
+        {detailTemplate && <>
+          {/* 执行流程（纵向 · 含做了什么+耗时） */}
+          <section className="agent-drawer-section">
+            <div className="agent-drawer-section-title"><ExperimentOutlined /> 执行流程</div>
+            <DrawerStepFlow template={detailTemplate} stepsOverride={detailSteps} />
+          </section>
+
+          {/* 数据源配置 */}
+          <section className="agent-drawer-section">
+            <div className="agent-drawer-section-title"><DatabaseOutlined /> 数据源配置</div>
+            {(detailTemplate.data_source_ids && detailTemplate.data_source_ids.length > 0) ? (
+              detailTemplate.data_source_ids.map(dsId => {
+                const ds = dataSources.find(d => d.id === dsId);
+                if (!ds) return (
+                  <div key={dsId} className="agent-ds-row">
+                    <div className="agent-ds-icon"><DatabaseOutlined /></div>
+                    <div className="agent-ds-body"><div className="agent-ds-name">{dsId}</div></div>
+                  </div>
+                );
+                return (
+                  <div key={dsId} className="agent-ds-row">
+                    <div className="agent-ds-icon"><DatabaseOutlined /></div>
+                    <div className="agent-ds-body">
+                      <div className="agent-ds-name">{ds.display_name || ds.name}</div>
+                      <div className="agent-ds-path">{ds.source_type} · {ds.description || '（无说明）'}</div>
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <Text type="secondary" style={{ fontSize: 13 }}>该 Agent 未绑定数据源</Text>
+            )}
+          </section>
+
+          {/* 输出模板预览（真实解析文本） */}
+          <section className="agent-drawer-section">
+            <div className="agent-drawer-section-title"><FileWordOutlined /> 输出模板预览</div>
+            <div className="agent-tpl-preview">
+              <div className="agent-tpl-preview-head">
+                <div className="agent-tpl-preview-name">
+                  {detailTemplate.docx_template_ids && detailTemplate.docx_template_ids.length > 0
+                    ? (docxTemplates.find(t => t.id === detailTemplate.docx_template_ids![0])?.display_name || '输出模板')
+                    : '暂无输出模板'}
+                </div>
+                <Tag color="geekblue" style={{ borderRadius: 6 }}>DOCX</Tag>
+              </div>
+              <Spin spinning={detailPreviewLoading}>
+                <div className="agent-tpl-preview-body">
+                  {detailPreviewLoading ? (
+                    <Text type="secondary" style={{ fontSize: 13 }}>加载模板内容…</Text>
+                  ) : detailTemplate.docx_template_ids && detailTemplate.docx_template_ids.length > 0 ? (
+                    detailPreview
+                      ? <pre className="agent-tpl-preview-text" title={detailPreview}>{detailPreview}</pre>
+                      : (detailPreviewError
+                        ? <Text type="secondary" style={{ fontSize: 13 }}>模板内容加载失败</Text>
+                        : <Text type="secondary" style={{ fontSize: 13 }}>模板内容为空</Text>)
+                  ) : (
+                    <Text type="secondary" style={{ fontSize: 13 }}>未配置输出模板，无法预览</Text>
+                  )}
+                </div>
+              </Spin>
+            </div>
+          </section>
+
+          {/* Docx 模板 + 上传 */}
+          <section className="agent-drawer-section">
+            <div className="agent-drawer-section-title"><FileWordOutlined /> Docx 模板</div>
+            {docxTemplates.length > 0 ? (
+              <div>
+                {docxTemplates.map(tpl => {
+                  const selected = detailTemplate.docx_template_ids?.includes(tpl.id);
+                  return (
+                    <div key={tpl.id} className="agent-ds-row">
+                      <div className="agent-ds-icon"><FileWordOutlined /></div>
+                      <div className="agent-ds-body">
+                        <div className="agent-ds-name">{tpl.display_name || tpl.name}</div>
+                        <div className="agent-ds-path">v{tpl.version}{selected ? ' · 已选用' : ''}</div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <Text type="secondary" style={{ fontSize: 13 }}>未上传 Docx 模板</Text>
+            )}
+            <Button icon={<UploadOutlined />} style={{ marginTop: 12 }} onClick={openTplManager}>上传新模板</Button>
+          </section>
+
+          {/* 调度配置 */}
+          <section className="agent-drawer-section">
+            <div className="agent-drawer-section-title"><ClockCircleOutlined /> 调度配置</div>
+            <DrawerSchedule schedule={detailTemplate.schedule} />
+          </section>
+        </>}
+      </Drawer>
+
       {/* ====== 执行前确认 Modal：展示当前配置详情，最后确认后直接执行 ====== */}
       <Modal
         title={execConfirmTemplate?.display_name ? `确认执行：${execConfirmTemplate.display_name}` : '确认执行'}
@@ -2761,17 +3114,31 @@ export default function AgentMarketPage() {
             { title: '类型', dataIndex: 'source_type', width: 150,
               render: (v) => <Tag color={SOURCE_TYPE_COLOR[v] || 'default'} style={{ borderRadius: 10 }}>{SOURCE_TYPE_LABELS[v] || v}</Tag> },
             { title: '说明', dataIndex: 'description', ellipsis: true },
-            { title: '操作', key: 'actions', width: 220,
+            { title: '操作', key: 'actions', width: 280,
               render: (_, r) => (
                 <Space size={0}>
                   <Button size="small" type="link" onClick={() => handleDsEdit(r)}>编辑</Button>
                   <Button size="small" type="link" onClick={() => openDsTest(r)}>试运行</Button>
+                  <Button size="small" type="link" icon={<TeamOutlined />} onClick={() => openDsMember(r)}>成员</Button>
                   <Button size="small" type="link" danger onClick={() => handleDsDelete(r)}>删除</Button>
                 </Space>
               ) },
           ]}
         />
       </Modal>
+
+      {/* 数据源成员权限 Modal */}
+      <MemberPermissionModal
+        open={dsMemberOpen}
+        title="数据源成员"
+        subtitle={dsMemberTarget ? `数据源「${dsMemberTarget.display_name}」：配置成员后仅成员可访问并调用` : undefined}
+        members={dsMembers}
+        roleOptions={[{ value: 'read', label: '只读' }, { value: 'execute', label: '执行' }]}
+        onClose={() => setDsMemberOpen(false)}
+        onAdd={handleDsAddMember}
+        onUpdateRole={handleDsUpdateMemberRole}
+        onRemove={handleDsRemoveMember}
+      />
 
       {/* 数据源编辑/新增 Modal */}
       <Modal

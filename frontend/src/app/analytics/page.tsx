@@ -607,9 +607,9 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
         const [ov, ch, hq, qt, mq, extra] = await Promise.all([
           analyticsApi.getOverview(timeParams),
           analyticsApi.getChat(timeParams),
-          chatApi.getHotQuestions(),
+          chatApi.getHotQuestions({ start_date: timeParams.start_date, end_date: timeParams.end_date, limit: 10 }),
           analyticsApi.getQualityTrend(timeParams),
-          analyticsApi.getMissedQuestions(20),
+          analyticsApi.getMissedQuestions({ ...timeParams, limit: 20 }),
           analyticsApi.getExtra(timeParams),
         ]);
         setOverview(ov.data.data);
@@ -877,8 +877,8 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
           analyticsApi.getQuality(timeParams),
           analyticsApi.getQualityTrend(timeParams),
           analyticsApi.getLowQualityDist(timeParams),
-          analyticsApi.getTtftTop(20),
-          analyticsApi.getNegativeFeedback(100),
+          analyticsApi.getTtftTop({ ...timeParams, limit: 20 }),
+          analyticsApi.getNegativeFeedback({ ...timeParams, limit: 100 }),
           analyticsApi.getExtra(timeParams),
         ]);
         setOverview(ov.data.data);

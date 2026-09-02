@@ -102,6 +102,11 @@ export default function DashboardLayout({ children, themeWrapper }: {
   // 为「运维管控 / 系统管理」注入点击跳转（平级叶子项直接走 Menu onClick，无需额外处理）
   const sidebarMenuItems = menuItems;
   const avatarText = (user?.display_name || user?.username || 'U').charAt(0).toUpperCase();
+  // 头像同名文件会被浏览器缓存，用版本号做缓存击穿，上传后实时刷新
+  const [avatarVersion, setAvatarVersion] = useState(0);
+  const avatarSrc = user?.avatar
+    ? `${user.avatar}${user.avatar.includes('?') ? '&' : '?'}v=${avatarVersion}`
+    : undefined;
 
   useEffect(() => {
     const token = localStorage.getItem('access_token');
@@ -151,6 +156,7 @@ export default function DashboardLayout({ children, themeWrapper }: {
       if (user) {
         setUser({ ...user, avatar: newAvatar });
       }
+      setAvatarVersion((v) => v + 1); // 缓存击穿，立即刷新头像显示
       message.success('头像上传成功');
     } catch (err: any) {
       showErrorMessage(err, '头像上传失败');
@@ -220,7 +226,7 @@ export default function DashboardLayout({ children, themeWrapper }: {
           {collapsed ? (
             <Tooltip title={user?.display_name || user?.username}>
               <div style={{ display: 'flex', justifyContent: 'center' }}>
-                <Avatar size={32} src={user?.avatar || undefined} style={{ background: 'var(--brand, #4B3FE3)' }}>{avatarText}</Avatar>
+                <Avatar size={32} src={avatarSrc} style={{ background: 'var(--brand, #4B3FE3)' }}>{avatarText}</Avatar>
               </div>
             </Tooltip>
           ) : (
@@ -232,7 +238,7 @@ export default function DashboardLayout({ children, themeWrapper }: {
                 </span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px', borderRadius: 8, marginTop: 2 }} onClick={() => router.push('/profile')}>
-                <Avatar size={30} src={user?.avatar || undefined} icon={<UserOutlined />} style={{ background: 'var(--brand, #4B3FE3)' }} />
+                <Avatar size={30} src={avatarSrc} icon={<UserOutlined />} style={{ background: 'var(--brand, #4B3FE3)' }} />
                 <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary, #1A1A2E)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     {user?.display_name || user?.username || '用户'}
@@ -324,7 +330,7 @@ export default function DashboardLayout({ children, themeWrapper }: {
         footer={null}
       >
         <div style={{ marginBottom: 24, textAlign: 'center' }}>
-          <Avatar size={80} src={user?.avatar || undefined} icon={<UserOutlined />} />
+          <Avatar size={80} src={avatarSrc} icon={<UserOutlined />} />
           <div style={{ marginTop: 12 }}>
             <Upload
               showUploadList={false}

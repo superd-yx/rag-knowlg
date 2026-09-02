@@ -246,6 +246,26 @@ class AgentDataSource(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
+class AgentDataSourceMember(Base):
+    """数据源成员权限：数据源可执行访问的成员白名单。
+
+    设计：数据源默认"租户内开放"；一旦添加成员，则只有 owner/全局管理员 +
+    该白名单成员可调用（Agent 执行）。role: read | execute（execute 隐含访问能力）。
+    """
+    __tablename__ = "agent_data_sources_members"
+    __table_args__ = (
+        UniqueConstraint("data_source_id", "user_id", name="uq_data_source_member"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    data_source_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("agent_data_sources.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    role: Mapped[str] = mapped_column(String(20), default="execute", nullable=False)  # read|execute
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+
 class AgentDocxTemplate(Base):
     """Agent docx 报告模板（用户上传，含 docxtpl 占位符）"""
     __tablename__ = "agent_docx_templates"

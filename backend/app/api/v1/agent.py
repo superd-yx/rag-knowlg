@@ -22,7 +22,7 @@ from app.core.database import get_db
 from app.core.security import get_current_user, PermissionChecker
 from app.models.agent import (
     AgentTemplate, AgentSession, AgentStep, AgentRating, AgentMember, AgentTaskType,
-    AgentDataSource, AgentDocxTemplate, AgentReportArtifact, AgentFavorite,
+    AgentDataSource, AgentDataSourceMember, AgentDocxTemplate, AgentReportArtifact, AgentFavorite,
 )
 from app.models.user import User
 from app.schemas import (
@@ -36,6 +36,7 @@ from app.schemas import (
     AgentSessionCompareRequest,
     AgentDataSourceCreate, AgentDataSourceUpdate, AgentDataSourceResponse,
     AgentDataSourceTestRequest, AgentDataSourceTestResponse, AgentDataSourceTestConfigRequest,
+    AgentDataSourceMemberCreate, AgentDataSourceMemberResponse,
     AgentDocxTemplateResponse, AgentReportArtifactResponse,
 )
 from app.core.config import settings
@@ -1092,6 +1093,9 @@ async def execute_agent_stream(
     # 成员级执行权限：owner/admin 或 AgentMember.role in (execute, modify)
     await _require_agent_execute(template, current_user, db)
 
+    # 数据源访问权限：无权限的数据源阻断执行
+    await _require_data_source_access(template, current_user, db)
+
     from app.rag.agent_engine import agent_orchestrator, AgentProgressEvent
     import json as _json
 
@@ -1152,6 +1156,9 @@ async def execute_agent(
 
     # 成员级执行权限：owner/admin 或 AgentMember.role in (execute, modify)
     await _require_agent_execute(template, current_user, db)
+
+    # 数据源访问权限：无权限的数据源阻断执行
+    await _require_data_source_access(template, current_user, db)
 
     from app.rag.agent_engine import agent_orchestrator, AgentProgressEvent
 
@@ -1684,6 +1691,183 @@ async def _require_ds_owner_or_admin(ds, current_user: dict) -> None:
     if ds.owner_id and ds.owner_id == uuid.UUID(current_user["user_id"]):
         return
     raise HTTPException(status_code=403, detail="您没有权限操作该数据源")
+
+
+async def _require_data_source_access(template, current_user: dict, db: AsyncSession) -> None:
+    """Agent 执行前的数据源访问权限校验。
+
+    成员制访问策略：
+    - 全局管理员（super_admin/admin）或数据源 owner 始终可访问。
+    - 数据源一旦配置成员白名单（AgentDataSourceMember），仅白名单成员可访问；
+      未配置成员者视为"租户内开放"（与数据源列表可见性一致），仅同租户可访问。
+    不满足即 403 阻断执行，避免越权读取数据。
+    """
+    ds_ids = template.data_source_ids or []
+    if not ds_ids:
+        return
+    role = current_user.get("role")
+    user_id = uuid.UUID(current_user["user_id"])
+    user_tenant = current_user.get("tenant_id")
+    user_tenant_uuid = uuid.UUID(user_tenant) if user_tenant else None
+    if role in ("super_admin", "admin"):
+        return
+
+    inaccessible: list[str] = []
+    for ds_id in ds_ids:
+        ds = await db.get(AgentDataSource, ds_id)
+        if not ds or ds.status != "active":
+            inaccessible.append(str(ds_id))
+            continue
+        # owner 可访问
+        if ds.owner_id == user_id:
+            continue
+        # 成员白名单存在时，仅成员可访问
+        member_res = await db.execute(
+            select(AgentDataSourceMember).where(
+                AgentDataSourceMember.data_source_id == ds_id,
+                AgentDataSourceMember.user_id == user_id,
+            )
+        )
+        if member_res.scalar_one_or_none():
+            continue
+        has_members = (await db.execute(
+            select(func.count()).select_from(AgentDataSourceMember)
+            .where(AgentDataSourceMember.data_source_id == ds_id)
+        )).scalar_one() > 0
+        # 无成员白名单 → 回退同租户可见性；有白名单但非成员 → 无权限
+        if not has_members:
+            if ds.tenant_id is None or ds.tenant_id == user_tenant_uuid:
+                continue
+        inaccessible.append(ds.display_name or ds.name or str(ds_id))
+    if inaccessible:
+        raise HTTPException(
+            status_code=403,
+            detail="Agent 绑定的数据源无访问权限："
+            + "、".join(n for n in inaccessible[:5])
+            + ("…" if len(inaccessible) > 5 else ""),
+        )
+
+
+@router.get("/data-sources/{ds_id}/members", response_model=List[AgentDataSourceMemberResponse])
+async def list_data_source_members(
+    ds_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """获取数据源成员列表（需能查看该数据源）"""
+    ds = await db.get(AgentDataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="数据源不存在")
+    if not ds.owner_id == uuid.UUID(current_user["user_id"]) and current_user.get("role") not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="您没有权限查看该数据源成员")
+    result = await db.execute(
+        select(AgentDataSourceMember).where(AgentDataSourceMember.data_source_id == ds_id)
+        .order_by(AgentDataSourceMember.created_at.asc())
+    )
+    members = result.scalars().all()
+    if not members:
+        return []
+    user_ids = [m.user_id for m in members]
+    users_result = await db.execute(select(User).where(User.id.in_(user_ids)))
+    user_map = {u.id: u for u in users_result.scalars().all()}
+    return [
+        AgentDataSourceMemberResponse(
+            id=m.id,
+            data_source_id=m.data_source_id,
+            user_id=m.user_id,
+            role=m.role,
+            created_at=m.created_at,
+            username=user_map[m.user_id].username if m.user_id in user_map else None,
+            display_name=user_map[m.user_id].display_name if m.user_id in user_map else None,
+            employee_no=user_map[m.user_id].employee_no if m.user_id in user_map else None,
+        )
+        for m in members
+    ]
+
+
+@router.post("/data-sources/{ds_id}/members", response_model=AgentDataSourceMemberResponse)
+async def add_data_source_member(
+    ds_id: uuid.UUID,
+    data: AgentDataSourceMemberCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """添加数据源成员（owner/admin 可操作）"""
+    ds = await db.get(AgentDataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="数据源不存在")
+    await _require_ds_owner_or_admin(ds, current_user)
+    try:
+        user_uuid = uuid.UUID(data.user_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="user_id 格式无效")
+    if ds.owner_id == user_uuid:
+        raise HTTPException(status_code=400, detail="创建者已拥有全部权限，无需添加")
+    existing = await db.execute(
+        select(AgentDataSourceMember).where(
+            AgentDataSourceMember.data_source_id == ds_id,
+            AgentDataSourceMember.user_id == user_uuid,
+        )
+    )
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="该用户已是数据源成员")
+    member = AgentDataSourceMember(data_source_id=ds_id, user_id=user_uuid, role=data.role)
+    db.add(member)
+    await db.commit()
+    await db.refresh(member)
+    return member
+
+
+@router.put("/data-sources/{ds_id}/members/{user_id}", response_model=AgentDataSourceMemberResponse)
+async def update_data_source_member_role(
+    ds_id: uuid.UUID,
+    user_id: uuid.UUID,
+    data: AgentDataSourceMemberCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新数据源成员角色（owner/admin 可操作）"""
+    ds = await db.get(AgentDataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="数据源不存在")
+    await _require_ds_owner_or_admin(ds, current_user)
+    member = (await db.execute(
+        select(AgentDataSourceMember).where(
+            AgentDataSourceMember.data_source_id == ds_id,
+            AgentDataSourceMember.user_id == user_id,
+        )
+    )).scalar_one_or_none()
+    if not member:
+        raise HTTPException(status_code=404, detail="该用户不是数据源成员")
+    member.role = data.role
+    await db.commit()
+    await db.refresh(member)
+    return member
+
+
+@router.delete("/data-sources/{ds_id}/members/{user_id}", response_model=ApiResponse)
+async def remove_data_source_member(
+    ds_id: uuid.UUID,
+    user_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """移除数据源成员（owner/admin 可操作）"""
+    ds = await db.get(AgentDataSource, ds_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="数据源不存在")
+    await _require_ds_owner_or_admin(ds, current_user)
+    member = (await db.execute(
+        select(AgentDataSourceMember).where(
+            AgentDataSourceMember.data_source_id == ds_id,
+            AgentDataSourceMember.user_id == user_id,
+        )
+    )).scalar_one_or_none()
+    if not member:
+        raise HTTPException(status_code=404, detail="该用户不是数据源成员")
+    await db.delete(member)
+    await db.commit()
+    return ApiResponse(message="已移除数据源成员")
 
 
 @router.get("/data-sources", response_model=List[AgentDataSourceResponse])
