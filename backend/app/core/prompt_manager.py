@@ -14,9 +14,9 @@ Prompt 模板管理器
 """
 import asyncio
 import time
-from typing import Dict, Any
+from typing import Any
 
-from jinja2 import Environment, StrictUndefined, meta, TemplateSyntaxError
+from jinja2 import Environment, StrictUndefined, TemplateSyntaxError, meta
 
 from app.core.logging import logger
 
@@ -74,7 +74,7 @@ PROMPT_DEFINITIONS = {
 
 # 6 个 prompt 的代码内置默认模板（Jinja2 语法）
 # 语义与改造前硬编码 prompt 保持一致；仅把 {var} 替换为 {{ var }}
-DEFAULT_PROMPTS: Dict[str, str] = {
+DEFAULT_PROMPTS: dict[str, str] = {
     # 1. RAG 主回答（提取自 generator.py 原 _build_prompt）
     "rag_main": """你是企业知识库助手，请基于以下资料回答用户问题。
 {{ attachment_section }}
@@ -190,7 +190,7 @@ class PromptManager:
     """Prompt 模板管理器单例"""
 
     def __init__(self):
-        self._cache: Dict[str, tuple[str, float]] = {}  # key -> (template, fetched_at)
+        self._cache: dict[str, tuple[str, float]] = {}  # key -> (template, fetched_at)
         self._lock = asyncio.Lock()
 
     def _get_default_template(self, name: str) -> str:
@@ -223,9 +223,10 @@ class PromptManager:
     async def _fetch_from_db(self, name: str) -> str:
         """从 ops_config 表查询 prompt 模板"""
         try:
+            from sqlalchemy import and_, select
+
             from app.core.database import async_session_factory
             from app.models.ops import OpsConfig
-            from sqlalchemy import select, and_
 
             async with async_session_factory() as db:
                 row = (
@@ -241,7 +242,7 @@ class PromptManager:
             logger.warning(f"读取 prompt 模板失败 {name}: {e}, 使用默认值")
         return self._get_default_template(name)
 
-    async def render_prompt(self, name: str, variables: Dict[str, Any]) -> str:
+    async def render_prompt(self, name: str, variables: dict[str, Any]) -> str:
         """渲染 prompt 模板
 
         - 用 Jinja2 渲染
@@ -278,7 +279,7 @@ class PromptManager:
         self._cache.clear()
         logger.info("PromptManager 缓存已清空")
 
-    def validate_template(self, name: str, template_str: str) -> Dict[str, Any]:
+    def validate_template(self, name: str, template_str: str) -> dict[str, Any]:
         """校验模板语法 + 必需变量引用（供 API 调用）
 
         返回 {"valid": bool, "error": str | None, "referenced_vars": list}

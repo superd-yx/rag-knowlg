@@ -9,8 +9,10 @@ Agent 模型 - Phase 1 MVP
 import uuid
 from datetime import datetime
 from typing import Optional
-from sqlalchemy import String, Text, Integer, Boolean, DateTime, ForeignKey, func, Uuid, JSON, Float, UniqueConstraint
+
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
 from app.core.database import Base
 
 
@@ -21,7 +23,7 @@ class AgentTemplate(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(100), nullable=False, unique=True, index=True)
     display_name: Mapped[str] = mapped_column(String(200), nullable=False)
-    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     icon: Mapped[str] = mapped_column(String(50), default="RobotOutlined", nullable=False)
 
     # 工具配置
@@ -34,7 +36,7 @@ class AgentTemplate(Base):
     enable_memory: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
     # 规划配置
-    task_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    task_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
     plan_template: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     max_steps: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     max_duration_ms: Mapped[int] = mapped_column(Integer, default=60000, nullable=False)
@@ -45,12 +47,12 @@ class AgentTemplate(Base):
 
     # LLM 配置
     llm_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
-    system_prompt: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # 权限
     is_system: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
-    tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=True)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=True)
     visibility: Mapped[str] = mapped_column(String(20), default="private", nullable=False)
 
     # 状态
@@ -82,42 +84,42 @@ class AgentSession(Base):
     __tablename__ = "agent_sessions"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    chat_session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    chat_session_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("chat_sessions.id", ondelete="SET NULL"), nullable=True, index=True
     )
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False, index=True)
-    tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=True)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=True)
 
     # Agent 配置
-    agent_template_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    agent_template_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("agent_templates.id", ondelete="SET NULL"), nullable=True, index=True
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
-    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # 执行状态
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False, index=True)
-    task_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
-    input_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    task_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    input_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 触发方式：定时 | API | 手动
-    trigger: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    trigger: Mapped[str | None] = mapped_column(String(20), nullable=True)
 
     # 计划与结果
     plan: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
     current_step: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    final_output: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    final_output: Mapped[str | None] = mapped_column(Text, nullable=True)
     # 生成的 docx 报告产物（AgentReportArtifact.id，可空）
-    report_artifact_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    report_artifact_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
 
     # 元数据
-    total_duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    total_duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     total_tokens: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     tool_call_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
-    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     template: Mapped[Optional["AgentTemplate"]] = relationship(back_populates="sessions")
     steps: Mapped[list["AgentStep"]] = relationship(
@@ -134,27 +136,27 @@ class AgentStep(Base):
         Uuid, ForeignKey("agent_sessions.id", ondelete="CASCADE"), nullable=False, index=True
     )
     step_index: Mapped[int] = mapped_column(Integer, nullable=False)
-    step_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    step_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
     # 工具调用
-    tool_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
-    skill_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("skills.id", ondelete="SET NULL"), nullable=True)
-    input_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    tool_type: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    skill_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("skills.id", ondelete="SET NULL"), nullable=True)
+    input_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     input_params: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
     # 执行结果
-    output_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    output_structured: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    output_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    output_structured: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False, index=True)
-    duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens_used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # 依赖关系
-    depends_on: Mapped[Optional[list]] = mapped_column(JSON, nullable=True)
+    depends_on: Mapped[list | None] = mapped_column(JSON, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     session: Mapped["AgentSession"] = relationship(back_populates="steps")
 
@@ -190,9 +192,9 @@ class AgentTaskType(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     value: Mapped[str] = mapped_column(String(50), nullable=False, unique=True, index=True)
     label: Mapped[str] = mapped_column(String(100), nullable=False)
-    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_system: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    created_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)  # active|disabled
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
@@ -210,7 +212,7 @@ class AgentRating(Base):
     )
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     score: Mapped[int] = mapped_column(Integer, nullable=False)  # 1-5
-    comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -233,13 +235,13 @@ class AgentDataSource(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(100), nullable=False, unique=True, index=True)
     display_name: Mapped[str] = mapped_column(String(200), nullable=False)
-    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_type: Mapped[str] = mapped_column(String(20), nullable=False)  # postgres|http_api|mysql|orm
     config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
 
     # 权限/状态
-    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
-    tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=True)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)  # active|disabled
 
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
@@ -273,12 +275,12 @@ class AgentDocxTemplate(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(100), nullable=False, unique=True, index=True)
     display_name: Mapped[str] = mapped_column(String(200), nullable=False)
-    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     file_path: Mapped[str] = mapped_column(String(500), nullable=False)  # data/uploads/docx_templates/{uuid}.docx
     version: Mapped[str] = mapped_column(String(20), default="1.0", nullable=False)
 
-    owner_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
-    tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=True)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)  # active|disabled
 
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
@@ -290,17 +292,17 @@ class AgentReportArtifact(Base):
     __tablename__ = "agent_report_artifacts"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    agent_session_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    agent_session_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("agent_sessions.id", ondelete="CASCADE"), nullable=True, index=True
     )
     file_path: Mapped[str] = mapped_column(String(500), nullable=False)  # data/uploads/reports/{session_id}.docx
     filename: Mapped[str] = mapped_column(String(255), nullable=False)   # 下载文件名（含 .docx）
     file_size: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
-    template_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    template_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("agent_docx_templates.id", ondelete="SET NULL"), nullable=True
     )
-    created_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
 

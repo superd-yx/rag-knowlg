@@ -9,31 +9,42 @@
 """
 import re
 import uuid
-from typing import Optional, List
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_, and_
+
 from app.core.database import get_db
-from app.core.security import get_current_user, PermissionChecker
-from app.models.skill import SkillTemplate, Skill, SkillExecution, SkillRating, SkillMember, SkillFavorite, SkillVersion
+from app.core.logging import logger
+from app.core.security import PermissionChecker, get_current_user
+from app.models.skill import Skill, SkillExecution, SkillFavorite, SkillMember, SkillRating, SkillTemplate, SkillVersion
 from app.models.user import User
 from app.schemas import (
-    SkillTemplateCreate, SkillTemplateResponse,
-    SkillCreate, SkillFromTemplateCreate, SkillUpdate, SkillResponse,
-    SkillExecuteRequest, SkillExecutionResponse,
-    SkillGenerateRequest, SkillGenerateResponse,
-    SkillRatingRequest, SkillRatingResponse, SkillUserRatingResponse,
-    SkillMemberCreate, SkillMemberResponse,
-    SkillVersionResponse, SkillVersionRollbackRequest,
     ApiResponse,
+    SkillCreate,
+    SkillExecuteRequest,
+    SkillExecutionResponse,
+    SkillFromTemplateCreate,
+    SkillGenerateRequest,
+    SkillGenerateResponse,
+    SkillMemberCreate,
+    SkillMemberResponse,
+    SkillRatingRequest,
+    SkillRatingResponse,
+    SkillResponse,
+    SkillTemplateCreate,
+    SkillTemplateResponse,
+    SkillUpdate,
+    SkillUserRatingResponse,
+    SkillVersionResponse,
+    SkillVersionRollbackRequest,
 )
-from app.core.logging import logger
 
 router = APIRouter()
 
 
-def _user_skill_permission(skill: Skill, current_user: dict) -> Optional[str]:
+def _user_skill_permission(skill: Skill, current_user: dict) -> str | None:
     """返回当前用户对技能的最高权限角色；无权限返回 None
 
     - 全局 admin/super_admin 或技能 owner → "owner"
@@ -48,7 +59,7 @@ def _user_skill_permission(skill: Skill, current_user: dict) -> Optional[str]:
     return None
 
 
-async def _skill_member_role(skill_id, current_user: dict, db: AsyncSession) -> Optional[str]:
+async def _skill_member_role(skill_id, current_user: dict, db: AsyncSession) -> str | None:
     """查询当前用户在技能成员表中的角色（无记录返回 None）"""
     role = current_user.get("role")
     if role in ("super_admin", "admin"):
@@ -90,7 +101,7 @@ async def _require_skill_execute(skill: Skill, current_user: dict, db: AsyncSess
 
 # ==================== 技能成员权限管理 ====================
 
-@router.get("/{skill_id}/members", response_model=List[SkillMemberResponse])
+@router.get("/{skill_id}/members", response_model=list[SkillMemberResponse])
 async def list_skill_members(
     skill_id: uuid.UUID,
     current_user: dict = Depends(get_current_user),
@@ -241,14 +252,14 @@ def _validate_skill_name(skill_name: str):
         )
 
 
-def _get_tenant_filter(tenant_id: Optional[uuid.UUID]):
+def _get_tenant_filter(tenant_id: uuid.UUID | None):
     """构造租户过滤条件：super_admin (tenant_id=None) 查全局，普通租户查自己 + 系统模板(tenant_id IS NULL)"""
     if tenant_id is None:
         return None
     return or_(Skill.tenant_id == tenant_id, Skill.tenant_id.is_(None))
 
 
-def _get_template_tenant_filter(tenant_id: Optional[uuid.UUID]):
+def _get_template_tenant_filter(tenant_id: uuid.UUID | None):
     """模板租户过滤：系统模板(tenant_id IS NULL) + 同租户自定义模板"""
     if tenant_id is None:
         return None
@@ -257,9 +268,9 @@ def _get_template_tenant_filter(tenant_id: Optional[uuid.UUID]):
 
 # ==================== 技能模板 ====================
 
-@router.get("/templates", response_model=List[SkillTemplateResponse])
+@router.get("/templates", response_model=list[SkillTemplateResponse])
 async def list_templates(
-    category: Optional[str] = Query(None, description="分类筛选"),
+    category: str | None = Query(None, description="分类筛选"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -381,10 +392,10 @@ async def delete_template(
 
 @router.get("/market", response_model=ApiResponse)
 async def list_market_skills(
-    category: Optional[str] = Query(None, description="分类筛选"),
-    keyword: Optional[str] = Query(None, description="搜索关键词"),
-    order_by: Optional[str] = Query("usage", description="排序字段: usage/rating/created/name"),
-    order_dir: Optional[str] = Query("desc", description="排序方向: asc/desc"),
+    category: str | None = Query(None, description="分类筛选"),
+    keyword: str | None = Query(None, description="搜索关键词"),
+    order_by: str | None = Query("usage", description="排序字段: usage/rating/created/name"),
+    order_dir: str | None = Query("desc", description="排序方向: asc/desc"),
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=100, description="每页数量"),
     current_user: dict = Depends(get_current_user),
@@ -429,7 +440,7 @@ async def list_market_skills(
     return ApiResponse(data={"items": items_out, "total": total, "page": page, "page_size": page_size})
 
 
-@router.get("/my", response_model=List[SkillResponse])
+@router.get("/my", response_model=list[SkillResponse])
 async def list_my_skills(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -643,12 +654,12 @@ async def generate_skill(
 
 # ==================== 执行历史 ====================
 
-@router.get("/executions", response_model=List[SkillExecutionResponse])
+@router.get("/executions", response_model=list[SkillExecutionResponse])
 async def list_my_executions(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
-    skill_id: Optional[uuid.UUID] = Query(None, description="按技能 ID 筛选"),
-    status: Optional[str] = Query(None, description="按状态筛选：success|failed|running"),
+    skill_id: uuid.UUID | None = Query(None, description="按技能 ID 筛选"),
+    status: str | None = Query(None, description="按状态筛选：success|failed|running"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -945,7 +956,7 @@ async def execute_skill(
         raise HTTPException(status_code=500, detail=f"技能执行失败: {e}")
 
 
-@router.get("/{skill_id}/executions", response_model=List[SkillExecutionResponse])
+@router.get("/{skill_id}/executions", response_model=list[SkillExecutionResponse])
 async def list_skill_executions(
     skill_id: uuid.UUID,
     limit: int = Query(50, ge=1, le=200),

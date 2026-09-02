@@ -3,10 +3,24 @@
 """
 import uuid
 from datetime import datetime
-from typing import Optional, List
-from sqlalchemy import String, Text, Integer, Float, BigInteger, Boolean, DateTime, ForeignKey, func, Uuid, JSON, UniqueConstraint
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+
 from pgvector.sqlalchemy import Vector
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    func,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
 from app.core.database import Base
 
 
@@ -57,8 +71,8 @@ class KnowledgeItem(Base):
     version: Mapped[int] = mapped_column(Integer, default=1)
     # 三写一致性（哈希比对）：content_hash 为内容哈希（解析/编辑后写入），
     # vector_hash 为最近一次成功向量化的内容哈希；两者相等且状态已索引/审批时跳过重复向量化
-    content_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    vector_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    vector_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     updated_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     approved_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
@@ -116,7 +130,7 @@ class QAPair(Base):
     ask_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     # Phase D: 反向外键，关联到一条 ApprovalRequest（同一知识条目下多 QA 对合并为一条审批流）
-    approval_request_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    approval_request_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("approval_requests.id"), nullable=True
     )
 
@@ -136,7 +150,7 @@ class KnowledgeBaseMember(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     role: Mapped[str] = mapped_column(String(20), default="kb_viewer", nullable=False)
     granted_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    granted_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    granted_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
 
     knowledge_base: Mapped["KnowledgeBase"] = relationship(back_populates="members")
 
@@ -156,7 +170,7 @@ class DocumentAccessToken(Base):
     knowledge_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("knowledge_items.id", ondelete="CASCADE"), nullable=False)
     access_type: Mapped[str] = mapped_column(String(20), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
-    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="active", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
@@ -165,13 +179,13 @@ class QueryCache(Base):
     """语义缓存：存储历史 query 的 BGE-M3 向量与答案，支持 KNN 相似度检索"""
     __tablename__ = "query_cache"
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True, index=True)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
     query_text: Mapped[str] = mapped_column(Text, nullable=False)
-    query_embedding: Mapped[List[float]] = mapped_column(Vector(1024), nullable=False)
+    query_embedding: Mapped[list[float]] = mapped_column(Vector(1024), nullable=False)
     answer: Mapped[str] = mapped_column(Text, nullable=False)
-    sources: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    sources: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     fingerprint: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
-    ttft_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    rag_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    ttft_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rag_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)

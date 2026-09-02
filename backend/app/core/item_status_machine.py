@@ -13,7 +13,6 @@
 - SPECIAL_ENTRY_TARGETS={"pending"}：覆盖上传/重新解析可从任意状态进入 pending
   （knowledge.py upload_document 覆盖场景无条件置 pending）
 """
-from typing import Dict, Set
 
 from transitions import Machine
 
@@ -30,7 +29,7 @@ ITEM_STATES = [
 ]
 
 # 合法迁移表（from -> set(to)），基于代码实际赋值点 + 状态流构造
-ALLOWED_TRANSITIONS: Dict[str, Set[str]] = {
+ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "draft": {"pending", "pending_review", "failed"},            # 上传 / 提交审批 / 异常
     "pending": {"parsed", "failed", "approved", "rejected"},     # 解析 / 审批
     "parsed": {"indexed", "failed", "approved", "rejected"},     # 向量化 / 审批
@@ -42,7 +41,7 @@ ALLOWED_TRANSITIONS: Dict[str, Set[str]] = {
 }
 
 # 特殊宽入口：覆盖上传重新解析（upload_document 无条件置 pending）
-SPECIAL_ENTRY_TARGETS: Set[str] = {"pending"}
+SPECIAL_ENTRY_TARGETS: set[str] = {"pending"}
 
 
 class InvalidTransitionError(Exception):

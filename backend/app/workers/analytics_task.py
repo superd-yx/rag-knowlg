@@ -1,19 +1,18 @@
 """数据分析异步任务"""
 import json
-import os
-from datetime import datetime, timedelta, date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import func, delete, or_
+from sqlalchemy import delete, func, or_
 
-from app.workers.celery_app import celery_app
-from app.workers.db import sync_session_scope
 from app.core.logging import logger
-from app.models.knowledge import KnowledgeItem, QAPair, KnowledgeBase, DocumentChunk
-from app.models.chat import ChatSession, ChatMessage, ChatFeedback
+from app.models.analytics import TrackingEvent
+from app.models.chat import ChatFeedback, ChatMessage, ChatSession
+from app.models.knowledge import DocumentChunk, KnowledgeBase, KnowledgeItem, QAPair
 from app.models.skill import SkillExecution
 from app.models.user import User
-from app.models.analytics import TrackingEvent
+from app.workers.celery_app import celery_app
+from app.workers.db import sync_session_scope
 
 
 @celery_app.task(name="daily_report")
@@ -242,8 +241,9 @@ def generate_weekly_report_task(report_id: str):
     report_id: weekly_reports 表主键（UUID 字符串）
     """
     logger.info(f"开始生成运营周报: report_id={report_id}")
-    from app.models.analytics import WeeklyReport
     import uuid as _uuid
+
+    from app.models.analytics import WeeklyReport
 
     try:
         rid = _uuid.UUID(report_id)
@@ -659,7 +659,7 @@ def _render_docx(summary: dict, out_path: Path) -> None:
 def _render_xlsx(summary: dict, out_path: Path) -> None:
     """openpyxl 渲染 Excel 运营周报（概览页 + 每个标签页独立 Sheet：KPI + 列表数据）"""
     from openpyxl import Workbook
-    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.styles import Alignment, Font, PatternFill
 
     wb = Workbook()
     header_fill = PatternFill("solid", fgColor="2D3B5E")
@@ -737,8 +737,6 @@ def _render_pdf(summary: dict, out_path: Path) -> None:
     """reportlab 渲染 PDF 运营周报（注册中文字体，缺失时回退 Helvetica）"""
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import cm
-    from reportlab.pdfbase import pdfmetrics
-    from reportlab.pdfbase.ttfonts import TTFont
     from reportlab.pdfgen import canvas
 
     c = canvas.Canvas(str(out_path), pagesize=A4)
@@ -787,7 +785,7 @@ def _render_png(summary: dict, out_path: Path) -> None:
     bars[2].set_color("#2D6A6A")
     ax.set_title(f"Weekly Report {summary['period_start'][:10]} ~ {summary['period_end'][:10]}")
     ax.set_ylabel("Count")
-    for b, v in zip(bars, values):
+    for b, v in zip(bars, values, strict=False):
         ax.text(b.get_x() + b.get_width() / 2, b.get_height() + 0.5, str(v), ha="center", fontsize=9)
     fig.tight_layout()
     fig.savefig(str(out_path), dpi=150)
@@ -797,9 +795,9 @@ def _render_png(summary: dict, out_path: Path) -> None:
 def _render_pptx(summary: dict, out_path: Path) -> None:
     """python-pptx 渲染 PPTX 运营周报（标题页 + 数据表格）"""
     from pptx import Presentation
-    from pptx.util import Inches, Pt
     from pptx.dml.color import RGBColor
     from pptx.enum.text import PP_ALIGN
+    from pptx.util import Inches, Pt
 
     prs = Presentation()
     prs.slide_width = Inches(13.333)

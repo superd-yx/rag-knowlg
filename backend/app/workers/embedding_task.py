@@ -1,22 +1,29 @@
 """向量化异步任务"""
 import asyncio
 import uuid
-import json
 
-from app.workers.celery_app import celery_app
-from app.workers.db import sync_session_scope
+from app.core.item_status_machine import InvalidTransitionError, transition_status
 from app.core.logging import logger
-from app.core.item_status_machine import transition_status, InvalidTransitionError
-from app.models.knowledge import KnowledgeItem, KnowledgeBase, DocumentChunk, QAPair
+from app.models.knowledge import DocumentChunk, KnowledgeBase, KnowledgeItem, QAPair
 from app.rag.embedding import embedding_manager
-from app.rag.milvus_client import (
-    milvus_client, upsert_chunks_to_milvus, COLLECTION_NAME as MILVUS_COLLECTION,
-    delete_chunks_from_milvus,
+from app.rag.es_client import (
+    INDEX_NAME as ES_INDEX,
 )
 from app.rag.es_client import (
-    es_client, index_chunks_to_es, INDEX_NAME as ES_INDEX,
     delete_chunks_from_es,
+    es_client,
+    index_chunks_to_es,
 )
+from app.rag.milvus_client import (
+    COLLECTION_NAME as MILVUS_COLLECTION,
+)
+from app.rag.milvus_client import (
+    delete_chunks_from_milvus,
+    milvus_client,
+    upsert_chunks_to_milvus,
+)
+from app.workers.celery_app import celery_app
+from app.workers.db import sync_session_scope
 
 
 def _to_uuid(value) -> uuid.UUID:
@@ -448,10 +455,12 @@ def cleanup_expired_query_cache_task():
     1. 按 expires_at 删除已过期记录
     2. 兜底 LRU：每 tenant+fingerprint 保留最新 max_entries 条，删除多余
     """
-    from app.models.knowledge import QueryCache
-    from app.core.config import settings
     from datetime import datetime
+
     from sqlalchemy import text
+
+    from app.core.config import settings
+    from app.models.knowledge import QueryCache
     with sync_session_scope() as db:
         # 阶段 1：删除已过期
         deleted_expired = db.query(QueryCache).filter(

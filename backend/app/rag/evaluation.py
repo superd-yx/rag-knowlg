@@ -9,11 +9,8 @@
 
 实现方式：使用本地 LLM 对每个指标进行打分（0-1），不依赖外部 API。
 """
-import json
 import re
-from typing import List, Dict, Any, Optional
-
-from app.core.logging import logger
+from typing import Any
 
 
 class EvaluationPipeline:
@@ -21,10 +18,10 @@ class EvaluationPipeline:
 
     async def evaluate(
         self,
-        test_cases: List[Dict[str, Any]],
+        test_cases: list[dict[str, Any]],
         retriever,
         generator,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """运行评估
 
         Args:
@@ -56,9 +53,9 @@ class EvaluationPipeline:
 
     async def _calculate_metrics(
         self,
-        results: List[Dict],
+        results: list[dict],
         generator,
-    ) -> Dict[str, float]:
+    ) -> dict[str, float]:
         """计算 RAGAS 风格评估指标"""
         total = len(results)
         if total == 0:
@@ -109,7 +106,7 @@ class EvaluationPipeline:
             "total_cases": total,
         }
 
-    def _evaluate_faithfulness(self, answer: str, context: List[Dict]) -> float:
+    def _evaluate_faithfulness(self, answer: str, context: list[dict]) -> float:
         """评估答案忠实度：答案中的关键信息是否在 context 中有支撑
 
         使用 generator.detect_hallucination 进行数值层面的 faithfulness 检查。
@@ -154,8 +151,8 @@ class EvaluationPipeline:
 
     def build_test_set_from_qa(
         self,
-        qa_pairs: List[Dict[str, Any]],
-    ) -> List[Dict[str, Any]]:
+        qa_pairs: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
         """从 QA 对构建测试集
 
         Args:
@@ -176,8 +173,8 @@ class EvaluationPipeline:
         self,
         answer: str,
         query: str,
-        context: List[Dict[str, Any]],
-    ) -> Dict[str, float]:
+        context: list[dict[str, Any]],
+    ) -> dict[str, float]:
         """快速评估：对单次生成的答案进行评分
 
         Returns:

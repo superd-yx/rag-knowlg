@@ -5,27 +5,51 @@ import asyncio
 import csv
 import io
 import json
+import logging
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
-from typing import Optional, List, Any
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Header
-from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
-from pydantic import BaseModel
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_, and_, text, Integer
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
+
 import httpx
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel
+from sqlalchemy import Integer, and_, func, or_, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import PermissionChecker
 from app.models.analytics import AuditLog
-from app.models.audit import AuditRule, AuditAlert, AuditReport, AuditRetentionHold
-from app.models.ops import DeployHistory, TestRun, OpsConfig, TestCase, Incident, MonitorPanel, BackupRecord, TestSuite, TestBaseLine
+from app.models.audit import AuditAlert, AuditReport, AuditRetentionHold, AuditRule
+from app.models.ops import (
+    BackupRecord,
+    DeployHistory,
+    Incident,
+    MonitorPanel,
+    OpsConfig,
+    TestBaseLine,
+    TestCase,
+    TestRun,
+    TestSuite,
+)
 from app.models.user import User
-from app.schemas import ApiResponse, to_utc_iso, IncidentCreateRequest, IncidentUpdateRequest, IncidentAddTimelineRequest, IncidentResponse, MonitorPanelCreateRequest, MonitorPanelUpdateRequest, MonitorPanelResponse
+from app.schemas import (
+    ApiResponse,
+    IncidentAddTimelineRequest,
+    IncidentCreateRequest,
+    IncidentResponse,
+    IncidentUpdateRequest,
+    MonitorPanelCreateRequest,
+    MonitorPanelResponse,
+    MonitorPanelUpdateRequest,
+    to_utc_iso,
+)
 
 router = APIRouter()
+
+logger = logging.getLogger("app.ops")
 
 
 # ==================== 3.1.1 监控接口 ====================
@@ -69,7 +93,7 @@ async def _prometheus_series(query: str, hours: int, step: str = "") -> list:
     """Prometheus range query → 浮点序列列表（无数据返回 []，供 Sparkline 使用）"""
     if not step:
         step = "1h" if hours <= 24 else ("3h" if hours <= 72 else "6h")
-    now_dt = datetime.now(timezone.utc)
+    now_dt = datetime.now(UTC)
     start_ts = now_dt.timestamp() - hours * 3600
     result = await _prometheus_query_range(query, start_ts, now_dt.timestamp(), step)
     if not result:
@@ -84,7 +108,7 @@ async def _prometheus_series(query: str, hours: int, step: str = "") -> list:
     return out
 
 
-def _bytes_display(size: Optional[float]) -> str:
+def _bytes_display(size: float | None) -> str:
     """字节数 → 可读字符串（B/KB/MB/GB）"""
     if size is None:
         return "-"
@@ -98,7 +122,7 @@ def _bytes_display(size: Optional[float]) -> str:
     return f"{size:.0f} B"
 
 
-async def _prometheus_instant_float(query: str) -> Optional[float]:
+async def _prometheus_instant_float(query: str) -> float | None:
     """Prometheus 瞬时查询 → 单个浮点值（无数据/异常返回 None）"""
     try:
         result = await _prometheus_query(query)
@@ -114,7 +138,7 @@ async def _prometheus_instant_float(query: str) -> Optional[float]:
         return None
 
 
-async def _alertmanager_alerts() -> tuple[list, Optional[str]]:
+async def _alertmanager_alerts() -> tuple[list, str | None]:
     """查询 Alertmanager 活跃告警 (/api/v2/alerts)
 
     返回 (alerts, error_message)：
@@ -424,7 +448,7 @@ async def monitoring_system(
 
     try:
         # API 调用趋势：range query 获取时序数据
-        now_dt = datetime.now(timezone.utc)
+        now_dt = datetime.now(UTC)
         start_ts = now_dt.timestamp() - hours * 3600
         end_ts = now_dt.timestamp()
         # step 根据 hours 自适应：≤24h 用 30m，≤72h 用 1h，否则用 3h
@@ -446,7 +470,7 @@ async def monitoring_system(
             for ts, val_str in values:
                 try:
                     cnt = float(val_str)
-                    iso_ts = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+                    iso_ts = datetime.fromtimestamp(ts, tz=UTC).isoformat()
                     api_call_trend.append({"timestamp": iso_ts, "count": cnt})
                 except (ValueError, TypeError):
                     continue
@@ -474,7 +498,7 @@ async def monitoring_resources(
     """
     from app.core.logging import logger
 
-    now_dt = datetime.now(timezone.utc)
+    now_dt = datetime.now(UTC)
     start_ts = now_dt.timestamp() - hours * 3600
     end_ts = now_dt.timestamp()
     # step 自适应
@@ -493,7 +517,7 @@ async def monitoring_resources(
             return []
         values = result[0].get("values", [])
         return [
-            {"timestamp": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(), "value": float(val_str)}
+            {"timestamp": datetime.fromtimestamp(ts, tz=UTC).isoformat(), "value": float(val_str)}
             for ts, val_str in values
             if val_str.lower() not in ("nan", "+inf", "-inf")
         ]
@@ -655,8 +679,8 @@ async def monitoring_services(
 async def download_service_logs(
     service_name: str,
     tail: int = Query(1000, ge=1, le=10000, description="取最近 N 行日志"),
-    authorization: Optional[str] = Header(None),
-    token: Optional[str] = Query(None, description="短期文件访问 token（浏览器 a 标签下载时使用）"),
+    authorization: str | None = Header(None),
+    token: str | None = Query(None, description="短期文件访问 token（浏览器 a 标签下载时使用）"),
 ):
     """下载服务实例运行日志（纯文本流）
 
@@ -664,9 +688,9 @@ async def download_service_logs(
     返回 Content-Disposition: attachment，浏览器直接下载 .log 文件
     """
     # 鉴权：复用与 download_item_file 一致的双模式逻辑（header / 短期 token）
+    from app.core.database import async_session_factory
     from app.core.security import get_current_user, verify_file_access_token
     from app.models.user import User
-    from app.core.database import async_session_factory
     current_user: dict = None
     if authorization and authorization.lower().startswith("bearer "):
         bearer_token = authorization.split(" ", 1)[1].strip()
@@ -734,7 +758,7 @@ async def diagnose_service(
     拉取容器最近 N 行日志 → 构造诊断 prompt → 调用本地 Qwen2.5-1.5B 流式输出
     返回 SSE 流（text/event-stream），每行格式: data: {chunk}\n\n
     """
-    from app.core.docker_client import get_container_logs, get_container_by_name
+    from app.core.docker_client import get_container_by_name, get_container_logs
 
     # 1. 获取容器元信息 + 日志
     try:
@@ -772,7 +796,6 @@ async def diagnose_service(
     )
 
     # 3. 调用本地 LLM 流式输出
-    from app.core.config import settings
     from app.core.logging import logger
 
     async def event_generator():
@@ -789,7 +812,8 @@ async def diagnose_service(
         # 调用 LLM
         try:
             import httpx as _httpx
-            from app.rag.llm_router import get_task_llm_config, TASK_AGENT_DIAGNOSE
+
+            from app.rag.llm_router import TASK_AGENT_DIAGNOSE, get_task_llm_config
             _cfg = get_task_llm_config(TASK_AGENT_DIAGNOSE)
             base_url = _cfg["base_url"]
             api_key = _cfg["api_key"]
@@ -957,6 +981,7 @@ async def restart_service(
     注意：当前部署以只读方式挂载 /var/run/docker.sock，若权限不足将返回明确错误提示。
     """
     import aiodocker
+
     from app.core.docker_client import get_container_by_name
     from app.core.logging import logger
 
@@ -1026,7 +1051,7 @@ class TestAlertRequest(BaseModel):
 
 @router.post("/monitoring/test-alert", response_model=ApiResponse)
 async def test_alert(
-    body: Optional[TestAlertRequest] = None,
+    body: TestAlertRequest | None = None,
     current_user: dict = Depends(PermissionChecker(["ops:config"])),
 ):
     """触发测试告警（真正推送一条 alert 到 Alertmanager，验证告警链路）
@@ -1036,12 +1061,13 @@ async def test_alert(
     告警自动过期（ttl 60s），不会长期占用列表。
     可选请求体：severity/title/content/source_service。
     """
+    from datetime import datetime, timedelta
+
     from app.core.logging import logger
-    from datetime import datetime, timezone, timedelta
     try:
         req = body or TestAlertRequest()
         # 构造 Alertmanager v2 告警载荷
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         starts_at = now.isoformat().replace("+00:00", "Z")
         ends_at = (now + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
         payload = [{
@@ -1078,8 +1104,8 @@ async def test_alert(
 
 @router.get("/alerts/center", response_model=ApiResponse)
 async def alerts_center(
-    severity: Optional[str] = Query(None, description="按严重级别筛选：critical|warning|info"),
-    status: Optional[str] = Query(None, description="按状态筛选：open|acknowledged|resolved"),
+    severity: str | None = Query(None, description="按严重级别筛选：critical|warning|info"),
+    status: str | None = Query(None, description="按状态筛选：open|acknowledged|resolved"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
@@ -1171,12 +1197,12 @@ async def alerts_center(
 
     # 按级别统计（B 批补齐，基于全量未分页数据，供统计块展示）
     # 统一时间字段：prometheus 用 starts_at，audit 用 starts_at
-    def _same_day(iso: Optional[str]) -> bool:
+    def _same_day(iso: str | None) -> bool:
         if not iso:
             return False
         try:
             d = datetime.fromisoformat(iso.replace("Z", "+00:00"))
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             return d.date() == now.date()
         except (ValueError, TypeError):
             return False
@@ -1337,7 +1363,7 @@ async def get_alert_history(
 # ==================== 3.1.2 CI/CD 流水线接口 ====================
 
 
-async def _github_api(path: str, method: str = "GET", json_body: Optional[dict] = None) -> Any:
+async def _github_api(path: str, method: str = "GET", json_body: dict | None = None) -> Any:
     """调用 GitHub Actions REST API"""
     if not settings.GITHUB_TOKEN or not settings.GITHUB_OWNER or not settings.GITHUB_REPO:
         raise HTTPException(status_code=400, detail="GitHub 集成未配置（GITHUB_TOKEN/GITHUB_OWNER/GITHUB_REPO）")
@@ -1359,7 +1385,7 @@ async def _github_api(path: str, method: str = "GET", json_body: Optional[dict] 
         return resp.json() if resp.content else {}
 
 
-def _github_step_duration(start: Optional[str], end: Optional[str]) -> str:
+def _github_step_duration(start: str | None, end: str | None) -> str:
     """GitHub step started_at/completed_at → 展示耗时"""
     if start and end:
         try:
@@ -1425,7 +1451,7 @@ async def pipeline_runs(
 ):
     """GitHub Actions workflow runs 列表（含真实步骤时间轴 steps）"""
     try:
-        data = await _github_api(f"/actions/runs", json_body={"page": page, "per_page": per_page})
+        data = await _github_api("/actions/runs", json_body={"page": page, "per_page": per_page})
         items = []
         for r in data.get("workflow_runs", []):
             items.append({
@@ -1525,7 +1551,7 @@ async def trigger_deploy(
     # 生产发布（上线）时，实时用发布版本替换基础配置版本号（登录页展示）
     if env == "prod":
         try:
-            from app.api.v1.admin import _get_or_create_system_config, DEFAULT_SYSTEM_CONFIG
+            from app.api.v1.admin import DEFAULT_SYSTEM_CONFIG, _get_or_create_system_config
             cfg = await _get_or_create_system_config(db)
             merged = dict(DEFAULT_SYSTEM_CONFIG)
             merged.update(cfg.config or {})
@@ -1648,8 +1674,8 @@ async def dora_metrics(
 async def test_runs(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    scope: Optional[str] = None,
-    baseline_id: Optional[str] = Query(None, description="按版本基线过滤执行历史"),
+    scope: str | None = None,
+    baseline_id: str | None = Query(None, description="按版本基线过滤执行历史"),
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1878,12 +1904,12 @@ def _serialize_test_case(tc: TestCase) -> dict:
 async def list_test_cases(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
-    type: Optional[str] = Query(None, description="按类型筛选：functional/integration/performance/security/smoke"),
-    module: Optional[str] = Query(None, description="按模块筛选"),
-    priority: Optional[str] = Query(None, description="按优先级筛选：P0/P1/P2/P3"),
-    status: Optional[str] = Query(None, description="按状态筛选：active/disabled"),
-    keyword: Optional[str] = Query(None, description="关键词搜索（匹配 name/description）"),
-    tag: Optional[str] = Query(None, description="按标签筛选"),
+    type: str | None = Query(None, description="按类型筛选：functional/integration/performance/security/smoke"),
+    module: str | None = Query(None, description="按模块筛选"),
+    priority: str | None = Query(None, description="按优先级筛选：P0/P1/P2/P3"),
+    status: str | None = Query(None, description="按状态筛选：active/disabled"),
+    keyword: str | None = Query(None, description="关键词搜索（匹配 name/description）"),
+    tag: str | None = Query(None, description="按标签筛选"),
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -2112,12 +2138,12 @@ async def batch_delete_test_cases(
 
 @router.get("/test-cases/export")
 async def export_test_cases(
-    type: Optional[str] = Query(None),
-    module: Optional[str] = Query(None),
-    priority: Optional[str] = Query(None),
-    status: Optional[str] = Query(None),
-    keyword: Optional[str] = Query(None),
-    tag: Optional[str] = Query(None),
+    type: str | None = Query(None),
+    module: str | None = Query(None),
+    priority: str | None = Query(None),
+    status: str | None = Query(None),
+    keyword: str | None = Query(None),
+    tag: str | None = Query(None),
     format: str = Query("json", description="导出格式：json/csv"),
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
     db: AsyncSession = Depends(get_db),
@@ -2400,7 +2426,7 @@ def _serialize_test_suite(s: TestSuite) -> dict:
     }
 
 
-def _serialize_test_baseline(b: TestBaseLine, suite_name: Optional[str] = None) -> dict:
+def _serialize_test_baseline(b: TestBaseLine, suite_name: str | None = None) -> dict:
     return {
         "id": str(b.id),
         "name": b.name,
@@ -2819,7 +2845,7 @@ async def update_pipeline_config(
 
 @router.get("/config/list", response_model=ApiResponse)
 async def list_ops_config(
-    category: Optional[str] = Query(None, description="按分类筛选：monitoring|pipeline|tests|backup"),
+    category: str | None = Query(None, description="按分类筛选：monitoring|pipeline|tests|backup"),
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -3011,7 +3037,7 @@ async def preview_prompt_template(
         raise HTTPException(status_code=400, detail=f"缺失必需变量: {missing}")
 
     # 复用 prompt_manager 的兜底逻辑：referenced 变量先兜底空串再覆盖用户值
-    from jinja2 import Environment, meta, StrictUndefined
+    from jinja2 import Environment, StrictUndefined, meta
     env = Environment(autoescape=False, undefined=StrictUndefined, trim_blocks=True, lstrip_blocks=True)
     try:
         ast = env.parse(template)
@@ -3029,7 +3055,7 @@ async def preview_prompt_template(
 # ==================== 3.1.5 审计日志接口 ====================
 
 
-def _parse_iso_datetime(s: Optional[str]) -> Optional[datetime]:
+def _parse_iso_datetime(s: str | None) -> datetime | None:
     if not s:
         return None
     try:
@@ -3037,7 +3063,7 @@ def _parse_iso_datetime(s: Optional[str]) -> Optional[datetime]:
         dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
         # audit_logs.created_at 列为 WITHOUT TIME ZONE，统一转换为 naive UTC
         if dt.tzinfo is not None:
-            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            dt = dt.astimezone(UTC).replace(tzinfo=None)
         return dt
     except ValueError:
         return None
@@ -3047,13 +3073,13 @@ def _parse_iso_datetime(s: Optional[str]) -> Optional[datetime]:
 async def audit_logs(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
-    user_id: Optional[str] = None,
-    action: Optional[str] = None,
-    resource_type: Optional[str] = None,
-    ip_address: Optional[str] = None,
-    keyword: Optional[str] = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    user_id: str | None = None,
+    action: str | None = None,
+    resource_type: str | None = None,
+    ip_address: str | None = None,
+    keyword: str | None = None,
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -3155,7 +3181,7 @@ async def audit_stats(
     注意：audit_logs.created_at 列为 WITHOUT TIME ZONE，需用 naive datetime 比较，
     避免asyncpg 抛 "can't subtract offset-naive and offset-aware datetimes"。
     """
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = datetime.now(UTC).replace(tzinfo=None)
     thirty_days_ago = now - timedelta(days=30)
 
     # 按用户统计 TOP 10
@@ -3241,7 +3267,7 @@ async def audit_stats(
         pass
 
     # 今日统计（naive datetime，匹配 audit_logs.created_at 列类型）
-    today_start = datetime.now(timezone.utc).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+    today_start = datetime.now(UTC).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
     today_total = (
         await db.execute(
             select(func.count()).select_from(AuditLog).where(AuditLog.created_at >= today_start)
@@ -3293,13 +3319,13 @@ async def audit_stats(
 @router.get("/audit/export")
 async def audit_export(
     format: str = Query("csv", regex="^(csv|json)$"),
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
-    user_id: Optional[str] = None,
-    action: Optional[str] = None,
-    resource_type: Optional[str] = None,
-    ip_address: Optional[str] = None,
-    keyword: Optional[str] = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
+    user_id: str | None = None,
+    action: str | None = None,
+    resource_type: str | None = None,
+    ip_address: str | None = None,
+    keyword: str | None = None,
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -3397,6 +3423,7 @@ async def audit_stream(
     """
     async def event_generator():
         import redis.asyncio as aioredis
+
         from app.core.database import async_session_factory
 
         # 1. 先发送最近 50 条历史事件（避免订阅前产生的事件丢失）
@@ -3425,7 +3452,7 @@ async def audit_stream(
             yield f"event: error\ndata: {json.dumps({'msg': f'加载历史失败: {e}'})}\n\n"
 
         # 2. 发送 hello 事件确认连接
-        yield f"event: hello\ndata: {json.dumps({'connected': True, 'ts': datetime.now(timezone.utc).isoformat()})}\n\n"
+        yield f"event: hello\ndata: {json.dumps({'connected': True, 'ts': datetime.now(UTC).isoformat()})}\n\n"
 
         # 3. 订阅 Redis pubsub
         r = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
@@ -3461,7 +3488,7 @@ async def audit_alerts_stream(
     async def event_generator():
         import redis.asyncio as aioredis
 
-        yield f"event: hello\ndata: {json.dumps({'connected': True, 'ts': datetime.now(timezone.utc).isoformat()})}\n\n"
+        yield f"event: hello\ndata: {json.dumps({'connected': True, 'ts': datetime.now(UTC).isoformat()})}\n\n"
 
         r = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
         pubsub = r.pubsub()
@@ -3602,6 +3629,7 @@ async def test_audit_rule(
 
     # 在独立线程中执行同步检测函数（避免阻塞 event loop）
     import asyncio
+
     from app.workers import audit_task
     from app.workers.db import SyncSessionLocal
 
@@ -3644,11 +3672,11 @@ def _rule_to_dict(r: AuditRule) -> dict:
 async def list_audit_alerts(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    status_filter: Optional[str] = Query(None, alias="status"),
-    severity: Optional[str] = None,
-    rule_id: Optional[str] = None,
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
+    status_filter: str | None = Query(None, alias="status"),
+    severity: str | None = None,
+    rule_id: str | None = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -3755,8 +3783,8 @@ def _alert_to_dict(a: AuditAlert) -> dict:
 @router.get("/audit/replay/user/{user_id}", response_model=ApiResponse)
 async def replay_by_user(
     user_id: str,
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
     limit: int = Query(500, ge=1, le=5000),
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
@@ -3796,8 +3824,8 @@ async def replay_by_user(
 @router.get("/audit/replay/recent", response_model=ApiResponse)
 async def replay_recent(
     limit: int = Query(500, ge=1, le=5000),
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -3837,7 +3865,7 @@ async def replay_active_users(
 
     LEFT JOIN users 表带出 display_name/username，给前端用户下拉用。
     """
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
     since = now_naive - timedelta(days=30)
 
     rows = (
@@ -3880,8 +3908,8 @@ async def replay_active_users(
 
 @router.get("/audit/replay/sessions", response_model=ApiResponse)
 async def replay_sessions(
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
@@ -3895,7 +3923,7 @@ async def replay_sessions(
     默认时间范围：未传 start_time/end_time 时查询最近 30 天。
     """
     # 默认时间范围：最近 30 天
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
     if not start_time:
         start_time = (now_naive - timedelta(days=30)).isoformat()
     if not end_time:
@@ -3977,9 +4005,9 @@ async def replay_by_session(
 @router.get("/audit/replay/by-ipua", response_model=ApiResponse)
 async def replay_by_ipua(
     ip_address: str = Query(..., description="IP 地址"),
-    user_agent: Optional[str] = Query(None, description="User-Agent"),
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
+    user_agent: str | None = Query(None, description="User-Agent"),
+    start_time: str | None = None,
+    end_time: str | None = None,
     limit: int = Query(500, ge=1, le=5000),
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
@@ -4042,7 +4070,7 @@ def _replay_item(log: AuditLog) -> dict:
 async def list_audit_reports(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    period_type: Optional[str] = None,
+    period_type: str | None = None,
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -4089,7 +4117,7 @@ async def get_audit_report(
     return ApiResponse(data=_report_to_dict(report))
 
 
-def _read_archive_sha256(file_path: str) -> Optional[str]:
+def _read_archive_sha256(file_path: str) -> str | None:
     """读取归档文件同名 .sha256 签名文件中的哈希值
 
     .sha256 文件首行格式："sha256:<hex>  <filename>"，提取冒号后的哈希部分。
@@ -4101,7 +4129,7 @@ def _read_archive_sha256(file_path: str) -> Optional[str]:
     if not os.path.exists(sha_path):
         return None
     try:
-        with open(sha_path, "r", encoding="utf-8") as f:
+        with open(sha_path, encoding="utf-8") as f:
             first_line = f.readline().strip()
         # 格式："sha256:<hash>  <filename>" 或 "<hash>  <filename>"
         if first_line.startswith("sha256:"):
@@ -4148,7 +4176,6 @@ async def download_audit_report(
     # 文件不存在但有 summary：从 summary 重建文件
     if report.summary:
         import json
-        import tempfile
         content = json.dumps({
             "report_id": str(report.id),
             "period_type": report.period_type,
@@ -4208,19 +4235,19 @@ def _to_beijing_str(dt, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
     if dt is None:
         return "-"
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return dt.astimezone(BEIJING_TZ).strftime(fmt)
 
 
-def _build_report_docx(report: AuditReport, generated_by_name: Optional[str] = None) -> bytes:
+def _build_report_docx(report: AuditReport, generated_by_name: str | None = None) -> bytes:
     """生成 Word（.docx）合规报表，返回二进制内容
 
     结构：标题 → 元信息表 → 摘要章节 → by_action → by_resource → top_users →
           by_business_entity（可选）→ by_day → 页脚
     """
     from docx import Document
-    from docx.shared import Pt, Cm, RGBColor
     from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Pt, RGBColor
 
     doc = Document()
     summary = report.summary or {}
@@ -4307,7 +4334,7 @@ def _build_report_docx(report: AuditReport, generated_by_name: Optional[str] = N
     footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
     run = footer.add_run(
         f"本报告由 RAG 知识库系统自动生成 | 生成时间："
-        f"{_to_beijing_str(datetime.now(timezone.utc))} (北京时间)"
+        f"{_to_beijing_str(datetime.now(UTC))} (北京时间)"
     )
     run.font.size = Pt(9)
     run.font.color.rgb = RGBColor(0x99, 0x99, 0x99)
@@ -4317,17 +4344,22 @@ def _build_report_docx(report: AuditReport, generated_by_name: Optional[str] = N
     return buf.getvalue()
 
 
-def _build_report_pdf(report: AuditReport, generated_by_name: Optional[str] = None) -> bytes:
+def _build_report_pdf(report: AuditReport, generated_by_name: str | None = None) -> bytes:
     """生成 PDF 合规报表，返回二进制内容（reportlab platypus）"""
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.lib.units import cm
-    from reportlab.platypus import (
-        SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
-    )
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.platypus import (
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
+
     from app.core.logging import logger
 
     # 注册中文字体（WenQuanYi Zen Hei，Debian fonts-wqy-zenhei 包，TrueType 格式）
@@ -4406,7 +4438,7 @@ def _build_report_pdf(report: AuditReport, generated_by_name: Optional[str] = No
     ))
     story.append(Spacer(1, 8))
 
-    def _add_kv_section(title: str, items: list, headers: list, key_fields: list, colWidths=None):
+    def _add_kv_section(title: str, items: list, headers: list, key_fields: list, colWidths=None):  # noqa: N803
         story.append(Paragraph(title, h1_style))
         if not items:
             story.append(Paragraph("（无数据）", body_style))
@@ -4472,7 +4504,7 @@ def _build_report_pdf(report: AuditReport, generated_by_name: Optional[str] = No
     story.append(Spacer(1, 16))
     story.append(Paragraph(
         f"本报告由 RAG 知识库系统自动生成 | 生成时间："
-        f"{_to_beijing_str(datetime.now(timezone.utc))} (北京时间)",
+        f"{_to_beijing_str(datetime.now(UTC))} (北京时间)",
         footer_style,
     ))
 
@@ -4504,7 +4536,7 @@ async def export_audit_report(
         raise HTTPException(status_code=400, detail="报表无摘要数据，无法导出")
 
     # 解析生成人显示名
-    generated_by_name: Optional[str] = None
+    generated_by_name: str | None = None
     if report.generated_by:
         u = (await db.execute(
             select(User.display_name, User.username).where(User.id == report.generated_by)
@@ -4557,7 +4589,7 @@ async def generate_audit_report(
         raise HTTPException(status_code=400, detail="period_type 必须为 daily|weekly|monthly")
 
     # 默认时间范围
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
     period_end = _parse_iso_datetime(payload.get("period_end")) if payload.get("period_end") else None
     period_start = _parse_iso_datetime(payload.get("period_start")) if payload.get("period_start") else None
 
@@ -4579,6 +4611,7 @@ async def generate_audit_report(
 
     # 在独立线程中执行同步报表生成（复用 audit_task._build_report_summary）
     import asyncio
+
     from app.workers import audit_task
     from app.workers.db import SyncSessionLocal
 
@@ -4682,8 +4715,8 @@ async def update_report_schedule(
 
 @router.get("/audit/risk-users", response_model=ApiResponse)
 async def get_risk_users(
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
+    start_time: str | None = None,
+    end_time: str | None = None,
     limit: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
@@ -4910,9 +4943,9 @@ def _hold_to_dict(h: AuditRetentionHold) -> dict:
 async def list_audit_holds(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    hold_type: Optional[str] = Query(None, description="按 hold_type 筛选：user|resource"),
-    user_id: Optional[str] = Query(None, description="按 user_id 筛选"),
-    resource_type: Optional[str] = Query(None, description="按 resource_type 筛选"),
+    hold_type: str | None = Query(None, description="按 hold_type 筛选：user|resource"),
+    user_id: str | None = Query(None, description="按 user_id 筛选"),
+    resource_type: str | None = Query(None, description="按 resource_type 筛选"),
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -5041,9 +5074,9 @@ async def delete_audit_hold(
 
 @router.get("/audit/holds/active-check", response_model=ApiResponse)
 async def check_active_hold(
-    user_id: Optional[str] = Query(None, description="查询该用户是否被 hold"),
-    resource_type: Optional[str] = Query(None, description="资源类型（与 resource_id 一起使用）"),
-    resource_id: Optional[str] = Query(None, description="资源 ID（与 resource_type 一起使用）"),
+    user_id: str | None = Query(None, description="查询该用户是否被 hold"),
+    resource_type: str | None = Query(None, description="资源类型（与 resource_id 一起使用）"),
+    resource_id: str | None = Query(None, description="资源 ID（与 resource_type 一起使用）"),
     current_user: dict = Depends(PermissionChecker(["audit:view"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -5051,7 +5084,7 @@ async def check_active_hold(
 
     仅返回未过期的 hold（expires_at 为 null 或 > 当前时间）。
     """
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
     conditions = [
         or_(
             AuditRetentionHold.expires_at.is_(None),
@@ -5100,12 +5133,12 @@ async def check_active_hold(
 async def list_chat_traces(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    session_id: Optional[str] = None,
-    message_id: Optional[str] = None,
-    trace_id: Optional[str] = None,
-    status: Optional[str] = Query(None, description="按节点状态筛选：success/failed/skipped"),
-    start_time: Optional[str] = None,
-    end_time: Optional[str] = None,
+    session_id: str | None = None,
+    message_id: str | None = None,
+    trace_id: str | None = None,
+    status: str | None = Query(None, description="按节点状态筛选：success/failed/skipped"),
+    start_time: str | None = None,
+    end_time: str | None = None,
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -5181,7 +5214,7 @@ async def list_chat_traces(
     all_nodes = nodes_result.scalars().all()
 
     # 按 trace_id 分组聚合
-    from collections import defaultdict, OrderedDict
+    from collections import defaultdict
     grouped = defaultdict(list)
     for n in all_nodes:
         grouped[n.trace_id].append(n)
@@ -5332,8 +5365,8 @@ async def diagnose_trace_node(
     流程：查 ChatTrace 获取节点信息 → 构造诊断 prompt → 调用本地 Qwen2.5-1.5B 流式输出
     SSE 事件：meta → 多个 chunk → done/error
     """
-    from app.models.chat import ChatTrace
     from app.core.logging import logger
+    from app.models.chat import ChatTrace
 
     try:
         tid = uuid.UUID(trace_id)
@@ -5408,7 +5441,8 @@ async def diagnose_trace_node(
         # 调用 LLM
         try:
             import httpx as _httpx
-            from app.rag.llm_router import get_task_llm_config, TASK_AGENT_DIAGNOSE
+
+            from app.rag.llm_router import TASK_AGENT_DIAGNOSE, get_task_llm_config
             _cfg = get_task_llm_config(TASK_AGENT_DIAGNOSE)
             base_url = _cfg["base_url"]
             api_key = _cfg["api_key"]
@@ -5488,7 +5522,8 @@ async def search_logs(
     返回按时间倒序排列的日志条目列表。
     """
     import re
-    from app.core.docker_client import list_containers, get_container_logs
+
+    from app.core.docker_client import get_container_logs, list_containers
 
     try:
         containers = await list_containers(include_all=True)
@@ -5704,7 +5739,7 @@ async def generate_diagnose_report(
     from app.core.docker_client import list_containers
 
     report = {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "health": {},
         "alerts": {},
         "resources": {},
@@ -5932,8 +5967,8 @@ class BackupConfigRequest(BaseModel):
 
 
 class BackupRestoreRequest(BaseModel):
-    targets: List[str] = ["postgres"]  # 恢复目标：["postgres"] / ["minio"] / ["postgres","minio"]
-    rebuild: List[str] = []  # 恢复后重建派生数据：["embeddings"]（Milvus/ES）/ ["graph"]（Neo4j）
+    targets: list[str] = ["postgres"]  # 恢复目标：["postgres"] / ["minio"] / ["postgres","minio"]
+    rebuild: list[str] = []  # 恢复后重建派生数据：["embeddings"]（Milvus/ES）/ ["graph"]（Neo4j）
 
 
 @router.get("/backup", response_model=ApiResponse)
@@ -5942,8 +5977,8 @@ async def list_backups(
     db: AsyncSession = Depends(get_db),
 ):
     """获取备份配置与备份记录（含历史 .sql 文件）"""
-    from pathlib import Path
     from datetime import datetime
+    from pathlib import Path
 
     config = await _get_backup_config(db)
 
@@ -6009,7 +6044,7 @@ async def list_backups(
 
 @router.post("/backup/trigger", response_model=ApiResponse)
 async def trigger_backup(
-    req: Optional[BackupTriggerRequest] = None,
+    req: BackupTriggerRequest | None = None,
     current_user: dict = Depends(PermissionChecker(["ops:manage"])),
     db: AsyncSession = Depends(get_db),
 ):
@@ -6219,8 +6254,8 @@ async def list_backup_tables(
 
 @router.get("/incidents", response_model=ApiResponse)
 async def list_incidents(
-    status: Optional[str] = Query(None, description="按状态筛选"),
-    severity: Optional[str] = Query(None, description="按严重程度筛选"),
+    status: str | None = Query(None, description="按状态筛选"),
+    severity: str | None = Query(None, description="按严重程度筛选"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
@@ -6285,7 +6320,7 @@ async def create_incident(
         reported_by=uuid.UUID(current_user["user_id"]),
         assigned_to=data.assigned_to,
         timeline=[{
-            "time": datetime.now(timezone.utc).isoformat(),
+            "time": datetime.now(UTC).isoformat(),
             "action": "事件创建",
             "operator": current_user.get("display_name") or current_user.get("username", ""),
         }],
@@ -6392,7 +6427,7 @@ async def update_incident(
     if changed:
         timeline = list(incident.timeline) if incident.timeline else []
         timeline.append({
-            "time": datetime.now(timezone.utc).isoformat(),
+            "time": datetime.now(UTC).isoformat(),
             "action": f"事件更新 (状态: {incident.status})",
             "operator": current_user.get("display_name") or current_user.get("username", ""),
         })
@@ -6417,7 +6452,7 @@ async def add_incident_timeline(
 
     timeline = list(incident.timeline) if incident.timeline else []
     timeline.append({
-        "time": datetime.now(timezone.utc).isoformat(),
+        "time": datetime.now(UTC).isoformat(),
         "action": data.action,
         "operator": current_user.get("display_name") or current_user.get("username", ""),
     })

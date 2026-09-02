@@ -5,8 +5,9 @@
 - get_container_logs(name, tail): 拉取容器最近 N 行日志（文本）
 """
 from __future__ import annotations
-import os
-from typing import Any, Optional
+
+from typing import Any
+
 import aiodocker
 
 # 项目容器前缀（docker compose 默认使用 <project_name>-<service>-<index>）
@@ -110,7 +111,7 @@ def _health_label(status: str, health: str) -> str:
     return status
 
 
-async def get_container_by_name(name: str) -> Optional[dict]:
+async def get_container_by_name(name: str) -> dict | None:
     """按容器名/service 名查找单个容器"""
     containers = await list_containers(include_all=True)
     # 优先精确匹配 name
@@ -128,7 +129,7 @@ async def get_container_by_name(name: str) -> Optional[dict]:
     return None
 
 
-async def get_container_logs(name: str, tail: int = 500, since: Optional[str] = None) -> str:
+async def get_container_logs(name: str, tail: int = 500, since: str | None = None) -> str:
     """获取容器最近 N 行日志（纯文本）
 
     tail: 取最近多少行

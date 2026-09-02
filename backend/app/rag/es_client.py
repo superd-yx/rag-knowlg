@@ -7,7 +7,7 @@ Elasticsearch 客户端
 注意：ik_max_word / ik_smart 分词器需要 ES 安装 analysis-ik 插件。
 若插件缺失，ensure_index 会失败并降级（search 返回 []），不影响服务启动。
 """
-from typing import List, Dict, Any, Optional
+from typing import Any
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -115,8 +115,8 @@ class ESClientManager:
         return self._client
 
     def search(
-        self, query: str, top_k: int = 10, filters: Optional[Dict] = None
-    ) -> List[Dict[str, Any]]:
+        self, query: str, top_k: int = 10, filters: dict | None = None
+    ) -> list[dict[str, Any]]:
         """关键词检索（match on content），返回 [{chunk_id, content, score, ...}]
 
         A2: 支持 filters 参数进行密级权限过滤。
@@ -128,7 +128,7 @@ class ESClientManager:
         try:
             # A2: 构建带过滤条件的查询
             must_clause = [{"match": {"content": query}}]
-            filter_clauses: List[Dict[str, Any]] = []
+            filter_clauses: list[dict[str, Any]] = []
             if filters:
                 if "classification" in filters:
                     classification = filters["classification"]
@@ -151,7 +151,7 @@ class ESClientManager:
                 query=es_query,
                 size=top_k,
             )
-            hits: List[Dict[str, Any]] = []
+            hits: list[dict[str, Any]] = []
             for hit in resp["hits"]["hits"]:
                 source = hit.get("_source", {})
                 hits.append({
@@ -174,7 +174,7 @@ class ESClientManager:
 es_client = ESClientManager()
 
 
-def index_chunks_to_es(chunks: List[Dict]) -> int:
+def index_chunks_to_es(chunks: list[dict]) -> int:
     """批量索引 chunks 到 ES
 
     chunks: [{chunk_id, content, item_id, knowledge_base_id, classification?, tenant_id?}]
@@ -216,7 +216,7 @@ def index_chunks_to_es(chunks: List[Dict]) -> int:
         return 0
 
 
-def delete_chunks_from_es(chunk_ids: List[str]) -> int:
+def delete_chunks_from_es(chunk_ids: list[str]) -> int:
     """按 chunk_id 批量删除 ES 中的文档
 
     用于 QA 对/文档删除时清理索引。

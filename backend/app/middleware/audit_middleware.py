@@ -22,14 +22,13 @@ import json
 import re
 import time
 import uuid
-from datetime import datetime, timezone
-from typing import Optional, Tuple
+from datetime import datetime
+
 from fastapi import Request
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import Response as StarletteResponse
 from jose import jwt
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import Response as StarletteResponse
 
 from app.core.config import settings
 from app.core.database import async_session_factory
@@ -114,8 +113,8 @@ class AuditMiddleware(BaseHTTPMiddleware):
         request: Request,
         response,
         duration: float,
-        before_value: Optional[dict] = None,
-        after_value: Optional[dict] = None,
+        before_value: dict | None = None,
+        after_value: dict | None = None,
     ):
         """异步写 DB（失败不阻塞响应）+ Redis pubsub 实时推送
 
@@ -313,7 +312,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
         "hashed_password", "mfa_secret", "password_hash", "secret_key", "api_key", "encryption_key",
     }
 
-    def _parse_diff_resource(self, path: str) -> Tuple[Optional[str], Optional[uuid.UUID]]:
+    def _parse_diff_resource(self, path: str) -> tuple[str | None, uuid.UUID | None]:
         """解析需要 diff 的资源类型和 ID
 
         遍历 AUDIT_SNAPSHOT_REGISTRY 正则匹配 URL 路径，返回 (kind, UUID)。
@@ -328,7 +327,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
                     return (kind, None)
         return (None, None)
 
-    async def _read_before_snapshot(self, request: Request) -> Optional[dict]:
+    async def _read_before_snapshot(self, request: Request) -> dict | None:
         """读取旧资源快照（注册表驱动，通用化）
 
         使用独立 session 查询，不影响主请求事务。
@@ -375,11 +374,11 @@ class AuditMiddleware(BaseHTTPMiddleware):
         """快照值序列化：datetime/UUID → str，list/dict → JSON，长文本截断防膨胀"""
         if value is None:
             return None
-        if isinstance(value, (datetime,)):
+        if isinstance(value, datetime):
             return value.isoformat()
         if isinstance(value, uuid.UUID):
             return str(value)
-        if isinstance(value, (list, dict)):
+        if isinstance(value, list | dict):
             try:
                 return json.dumps(value, ensure_ascii=False, default=str)
             except Exception:
@@ -388,7 +387,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
             return value[:2000] + "..."
         return value
 
-    async def _extract_after_value(self, response) -> Tuple:
+    async def _extract_after_value(self, response) -> tuple:
         """Task 2.2: 读取响应 body 流并解析 after_value，重新包装响应以让 body 可被后续读取
 
         StreamingResponse 的 body_iterator 只能消费一次，读取后需重新包装为

@@ -14,9 +14,9 @@ from app.core.config import settings
 from app.core.database import async_session_factory
 from app.core.logging import logger
 from app.metrics import (
+    approval_pending_count,
     celery_queue_length,
     db_active_connections,
-    approval_pending_count,
 )
 
 

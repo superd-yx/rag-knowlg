@@ -9,9 +9,10 @@
 """
 import uuid
 from datetime import datetime
-from typing import Optional
-from sqlalchemy import String, Text, Integer, Float, Boolean, DateTime, ForeignKey, func, Uuid, JSON, UniqueConstraint
+
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
 from app.core.database import Base
 
 
@@ -157,7 +158,7 @@ class SkillRating(Base):
     skill_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("skills.id", ondelete="CASCADE"), nullable=False, index=True)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     score: Mapped[int] = mapped_column(Integer, nullable=False)  # 1-5
-    comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
@@ -194,5 +195,5 @@ class SkillVersion(Base):
     output_format: Mapped[str] = mapped_column(String(20), default="markdown", nullable=False)
     # 变更信息
     changed_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
-    change_reason: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    change_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

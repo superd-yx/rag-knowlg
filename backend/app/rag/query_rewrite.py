@@ -9,11 +9,11 @@
 
 符合 memory 硬约束：RAG 引擎架构中"查询重写"节点的实现。
 """
-import time
 import hashlib
 import json
-from typing import List, Dict, Optional, Any
+import time
 from dataclasses import dataclass, field
+from typing import Any
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -29,7 +29,7 @@ class RewriteResult:
     source: str  # llm / skipped / cached
     cached: bool
     duration_ms: int
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class QueryRewriter:
@@ -38,7 +38,7 @@ class QueryRewriter:
     def __init__(self):
         self._llm_available = bool(settings.LLM_API_KEY and settings.LLM_BASE_URL)
 
-    async def rewrite(self, query: str, history: List[dict]) -> RewriteResult:
+    async def rewrite(self, query: str, history: list[dict]) -> RewriteResult:
         """改写查询（仅多轮触发）
 
         Args:
@@ -131,10 +131,11 @@ class QueryRewriter:
                 metadata={"reason": "llm_error", "error": str(e)},
             )
 
-    async def _call_llm(self, query: str, history: List[dict]) -> str:
+    async def _call_llm(self, query: str, history: list[dict]) -> str:
         """调用本地 LLM 改写查询（模型配置经 llm_router 路由，未配置回退全局默认）"""
         import httpx
-        from app.rag.llm_router import get_task_llm_config, TASK_REWRITE
+
+        from app.rag.llm_router import TASK_REWRITE, get_task_llm_config
         prompt = await self._build_rewrite_prompt(query, history)
         cfg = get_task_llm_config(TASK_REWRITE)
         base_url = cfg["base_url"]
@@ -160,14 +161,14 @@ class QueryRewriter:
             data = resp.json()
             content = data["choices"][0]["message"]["content"].strip()
 
-        # 简单清洗：去掉可能的引号、前缀
-        content = content.strip("\"'""''")
+        # 简单清洗：去掉可能的前后缀引号
+        content = content.strip('"\'')
         # 取第一行（避免 LLM 输出多行解释）
         if "\n" in content:
             content = content.split("\n")[0].strip()
         return content
 
-    async def _build_rewrite_prompt(self, query: str, history: List[dict]) -> str:
+    async def _build_rewrite_prompt(self, query: str, history: list[dict]) -> str:
         """构造改写 prompt"""
         history_text = ""
         # 取最近 3 轮（6 条消息）
@@ -186,7 +187,7 @@ class QueryRewriter:
             "history_text": history_text,
         })
 
-    def _cache_key(self, query: str, history: List[dict]) -> str:
+    def _cache_key(self, query: str, history: list[dict]) -> str:
         """构造 Redis 缓存 key（含 history hash + query）"""
         # 取最近 4 条消息做 hash（避免历史过长导致 key 膨胀）
         recent = history[-4:] if len(history) > 4 else history

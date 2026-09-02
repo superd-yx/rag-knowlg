@@ -9,7 +9,8 @@ Neo4j 知识图谱客户端
 
 符合 memory 硬约束：知识图谱检索为 RAG 第三路（向量+关键词+知识图谱）。
 """
-from typing import List, Dict, Any, Optional
+from typing import Any
+
 from app.core.config import settings
 from app.core.logging import logger
 
@@ -58,8 +59,8 @@ class GraphClient:
             return False
 
     async def search_by_entities(
-        self, entities: List[str], top_k: int = 5, tenant_id: Optional[str] = None
-    ) -> List[Dict[str, Any]]:
+        self, entities: list[str], top_k: int = 5, tenant_id: str | None = None
+    ) -> list[dict[str, Any]]:
         """根据实体列表检索关联的知识项
 
         Cypher: MATCH (e:Entity)-[:MENTIONS]->(k:KnowledgeItem)
@@ -107,7 +108,7 @@ class GraphClient:
             return []
 
     async def upsert_knowledge_item(
-        self, kid: str, title: str, entities: List[Dict[str, str]]
+        self, kid: str, title: str, entities: list[dict[str, str]]
     ) -> bool:
         """写入/更新知识项及其关联实体
 

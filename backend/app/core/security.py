@@ -4,12 +4,13 @@
 import re
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
-from typing import Optional, List
+from datetime import UTC, datetime, timedelta
+
+from fastapi import Depends, Header, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from fastapi import Depends, HTTPException, status, Header
-from fastapi.security import OAuth2PasswordBearer
+
 from app.core.config import settings
 from app.core.logging import logger
 
@@ -53,16 +54,16 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     return pwd_context.verify(plain_password, hashed_password)
 
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+def create_access_token(data: dict, expires_delta: timedelta | None = None) -> str:
     to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
+    expire = datetime.now(UTC) + (expires_delta or timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))
     to_encode.update({"exp": expire, "type": "access", "jti": str(uuid.uuid4())})  # S-10: 加 jti 以支持黑名单
     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 
 def create_refresh_token(data: dict) -> str:
     to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
+    expire = datetime.now(UTC) + timedelta(days=settings.REFRESH_TOKEN_EXPIRE_DAYS)
     to_encode.update({"exp": expire, "type": "refresh", "jti": str(uuid.uuid4())})  # S-10: 加 jti 以支持黑名单
     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
@@ -87,7 +88,7 @@ def create_file_access_token(user_id: str) -> str:
         "type": "file_access",
         "jti": str(uuid.uuid4()),
     }
-    expire = datetime.now(timezone.utc) + timedelta(minutes=5)
+    expire = datetime.now(UTC) + timedelta(minutes=5)
     to_encode["exp"] = expire
     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
@@ -117,7 +118,7 @@ def create_mfa_token(data: dict) -> str:
     令牌 type="mfa", 仅可用于 POST /auth/login/mfa 完成登录, 不能作为 access token 使用。
     """
     to_encode = data.copy()
-    expire = datetime.now(timezone.utc) + timedelta(minutes=settings.MFA_TOKEN_EXPIRE_MINUTES)
+    expire = datetime.now(UTC) + timedelta(minutes=settings.MFA_TOKEN_EXPIRE_MINUTES)
     to_encode.update({"exp": expire, "type": "mfa", "jti": str(uuid.uuid4())})
     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
@@ -129,7 +130,7 @@ def generate_totp_secret() -> str:
     return pyotp.random_base32()
 
 
-def generate_totp_uri(secret: str, username: str, issuer: Optional[str] = None) -> str:
+def generate_totp_uri(secret: str, username: str, issuer: str | None = None) -> str:
     """Task 15: 生成 otpauth:// URI, 供二维码扫描导入 Authenticator 应用"""
     if pyotp is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MFA 依赖 pyotp 未安装")
@@ -137,12 +138,12 @@ def generate_totp_uri(secret: str, username: str, issuer: Optional[str] = None) 
     return pyotp.TOTP(secret).provisioning_uri(name=username, issuer_name=issuer_name)
 
 
-def generate_totp_qrcode_data_uri(secret: str, username: str, issuer: Optional[str] = None) -> str:
+def generate_totp_qrcode_data_uri(secret: str, username: str, issuer: str | None = None) -> str:
     """Task 15: 用 qrcode 生成 PNG 二维码, 返回 data URI (base64)"""
     if not _QRCODE_AVAILABLE:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="MFA 依赖 qrcode 未安装")
-    import io
     import base64
+    import io
 
     uri = generate_totp_uri(secret, username, issuer)
     img = qrcode.make(uri)  # type: ignore[union-attr]
@@ -165,7 +166,7 @@ def verify_totp(code: str, secret: str) -> bool:
 
 
 # ========== Task 17: LDAP / AD 域认证 ==========
-def ldap_authenticate(username: str, password: str) -> Optional[dict]:
+def ldap_authenticate(username: str, password: str) -> dict | None:
     """
     Task 17: 使用 ldap3 连接 LDAP 服务器验证用户身份。
     - 用 LDAP_USER_DN_TEMPLATE.format(username=...) 构造用户 DN
@@ -244,7 +245,7 @@ def ldap_authenticate(username: str, password: str) -> Optional[dict]:
         return None
 
 
-def _ldap_attr(entry, attr_name: str) -> Optional[str]:
+def _ldap_attr(entry, attr_name: str) -> str | None:
     """Task 17: 从 ldap3 entry 安全读取属性首值"""
     try:
         val = entry[attr_name].value
@@ -289,7 +290,7 @@ def generate_sp_metadata_xml() -> str:
     )
 
 
-def parse_saml_response(saml_response_b64: str) -> Optional[dict]:
+def parse_saml_response(saml_response_b64: str) -> dict | None:
     """
     Task 16: 解析 SAML Response, 提取用户身份信息。
     使用 pysaml2 lazy import; 未安装或解析失败返回 None。
@@ -299,10 +300,11 @@ def parse_saml_response(saml_response_b64: str) -> Optional[dict]:
     if not sso_is_configured():
         return None
     try:
+        import base64
+
         from saml2 import BINDING_HTTP_POST  # type: ignore
         from saml2.client import Saml2Client  # type: ignore
         from saml2.config import Config as Saml2Config  # type: ignore
-        import base64
     except ImportError:
         logger.warning("[SSO] pysaml2 未安装, 无法解析 SAML Response")
         return None
@@ -357,7 +359,7 @@ def parse_saml_response(saml_response_b64: str) -> Optional[dict]:
 
 async def get_current_user(
     token: str = Depends(oauth2_scheme),
-    x_tenant: Optional[str] = Header(None, alias="X-Tenant-Id"),
+    x_tenant: str | None = Header(None, alias="X-Tenant-Id"),
 ) -> dict:
     payload = decode_token(token)
     if payload.get("type") != "access":
@@ -411,6 +413,7 @@ async def get_current_user(
 async def _tenant_is_active(tid: uuid.UUID) -> bool:
     """校验租户是否存在且启用"""
     from sqlalchemy import select
+
     from app.core.database import async_session_factory
     from app.models.user import Tenant
     try:
@@ -421,7 +424,7 @@ async def _tenant_is_active(tid: uuid.UUID) -> bool:
         return False
 
 
-async def _tenant_switch_allowed(user_id: str, role: Optional[str], tid: uuid.UUID) -> bool:
+async def _tenant_switch_allowed(user_id: str, role: str | None, tid: uuid.UUID) -> bool:
     """判断用户是否可以切换到目标租户。
 
     - super_admin / admin：任意启用租户
@@ -430,6 +433,7 @@ async def _tenant_switch_allowed(user_id: str, role: Optional[str], tid: uuid.UU
     if role in ("super_admin", "admin"):
         return await _tenant_is_active(tid)
     from sqlalchemy import select
+
     from app.core.database import async_session_factory
     from app.models.user import UserTenantAccess
     try:
@@ -530,7 +534,7 @@ class PermissionChecker:
     any_of=True 时满足任一即通过（用于"全局管理员 或 租户管理员"这类场景）。
     """
 
-    def __init__(self, required_permissions: List[str], any_of: bool = False):
+    def __init__(self, required_permissions: list[str], any_of: bool = False):
         self.required_permissions = required_permissions
         self.any_of = any_of
 

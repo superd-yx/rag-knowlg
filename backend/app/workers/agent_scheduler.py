@@ -16,9 +16,9 @@ import asyncio
 import uuid
 from datetime import datetime, timedelta
 
+from app.core.logging import logger
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
-from app.core.logging import logger
 
 
 def _schedule_matches(schedule: dict, now: datetime) -> bool:
@@ -47,9 +47,9 @@ def _schedule_matches(schedule: dict, now: datetime) -> bool:
 
 async def _execute_scheduled_agent(template_id: uuid.UUID) -> str:
     """异步执行单个 Agent（独立 async session，避免跨同步/异步 session 混用）"""
+
     from app.core.database import async_session_factory
-    from sqlalchemy import select as a_select
-    from app.models.agent import AgentTemplate, AgentSession
+    from app.models.agent import AgentSession, AgentTemplate
     from app.models.user import User
 
     async with async_session_factory() as db:
@@ -100,7 +100,7 @@ async def _execute_scheduled_agent(template_id: uuid.UUID) -> str:
         final_output = ""
         error_message = None
         try:
-            from app.rag.agent_engine import agent_orchestrator, AgentProgressEvent
+            from app.rag.agent_engine import AgentProgressEvent, agent_orchestrator
             async for chunk in agent_orchestrator.execute(
                 template=template,
                 user_input=input_text,
@@ -135,7 +135,7 @@ def agent_schedule_check_task():
     triggered = 0
     try:
         with sync_session_scope() as db:
-            from app.models.agent import AgentTemplate, AgentSession
+            from app.models.agent import AgentSession, AgentTemplate
             templates = db.query(AgentTemplate).filter(AgentTemplate.status == "published").all()
             for template in templates:
                 schedule = template.schedule or {}

@@ -10,32 +10,32 @@
 - 管理员手动触发（POST /admin/chat-config/hot-questions/refresh）
 """
 from datetime import datetime, timedelta
-from typing import Optional
 
-from sqlalchemy import func, delete, select
+from sqlalchemy import delete, func, select
 
-from app.workers.celery_app import celery_app
-from app.workers.db import sync_session_scope
 from app.core.logging import logger
 from app.models.chat import ChatMessage, ChatSession, HotQuestion
+from app.workers.celery_app import celery_app
+from app.workers.db import sync_session_scope
 
 
-def _build_redis_key(tenant_id: Optional[str]) -> str:
+def _build_redis_key(tenant_id: str | None) -> str:
     """构造热门问题缓存 key（与 chat.py / admin.py 保持一致）"""
     tid = tenant_id if tenant_id else "global"
     return f"chat:hot_questions:{tid}"
 
 
-def _build_strategy_key(tenant_id: Optional[str]) -> str:
+def _build_strategy_key(tenant_id: str | None) -> str:
     """构造策略缓存 key"""
     tid = tenant_id if tenant_id else "global"
     return f"chat:hot_questions:strategy:{tid}"
 
 
-def _invalidate_cache(tenant_id: Optional[str]) -> None:
+def _invalidate_cache(tenant_id: str | None) -> None:
     """清空热门问题缓存（同步版，Celery worker 内使用）"""
     try:
         import redis as redis_sync
+
         from app.core.config import settings
         r = redis_sync.from_url(settings.REDIS_URL, decode_responses=True)
         r.delete(_build_redis_key(tenant_id))
@@ -44,10 +44,11 @@ def _invalidate_cache(tenant_id: Optional[str]) -> None:
         logger.warning(f"清空热门问题缓存失败（不阻塞）: {e}")
 
 
-def _get_count_sync(tenant_id: Optional[str]) -> int:
+def _get_count_sync(tenant_id: str | None) -> int:
     """读取管理员配置的展示条数（同步版，Celery worker 内使用），默认 6"""
     try:
         import redis as redis_sync
+
         from app.core.config import settings
         r = redis_sync.from_url(settings.REDIS_URL, decode_responses=True)
         tid = tenant_id if tenant_id else "global"
@@ -92,7 +93,7 @@ def _compute_top_questions(db, tenant_id, days: int = 7, limit: int = 6):
 
 
 @celery_app.task(name="refresh_hot_questions")
-def refresh_hot_questions_task(tenant_id: Optional[str] = None):
+def refresh_hot_questions_task(tenant_id: str | None = None):
     """刷新自动排名热门问题
 
     - tenant_id=None：刷新所有租户（super_admin 全局视角）
@@ -118,7 +119,6 @@ def refresh_hot_questions_task(tenant_id: Optional[str] = None):
             # 2. 删除旧的 is_auto=True 记录
             del_stmt = delete(HotQuestion).where(HotQuestion.is_auto.is_(True))
             if tenant_id is not None:
-                from sqlalchemy import UUID as SA_UUID
                 import uuid as _uuid
                 del_stmt = del_stmt.where(HotQuestion.tenant_id == _uuid.UUID(tenant_id))
             else:

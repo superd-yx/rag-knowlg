@@ -14,17 +14,17 @@
 import asyncio
 import time
 import uuid
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-from typing import Dict, Any, Optional, AsyncGenerator, List, Union
+from typing import Any, Optional
 
 from jinja2.sandbox import SandboxedEnvironment
-from sqlalchemy import select, func
+from sqlalchemy import func
 
 from app.core.config import settings
-from app.core.logging import logger
 from app.core.database import async_session_factory
+from app.core.logging import logger
 from app.models.skill import Skill, SkillExecution
-
 
 # 沙箱 Jinja2 环境：禁用危险操作（如 __import__），未定义变量渲染为空
 _jinja_env = SandboxedEnvironment(
@@ -56,7 +56,7 @@ class SkillEngine:
         template_str: str,
         input_text: str,
         rag_context: str = "",
-        params: Optional[Dict[str, Any]] = None,
+        params: dict[str, Any] | None = None,
     ) -> str:
         """渲染 Jinja2 prompt 模板
 
@@ -75,7 +75,7 @@ class SkillEngine:
         except Exception as e:
             logger.warning(f"技能 prompt 渲染失败: {e}, 模板: {template_str[:100]}...")
             # 渲染失败时降级：直接拼接 input_text
-            return f"{{ rag_context }}\n\n{{ input_text }}".replace(
+            return "{ rag_context }\n\n{ input_text }".replace(
                 "{{ rag_context }}", rag_context or ""
             ).replace("{{ input_text }}", input_text or "")
 
@@ -85,10 +85,10 @@ class SkillEngine:
         input_text: str,
         rag_context: str = "",
         doc_text: str = "",
-        doc_name: Optional[str] = None,
-        doc_index: Optional[int] = None,
-        total_docs: Optional[int] = None,
-    ) -> Optional[str]:
+        doc_name: str | None = None,
+        doc_index: int | None = None,
+        total_docs: int | None = None,
+    ) -> str | None:
         """从结构化 prompt_config 拼装优化 prompt（简单模式）
 
         prompt_config 结构：
@@ -134,7 +134,7 @@ class SkillEngine:
         }.get(output_format, "完整段落")
 
         # 拼装各段
-        parts: List[str] = []
+        parts: list[str] = []
         parts.append(f"你是{role}。")
 
         if task:
@@ -251,7 +251,7 @@ class SkillEngine:
         self,
         skill: Skill,
         input_text: str,
-        user_context: Dict[str, Any],
+        user_context: dict[str, Any],
     ) -> str:
         """RAG 检索：仅在技能绑定的 KB 中检索
 
@@ -308,7 +308,7 @@ class SkillEngine:
                 parts.append(f"[{i}]{source}\n{content}")
             return "\n\n".join(parts)
 
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning(f"技能 RAG 检索超时: {skill.skill_name}")
             return ""
         except Exception as e:
@@ -318,8 +318,8 @@ class SkillEngine:
     def _augment_context(
         self,
         rag_context: str,
-        attachment_texts: Optional[List[str]] = None,
-        knowledge_texts: Optional[List[str]] = None,
+        attachment_texts: list[str] | None = None,
+        knowledge_texts: list[str] | None = None,
     ) -> str:
         """在 RAG 检索结果之后追加附件与知识条目上下文段
 
@@ -357,8 +357,9 @@ class SkillEngine:
 
     def _build_llm(self, skill: Skill):
         """构建 LLM 客户端（使用 skill.llm_config 覆盖全局配置）"""
-        from app.rag.generator import generator
         from langchain_core.messages import HumanMessage
+
+        from app.rag.generator import generator
 
         if generator._llm is None:
             return None, HumanMessage
@@ -382,7 +383,7 @@ class SkillEngine:
         return llm, HumanMessage
 
     @staticmethod
-    def _extract_word_limit(skill: Optional["Skill"], user_input: str) -> Optional[int]:
+    def _extract_word_limit(skill: Optional["Skill"], user_input: str) -> int | None:
         """从用户输入和技能约束中提取字数限制
 
         优先级：
@@ -458,8 +459,8 @@ class SkillEngine:
     def _validate_input_params(
         skill: Optional["Skill"],
         input_text: str,
-        params: Optional[Dict[str, Any]] = None,
-    ) -> List[str]:
+        params: dict[str, Any] | None = None,
+    ) -> list[str]:
         """校验输入参数（SKILL_TEMPLATE.md 第二章）
 
         遍历 input_params 定义，对每个参数应用 validation.rule。
@@ -583,7 +584,7 @@ class SkillEngine:
         doc_text: str,
         doc_index: int,
         total_docs: int,
-        doc_name: Optional[str] = None,
+        doc_name: str | None = None,
     ) -> str:
         """为单个文档构建独立的 prompt（多文档 map 阶段使用）
 
@@ -596,7 +597,6 @@ class SkillEngine:
         - 字数限制改为"接近 N 字"而非"以内"，避免过度压缩
         - 设定字数区间（下限 80% × limit，上限 limit），引导合理长度
         """
-        import re
 
         doc_label = doc_name or f"文档 {doc_index}"
 
@@ -732,7 +732,7 @@ class SkillEngine:
         doc_text: str,
         doc_index: int,
         total_docs: int,
-        doc_name: Optional[str],
+        doc_name: str | None,
         semaphore: asyncio.Semaphore,
     ) -> tuple:
         """处理单个文档（ainvoke + 字数压缩），受 semaphore 限流
@@ -769,10 +769,10 @@ class SkillEngine:
         self,
         skill: Skill,
         user_input: str,
-        docs: List[str],
-        params: Dict[str, Any],
+        docs: list[str],
+        params: dict[str, Any],
         stream: bool = False,
-        doc_names: Optional[List[str]] = None,
+        doc_names: list[str] | None = None,
     ) -> tuple:
         """多文档并行执行：asyncio.gather + Semaphore 有界并行
 
@@ -797,7 +797,7 @@ class SkillEngine:
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
-        sections: List[str] = []
+        sections: list[str] = []
         for idx in range(len(docs)):
             result = results[idx]
             if isinstance(result, Exception):
@@ -814,16 +814,16 @@ class SkillEngine:
         self,
         skill: Skill,
         input_text: str,
-        input_params: Optional[Dict[str, Any]] = None,
-        user_context: Optional[Dict[str, Any]] = None,
-        session_id: Optional[uuid.UUID] = None,
-        message_id: Optional[uuid.UUID] = None,
+        input_params: dict[str, Any] | None = None,
+        user_context: dict[str, Any] | None = None,
+        session_id: uuid.UUID | None = None,
+        message_id: uuid.UUID | None = None,
         stream: bool = False,
-        attachment_texts: Optional[List[str]] = None,
-        knowledge_texts: Optional[List[str]] = None,
-        attachment_names: Optional[List[str]] = None,
-        knowledge_names: Optional[List[str]] = None,
-    ) -> Dict[str, Any]:
+        attachment_texts: list[str] | None = None,
+        knowledge_texts: list[str] | None = None,
+        attachment_names: list[str] | None = None,
+        knowledge_names: list[str] | None = None,
+    ) -> dict[str, Any]:
         """非流式执行技能（API 直接调用）
 
         返回 dict: {output_text, duration_ms, tokens_used, execution_id}
@@ -865,8 +865,8 @@ class SkillEngine:
 
         # 1.1 多文档分批处理：当有多个知识条目/附件时，对每个文档单独执行技能再合并
         # 避免 Qwen2.5-1.5B 小模型面对长 context 时的"首文档偏见"和"指令遵循弱"问题
-        all_docs: List[str] = []
-        all_names: List[str] = []
+        all_docs: list[str] = []
+        all_names: list[str] = []
         if knowledge_texts:
             kn = knowledge_names or []
             for i, t in enumerate(knowledge_texts):
@@ -961,15 +961,15 @@ class SkillEngine:
         self,
         skill: Skill,
         input_text: str,
-        input_params: Optional[Dict[str, Any]] = None,
-        user_context: Optional[Dict[str, Any]] = None,
-        session_id: Optional[uuid.UUID] = None,
-        message_id: Optional[uuid.UUID] = None,
-        attachment_texts: Optional[List[str]] = None,
-        knowledge_texts: Optional[List[str]] = None,
-        attachment_names: Optional[List[str]] = None,
-        knowledge_names: Optional[List[str]] = None,
-    ) -> AsyncGenerator[Union[str, SkillProgressEvent], None]:
+        input_params: dict[str, Any] | None = None,
+        user_context: dict[str, Any] | None = None,
+        session_id: uuid.UUID | None = None,
+        message_id: uuid.UUID | None = None,
+        attachment_texts: list[str] | None = None,
+        knowledge_texts: list[str] | None = None,
+        attachment_names: list[str] | None = None,
+        knowledge_names: list[str] | None = None,
+    ) -> AsyncGenerator[str | SkillProgressEvent, None]:
         """流式执行技能（对话内 /skill_name 命令调用）
 
         yield Union[str, SkillProgressEvent]：
@@ -1000,8 +1000,8 @@ class SkillEngine:
             rag_context = ""
 
         # 1.1 多文档分批处理：当有多个知识条目/附件时，对每个文档单独执行技能再合并
-        all_docs: List[str] = []
-        all_names: List[str] = []
+        all_docs: list[str] = []
+        all_names: list[str] = []
         if knowledge_texts:
             kn = knowledge_names or []
             for i, t in enumerate(knowledge_texts):
@@ -1048,7 +1048,7 @@ class SkillEngine:
                     semaphore = asyncio.Semaphore(concurrency)
                     queue: asyncio.Queue = asyncio.Queue()
 
-                    async def _run_doc(idx: int, doc_text: str, doc_name: Optional[str]):
+                    async def _run_doc(idx: int, doc_text: str, doc_name: str | None):
                         try:
                             result = await self._process_single_doc(
                                 llm, skill, input_text, doc_text,
@@ -1191,9 +1191,9 @@ class SkillEngine:
         self,
         execution_id: uuid.UUID,
         skill_id: uuid.UUID,
-        user_id: Optional[uuid.UUID],
-        session_id: Optional[uuid.UUID],
-        message_id: Optional[uuid.UUID],
+        user_id: uuid.UUID | None,
+        session_id: uuid.UUID | None,
+        message_id: uuid.UUID | None,
         input_text: str,
         input_params: dict,
         rendered_prompt: str,
@@ -1221,10 +1221,10 @@ class SkillEngine:
         self,
         execution_id: uuid.UUID,
         status: str,
-        output_text: Optional[str] = None,
-        duration_ms: Optional[int] = None,
+        output_text: str | None = None,
+        duration_ms: int | None = None,
         tokens_used: int = 0,
-        error_message: Optional[str] = None,
+        error_message: str | None = None,
     ):
         """更新执行记录状态（独立 session）"""
         try:

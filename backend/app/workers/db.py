@@ -8,7 +8,7 @@ Celery worker 是同步进程，无法直接使用 app.core.database 的 async_s
 from contextlib import contextmanager
 
 from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import settings
 

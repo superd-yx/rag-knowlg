@@ -3,8 +3,7 @@
 封装 Alertmanager v2 API 推送，复用现有 email_configs 路由 + severity 分流。
 无需新建 SMTP 工具，所有邮件/IM 推送由 Alertmanager 配置侧处理。
 """
-from datetime import datetime, timedelta, timezone
-from typing import Optional
+from datetime import UTC, datetime, timedelta
 
 import httpx
 
@@ -17,8 +16,8 @@ async def push_alert_to_alertmanager(
     severity: str,
     summary: str,
     description: str = "",
-    labels: Optional[dict] = None,
-    annotations: Optional[dict] = None,
+    labels: dict | None = None,
+    annotations: dict | None = None,
     expires_in_seconds: int = 3600,
 ) -> bool:
     """POST Alertmanager v2 API /api/v2/alerts 推送告警
@@ -39,7 +38,7 @@ async def push_alert_to_alertmanager(
         True 推送成功，False 推送失败（已吞异常仅日志）
     """
     url = f"{settings.ALERTMANAGER_URL}/api/v2/alerts"
-    starts_at = datetime.now(timezone.utc)
+    starts_at = datetime.now(UTC)
     ends_at = starts_at + timedelta(seconds=expires_in_seconds)
 
     payload = [
@@ -82,7 +81,7 @@ async def push_audit_alert(
     severity: str,
     title: str,
     description: str,
-    context: Optional[dict] = None,
+    context: dict | None = None,
 ) -> bool:
     """审计异常告警专用推送包装
 

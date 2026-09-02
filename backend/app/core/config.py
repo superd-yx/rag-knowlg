@@ -1,9 +1,9 @@
 """
 应用配置管理
 """
-from pydantic_settings import BaseSettings
+
 from pydantic import field_validator
-from typing import Optional, List
+from pydantic_settings import BaseSettings
 
 
 class Settings(BaseSettings):
@@ -14,7 +14,7 @@ class Settings(BaseSettings):
 
     # 跨域允许来源 (CORS) - 环境变量须用 JSON 数组格式, 例如: ["http://localhost","https://kb.example.com"]
     # .env 文件中写: CORS_ALLOWED_ORIGINS=["http://localhost"]
-    CORS_ALLOWED_ORIGINS: List[str] = []
+    CORS_ALLOWED_ORIGINS: list[str] = []
 
     @field_validator("CORS_ALLOWED_ORIGINS", mode="before")
     @classmethod
@@ -82,20 +82,20 @@ class Settings(BaseSettings):
     # Task 16: SSO (SAML 2.0) 单点登录
     # 默认全部关闭, 配置 IdP 后启用
     SSO_ENABLED: bool = False
-    SSO_IDP_SSO_URL: Optional[str] = None      # IdP 单点登录 URL, SAML AuthnRequest 目标
-    SSO_IDP_ENTITY_ID: Optional[str] = None    # IdP 实体 ID
+    SSO_IDP_SSO_URL: str | None = None      # IdP 单点登录 URL, SAML AuthnRequest 目标
+    SSO_IDP_ENTITY_ID: str | None = None    # IdP 实体 ID
     SSO_SP_ENTITY_ID: str = "rag-knowlg-sp"    # SP 实体 ID
-    SSO_SP_ACS_URL: Optional[str] = None       # SP ACS 回调 URL, 例如 https://kb.example.com/api/v1/auth/sso/callback
-    SSO_X509_CERT: Optional[str] = None        # IdP 公钥证书 (PEM 内容), 用于校验 SAML Response 签名
+    SSO_SP_ACS_URL: str | None = None       # SP ACS 回调 URL, 例如 https://kb.example.com/api/v1/auth/sso/callback
+    SSO_X509_CERT: str | None = None        # IdP 公钥证书 (PEM 内容), 用于校验 SAML Response 签名
 
     # Task 17: LDAP / AD 域认证
     # 默认全部关闭, 配置 LDAP 服务器后启用
     LDAP_ENABLED: bool = False
-    LDAP_SERVER: Optional[str] = None                       # 例如 "ldap://dc01.example.com:389"
-    LDAP_BIND_DN: Optional[str] = None                      # 管理员 bind DN (用于搜索用户, 可选)
+    LDAP_SERVER: str | None = None                       # 例如 "ldap://dc01.example.com:389"
+    LDAP_BIND_DN: str | None = None                      # 管理员 bind DN (用于搜索用户, 可选)
     LDAP_BIND_PASSWORD: str = ""                            # 管理员密码 (从环境变量读, 不写入文件)
-    LDAP_USER_SEARCH_BASE: Optional[str] = None             # 例如 "ou=users,dc=example,dc=com"
-    LDAP_USER_DN_TEMPLATE: Optional[str] = None             # 例如 "uid={username},ou=users,dc=example,dc=com"
+    LDAP_USER_SEARCH_BASE: str | None = None             # 例如 "ou=users,dc=example,dc=com"
+    LDAP_USER_DN_TEMPLATE: str | None = None             # 例如 "uid={username},ou=users,dc=example,dc=com"
     LDAP_USE_SSL: bool = False
     LDAP_DEFAULT_ROLE: str = "viewer"                       # LDAP 首次登录自动创建用户的角色
 
@@ -103,13 +103,13 @@ class Settings(BaseSettings):
     LLM_PROVIDER: str = "openai"
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "gpt-4"
-    LLM_BASE_URL: Optional[str] = None
+    LLM_BASE_URL: str | None = None
     # 任务类型路由（可配置）：{"main": {"model":..., "base_url":..., "api_key":..., "temperature":..., "max_tokens":...}, ...}
     # 空配置 → 全部任务回退全局默认（LLM_MODEL/LLM_BASE_URL/LLM_API_KEY），兼容现有部署
     LLM_ROUTING: dict = {}
     # 生成参数（控制回答一致性 + 流式超时）
     LLM_TEMPERATURE: float = 0.0          # 0=确定性输出，消除回答不一致
-    LLM_SEED: Optional[int] = 42          # 配合 temperature=0 固定采样
+    LLM_SEED: int | None = 42          # 配合 temperature=0 固定采样
     LLM_MAX_TOKENS: int = 1024            # 单次回答最大 token 数
     LLM_REQUEST_TIMEOUT: int = 60         # LLM 整体请求超时（秒）
     LLM_STREAM_CHUNK_TIMEOUT: int = 30    # 流式单 chunk 超时（秒）
@@ -176,9 +176,9 @@ class Settings(BaseSettings):
     # base64 编码的 32 字节密钥; 生成方式:
     #   python -c "import os,base64;print(base64.b64encode(os.urandom(32)).decode())"
     # 未配置时启动打印警告, 加密降级为明文(带 PLAIN: 前缀), 不强制失败
-    DATA_ENCRYPTION_KEY: Optional[str] = None
+    DATA_ENCRYPTION_KEY: str | None = None
     # 默认敏感字段, 用于 encrypt_dict / decrypt_dict
-    SENSITIVE_DATA_FIELDS: List[str] = ["phone", "id_card", "email", "bank_card"]
+    SENSITIVE_DATA_FIELDS: list[str] = ["phone", "id_card", "email", "bank_card"]
     # 审计日志开关; 关闭后 audit_log 直接跳过
     AUDIT_LOG_ENABLED: bool = True
 

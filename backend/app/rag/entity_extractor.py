@@ -11,11 +11,9 @@
 符合 memory 硬约束：意图分类器/实体抽取在 CPU 上跑。
 """
 import re
-from typing import List, Dict, Optional
 from dataclasses import dataclass
 
 from app.core.logging import logger
-
 
 # 实体类型
 ENTITY_DEVICE = "device"        # 设备
@@ -26,7 +24,7 @@ ENTITY_STANDARD = "standard"    # 标准
 
 
 # 实体类型关键词模式（按优先级匹配）
-ENTITY_PATTERNS: Dict[str, List[str]] = {
+ENTITY_PATTERNS: dict[str, list[str]] = {
     ENTITY_DEVICE: [
         "设备", "机器", "装置", "系统", "容器", "泵", "阀", "电机", "传感器", "控制器",
         "机床", "机器人", "传送带", "锅炉", "反应釜", "管道", "电源", "开关",
@@ -57,7 +55,7 @@ ENTITY_PATTERNS: Dict[str, List[str]] = {
 
 
 # 同义词/缩写映射表（支持查询扩展）
-ENTITY_SYNONYMS: Dict[str, str] = {
+ENTITY_SYNONYMS: dict[str, str] = {
     # 设备缩写
     "CNC": "数控加工中心",
     "CNC加工中心": "数控加工中心",
@@ -103,7 +101,7 @@ class Entity:
     """实体"""
     name: str
     type: str
-    synonyms: List[str] = None  # 同义词列表
+    synonyms: list[str] = None  # 同义词列表
 
     def __post_init__(self):
         if self.synonyms is None:
@@ -138,7 +136,7 @@ class EntityExtractor:
             logger.warning(f"[entity_extractor] jieba 初始化失败: {e}")
             self._jieba_available = False
 
-    def extract(self, text: str, max_entities: int = 10) -> List[Entity]:
+    def extract(self, text: str, max_entities: int = 10) -> list[Entity]:
         """从文本抽取实体
 
         Args:
@@ -155,7 +153,7 @@ class EntityExtractor:
         tokens = self._tokenize(text)
 
         # 2. 关键词模式匹配实体类型
-        entities: List[Entity] = []
+        entities: list[Entity] = []
         seen_names = set()
 
         for token in tokens:
@@ -177,7 +175,7 @@ class EntityExtractor:
 
         return entities
 
-    def expand_query(self, query: str) -> List[str]:
+    def expand_query(self, query: str) -> list[str]:
         """查询扩展：将缩写/别名扩展为同义词，返回扩展后的查询变体"""
         if not query:
             return [query]
@@ -190,14 +188,14 @@ class EntityExtractor:
                 expanded.append(query.replace(full, abbr))
         return expanded
 
-    def extract_from_item(self, title: str, tags: Optional[List[str]] = None) -> List[Entity]:
+    def extract_from_item(self, title: str, tags: list[str] | None = None) -> list[Entity]:
         """从 KnowledgeItem 抽取实体（title + tags 合并）"""
         combined = title or ""
         if tags:
             combined += " " + " ".join(tags)
         return self.extract(combined)
 
-    def _tokenize(self, text: str) -> List[str]:
+    def _tokenize(self, text: str) -> list[str]:
         """分词"""
         if self._jieba_available:
             try:
@@ -208,7 +206,7 @@ class EntityExtractor:
         # 降级：简单按空格和标点分词
         return re.split(r"[\s,，。、；;:：!！?？]+", text)
 
-    def _match_entity_type(self, token: str) -> Optional[str]:
+    def _match_entity_type(self, token: str) -> str | None:
         """匹配实体的类型"""
         for entity_type, keywords in ENTITY_PATTERNS.items():
             for kw in keywords:
@@ -219,7 +217,7 @@ class EntityExtractor:
             return ENTITY_STANDARD
         return None
 
-    def _get_synonyms(self, token: str) -> List[str]:
+    def _get_synonyms(self, token: str) -> list[str]:
         """获取实体的同义词列表"""
         synonyms = []
         # 直接匹配
@@ -235,7 +233,7 @@ class EntityExtractor:
 
     async def extract_relations(
         self, content: str, title: str = "", kb_id: str = ""
-    ) -> List[Dict[str, str]]:
+    ) -> list[dict[str, str]]:
         """[P2] LLM 三元组抽取：从文档内容提取 (subject, predicate, object) 写入 Neo4j
 
         支持"设备A的故障原因"等关系查询，增强知识图谱检索能力。
@@ -245,8 +243,9 @@ class EntityExtractor:
 
         try:
             from langchain_core.messages import HumanMessage
-            from app.rag.llm_router import get_llm_for, TASK_QA_GENERATE
+
             from app.rag.llm_output import parse_json_llm_output
+            from app.rag.llm_router import TASK_QA_GENERATE, get_llm_for
 
             llm = get_llm_for(TASK_QA_GENERATE)
             if llm is None:
@@ -300,7 +299,7 @@ class EntityExtractor:
             return []
 
     async def write_relations_to_neo4j(
-        self, triples: List[Dict[str, str]], kb_id: str = ""
+        self, triples: list[dict[str, str]], kb_id: str = ""
     ) -> int:
         """[P2] 将三元组写入 Neo4j 知识图谱
 
@@ -310,8 +309,9 @@ class EntityExtractor:
             return 0
 
         try:
-            from app.core.config import settings
             from neo4j import GraphDatabase
+
+            from app.core.config import settings
 
             uri = settings.NEO4J_URI
             user = settings.NEO4J_USER

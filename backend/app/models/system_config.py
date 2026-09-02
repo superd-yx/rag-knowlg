@@ -6,9 +6,10 @@
 """
 import uuid
 from datetime import datetime
-from typing import Optional
-from sqlalchemy import String, DateTime, ForeignKey, func, Uuid, JSON
+
+from sqlalchemy import JSON, DateTime, ForeignKey, String, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
+
 from app.core.database import Base
 
 
@@ -17,6 +18,6 @@ class SystemConfig(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default="global")
     config: Mapped[dict] = mapped_column(JSON, default=dict)
-    updated_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

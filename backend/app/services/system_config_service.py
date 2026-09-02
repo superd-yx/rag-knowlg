@@ -7,9 +7,7 @@
 """
 import re
 import uuid
-from typing import Optional
 
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.core.config import settings
@@ -22,7 +20,7 @@ def _parse_mb(value) -> int:
         return None
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
+    if isinstance(value, int | float):
         return int(value)
     s = str(value).strip().upper()
     m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(MB|M)?", s)
@@ -31,7 +29,7 @@ def _parse_mb(value) -> int:
     return None
 
 
-async def _fetch_tenant_cfg(tenant_id: Optional[uuid.UUID]) -> Optional[dict]:
+async def _fetch_tenant_cfg(tenant_id: uuid.UUID | None) -> dict | None:
     """读租户配置 dict；无租户或不存在返回 None"""
     if not tenant_id:
         return None
@@ -41,7 +39,7 @@ async def _fetch_tenant_cfg(tenant_id: Optional[uuid.UUID]) -> Optional[dict]:
         return row.config if row and row.config else {}
 
 
-async def _fetch_global_cfg() -> Optional[dict]:
+async def _fetch_global_cfg() -> dict | None:
     """读全局 system_configs 配置 dict"""
     from app.models.system_config import SystemConfig
     async with async_session_factory() as db:
@@ -49,7 +47,7 @@ async def _fetch_global_cfg() -> Optional[dict]:
         return row.config if row and row.config else None
 
 
-async def get_upload_limit_bytes(tenant_id: Optional[uuid.UUID] = None) -> int:
+async def get_upload_limit_bytes(tenant_id: uuid.UUID | None = None) -> int:
     """获取生效的上传大小字节上限
 
     优先级：租户 max_upload_size_mb → 全局 max_upload_size → settings.MAX_UPLOAD_SIZE
@@ -68,7 +66,7 @@ async def get_upload_limit_bytes(tenant_id: Optional[uuid.UUID] = None) -> int:
     return int(settings.MAX_UPLOAD_SIZE)
 
 
-async def get_auto_approve_default(tenant_id: Optional[uuid.UUID] = None) -> bool:
+async def get_auto_approve_default(tenant_id: uuid.UUID | None = None) -> bool:
     """获取生效的自动审批默认开关
 
     优先级：租户 auto_approve_enabled → 全局 auto_approve_enabled → False
@@ -83,16 +81,16 @@ async def get_auto_approve_default(tenant_id: Optional[uuid.UUID] = None) -> boo
     return False
 
 
-async def get_session_timeout(tenant_id: Optional[uuid.UUID] = None) -> int:
+async def get_session_timeout(tenant_id: uuid.UUID | None = None) -> int:
     """获取生效的会话超时（秒）
 
     优先级：租户 session_timeout_seconds → 全局 session_timeout → 默认 3600
     """
     if tenant_id:
         tcfg = await _fetch_tenant_cfg(tenant_id)
-        if tcfg and isinstance(tcfg.get("session_timeout_seconds"), (int, float)):
+        if tcfg and isinstance(tcfg.get("session_timeout_seconds"), int | float):
             return int(tcfg["session_timeout_seconds"])
     gcfg = await _fetch_global_cfg()
-    if gcfg and isinstance(gcfg.get("session_timeout"), (int, float)):
+    if gcfg and isinstance(gcfg.get("session_timeout"), int | float):
         return int(gcfg["session_timeout"])
     return 3600

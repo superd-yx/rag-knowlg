@@ -3,13 +3,13 @@ import asyncio
 import hashlib
 import uuid
 
+from app.api.v1.knowledge import chunk_document, extract_chunk_meta, parse_document_content
+from app.core.item_status_machine import InvalidTransitionError, transition_status
+from app.core.logging import logger
+from app.models.knowledge import DocumentChunk, KnowledgeBase, KnowledgeItem, QAPair
+from app.rag.qa_generator import qa_generator
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
-from app.core.logging import logger
-from app.core.item_status_machine import transition_status, InvalidTransitionError
-from app.models.knowledge import KnowledgeItem, DocumentChunk, QAPair, KnowledgeBase
-from app.api.v1.knowledge import parse_document_content, chunk_document, extract_chunk_meta
-from app.rag.qa_generator import qa_generator
 
 
 def _to_uuid(value) -> uuid.UUID:

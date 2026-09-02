@@ -10,17 +10,16 @@
 符合 memory 硬约束：意图分类器在 CPU 跑（规则路径）；
 LLM 兜底复用 Ollama 已加载的 Qwen2.5-1.5B 权重（GPU 推理，无额外显存）。
 """
-import re
-import time
 import hashlib
 import json
-from typing import List, Dict, Optional, Any
+import re
+import time
 from dataclasses import dataclass, field
+from typing import Any
 
 from app.core.config import settings
 from app.core.logging import logger
 from app.core.security import get_redis
-
 
 # 5 类意图
 INTENT_KNOWLEDGE_QA = "knowledge_qa"   # 知识问答（默认，走 RAG）
@@ -31,7 +30,7 @@ INTENT_OTHER = "other"                 # 其他（默认走 RAG）
 
 
 # 规则模式（按优先级排序，命中即返回）
-INTENT_PATTERNS: List[tuple] = [
+INTENT_PATTERNS: list[tuple] = [
     # chitchat：问候/感谢/告别/天气/时间/闲聊
     (INTENT_CHITCHAT, [
         r'^(你好|您好|hi|hello|hey|嗨|哈喽|早上好|下午好|晚上好)',
@@ -61,7 +60,7 @@ INTENT_PATTERNS: List[tuple] = [
 ]
 
 # 编译正则（启动时一次编译，运行时快速匹配）
-_COMPILED_PATTERNS: List[tuple] = [
+_COMPILED_PATTERNS: list[tuple] = [
     (intent, [re.compile(p, re.IGNORECASE) for p in patterns])
     for intent, patterns in INTENT_PATTERNS
 ]
@@ -74,7 +73,7 @@ class IntentResult:
     confidence: float
     source: str  # rule / llm / default
     duration_ms: int
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 class IntentClassifier:
@@ -83,7 +82,7 @@ class IntentClassifier:
     def __init__(self):
         self._llm_available = bool(settings.LLM_API_KEY and settings.LLM_BASE_URL)
 
-    async def classify(self, query: str, history: Optional[List[dict]] = None) -> IntentResult:
+    async def classify(self, query: str, history: list[dict] | None = None) -> IntentResult:
         """识别 query 的意图
 
         Args:
@@ -121,7 +120,7 @@ class IntentClassifier:
             metadata={"reason": "no_rule_no_llm"}
         )
 
-    def _classify_by_rule(self, query: str) -> Optional[IntentResult]:
+    def _classify_by_rule(self, query: str) -> IntentResult | None:
         """规则匹配：关键词 + 正则模式"""
         for intent, patterns in _COMPILED_PATTERNS:
             for pat in patterns:
@@ -135,7 +134,7 @@ class IntentClassifier:
                     )
         return None
 
-    async def _classify_by_llm(self, query: str, history: List[dict]) -> Optional[IntentResult]:
+    async def _classify_by_llm(self, query: str, history: list[dict]) -> IntentResult | None:
         """LLM 兜底分类（GPU 推理，Redis 缓存 10 分钟）"""
         # 1. 先查 Redis 缓存
         cache_key = self._cache_key(query)
@@ -179,10 +178,11 @@ class IntentClassifier:
             logger.warning(f"LLM 意图分类失败，回退默认: {e}")
             return None
 
-    async def _call_llm(self, query: str, history: List[dict]) -> tuple:
+    async def _call_llm(self, query: str, history: list[dict]) -> tuple:
         """调用 LLM 分类，返回 (intent, confidence)"""
         import httpx
-        from app.rag.llm_router import get_task_llm_config, TASK_INTENT
+
+        from app.rag.llm_router import TASK_INTENT, get_task_llm_config
         prompt = await self._build_classify_prompt(query, history)
         cfg = get_task_llm_config(TASK_INTENT)
         base_url = cfg["base_url"]
@@ -224,7 +224,7 @@ class IntentClassifier:
         # 也不能把闲聊误判为知识问答（走 RAG 返回不相关文档片段，体验差）
         return INTENT_CHITCHAT, 0.6
 
-    async def _build_classify_prompt(self, query: str, history: List[dict]) -> str:
+    async def _build_classify_prompt(self, query: str, history: list[dict]) -> str:
         """构造分类 prompt
 
         优化要点：明确 chitchat 边界，避免闲聊话题被误判为 knowledge_qa。

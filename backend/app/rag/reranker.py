@@ -6,7 +6,8 @@
 加载或推理失败时降级为关键词匹配（_simple_score_fallback）。
 """
 import asyncio
-from typing import List, Dict, Any
+from typing import Any
+
 from app.core.logging import logger
 
 
@@ -42,9 +43,9 @@ class Reranker:
     async def rerank(
         self,
         query: str,
-        documents: List[Dict[str, Any]],
+        documents: list[dict[str, Any]],
         top_k: int = 10,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """
         对检索结果进行重排序
         - 使用 Cross-Encoder 模型计算 (query, content) 相关性
@@ -61,8 +62,8 @@ class Reranker:
                 pairs = [(query, doc.get("content", "")) for doc in documents]
                 # 同步推理放到线程池，避免阻塞 asyncio 事件循环
                 scores = await asyncio.to_thread(self._model.predict, pairs)
-                scored: List[Dict[str, Any]] = []
-                for doc, score in zip(documents, scores):
+                scored: list[dict[str, Any]] = []
+                for doc, score in zip(documents, scores, strict=False):
                     doc_copy = dict(doc)
                     doc_copy["rerank_score"] = float(score)
                     scored.append(doc_copy)
@@ -76,13 +77,13 @@ class Reranker:
     def _simple_score_fallback(
         self,
         query: str,
-        documents: List[Dict[str, Any]],
+        documents: list[dict[str, Any]],
         top_k: int,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """降级评分：基于关键词匹配度排序"""
         query_terms = set(query.lower().split()) if query else set()
 
-        scored: List[Dict[str, Any]] = []
+        scored: list[dict[str, Any]] = []
         for doc in documents:
             content = (doc.get("content", "") or "").lower()
             if query_terms:

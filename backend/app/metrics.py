@@ -8,8 +8,8 @@
 - celery_queue_length: Celery 队列积压任务数 Gauge
 - db_active_connections: 数据库活跃连接数 Gauge
 """
-from prometheus_client import Histogram, Counter, Gauge
-from typing import Optional
+
+from prometheus_client import Counter, Gauge, Histogram
 
 # RAG 首 token 耗时（秒），buckets 覆盖 0.5s ~ 30s
 rag_ttft_seconds = Histogram(
@@ -97,7 +97,7 @@ def inc_error(cause: str) -> None:
         pass
 
 
-def classify_error(exc: Optional[BaseException]) -> str:
+def classify_error(exc: BaseException | None) -> str:
     """将异常归因为错误类型（API超时/数据库连接失败/向量检索失败/服务不可用/权限不足/其他）"""
     import asyncio
     name = type(exc).__name__ if exc else ""

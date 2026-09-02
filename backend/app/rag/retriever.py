@@ -12,8 +12,7 @@
 import asyncio
 import math
 import time
-import re
-from typing import List, Dict, Any, Optional, Set
+from typing import Any
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -32,7 +31,7 @@ class HybridRetriever:
         self._es_client = None
         # 链路追踪：最近一次 retrieve 的 4 个子步骤耗时与状态
         # 由 chat.py _TraceCollector 读取后写入 ChatTrace 表
-        self.last_trace: Dict[str, Dict[str, Any]] = {}
+        self.last_trace: dict[str, dict[str, Any]] = {}
 
     def _reset_trace(self):
         """重置 last_trace，开始一次新的检索追踪"""
@@ -48,7 +47,7 @@ class HybridRetriever:
 
     # ==================== A4: 密级权限过滤辅助方法 ====================
 
-    def _build_milvus_filter(self, user_context: Optional[Dict[str, Any]]) -> Optional[str]:
+    def _build_milvus_filter(self, user_context: dict[str, Any] | None) -> str | None:
         """构造 Milvus filter_expr：默认按 tenant_id 隔离；显式切换租户时即使 super_admin 也按其过滤。
 
         源头过滤策略：仅按 tenant_id 隔离租户（cross-tenant 不可见）。
@@ -70,7 +69,7 @@ class HybridRetriever:
             return 'tenant_id == "__none__"'
         return f'tenant_id == "{tenant_id}"'
 
-    def _build_es_filter(self, user_context: Optional[Dict[str, Any]]) -> Optional[Dict]:
+    def _build_es_filter(self, user_context: dict[str, Any] | None) -> dict | None:
         """构造 ES filters：默认按 tenant_id 隔离；显式切租户时 super_admin 同样按其过滤"""
         if not user_context:
             return None
@@ -86,8 +85,8 @@ class HybridRetriever:
         return {"tenant_id": tenant_id}
 
     def _post_filter_by_permission(
-        self, results: List[Dict[str, Any]], user_context: Dict[str, Any]
-    ) -> List[Dict[str, Any]]:
+        self, results: list[dict[str, Any]], user_context: dict[str, Any]
+    ) -> list[dict[str, Any]]:
         """enrichment 后按 KB 成员资格过滤 confidential/secret 结果
 
         权限规则（与 knowledge.py _check_document_access_permission 对齐）：
@@ -99,8 +98,8 @@ class HybridRetriever:
         if role in ("super_admin", "admin"):
             return results
 
-        kb_memberships: Dict[str, str] = user_context.get("kb_memberships") or {}
-        filtered: List[Dict[str, Any]] = []
+        kb_memberships: dict[str, str] = user_context.get("kb_memberships") or {}
+        filtered: list[dict[str, Any]] = []
         for r in results:
             classification = r.get("classification") or "internal"
             if classification in ("public", "internal"):
@@ -126,9 +125,9 @@ class HybridRetriever:
         top_k: int = 10,
         use_vector: bool = True,
         use_keyword: bool = True,
-        query_embedding: Optional[List[float]] = None,
-        user_context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        query_embedding: list[float] | None = None,
+        user_context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """
         混合检索流程：
         1. 并行执行向量检索 + 关键词检索
@@ -248,7 +247,7 @@ class HybridRetriever:
         if settings.RAG_ENABLE_GRAPH:
             tasks.append(_graph_with_trace())
 
-        results: List[Dict[str, Any]] = []
+        results: list[dict[str, Any]] = []
         if tasks:
             # 为检索子任务添加 15 秒超时，避免单个检索器卡住导致整个请求挂起
             try:
@@ -261,7 +260,7 @@ class HybridRetriever:
                         results.extend(r)
                     elif isinstance(r, Exception):
                         logger.warning(f"检索子任务失败: {r}")
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.warning("检索子任务超时（15s），降级返回部分结果")
                 # 收集已完成的子任务 trace（gather 被 cancel 但 trace 可能已写入）
                 for key in ("vector_search", "keyword_search", "graph_search"):
@@ -290,7 +289,7 @@ class HybridRetriever:
 
         # [P2] 记录实体匹配的 chunk_id（Reranker 前），用于后续补回
         query_entities = self._extract_query_entities(query)
-        entity_matched_ids: Set[str] = set()
+        entity_matched_ids: set[str] = set()
         if query_entities:
             for r in merged:
                 content = (r.get("content") or "").lower()
@@ -360,20 +359,20 @@ class HybridRetriever:
     # ==================== P2: 实体感知过滤 ====================
 
     @staticmethod
-    def _extract_query_entities(query: str) -> Set[str]:
+    def _extract_query_entities(query: str) -> set[str]:
         """从 query 中提取关键实体及其同义词，用于检索后实体相关性检查
 
         仅提取有区分度的实体（设备名、工艺名、标准名等），
         过滤掉通用词（维护、步骤、流程等）。
         """
-        from app.rag.entity_extractor import entity_extractor, ENTITY_SYNONYMS
+        from app.rag.entity_extractor import ENTITY_SYNONYMS, entity_extractor
 
         entities = entity_extractor.extract(query, max_entities=8)
         if not entities:
             return set()
 
         # 收集实体名 + 所有同义词
-        entity_set: Set[str] = set()
+        entity_set: set[str] = set()
         for e in entities:
             entity_set.add(e.name.lower())
             for syn in (e.synonyms or []):
@@ -396,8 +395,8 @@ class HybridRetriever:
         return entity_set
 
     def _entity_aware_boost(
-        self, query: str, results: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
+        self, query: str, results: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """[P2] 实体感知加权：对含 query 关键实体的 chunk 给予相关性加分
 
         RRF 融合后，包含 query 关键实体的 chunk 获得 1.15x 相关性加权，
@@ -433,8 +432,8 @@ class HybridRetriever:
         return results
 
     def _entity_relevance_penalty(
-        self, query: str, results: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
+        self, query: str, results: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
         """[P2] 实体感知相关性惩罚：查询中的关键实体未出现在 chunk 中时降权
 
         核心逻辑：
@@ -503,7 +502,7 @@ class HybridRetriever:
 
         return results
 
-    async def _title_entity_search(self, query: str) -> List[Dict[str, Any]]:
+    async def _title_entity_search(self, query: str) -> list[dict[str, Any]]:
         """[P2] 实体感知标题回查：通过 item title 匹配 query 实体，补充检索结果
 
         解决 chunk content 中不含设备名（如 "SMT" 仅出现在文档标题 "SMT贴片机操作规范" 中）
@@ -517,7 +516,8 @@ class HybridRetriever:
             return []
 
         try:
-            from sqlalchemy import select, or_
+            from sqlalchemy import or_, select
+
             from app.core.database import async_session_factory
             from app.models.knowledge import DocumentChunk, KnowledgeItem
 
@@ -538,7 +538,7 @@ class HybridRetriever:
                     .order_by(DocumentChunk.chunk_index.asc())
                     .limit(5)
                 )
-                hits: List[Dict[str, Any]] = []
+                hits: list[dict[str, Any]] = []
                 seen_item_ids = set()
                 for chunk, item in rows.all():
                     # 每个 KnowledgeItem 只取第一个 chunk，避免重复
@@ -570,7 +570,7 @@ class HybridRetriever:
 
     # ==================== P2: Multi-query 查询扩展 ====================
 
-    async def _expand_query(self, query: str) -> List[str]:
+    async def _expand_query(self, query: str) -> list[str]:
         """[P2] 查询扩展：LLM 生成 2 个改写变体（同义词替换/上位词替换）
 
         仅当查询较长（>10 字）时触发，避免短查询过度扩展。
@@ -580,8 +580,9 @@ class HybridRetriever:
 
         try:
             from langchain_core.messages import HumanMessage
-            from app.rag.llm_router import get_llm_for, TASK_MAIN
+
             from app.rag.llm_output import parse_json_llm_output
+            from app.rag.llm_router import TASK_MAIN, get_llm_for
 
             llm = get_llm_for(TASK_MAIN)
             if llm is None:
@@ -611,9 +612,9 @@ class HybridRetriever:
         query: str,
         use_vector: bool = True,
         use_keyword: bool = True,
-        query_embedding: Optional[List[float]] = None,
-        user_context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        query_embedding: list[float] | None = None,
+        user_context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """[P2] Multi-query 检索：查询扩展 + 多路检索 + RRF 融合
 
         对原始 query 和扩展变体各自检索，RRF 统一融合去重。
@@ -642,9 +643,9 @@ class HybridRetriever:
 
     async def vector_search(
         self, query: str, top_k: int = 10,
-        query_embedding: Optional[List[float]] = None,
-        filter_expr: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
+        query_embedding: list[float] | None = None,
+        filter_expr: str | None = None,
+    ) -> list[dict[str, Any]]:
         """向量检索：返回 chunk_id + score（无 content，由 retrieve 统一回查 DB）
 
         A4: 支持 filter_expr 参数进行密级权限过滤（传入 Milvus expr）。
@@ -668,7 +669,7 @@ class HybridRetriever:
                 asyncio.to_thread(milvus_client.search, query_embedding, top_k=top_k, filter_expr=filter_expr),
                 timeout=10.0,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("向量检索超时（10s），Milvus 可能不可用，降级跳过")
             return []
         except Exception as e:
@@ -677,8 +678,8 @@ class HybridRetriever:
 
     async def keyword_search(
         self, query: str, top_k: int = 10,
-        filters: Optional[Dict] = None,
-    ) -> List[Dict[str, Any]]:
+        filters: dict | None = None,
+    ) -> list[dict[str, Any]]:
         """关键词检索
 
         A4: 支持 filters 参数进行密级权限过滤（传入 ES bool.filter）。
@@ -690,14 +691,14 @@ class HybridRetriever:
                 asyncio.to_thread(es_client.search, query, top_k=top_k, filters=filters),
                 timeout=10.0,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("关键词检索超时（10s），ES 可能不可用，降级跳过")
             return []
         except Exception as e:
             logger.warning(f"关键词检索失败: {e}")
             return []
 
-    async def graph_search(self, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
+    async def graph_search(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
         """知识图谱检索：从 query 抽取实体后查询 Neo4j 关联的知识项
 
         返回格式与 vector_search/keyword_search 一致（含 id/title/score/source）。
@@ -738,7 +739,7 @@ class HybridRetriever:
             logger.warning(f"知识图谱检索失败: {e}")
             return []
 
-    async def _enrich_content(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    async def _enrich_content(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """对缺少 content 的检索结果回查 PostgreSQL 补充 content/title/chunk_index
 
         同时为所有结果补齐 id 字段（保持与既有调用方约定的返回结构一致）。
@@ -766,13 +767,15 @@ class HybridRetriever:
 
         try:
             import uuid
+
             from sqlalchemy import select
+
             from app.core.database import async_session_factory
             from app.models.knowledge import DocumentChunk, KnowledgeItem
 
             # 1. 回查 chunk_id（向量/关键词检索）
             if chunk_ids_missing:
-                uuid_ids: List[uuid.UUID] = []
+                uuid_ids: list[uuid.UUID] = []
                 for cid in chunk_ids_missing:
                     try:
                         uuid_ids.append(uuid.UUID(str(cid)))
@@ -785,7 +788,7 @@ class HybridRetriever:
                             .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
                             .where(DocumentChunk.id.in_(uuid_ids))
                         )
-                        content_map: Dict[str, Dict[str, Any]] = {}
+                        content_map: dict[str, dict[str, Any]] = {}
                         for chunk, item in rows.all():
                             content_map[str(chunk.id)] = {
                                 "content": chunk.content,
@@ -821,7 +824,7 @@ class HybridRetriever:
 
             # 2. 回查 knowledge_id（图谱检索），取每个知识项的第一个 chunk
             if knowledge_ids_missing:
-                uuid_kids: List[uuid.UUID] = []
+                uuid_kids: list[uuid.UUID] = []
                 for kid in knowledge_ids_missing:
                     try:
                         uuid_kids.append(uuid.UUID(str(kid)))
@@ -837,7 +840,7 @@ class HybridRetriever:
                             .order_by(DocumentChunk.knowledge_id, DocumentChunk.chunk_index)
                         )
                         # 每个 knowledge_id 取第一条
-                        knowledge_map: Dict[str, Dict[str, Any]] = {}
+                        knowledge_map: dict[str, dict[str, Any]] = {}
                         for chunk, item in rows.all():
                             kid_str = str(chunk.knowledge_id)
                             if kid_str not in knowledge_map:
@@ -881,7 +884,7 @@ class HybridRetriever:
 
         return results
 
-    def _rrf_fusion(self, results: List[Dict], k: int = 60) -> List[Dict]:
+    def _rrf_fusion(self, results: list[dict], k: int = 60) -> list[dict]:
         """RRF (Reciprocal Rank Fusion) 融合排序
 
         Phase A 改动：不再原地改写 item["score"]，改为新增 rrf_score 字段，
@@ -914,7 +917,7 @@ class HybridRetriever:
             reverse=True,
         )
 
-    def _normalize_scores(self, results: List[Dict]) -> List[Dict]:
+    def _normalize_scores(self, results: list[dict]) -> list[dict]:
         """分数归一化到 [0, 1]，写入 relevance_score 字段
 
         归一化策略（C2 优化）：
@@ -951,7 +954,7 @@ class HybridRetriever:
         if has_rerank:
             # Reranker 分支：sigmoid 归一化（绝对相关度）
             # rerank_score 是 Cross-Encoder logits，sigmoid 映射为绝对相关度概率
-            for r, s in zip(results, scores):
+            for r, s in zip(results, scores, strict=False):
                 try:
                     normalized = 1.0 / (1.0 + math.exp(-float(s)))
                 except (OverflowError, ValueError):
@@ -963,7 +966,7 @@ class HybridRetriever:
             max_s = max(scores)
             range_s = max_s - min_s
 
-            for r, s in zip(results, scores):
+            for r, s in zip(results, scores, strict=False):
                 if range_s > 0:
                     normalized = (s - min_s) / range_s
                 else:
@@ -972,7 +975,7 @@ class HybridRetriever:
 
         return results
 
-    def _attach_line_numbers(self, results: List[Dict]) -> List[Dict]:
+    def _attach_line_numbers(self, results: list[dict]) -> list[dict]:
         """为每个检索结果补齐 start_line / end_line（基于 chunk_index 动态估算）
 
         语义边界对齐后 chunk 长度不均，用 token_count 动态估算每个 chunk 的行数：

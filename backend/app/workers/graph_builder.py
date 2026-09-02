@@ -8,14 +8,13 @@
 4. 失败仅 warning，不阻塞主流程
 """
 import uuid
-from typing import Optional
 
 from app.core.logging import logger
 from app.workers.celery_app import celery_app
 
 
 @celery_app.task(name="build_graph_task")
-def build_graph_task(knowledge_id: str, title: str, tags: Optional[list] = None):
+def build_graph_task(knowledge_id: str, title: str, tags: list | None = None):
     """异步构建知识项的实体关系到 Neo4j
 
     Args:
@@ -24,6 +23,7 @@ def build_graph_task(knowledge_id: str, title: str, tags: Optional[list] = None)
         tags: 标签列表
     """
     import asyncio
+
     from app.rag.entity_extractor import entity_extractor
     from app.rag.graph_client import graph_client
 
@@ -67,6 +67,7 @@ def build_graph_task(knowledge_id: str, title: str, tags: Optional[list] = None)
 def delete_graph_task(knowledge_id: str):
     """异步删除知识项的实体关系（知识项删除时触发）"""
     import asyncio
+
     from app.rag.graph_client import graph_client
 
     async def _run():
@@ -94,8 +95,8 @@ def rebuild_all_graphs_task():
     场景：Neo4j 数据丢失/清空后一键重建（与 rebuild_all_embeddings 对齐）。
     异步执行：本任务只负责派发，实际建图由各 build_graph_task 完成。
     """
-    from app.workers.db import sync_session_scope
     from app.models.knowledge import KnowledgeItem
+    from app.workers.db import sync_session_scope
 
     logger.info("[graph_builder] 开始全量重建知识图谱")
     try:
@@ -142,7 +143,7 @@ def rebuild_all_graphs_task():
         return {"status": "error", "error": str(e)}
 
 
-def trigger_graph_build(knowledge_id, title: str, tags: Optional[list] = None):
+def trigger_graph_build(knowledge_id, title: str, tags: list | None = None):
     """触发知识图谱构建（同步调用，异步执行）
 
     在审批通过后调用（与 _trigger_qa_vectorization 同模式）。

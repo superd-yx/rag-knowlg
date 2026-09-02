@@ -1,6 +1,6 @@
 """启动时幂等创建 Milvus collection + ES index"""
-from app.rag.milvus_client import milvus_client
 from app.rag.es_client import es_client
+from app.rag.milvus_client import milvus_client
 
 
 def init_all_indexes():

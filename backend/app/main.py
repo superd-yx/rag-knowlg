@@ -4,15 +4,17 @@ FastAPI 应用入口
 import asyncio
 import os
 from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from prometheus_fastapi_instrumentator import Instrumentator
+
 from app.core.config import settings
 from app.core.database import init_db
 from app.core.logging import logger
-from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.audit_middleware import AuditMiddleware
-from prometheus_fastapi_instrumentator import Instrumentator
+from app.middleware.rate_limit import RateLimitMiddleware
 
 
 @asynccontextmanager
@@ -141,17 +143,17 @@ async def health_check():
 
 
 # 注册路由
-from app.api.v1.auth import router as auth_router
-from app.api.v1.knowledge import router as knowledge_router
-from app.api.v1.chat import router as chat_router
-from app.api.v1.approval import router as approval_router
-from app.api.v1.analytics import router as analytics_router
 from app.api.v1.admin import router as admin_router
-from app.api.v1.ops import router as ops_router
-from app.api.v1.skill import router as skill_router
 from app.api.v1.agent import router as agent_router
-from app.api.v1.search import router as search_router
+from app.api.v1.analytics import router as analytics_router
+from app.api.v1.approval import router as approval_router
+from app.api.v1.auth import router as auth_router
+from app.api.v1.chat import router as chat_router
+from app.api.v1.knowledge import router as knowledge_router
 from app.api.v1.notification import router as notification_router
+from app.api.v1.ops import router as ops_router
+from app.api.v1.search import router as search_router
+from app.api.v1.skill import router as skill_router
 
 app.include_router(auth_router, prefix="/api/v1/auth", tags=["认证"])
 app.include_router(knowledge_router, prefix="/api/v1/knowledge", tags=["知识库"])

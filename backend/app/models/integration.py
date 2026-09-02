@@ -8,9 +8,10 @@ type 固定枚举，列表页按预置清单渲染；未配置过的集成用「
 """
 import uuid
 from datetime import datetime
-from typing import Optional
-from sqlalchemy import String, DateTime, func, Uuid, JSON, Text
+
+from sqlalchemy import JSON, DateTime, String, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
+
 from app.core.database import Base
 
 
@@ -21,12 +22,12 @@ class Integration(Base):
     # 集成类型（唯一，对应设计稿 6 项）：wecom / dingtalk / sso / mail / object_storage / vector_db
     type: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
     name: Mapped[str] = mapped_column(String(100), nullable=False)
-    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
     # connected / disconnected
     status: Mapped[str] = mapped_column(String(20), default="disconnected", nullable=False)
     # 连接配置（按集成类型自定义字段，JSON 灵活扩展）
     config: Mapped[dict] = mapped_column(JSON, default=dict)
     # 最近同步时间
-    last_sync_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    last_sync_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())

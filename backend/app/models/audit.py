@@ -10,18 +10,19 @@
 """
 import uuid
 from datetime import datetime
+
 from sqlalchemy import (
-    String,
-    Text,
+    JSON,
     Boolean,
     DateTime,
-    Integer,
     ForeignKey,
-    func,
+    String,
+    Text,
     Uuid,
-    JSON,
+    func,
 )
 from sqlalchemy.orm import Mapped, mapped_column
+
 from app.core.database import Base
 
 

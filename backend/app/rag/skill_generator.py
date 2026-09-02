@@ -11,11 +11,11 @@
 """
 import json
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from app.core.logging import logger
-from app.rag.llm_router import get_llm_for, TASK_SKILL_GENERATE
 from app.rag.llm_output import parse_json_llm_output, strip_markdown_code_block
+from app.rag.llm_router import TASK_SKILL_GENERATE, get_llm_for
 
 # 分类 -> 图标 映射（与 skill.py SKILL_CATEGORIES 对齐）
 _CATEGORY_ICONS = {
@@ -39,11 +39,11 @@ def _str(v: Any, default: str = "", limit: int = 200) -> str:
     return s[:limit] if s else default
 
 
-def _str_list(v: Any, limit_items: int = 10, limit_len: int = 200) -> List[str]:
+def _str_list(v: Any, limit_items: int = 10, limit_len: int = 200) -> list[str]:
     """字符串数组收敛：过滤空项、限长、限条数"""
-    if not isinstance(v, (list, tuple)):
+    if not isinstance(v, list | tuple):
         return []
-    out: List[str] = []
+    out: list[str] = []
     for item in v:
         s = _str(item, limit=limit_len)
         if s and len(out) < limit_items:
@@ -61,11 +61,11 @@ def _clean_skill_name(display_name: str) -> str:
     return cleaned[:50]
 
 
-def _normalize_prompt_config(raw: Any, requirement: str) -> Dict[str, Any]:
+def _normalize_prompt_config(raw: Any, requirement: str) -> dict[str, Any]:
     """白名单规范化 prompt_config（对齐前端 SkillPromptConfig 结构）"""
     if not isinstance(raw, dict):
         raw = {}
-    cfg: Dict[str, Any] = {}
+    cfg: dict[str, Any] = {}
 
     cfg["role"] = _str(raw.get("role"), default="企业知识库助手", limit=200)
     task = _str(raw.get("task"), limit=1000)
@@ -89,7 +89,7 @@ def _normalize_prompt_config(raw: Any, requirement: str) -> Dict[str, Any]:
 
     # metadata（可选）
     md = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
-    meta: Dict[str, Any] = {}
+    meta: dict[str, Any] = {}
     if isinstance(md.get("tags"), list):
         meta["tags"] = _str_list(md.get("tags"), limit_items=10, limit_len=50)
     if isinstance(md.get("allowed_tools"), list):
@@ -103,7 +103,7 @@ def _normalize_prompt_config(raw: Any, requirement: str) -> Dict[str, Any]:
 
     # trigger（可选）
     tr = raw.get("trigger") if isinstance(raw.get("trigger"), dict) else {}
-    trigger: Dict[str, Any] = {}
+    trigger: dict[str, Any] = {}
     keywords = _str_list(tr.get("keywords"), limit_items=10, limit_len=50)
     if keywords:
         trigger["keywords"] = keywords
@@ -117,7 +117,7 @@ def _normalize_prompt_config(raw: Any, requirement: str) -> Dict[str, Any]:
         cfg["trigger"] = trigger
 
     # input_params
-    input_params: List[Dict[str, Any]] = []
+    input_params: list[dict[str, Any]] = []
     if isinstance(raw.get("input_params"), list):
         for p in raw["input_params"][:8]:
             if not isinstance(p, dict):
@@ -128,7 +128,7 @@ def _normalize_prompt_config(raw: Any, requirement: str) -> Dict[str, Any]:
             ptype = _str(p.get("type"), limit=20)
             if ptype not in _VALID_PARAM_TYPES:
                 ptype = "text"
-            param: Dict[str, Any] = {
+            param: dict[str, Any] = {
                 "name": name,
                 "label": _str(p.get("label"), default=name, limit=100),
                 "type": ptype,
@@ -140,7 +140,7 @@ def _normalize_prompt_config(raw: Any, requirement: str) -> Dict[str, Any]:
                 if options:
                     param["options"] = options
             v = p.get("validation") if isinstance(p.get("validation"), dict) else {}
-            validation: Dict[str, str] = {}
+            validation: dict[str, str] = {}
             rule = _str(v.get("rule"), limit=200)
             if rule:
                 validation["rule"] = rule
@@ -154,7 +154,7 @@ def _normalize_prompt_config(raw: Any, requirement: str) -> Dict[str, Any]:
         cfg["input_params"] = input_params
 
     # execution_steps
-    execution_steps: List[Dict[str, str]] = []
+    execution_steps: list[dict[str, str]] = []
     if isinstance(raw.get("execution_steps"), list):
         for idx, s in enumerate(raw["execution_steps"][:10], start=1):
             if not isinstance(s, dict):
@@ -162,7 +162,7 @@ def _normalize_prompt_config(raw: Any, requirement: str) -> Dict[str, Any]:
             name = _str(s.get("name"), limit=100)
             if not name:
                 continue
-            step: Dict[str, str] = {
+            step: dict[str, str] = {
                 "step_no": _str(s.get("step_no"), default=str(idx), limit=20),
                 "name": name,
             }
@@ -179,7 +179,7 @@ def _normalize_prompt_config(raw: Any, requirement: str) -> Dict[str, Any]:
 
     # output_spec
     ospec = raw.get("output_spec") if isinstance(raw.get("output_spec"), dict) else {}
-    output_spec: Dict[str, Any] = {}
+    output_spec: dict[str, Any] = {}
     if ospec.get("format"):
         fmt = _str(ospec.get("format"), limit=20)
         if fmt in _VALID_OUTPUT_FORMATS:
@@ -202,11 +202,11 @@ def _normalize_prompt_config(raw: Any, requirement: str) -> Dict[str, Any]:
     return cfg
 
 
-def _parameter_schema_from_input_params(input_params: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _parameter_schema_from_input_params(input_params: list[dict[str, Any]]) -> dict[str, Any]:
     """由 input_params 生成简单 JSON Schema"""
-    schema: Dict[str, Any] = {}
+    schema: dict[str, Any] = {}
     for p in input_params:
-        item: Dict[str, Any] = {"type": p.get("type", "text")}
+        item: dict[str, Any] = {"type": p.get("type", "text")}
         if p.get("required"):
             item["required"] = True
         if p.get("description"):
@@ -217,7 +217,7 @@ def _parameter_schema_from_input_params(input_params: List[Dict[str, Any]]) -> D
     return schema
 
 
-def _parse_json_text(text: str) -> Optional[Any]:
+def _parse_json_text(text: str) -> Any | None:
     """剥 markdown 代码块后尝试 json.loads（返回解析结果或 None）"""
     try:
         return json.loads(strip_markdown_code_block(text))
@@ -225,7 +225,7 @@ def _parse_json_text(text: str) -> Optional[Any]:
         return None
 
 
-def _extract_json_object(text: str) -> Optional[Any]:
+def _extract_json_object(text: str) -> Any | None:
     """宽松提取：在文本中查找第一个括号平衡的 JSON 对象并解析
 
     小模型常输出"前缀说明 + JSON + 后缀说明"，严格解析失败时用此兜底。
@@ -262,7 +262,7 @@ def _extract_json_object(text: str) -> Optional[Any]:
     return None
 
 
-def _normalize_skill_draft(raw: Any, requirement: str) -> Dict[str, Any]:
+def _normalize_skill_draft(raw: Any, requirement: str) -> dict[str, Any]:
     """将 LLM 返回的原始 JSON 收敛为合规技能草稿"""
     if not isinstance(raw, dict):
         raise ValueError("LLM 输出非对象")
@@ -299,7 +299,7 @@ def _normalize_skill_draft(raw: Any, requirement: str) -> Dict[str, Any]:
     }
 
 
-def _fallback_draft(requirement: str) -> Dict[str, Any]:
+def _fallback_draft(requirement: str) -> dict[str, Any]:
     """LLM 不可用/解析失败时的兜底草稿（通用知识问答）"""
     desc = _str(requirement, limit=200)
     return {
@@ -382,8 +382,8 @@ _RETRY_PROMPT = """你刚才的输出不是合法 JSON。请根据下面的要�
 
 async def generate_skill_from_requirement(
     requirement: str,
-    available_kbs: Optional[List[Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
+    available_kbs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """需求描述 → 规范化技能草稿（一次性生成）
 
     三级解析容错（针对小模型）：

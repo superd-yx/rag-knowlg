@@ -11,11 +11,10 @@ Security: reject startup if critical secrets are missing or default placeholders
   无论 DEBUG 是否为 True, 一旦缺失或为默认占位值即硬失败 (raise SystemExit)。
   这是按安全最佳实践 S-2 要求: 开发态可暂时弱, 但生产关键密钥绝不能用占位值启动。
 """
-from urllib.parse import urlparse, unquote
+from urllib.parse import unquote, urlparse
 
 from app.core.config import settings
 from app.core.logging import logger
-
 
 # 关键密钥的禁用值 (默认占位符), 出现这些值表示用户未替换默认配置
 DEFAULT_PLACEHOLDERS: dict[str, set[str]] = {

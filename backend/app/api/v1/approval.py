@@ -6,20 +6,21 @@ import hashlib
 import os
 import uuid
 from datetime import datetime, timedelta
-from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_, delete
 from sqlalchemy.orm import aliased
+
 from app.core.database import get_db
-from app.core.security import get_current_user, create_file_access_token
+from app.core.item_status_machine import InvalidTransitionError, transition_status
 from app.core.logging import logger
-from app.core.item_status_machine import transition_status, InvalidTransitionError
-from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalRecord, ApprovalAssignee
-from app.models.knowledge import KnowledgeItem, KnowledgeBase, QAPair
+from app.core.security import create_file_access_token, get_current_user
+from app.models.approval import ApprovalAssignee, ApprovalRecord, ApprovalRequest, ApprovalWorkflow
+from app.models.knowledge import KnowledgeBase, KnowledgeItem, QAPair
 from app.models.user import User
-from app.schemas import ApprovalRequestResponse, ApprovalActionRequest, ApiResponse, to_utc_iso
+from app.schemas import ApiResponse, ApprovalActionRequest, to_utc_iso
 
 router = APIRouter()
 
@@ -48,7 +49,7 @@ def _trigger_chunks_vectorization(knowledge_id: uuid.UUID) -> None:
         logger.warning(f"触发文档向量化失败（不阻塞审批）: {e}")
 
 
-def _trigger_graph_build(knowledge_id: uuid.UUID, title: str, tags: Optional[list] = None) -> None:
+def _trigger_graph_build(knowledge_id: uuid.UUID, title: str, tags: list | None = None) -> None:
     """审批通过后异步触发知识图谱构建（失败不阻塞审批流程）
 
     从 KnowledgeItem.title + tags 抽取实体写入 Neo4j，
@@ -69,7 +70,7 @@ async def _create_notification(
     title: str,
     content: str,
     notification_type: str = "info",
-    request_id: Optional[uuid.UUID] = None,
+    request_id: uuid.UUID | None = None,
 ) -> None:
     """创建审批通知（失败不阻塞主流程）"""
     try:
@@ -93,7 +94,7 @@ class DelegateRequest(BaseModel):
     reason: str = Field(..., min_length=1, max_length=500, description="转审理由")
 
 
-def _generate_ticket_id(request_id: str, created_at: Optional[datetime]) -> str:
+def _generate_ticket_id(request_id: str, created_at: datetime | None) -> str:
     """根据 request_id 和 created_at 生成可读的审批电子流 ID
 
     格式: APR{YYYYMMDDHHmmss}{6位hash大写}，如 APR20260718143025AB12CD
@@ -120,7 +121,7 @@ _PRIORITY_TYPES = {
 }
 
 
-def _priority_of(request_type: Optional[str]) -> str:
+def _priority_of(request_type: str | None) -> str:
     return _PRIORITY_BY_TYPE.get(request_type or '', 'medium')
 
 
@@ -170,8 +171,8 @@ async def _check_approver_permission(db: AsyncSession, approval_req: ApprovalReq
 
 
 async def _resolve_next_assignees(
-    db: AsyncSession, workflow_steps: list, next_step: int, tenant_id: Optional[uuid.UUID]
-) -> tuple[Optional[uuid.UUID], list[uuid.UUID]]:
+    db: AsyncSession, workflow_steps: list, next_step: int, tenant_id: uuid.UUID | None
+) -> tuple[uuid.UUID | None, list[uuid.UUID]]:
     """Part B: 解析下一步审批人，返回 (current_assignee_id, [assignee_user_ids])
 
     - 优先用 step.approver_ids（多人审批）
@@ -228,14 +229,14 @@ def _find_first_manual_step(steps: list) -> int:
 async def list_pending_approvals(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    request_type: Optional[str] = Query(None, description="按审批类型过滤"),
-    keyword: Optional[str] = Query(None, description="按知识条目标题搜索"),
-    start_date: Optional[str] = Query(None, description="起始日期 (ISO)"),
-    end_date: Optional[str] = Query(None, description="截止日期 (ISO)"),
-    scope: Optional[str] = Query(None, description="my_submissions: 仅看我提交的"),
-    result: Optional[str] = Query(None, description="按结果过滤（pending 列表通常不用）"),
-    priority: Optional[str] = Query(None, description="按优先级过滤: high/medium/low"),
-    status: Optional[str] = Query(None, description="按状态过滤（scope=my_submissions 时对我提交的全部状态生效；缺省为待审批）"),
+    request_type: str | None = Query(None, description="按审批类型过滤"),
+    keyword: str | None = Query(None, description="按知识条目标题搜索"),
+    start_date: str | None = Query(None, description="起始日期 (ISO)"),
+    end_date: str | None = Query(None, description="截止日期 (ISO)"),
+    scope: str | None = Query(None, description="my_submissions: 仅看我提交的"),
+    result: str | None = Query(None, description="按结果过滤（pending 列表通常不用）"),
+    priority: str | None = Query(None, description="按优先级过滤: high/medium/low"),
+    status: str | None = Query(None, description="按状态过滤（scope=my_submissions 时对我提交的全部状态生效；缺省为待审批）"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -423,12 +424,12 @@ async def list_pending_approvals(
 async def list_approval_history(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    request_type: Optional[str] = Query(None, description="按审批类型过滤"),
-    keyword: Optional[str] = Query(None, description="按知识条目标题搜索"),
-    start_date: Optional[str] = Query(None, description="起始日期 (ISO)"),
-    end_date: Optional[str] = Query(None, description="截止日期 (ISO)"),
-    result: Optional[str] = Query(None, description="按结果过滤: approved/rejected/recalled/withdrawn"),
-    priority: Optional[str] = Query(None, description="按优先级过滤: high/medium/low"),
+    request_type: str | None = Query(None, description="按审批类型过滤"),
+    keyword: str | None = Query(None, description="按知识条目标题搜索"),
+    start_date: str | None = Query(None, description="起始日期 (ISO)"),
+    end_date: str | None = Query(None, description="截止日期 (ISO)"),
+    result: str | None = Query(None, description="按结果过滤: approved/rejected/recalled/withdrawn"),
+    priority: str | None = Query(None, description="按优先级过滤: high/medium/low"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1225,7 +1226,7 @@ async def delegate_approval(
 
 
 class WithdrawRequest(BaseModel):
-    comment: Optional[str] = None
+    comment: str | None = None
 
 
 @router.post("/{request_id}/withdraw", response_model=ApiResponse)

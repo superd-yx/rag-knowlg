@@ -2,7 +2,7 @@
 嵌入模型管理
 """
 import asyncio
-from typing import List
+
 from app.core.config import settings
 from app.core.logging import logger
 
@@ -29,7 +29,7 @@ class EmbeddingManager:
                 logger.warning(f"嵌入模型加载失败: {e}，将使用模拟模式")
                 self._model = None
 
-    async def embed_texts(self, texts: List[str], batch_size: int = 32) -> List[List[float]]:
+    async def embed_texts(self, texts: list[str], batch_size: int = 32) -> list[list[float]]:
         """批量文本向量化
 
         B5: 显式分批处理，避免大文档（100+ chunk）一次性传入 model.encode 导致 OOM。
@@ -46,7 +46,7 @@ class EmbeddingManager:
                 )
                 return embeddings.tolist()
             # B5: 大批量分批处理，每批独立 to_thread 调用释放 GIL 窗口
-            all_embeddings: List[List[float]] = []
+            all_embeddings: list[list[float]] = []
             for i in range(0, len(texts), batch_size):
                 batch = texts[i:i + batch_size]
                 embeddings = await asyncio.to_thread(
@@ -58,7 +58,7 @@ class EmbeddingManager:
             # 模拟模式：返回零向量
             return [[0.0] * 1024 for _ in texts]
 
-    async def embed_query(self, query: str) -> List[float]:
+    async def embed_query(self, query: str) -> list[float]:
         """单条查询向量化"""
         results = await self.embed_texts([query])
         return results[0]

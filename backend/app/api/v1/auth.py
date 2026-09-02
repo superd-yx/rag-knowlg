@@ -3,34 +3,54 @@
 """
 import os
 import uuid
+
 import aiofiles
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Request, Response
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from sqlalchemy import select
-from app.core.database import get_db
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.config import settings
+from app.core.database import get_db
+from app.core.logging import logger
 from app.core.security import (
-    hash_password, verify_password, create_access_token,
-    create_refresh_token, decode_token, get_current_user,
-    validate_password_strength, check_account_lockout,
-    record_login_failure, clear_login_failures, blacklist_token,
-    # Task 15: MFA
-    create_mfa_token, generate_totp_secret, generate_totp_qrcode_data_uri,
-    generate_totp_uri, verify_totp,
-    # Task 17: LDAP
-    ldap_authenticate,
-    # Task 16: SSO
-    sso_is_configured, generate_sp_metadata_xml, parse_saml_response,
+    blacklist_token,
+    check_account_lockout,
+    clear_login_failures,
+    create_access_token,
     # Part A: 文件访问短期 token
     create_file_access_token,
+    # Task 15: MFA
+    create_mfa_token,
+    create_refresh_token,
+    decode_token,
+    generate_sp_metadata_xml,
+    generate_totp_qrcode_data_uri,
+    generate_totp_secret,
+    generate_totp_uri,
+    get_current_user,
+    hash_password,
+    # Task 17: LDAP
+    ldap_authenticate,
+    parse_saml_response,
+    record_login_failure,
+    # Task 16: SSO
+    sso_is_configured,
+    validate_password_strength,
+    verify_password,
+    verify_totp,
 )
-from app.core.logging import logger
-from app.models.user import User, Tenant, UserSession
+from app.models.user import Tenant, User, UserSession
 from app.schemas import (
-    UserCreate, UserLogin, TokenResponse, RefreshTokenRequest, UserResponse,
-    ChangePasswordRequest, UpdateProfileRequest, ApiResponse,
+    ApiResponse,
+    ChangePasswordRequest,
+    MFALoginRequest,
     # Task 15 / 16
-    MFAVerifyRequest, MFALoginRequest, SSOCallbackRequest,
+    MFAVerifyRequest,
+    RefreshTokenRequest,
+    SSOCallbackRequest,
+    UpdateProfileRequest,
+    UserCreate,
+    UserLogin,
     to_utc_iso,
 )
 
@@ -344,7 +364,7 @@ async def my_accessible_tenants(
     - super_admin / admin：全部启用租户
     - 其他用户：默认归属租户 + user_tenant_access 授权的租户
     """
-    from app.models.user import Tenant, UserTenantAccess
+    from app.models.user import UserTenantAccess
     role = current_user.get("role")
     if role in ("super_admin", "admin"):
         rows = (await db.execute(
@@ -389,7 +409,7 @@ async def my_accessible_tenants(
 @router.get("/app-info", response_model=ApiResponse)
 async def public_app_info(db: AsyncSession = Depends(get_db)):
     """公开应用信息（登录/注册页无需登录即可读取版本号）"""
-    from app.api.v1.admin import _get_or_create_system_config, DEFAULT_SYSTEM_CONFIG
+    from app.api.v1.admin import DEFAULT_SYSTEM_CONFIG, _get_or_create_system_config
     cfg = await _get_or_create_system_config(db)
     merged = dict(DEFAULT_SYSTEM_CONFIG)
     merged.update(cfg.config or {})
@@ -405,7 +425,7 @@ async def tenant_options(
     db: AsyncSession = Depends(get_db),
 ):
     """全部启用租户（供租户切换器"申请租户"选择），标注当前用户是否已可访问"""
-    from app.models.user import Tenant, UserTenantAccess
+    from app.models.user import UserTenantAccess
     rows = (await db.execute(
         select(Tenant).where(Tenant.status == "active").order_by(Tenant.name)
     )).scalars().all()
@@ -783,7 +803,7 @@ async def sso_login(provider: str, request: Request):
 
 
 @router.post("/sso/callback", response_model=ApiResponse)
-async def sso_callback(data: SSOCallbackRequest, db: AsyncSession = Depends(get_db)):
+async def sso_callback(data: SSOCallbackRequest, request: Request, db: AsyncSession = Depends(get_db)):
     """
     Task 16: SAML ACS 端点 - 解析 SAML Response, 查找/创建用户并签发 JWT。
     未配置/未安装 pysaml2/解析失败时返回 503。

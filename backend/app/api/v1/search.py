@@ -1,16 +1,16 @@
 """
 全局搜索：跨模块搜索技能、Agent、知识条目、用户
 """
-from typing import Optional
+
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, or_, func
 
 from app.core.database import get_db
-from app.models.user import User
-from app.models.knowledge import KnowledgeItem, KnowledgeBase
-from app.models.skill import Skill
 from app.models.agent import AgentTemplate
+from app.models.knowledge import KnowledgeBase, KnowledgeItem
+from app.models.skill import Skill
+from app.models.user import User
 from app.schemas import ApiResponse
 
 router = APIRouter()
@@ -19,7 +19,7 @@ router = APIRouter()
 @router.get("/global", response_model=ApiResponse)
 async def global_search(
     q: str = Query(..., min_length=1, max_length=200, description="搜索关键词"),
-    scope: Optional[str] = Query(None, description="限定搜索范围：skills|agents|knowledge|users，逗号分隔"),
+    scope: str | None = Query(None, description="限定搜索范围：skills|agents|knowledge|users，逗号分隔"),
     limit: int = Query(5, ge=1, le=20, description="每类结果数量上限"),
     db: AsyncSession = Depends(get_db),
 ):

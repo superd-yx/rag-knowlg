@@ -16,7 +16,6 @@ import os
 import re
 import threading
 import uuid
-from typing import Optional
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -42,7 +41,7 @@ class DataSecurityManager:
     线程安全; 首次实例化时读取 settings.DATA_ENCRYPTION_KEY 并初始化 AESGCM。
     """
 
-    _instance: Optional["DataSecurityManager"] = None
+    _instance: DataSecurityManager | None = None
     _lock = threading.Lock()
 
     def __new__(cls):
@@ -56,8 +55,8 @@ class DataSecurityManager:
         # 单例: 仅首次初始化
         if getattr(self, "_initialized", False):
             return
-        self._key: Optional[bytes] = None
-        self._aesgcm: Optional[AESGCM] = None
+        self._key: bytes | None = None
+        self._aesgcm: AESGCM | None = None
         # 同步审计用的 engine / sessionmaker 懒加载缓存
         self._sync_engine = None
         self._sync_session_factory = None

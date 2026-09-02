@@ -23,14 +23,14 @@ import os
 import shutil
 import tempfile
 import uuid
-from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
 
 from jinja2.sandbox import SandboxedEnvironment
 
 from app.core.config import settings
-from app.core.logging import logger
 from app.core.database import async_session_factory
+from app.core.logging import logger
 from app.models.agent import AgentDocxTemplate, AgentReportArtifact, AgentSession
 
 BEIJING_TZ = timezone(timedelta(hours=8))
@@ -59,8 +59,8 @@ def _setup_chinese_font():
     """注册系统中文字体到 matplotlib（幂等）"""
     import matplotlib
     matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
     import matplotlib.font_manager as fm
+    import matplotlib.pyplot as plt
     plt.rcParams["font.sans-serif"] = ["DejaVu Sans"]
     for path in _FONT_CANDIDATES:
         if os.path.isfile(path):
@@ -75,7 +75,7 @@ def _setup_chinese_font():
 
 
 def _now_beijing_str(fmt: str = "%Y-%m-%d %H:%M") -> str:
-    return datetime.now(timezone.utc).astimezone(BEIJING_TZ).strftime(fmt)
+    return datetime.now(UTC).astimezone(BEIJING_TZ).strftime(fmt)
 
 
 def _render_chart_to_file(spec: dict, filepath: str, dpi: int) -> None:
@@ -127,9 +127,9 @@ class DocxRenderer:
         self,
         template: AgentDocxTemplate,
         data: Any,
-        session_id: Optional[str],
+        session_id: str | None,
         filename: str,
-        user_id: Optional[str] = None,
+        user_id: str | None = None,
         author_name: str = "",
     ) -> dict:
         """渲染模板 → 生成 docx → 落盘 → 写入 AgentReportArtifact → 返回产物元数据
@@ -143,8 +143,8 @@ class DocxRenderer:
             data = dict(data)
 
             # 提取图表 spec 与图片 spec（不进入 Jinja 上下文原始值）
-            chart_specs: Dict[str, dict] = dict(data.pop("_charts", {}) or {})
-            image_specs: List[dict] = list(data.pop("images", []) or [])
+            chart_specs: dict[str, dict] = dict(data.pop("_charts", {}) or {})
+            image_specs: list[dict] = list(data.pop("images", []) or [])
             for k in list(data.keys()):
                 if k.startswith("chart_") and isinstance(data[k], dict) and "type" in data[k]:
                     chart_specs[k] = data.pop(k)
@@ -153,8 +153,8 @@ class DocxRenderer:
             try:
                 # ---- 1. docxtpl 渲染 + 图表/图片注入（同步阻塞 → to_thread）----
                 def _render_sync() -> bytes:
-                    from docxtpl import DocxTemplate, InlineImage
                     from docx.shared import Cm
+                    from docxtpl import DocxTemplate, InlineImage
                     with open(template.file_path, "rb") as f:
                         content = f.read()
                     tpl = DocxTemplate(io.BytesIO(content))
@@ -181,8 +181,8 @@ class DocxRenderer:
                 title = os.path.splitext(filename or "")[0] or "报告"
                 def _post_process(raw: bytes) -> bytes:
                     from docx import Document
-                    from docx.shared import Pt, RGBColor
                     from docx.enum.text import WD_ALIGN_PARAGRAPH
+                    from docx.shared import Pt, RGBColor
                     doc = Document(io.BytesIO(raw))
                     try:
                         core = doc.core_properties
@@ -251,8 +251,8 @@ class DocxRenderer:
         out_path: str,
         filename: str,
         file_size: int,
-        session_id: Optional[str],
-        user_id: Optional[str],
+        session_id: str | None,
+        user_id: str | None,
     ) -> uuid.UUID:
         """写入 AgentReportArtifact 记录并回填 AgentSession.report_artifact_id（独立 session）"""
         async with async_session_factory() as db:

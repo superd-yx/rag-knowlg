@@ -2,7 +2,9 @@
 日志配置
 """
 import sys
+
 from loguru import logger
+
 from app.core.config import settings
 
 logger.remove()

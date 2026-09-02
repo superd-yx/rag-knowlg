@@ -16,22 +16,21 @@ import asyncio
 import json
 import os
 import time
-import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, func, and_, delete, text, Integer, exists, or_
+from sqlalchemy import Integer, and_, delete, exists, func, or_, select
 
-from app.workers.celery_app import celery_app
-from app.workers.db import sync_session_scope
-from app.core.logging import logger
 from app.core.config import settings
+from app.core.logging import logger
 from app.models.analytics import AuditLog
-from app.models.audit import AuditRule, AuditAlert, AuditReport, AuditRetentionHold
-# 导入 User 模型以注册 users 表元数据（AuditAlert.acknowledged_by / AuditReport.generated_by 外键依赖）
-from app.models.user import User  # noqa: F401
+from app.models.audit import AuditAlert, AuditReport, AuditRetentionHold, AuditRule
 from app.models.ops import OpsConfig
 
+# 导入 User 模型以注册 users 表元数据（AuditAlert.acknowledged_by / AuditReport.generated_by 外键依赖）
+from app.models.user import User  # noqa: F401
+from app.workers.celery_app import celery_app
+from app.workers.db import sync_session_scope
 
 # ==================== 异常检测 ====================
 
@@ -83,7 +82,7 @@ def anomaly_check_task():
                     db.flush()  # 取 alert.id
 
                     # 更新规则最后触发时间
-                    rule.last_triggered_at = datetime.now(timezone.utc)
+                    rule.last_triggered_at = datetime.now(UTC)
 
                     # 异步推送（Celery 同步任务中调用 async 函数）
                     asyncio.run(_notify_and_publish(alert, alert_data))
@@ -127,7 +126,7 @@ def _check_failure_rate_spike(db, rule: AuditRule) -> list:
     threshold = cfg.get("threshold", 0.5)
     min_total = cfg.get("min_total", 10)
 
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
     window_start = now_naive - timedelta(minutes=window_minutes)
 
     # 总操作数
@@ -190,7 +189,7 @@ def _check_ip_concentration(db, rule: AuditRule) -> list:
     max_unique_users = cfg.get("max_unique_users", 5)
     min_operations = cfg.get("min_operations", 20)
 
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
     window_start = now_naive - timedelta(minutes=window_minutes)
 
     # 按 IP 聚合：操作数 + 不同用户数
@@ -240,7 +239,7 @@ def _check_user_frequency_spike(db, rule: AuditRule) -> list:
     window_minutes = cfg.get("window_minutes", 5)
     threshold = cfg.get("threshold", 50)
 
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
     window_start = now_naive - timedelta(minutes=window_minutes)
 
     rows = db.execute(
@@ -300,7 +299,7 @@ def _check_off_hours_sensitive(db, rule: AuditRule) -> list:
         return []
 
     # 查询最近 5 分钟内的敏感操作
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
     window_start = now_naive - timedelta(minutes=5)
 
     rows = db.execute(
@@ -403,7 +402,7 @@ def _parse_iso_datetime_sync(s: str):
         s_clean = s.replace("Z", "+00:00") if s.endswith("Z") else s
         dt = datetime.fromisoformat(s_clean)
         if dt.tzinfo is not None:
-            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            dt = dt.astimezone(UTC).replace(tzinfo=None)
         return dt
     except Exception:
         return None
@@ -450,7 +449,7 @@ def _run_retention_cleanup(db, before_date_override=None):
         logger.info(f"[audit.retention_cleanup] 保留天数无效 ({retention_days})，跳过")
         return
 
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
     if before_date_override:
         cutoff = _parse_iso_datetime_sync(before_date_override)
         if not cutoff:
@@ -659,8 +658,8 @@ def _generate_period_report(period_type: str):
         return
 
     # 转为 naive UTC 存库（保持与历史数据一致）
-    period_end = period_end_beijing.astimezone(timezone.utc).replace(tzinfo=None)
-    period_start = period_start_beijing.astimezone(timezone.utc).replace(tzinfo=None)
+    period_end = period_end_beijing.astimezone(UTC).replace(tzinfo=None)
+    period_start = period_start_beijing.astimezone(UTC).replace(tzinfo=None)
 
     with sync_session_scope() as db:
         summary = _build_report_summary(db, period_start, period_end)

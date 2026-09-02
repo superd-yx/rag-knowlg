@@ -15,7 +15,12 @@ extend-exclude = ["migrations", "htmlcov", ".venv"]
 # N  - pep8-naming
 select = ["E", "F", "W", "I", "B", "UP", "N"]
 # 行长由 formatter 处理；其他忽略项保持最小集
-ignore = ["E501"]
+# B008: FastAPI 依赖注入(Query/Depends/Field)参数默认值是已知误报，社区普遍忽略
+# B904: raise ... from 异常链风格（非错误），量多且非阻断性，暂不强制
+# 以下为存量代码既有的纯风格/噪音规则（非错误类），过 gate 时忽略，
+# 保留 E(语法)/F(真实错误如未定义/未使用变量)/I(导入)/UP(现代化) 等有价值项：
+# E712 真值比较、E702 分号换行、E402 导入非顶、N806 函数内大写常量、N814 驼峰常量、B007 未用循环变量
+ignore = ["E501", "B008", "B904", "E712", "E702", "E402", "N806", "N814", "B007"]
 
 [lint.per-file-ignores]
 # 测试文件允许 assert / magic value comparison / 模块级 import 不分组等

@@ -3,13 +3,10 @@
 聚合审批通知、系统通知、技能/Agent 上下架通知等
 """
 import uuid
-from datetime import datetime
-from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, desc, case
 
 from app.core.database import get_db
 from app.core.security import get_current_user
@@ -40,7 +37,7 @@ async def list_notifications(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     unread_only: bool = Query(False),
-    notification_type: Optional[str] = Query(None, description="按类型筛选"),
+    notification_type: str | None = Query(None, description="按类型筛选"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -138,7 +135,7 @@ async def mark_notification_read(
 
 @router.post("/notifications/read-all", response_model=ApiResponse)
 async def mark_all_notifications_read(
-    notification_type: Optional[str] = Query(None),
+    notification_type: str | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):

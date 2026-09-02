@@ -3,9 +3,21 @@
 """
 import uuid
 from datetime import datetime
-from typing import Optional
-from sqlalchemy import String, Integer, BigInteger, Boolean, DateTime, Float, ForeignKey, func, Uuid, JSON, Text, UniqueConstraint
+
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    Uuid,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
+
 from app.core.database import Base
 
 
@@ -23,8 +35,8 @@ class TenantConfig(Base):
     tenant_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=False, unique=True)
     config: Mapped[dict] = mapped_column(JSON, default=dict)
     # A3: 语义缓存阈值（迁移后的租户级配置项之一，保留独立列便于快速查询）
-    semantic_cache_threshold: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-    updated_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    semantic_cache_threshold: Mapped[float | None] = mapped_column(Float, nullable=True)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
@@ -44,7 +56,7 @@ class TenantQuota(Base):
     max_storage_mb: Mapped[int] = mapped_column(BigInteger, default=1024)
     max_api_calls_per_day: Mapped[int] = mapped_column(Integer, default=10000)
     max_concurrent_chats: Mapped[int] = mapped_column(Integer, default=10)
-    updated_by: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
@@ -60,9 +72,9 @@ class TenantAccessApplication(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     tenant_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("tenants.id"), nullable=False)
     requester_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
-    requester_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    requester_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)  # pending|approved|rejected
-    approver_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
-    approver_comment: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    approver_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    approver_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

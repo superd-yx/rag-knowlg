@@ -3,9 +3,10 @@
 """
 import uuid
 from datetime import datetime
-from typing import Optional
-from sqlalchemy import String, Text, Integer, DateTime, ForeignKey, func, Uuid, JSON
+
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
 from app.core.database import Base
 
 
@@ -42,7 +43,7 @@ class ChatMessage(Base):
     # 首 token 响应耗时（毫秒）；仅 assistant 消息记录，由流式生成阶段测量
     ttft_ms: Mapped[int] = mapped_column(Integer, nullable=True)
     # RAG 检索阶段耗时（毫秒）；仅 assistant 消息记录，由 send_message 检索前后测量
-    rag_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    rag_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     session: Mapped["ChatSession"] = relationship(back_populates="messages")
@@ -64,13 +65,13 @@ class ChatAttachment(Base):
     session_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    message_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    message_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("chat_messages.id", ondelete="SET NULL"), nullable=True, index=True
     )
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
     file_name: Mapped[str] = mapped_column(String(500), nullable=False)
-    file_type: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
-    file_size: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    file_type: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
     file_path: Mapped[str] = mapped_column(String(1000), nullable=False)
     parsed_text: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
@@ -123,16 +124,16 @@ class ChatTrace(Base):
     session_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    message_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True, index=True)
-    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
-    tenant_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    message_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     node_name: Mapped[str] = mapped_column(String(50), nullable=False)
     node_label: Mapped[str] = mapped_column(String(100), nullable=False)
     node_order: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
-    duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    node_metadata: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
-    user_query: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
-    intent: Mapped[Optional[str]] = mapped_column(String(30), nullable=True, index=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    node_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    user_query: Mapped[str | None] = mapped_column(Text, nullable=True)
+    intent: Mapped[str | None] = mapped_column(String(30), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)

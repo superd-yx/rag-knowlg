@@ -11,10 +11,9 @@
 - 历史记录持久化到 data/rebuild_history.json（向量重建与图谱重建共用）。
 """
 import json
-import os
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 _lock = threading.Lock()
@@ -34,7 +33,7 @@ _HISTORY_PATH = Path(__file__).resolve().parent.parent.parent.parent / "data" / 
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def start(kb_id=None, total: int = 0):
@@ -116,7 +115,7 @@ def _load_history_locked() -> list:
     if not _HISTORY_PATH.exists():
         return []
     try:
-        with open(_HISTORY_PATH, "r", encoding="utf-8") as f:
+        with open(_HISTORY_PATH, encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return []

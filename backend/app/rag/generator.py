@@ -11,15 +11,16 @@
 """
 import hashlib
 import re
-from typing import List, Dict, Any, AsyncGenerator, Optional
+from collections.abc import AsyncGenerator
+from typing import Any
 
 from app.core.config import settings
 from app.core.logging import logger
 
 # 顶层 import：避免每条消息重复 import 开销
 try:
-    from langchain_openai import ChatOpenAI
     from langchain_core.messages import HumanMessage
+    from langchain_openai import ChatOpenAI
     _LANGCHAIN_AVAILABLE = True
 except ImportError:
     _LANGCHAIN_AVAILABLE = False
@@ -35,7 +36,7 @@ class ResponseGenerator:
         self.model = settings.LLM_MODEL
         self.api_key = settings.LLM_API_KEY
         self.base_url = settings.LLM_BASE_URL
-        self._llm: Optional["ChatOpenAI"] = None
+        self._llm: ChatOpenAI | None = None
         self._init_llm()
 
     def _init_llm(self):
@@ -43,7 +44,7 @@ class ResponseGenerator:
         if not _LANGCHAIN_AVAILABLE:
             return
         try:
-            from app.rag.llm_router import get_llm_for, TASK_MAIN
+            from app.rag.llm_router import TASK_MAIN, get_llm_for
             self._llm = get_llm_for(TASK_MAIN)
             if self._llm is not None:
                 logger.info(f"LLM 客户端初始化: model={self.model}, base_url={self.base_url}, temp={settings.LLM_TEMPERATURE}")
@@ -51,7 +52,7 @@ class ResponseGenerator:
             logger.warning(f"LLM 客户端初始化失败: {e}")
             self._llm = None
 
-    def _dynamic_top_k(self, results: List[Dict[str, Any]]) -> int:
+    def _dynamic_top_k(self, results: list[dict[str, Any]]) -> int:
         """[P1] 动态 top_k：高相关度少取，低相关度多取（扩大召回）"""
         if not results:
             return 3
@@ -67,7 +68,7 @@ class ResponseGenerator:
         else:
             return 7
 
-    def _dedup_context(self, results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _dedup_context(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """[P1] 基于内容相似度去重（前 150 字符 hash）"""
         seen_hashes = set()
         unique = []
@@ -80,7 +81,7 @@ class ResponseGenerator:
         return unique
 
     @staticmethod
-    def detect_hallucination(answer: str, context: List[Dict[str, Any]]) -> Dict[str, Any]:
+    def detect_hallucination(answer: str, context: list[dict[str, Any]]) -> dict[str, Any]:
         """[P1] 检测答案中的关键信息是否在 context 中有支撑
 
         Returns:
@@ -122,13 +123,13 @@ class ResponseGenerator:
     async def generate(
         self,
         query: str,
-        context: List[Dict[str, Any]],
-        history: List[Dict[str, Any]] = None,
+        context: list[dict[str, Any]],
+        history: list[dict[str, Any]] = None,
         stream: bool = False,
         intent: str = "knowledge_qa",
     ) -> str:
         """基于检索上下文生成完整回复（非流式，用于离线 QA 对生成等场景）"""
-        from app.metrics import inc_service, inc_error, classify_error
+        from app.metrics import classify_error, inc_error, inc_service
         inc_service("对话引擎")
         prompt = await self._build_prompt(query, context, history, intent=intent)
 
@@ -145,9 +146,9 @@ class ResponseGenerator:
     async def generate_stream(
         self,
         query: str,
-        context: List[Dict[str, Any]],
-        history: List[Dict[str, Any]] = None,
-        attachments: List[str] = None,
+        context: list[dict[str, Any]],
+        history: list[dict[str, Any]] = None,
+        attachments: list[str] = None,
         intent: str = "knowledge_qa",
     ) -> AsyncGenerator[str, None]:
         """流式生成回复：逐 chunk yield，支持首 token 快速返回
@@ -179,7 +180,7 @@ class ResponseGenerator:
     async def generate_chitchat_stream(
         self,
         query: str,
-        history: List[Dict[str, Any]] = None,
+        history: list[dict[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         """闲聊流式生成：使用专门的闲聊 prompt，不走 RAG context
 
@@ -214,7 +215,7 @@ class ResponseGenerator:
     async def _build_chitchat_prompt(
         self,
         query: str,
-        history: List[Dict[str, Any]] = None,
+        history: list[dict[str, Any]] = None,
     ) -> str:
         """构建闲聊 prompt（不走 RAG context）
 
@@ -245,9 +246,9 @@ class ResponseGenerator:
     async def _build_prompt(
         self,
         query: str,
-        context: List[Dict[str, Any]],
-        history: List[Dict[str, Any]] = None,
-        attachments: List[str] = None,
+        context: list[dict[str, Any]],
+        history: list[dict[str, Any]] = None,
+        attachments: list[str] = None,
         intent: str = "knowledge_qa",
     ) -> str:
         """构建提示词
@@ -345,7 +346,7 @@ class ResponseGenerator:
             "entity_mismatch_warning": entity_mismatch_warning,
         })
 
-    def _fallback_response(self, query: str, context: List[Dict]) -> str:
+    def _fallback_response(self, query: str, context: list[dict]) -> str:
         """降级回复"""
         if not context:
             return "抱歉，我暂时没有找到与您问题相关的知识。请尝试换个方式提问，或者联系管理员补充相关知识。"

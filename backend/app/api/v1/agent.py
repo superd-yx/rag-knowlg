@@ -12,42 +12,68 @@ Agent API 接口 - Phase 1 MVP
 """
 import os
 import uuid
-from datetime import datetime, timedelta, timezone
-from typing import Optional, List, Tuple
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
-from fastapi.responses import StreamingResponse, FileResponse
+from datetime import datetime, timedelta
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_
+
+from app.core.config import settings
 from app.core.database import get_db
-from app.core.security import get_current_user, PermissionChecker
+from app.core.logging import logger
+from app.core.security import PermissionChecker, get_current_user
 from app.models.agent import (
-    AgentTemplate, AgentSession, AgentStep, AgentRating, AgentMember, AgentTaskType,
-    AgentDataSource, AgentDataSourceMember, AgentDocxTemplate, AgentReportArtifact, AgentFavorite,
+    AgentDataSource,
+    AgentDataSourceMember,
+    AgentDocxTemplate,
+    AgentFavorite,
+    AgentMember,
+    AgentRating,
+    AgentReportArtifact,
+    AgentSession,
+    AgentStep,
+    AgentTaskType,
+    AgentTemplate,
 )
 from app.models.user import User
 from app.schemas import (
-    AgentTemplateCreate, AgentTemplateUpdate, AgentTemplateResponse,
-    AgentExecuteRequest, AgentSessionResponse, AgentStepResponse,
-    AgentSessionDetailResponse, ApiResponse,
-    AutoPlanRequest, AutoPlanResponse,
-    AgentRatingRequest, AgentRatingResponse, AgentUserRatingResponse,
-    AgentMemberCreate, AgentMemberResponse,
-    AgentTaskTypeCreate, AgentTaskTypeUpdate, AgentTaskTypeResponse,
+    AgentDataSourceCreate,
+    AgentDataSourceMemberCreate,
+    AgentDataSourceMemberResponse,
+    AgentDataSourceResponse,
+    AgentDataSourceTestConfigRequest,
+    AgentDataSourceTestRequest,
+    AgentDataSourceTestResponse,
+    AgentDataSourceUpdate,
+    AgentDocxTemplateResponse,
+    AgentExecuteRequest,
+    AgentMemberCreate,
+    AgentMemberResponse,
+    AgentRatingRequest,
+    AgentRatingResponse,
     AgentSessionCompareRequest,
-    AgentDataSourceCreate, AgentDataSourceUpdate, AgentDataSourceResponse,
-    AgentDataSourceTestRequest, AgentDataSourceTestResponse, AgentDataSourceTestConfigRequest,
-    AgentDataSourceMemberCreate, AgentDataSourceMemberResponse,
-    AgentDocxTemplateResponse, AgentReportArtifactResponse,
+    AgentSessionDetailResponse,
+    AgentSessionResponse,
+    AgentStepResponse,
+    AgentTaskTypeCreate,
+    AgentTaskTypeResponse,
+    AgentTaskTypeUpdate,
+    AgentTemplateCreate,
+    AgentTemplateResponse,
+    AgentTemplateUpdate,
+    AgentUserRatingResponse,
+    ApiResponse,
+    AutoPlanRequest,
+    AutoPlanResponse,
 )
-from app.core.config import settings
-from app.core.logging import logger
 
 router = APIRouter()
 
 
 def _user_agent_permission(
     template: AgentTemplate, current_user: dict, db: AsyncSession
-) -> Optional[str]:
+) -> str | None:
     """返回当前用户对 Agent 模板的最高权限角色；无权限返回 None
 
     角色优先级：owner/admin(全局) > member.role > None
@@ -64,7 +90,7 @@ def _user_agent_permission(
     return None
 
 
-async def _agent_member_role(template_id, current_user: dict, db: AsyncSession) -> Optional[str]:
+async def _agent_member_role(template_id, current_user: dict, db: AsyncSession) -> str | None:
     """查询当前用户在 Agent 成员表中的角色（无记录返回 None）"""
     role = current_user.get("role")
     if role in ("super_admin", "admin"):
@@ -104,7 +130,7 @@ async def _require_agent_execute(template, current_user: dict, db: AsyncSession)
     raise HTTPException(status_code=403, detail="您没有权限使用该 Agent")
 
 
-def _get_tenant_filter(tenant_id: Optional[uuid.UUID]):
+def _get_tenant_filter(tenant_id: uuid.UUID | None):
     """租户过滤：系统模板 + 同租户自定义"""
     if tenant_id is None:
         return None
@@ -115,7 +141,7 @@ def _get_tenant_filter(tenant_id: Optional[uuid.UUID]):
 _RUNNING_STATUSES = {"pending", "running", "planning", "executing"}
 
 
-async def _enrich_templates(templates: list, current_user: dict, db: AsyncSession) -> List[AgentTemplateResponse]:
+async def _enrich_templates(templates: list, current_user: dict, db: AsyncSession) -> list[AgentTemplateResponse]:
     """批量填充 Agent 卡片聚合字段（收藏/运行统计/最近步骤/数据源/任务类型），避免 N+1。"""
     if not templates:
         return []
@@ -188,7 +214,7 @@ async def _enrich_templates(templates: list, current_user: dict, db: AsyncSessio
         )
         tt_labels = {r[0]: r[1] for r in tt_r.all()}
 
-    out: List[AgentTemplateResponse] = []
+    out: list[AgentTemplateResponse] = []
     for t in templates:
         model = AgentTemplateResponse.model_validate(t)
         model.is_paused = bool(t.is_paused)
@@ -234,14 +260,14 @@ async def _knowledge_item_visible_to_user(item, current_user: dict, db: AsyncSes
 
 
 async def _collect_agent_context(
-    knowledge_item_ids: List[str],
-    attachment_ids: List[str],
+    knowledge_item_ids: list[str],
+    attachment_ids: list[str],
     current_user: dict,
     db: AsyncSession,
-) -> Tuple[Optional[List[str]], Optional[List[str]]]:
+) -> tuple[list[str] | None, list[str] | None]:
     """从数据库收集知识条目文本和附件文本，作为 Agent 执行的额外上下文"""
-    knowledge_texts: List[str] = []
-    attachment_texts: List[str] = []
+    knowledge_texts: list[str] = []
+    attachment_texts: list[str] = []
 
     # 收集附件文本
     if attachment_ids:
@@ -306,8 +332,8 @@ async def _call_llm_for_plan(prompt: str) -> list:
     复用项目既有 ChatOpenAI 调用方式（参考 app/rag/qa_generator.py）。
     返回规范化后的步骤列表；调用失败或解析失败时返回空列表（由调用方兜底）。
     """
-    from app.rag.llm_router import get_llm_for, TASK_AGENT_PLAN
     from app.rag.llm_output import parse_json_llm_output
+    from app.rag.llm_router import TASK_AGENT_PLAN, get_llm_for
 
     try:
         from langchain_core.messages import HumanMessage
@@ -427,7 +453,7 @@ async def auto_plan(
 
 # ==================== Agent 任务类型注册表（自定义类型） ====================
 
-@router.get("/task-types", response_model=List[AgentTaskTypeResponse])
+@router.get("/task-types", response_model=list[AgentTaskTypeResponse])
 async def list_task_types(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -510,7 +536,7 @@ async def delete_task_type(
 
 # ==================== Agent 成员权限管理 ====================
 
-@router.get("/templates/{template_id}/members", response_model=List[AgentMemberResponse])
+@router.get("/templates/{template_id}/members", response_model=list[AgentMemberResponse])
 async def list_agent_members(
     template_id: uuid.UUID,
     current_user: dict = Depends(get_current_user),
@@ -648,7 +674,7 @@ async def remove_agent_member(
 
 # ==================== Agent 模板 ====================
 
-@router.get("/templates", response_model=List[AgentTemplateResponse])
+@router.get("/templates", response_model=list[AgentTemplateResponse])
 async def list_templates(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -666,10 +692,10 @@ async def list_templates(
 
 @router.get("/templates/market", response_model=ApiResponse)
 async def list_market_templates(
-    task_type: Optional[str] = Query(None, description="任务类型筛选"),
-    keyword: Optional[str] = Query(None, description="搜索关键词"),
-    order_by: Optional[str] = Query("usage", description="排序字段: usage/rating/created/name"),
-    order_dir: Optional[str] = Query("desc", description="排序方向: asc/desc"),
+    task_type: str | None = Query(None, description="任务类型筛选"),
+    keyword: str | None = Query(None, description="搜索关键词"),
+    order_by: str | None = Query("usage", description="排序字段: usage/rating/created/name"),
+    order_dir: str | None = Query("desc", description="排序方向: asc/desc"),
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=100, description="每页数量"),
     current_user: dict = Depends(get_current_user),
@@ -718,7 +744,7 @@ async def list_market_templates(
     return ApiResponse(data={"items": items_out, "total": total, "page": page, "page_size": page_size})
 
 
-@router.get("/templates/my", response_model=List[AgentTemplateResponse])
+@router.get("/templates/my", response_model=list[AgentTemplateResponse])
 async def list_my_templates(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -732,7 +758,7 @@ async def list_my_templates(
     return await _enrich_templates(templates, current_user, db)
 
 
-@router.get("/templates/all", response_model=List[AgentTemplateResponse])
+@router.get("/templates/all", response_model=list[AgentTemplateResponse])
 async def list_all_templates(
     current_user: dict = Depends(PermissionChecker(["system:config"])),
     db: AsyncSession = Depends(get_db),
@@ -809,7 +835,7 @@ async def toggle_template_favorite(
     return ApiResponse(message="已收藏", data={"favorited": True})
 
 
-@router.get("/templates/favorites", response_model=List[AgentTemplateResponse])
+@router.get("/templates/favorites", response_model=list[AgentTemplateResponse])
 async def list_favorite_templates(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -1096,8 +1122,9 @@ async def execute_agent_stream(
     # 数据源访问权限：无权限的数据源阻断执行
     await _require_data_source_access(template, current_user, db)
 
-    from app.rag.agent_engine import agent_orchestrator, AgentProgressEvent
     import json as _json
+
+    from app.rag.agent_engine import AgentProgressEvent, agent_orchestrator
 
     knowledge_texts, attachment_texts = await _collect_agent_context(
         data.knowledge_item_ids, data.attachment_ids, current_user, db
@@ -1160,7 +1187,7 @@ async def execute_agent(
     # 数据源访问权限：无权限的数据源阻断执行
     await _require_data_source_access(template, current_user, db)
 
-    from app.rag.agent_engine import agent_orchestrator, AgentProgressEvent
+    from app.rag.agent_engine import AgentProgressEvent, agent_orchestrator
 
     knowledge_texts, attachment_texts = await _collect_agent_context(
         data.knowledge_item_ids, data.attachment_ids, current_user, db
@@ -1187,14 +1214,14 @@ async def execute_agent(
 
 # ==================== Agent 会话 ====================
 
-@router.get("/sessions", response_model=List[AgentSessionResponse])
+@router.get("/sessions", response_model=list[AgentSessionResponse])
 async def list_sessions(
     limit: int = Query(30, ge=1, le=200),
     offset: int = Query(0, ge=0),
-    template_id: Optional[uuid.UUID] = Query(None, description="按 Agent 模板 ID 筛选"),
-    status: Optional[str] = Query(None, description="按状态筛选: completed|failed|running|pending|planning|executing|cancelled"),
-    keyword: Optional[str] = Query(None, description="会话ID/名称/Agent名称关键词"),
-    days: Optional[int] = Query(None, description="最近 N 天（按创建时间）"),
+    template_id: uuid.UUID | None = Query(None, description="按 Agent 模板 ID 筛选"),
+    status: str | None = Query(None, description="按状态筛选: completed|failed|running|pending|planning|executing|cancelled"),
+    keyword: str | None = Query(None, description="会话ID/名称/Agent名称关键词"),
+    days: int | None = Query(None, description="最近 N 天（按创建时间）"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1219,7 +1246,7 @@ async def list_sessions(
 
 @router.get("/sessions/stats", response_model=ApiResponse)
 async def get_session_stats(
-    days: Optional[int] = Query(None, description="最近 N 天统计，缺省为全部"),
+    days: int | None = Query(None, description="最近 N 天统计，缺省为全部"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1281,7 +1308,7 @@ async def get_session(
     return response
 
 
-@router.get("/sessions/{session_id}/steps", response_model=List[AgentStepResponse])
+@router.get("/sessions/{session_id}/steps", response_model=list[AgentStepResponse])
 async def list_session_steps(
     session_id: uuid.UUID,
     current_user: dict = Depends(get_current_user),
@@ -1357,8 +1384,9 @@ async def retry_session(
     await db.refresh(new_session)
 
     # 异步执行
-    from app.rag.agent_engine import execute_agent_session
     import asyncio
+
+    from app.rag.agent_engine import execute_agent_session
     asyncio.create_task(execute_agent_session(new_session.id, db))
 
     return ApiResponse(message="已重新执行", data={"session_id": str(new_session.id)})
@@ -1441,7 +1469,7 @@ async def list_schedules(
     - 调度配置（schedule JSON）
     - 最近执行时间
     """
-    user_id = uuid.UUID(current_user["user_id"])
+    uuid.UUID(current_user["user_id"])
     tenant_id = current_user.get("tenant_id")
     role = current_user.get("role")
 
@@ -1494,8 +1522,8 @@ async def list_schedules(
 
 @router.get("/templates/orchestration", response_model=ApiResponse)
 async def list_orchestration_templates(
-    task_type: Optional[str] = Query(None, description="按任务类型筛选"),
-    keyword: Optional[str] = Query(None, description="搜索关键词"),
+    task_type: str | None = Query(None, description="按任务类型筛选"),
+    keyword: str | None = Query(None, description="搜索关键词"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
@@ -1597,7 +1625,6 @@ async def compare_sessions(
     db: AsyncSession = Depends(get_db),
 ):
     """对比两次 Agent 执行的步骤、耗时和输出差异"""
-    from app.schemas import AgentSessionCompareRequest, AgentSessionCompareResponse, AgentStepCompareItem
 
     session1 = await db.get(AgentSession, data.session_id_1)
     session2 = await db.get(AgentSession, data.session_id_2)
@@ -1674,7 +1701,7 @@ async def compare_sessions(
 
 # ==================== Agent 数据源管理 ====================
 
-def _get_ds_tenant_filter(tenant_id: Optional[uuid.UUID]):
+def _get_ds_tenant_filter(tenant_id: uuid.UUID | None):
     """数据源/模板租户过滤：系统级 + 同租户"""
     if tenant_id is None:
         return None
@@ -1748,7 +1775,7 @@ async def _require_data_source_access(template, current_user: dict, db: AsyncSes
         )
 
 
-@router.get("/data-sources/{ds_id}/members", response_model=List[AgentDataSourceMemberResponse])
+@router.get("/data-sources/{ds_id}/members", response_model=list[AgentDataSourceMemberResponse])
 async def list_data_source_members(
     ds_id: uuid.UUID,
     current_user: dict = Depends(get_current_user),
@@ -1870,7 +1897,7 @@ async def remove_data_source_member(
     return ApiResponse(message="已移除数据源成员")
 
 
-@router.get("/data-sources", response_model=List[AgentDataSourceResponse])
+@router.get("/data-sources", response_model=list[AgentDataSourceResponse])
 async def list_data_sources(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -2022,7 +2049,7 @@ async def test_data_source_config(
         elapsed_ms=result.get("elapsed_ms", 0),
     )
 
-def _get_docx_tpl_tenant_filter(tenant_id: Optional[uuid.UUID]):
+def _get_docx_tpl_tenant_filter(tenant_id: uuid.UUID | None):
     if tenant_id is None:
         return None
     return or_(AgentDocxTemplate.tenant_id == tenant_id, AgentDocxTemplate.tenant_id.is_(None))
@@ -2039,7 +2066,7 @@ async def _require_docx_tpl_owner_or_admin(tpl, current_user: dict) -> None:
     raise HTTPException(status_code=403, detail="您没有权限操作该模板")
 
 
-@router.get("/docx-templates", response_model=List[AgentDocxTemplateResponse])
+@router.get("/docx-templates", response_model=list[AgentDocxTemplateResponse])
 async def list_docx_templates(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),

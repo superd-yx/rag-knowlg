@@ -11,16 +11,13 @@
 """
 import json
 import uuid
-from typing import Optional, List
-from datetime import datetime, timedelta
 
-from sqlalchemy import select, func, delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.security import get_redis
 from app.core.logging import logger
-from app.models.chat import HotQuestion, ChatMessage, ChatSession
-
+from app.core.security import get_redis
+from app.models.chat import HotQuestion
 
 CACHE_TTL = 600  # 10 分钟
 STRATEGY_KEY_TTL = 7 * 24 * 3600  # 7 天（策略很少切换）
@@ -28,23 +25,23 @@ DEFAULT_STRATEGY = "manual"  # manual | auto
 DEFAULT_COUNT = 6  # 自动模式默认展示条数
 
 
-def _tenant_label(tenant_id: Optional[uuid.UUID]) -> str:
+def _tenant_label(tenant_id: uuid.UUID | None) -> str:
     return str(tenant_id) if tenant_id else "global"
 
 
-def _cache_key(tenant_id: Optional[uuid.UUID]) -> str:
+def _cache_key(tenant_id: uuid.UUID | None) -> str:
     return f"chat:hot_questions:{_tenant_label(tenant_id)}"
 
 
-def _strategy_key(tenant_id: Optional[uuid.UUID]) -> str:
+def _strategy_key(tenant_id: uuid.UUID | None) -> str:
     return f"chat:hot_questions:strategy:{_tenant_label(tenant_id)}"
 
 
-def _count_key(tenant_id: Optional[uuid.UUID]) -> str:
+def _count_key(tenant_id: uuid.UUID | None) -> str:
     return f"chat:hot_questions:count:{_tenant_label(tenant_id)}"
 
 
-async def get_count(tenant_id: Optional[uuid.UUID]) -> int:
+async def get_count(tenant_id: uuid.UUID | None) -> int:
     """获取自动模式展示条数，未配置时返回默认 6"""
     try:
         redis = await get_redis()
@@ -58,7 +55,7 @@ async def get_count(tenant_id: Optional[uuid.UUID]) -> int:
     return DEFAULT_COUNT
 
 
-async def set_count(tenant_id: Optional[uuid.UUID], count: int) -> None:
+async def set_count(tenant_id: uuid.UUID | None, count: int) -> None:
     """设置自动模式展示条数并清空结果缓存"""
     try:
         redis = await get_redis()
@@ -69,7 +66,7 @@ async def set_count(tenant_id: Optional[uuid.UUID], count: int) -> None:
         logger.warning(f"写入热门问题数量失败: {e}")
 
 
-async def get_strategy(tenant_id: Optional[uuid.UUID]) -> str:
+async def get_strategy(tenant_id: uuid.UUID | None) -> str:
     """获取策略选择，未配置时返回 DEFAULT_STRATEGY"""
     try:
         redis = await get_redis()
@@ -81,7 +78,7 @@ async def get_strategy(tenant_id: Optional[uuid.UUID]) -> str:
     return DEFAULT_STRATEGY
 
 
-async def set_strategy(tenant_id: Optional[uuid.UUID], strategy: str) -> None:
+async def set_strategy(tenant_id: uuid.UUID | None, strategy: str) -> None:
     """设置策略并清空热门问题缓存（不清空策略缓存）"""
     if strategy not in ("manual", "auto"):
         raise ValueError(f"无效策略: {strategy}")
@@ -94,7 +91,7 @@ async def set_strategy(tenant_id: Optional[uuid.UUID], strategy: str) -> None:
         logger.warning(f"写入热门问题策略失败: {e}")
 
 
-async def invalidate_cache(tenant_id: Optional[uuid.UUID]) -> None:
+async def invalidate_cache(tenant_id: uuid.UUID | None) -> None:
     """清空热门问题结果缓存"""
     try:
         redis = await get_redis()
@@ -103,7 +100,7 @@ async def invalidate_cache(tenant_id: Optional[uuid.UUID]) -> None:
         logger.warning(f"清空热门问题缓存失败: {e}")
 
 
-def _filter_by_role(questions: List[HotQuestion], user_role: str) -> List[HotQuestion]:
+def _filter_by_role(questions: list[HotQuestion], user_role: str) -> list[HotQuestion]:
     """按角色可见性过滤"""
     filtered = []
     for q in questions:
@@ -125,7 +122,7 @@ def _serialize(q: HotQuestion) -> dict:
     }
 
 
-async def _query_manual(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> List[HotQuestion]:
+async def _query_manual(db: AsyncSession, tenant_id: uuid.UUID | None) -> list[HotQuestion]:
     """查询手动维护的 active 热门问题，按 sort_order 排序"""
     q = select(HotQuestion).where(
         HotQuestion.status == "active",
@@ -140,7 +137,7 @@ async def _query_manual(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> Lis
     return list(result.scalars().all())
 
 
-async def _query_auto(db: AsyncSession, tenant_id: Optional[uuid.UUID], limit: int = DEFAULT_COUNT) -> List[HotQuestion]:
+async def _query_auto(db: AsyncSession, tenant_id: uuid.UUID | None, limit: int = DEFAULT_COUNT) -> list[HotQuestion]:
     """查询自动统计的 active 热门问题，按 ask_count 降序排序（数量以配置为准）"""
     q = select(HotQuestion).where(
         HotQuestion.status == "active",
@@ -157,9 +154,9 @@ async def _query_auto(db: AsyncSession, tenant_id: Optional[uuid.UUID], limit: i
 
 async def load_hot_questions(
     db: AsyncSession,
-    tenant_id: Optional[uuid.UUID],
+    tenant_id: uuid.UUID | None,
     user_role: str,
-) -> List[dict]:
+) -> list[dict]:
     """加载热门问题（带 Redis 缓存 + 角色过滤）
 
     流程：
@@ -217,7 +214,7 @@ async def load_hot_questions(
     return [_serialize(q) for q in filtered_qs]
 
 
-async def list_admin_config(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> dict:
+async def list_admin_config(db: AsyncSession, tenant_id: uuid.UUID | None) -> dict:
     """管理员配置接口：返回策略 + 手动配置列表 + 自动统计列表（供对比展示）"""
     strategy = await get_strategy(tenant_id)
     manual_qs = await _query_manual(db, tenant_id)
@@ -251,10 +248,10 @@ async def list_admin_config(db: AsyncSession, tenant_id: Optional[uuid.UUID]) ->
 
 async def replace_manual_config(
     db: AsyncSession,
-    tenant_id: Optional[uuid.UUID],
-    questions: List[dict],
-    updated_by: Optional[uuid.UUID],
-) -> List[dict]:
+    tenant_id: uuid.UUID | None,
+    questions: list[dict],
+    updated_by: uuid.UUID | None,
+) -> list[dict]:
     """管理员手动配置热门问题
 
     实现：
@@ -311,7 +308,7 @@ async def replace_manual_config(
     return [_serialize(q) for q in new_records]
 
 
-async def trigger_auto_refresh(tenant_id: Optional[uuid.UUID]) -> str:
+async def trigger_auto_refresh(tenant_id: uuid.UUID | None) -> str:
     """异步触发自动排名刷新任务"""
     try:
         from app.workers.hot_questions_task import refresh_hot_questions_task

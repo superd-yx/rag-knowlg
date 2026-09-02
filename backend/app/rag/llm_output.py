@@ -7,7 +7,8 @@ LLM 输出校验层：JSON 结构化输出解析容错 + 基础结构校验
 - 供 QA 生成、Agent 自动编排等依赖 LLM 输出 JSON 的场景复用
 """
 import json
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 
 
 def strip_markdown_code_block(text: str) -> str:
@@ -23,9 +24,9 @@ def strip_markdown_code_block(text: str) -> str:
 
 def parse_json_llm_output(
     text: str,
-    retry_callable: Optional[Callable[[], str]] = None,
+    retry_callable: Callable[[], str] | None = None,
     retries: int = 1,
-) -> Optional[Any]:
+) -> Any | None:
     """解析 LLM 输出的 JSON（剥 markdown 代码块 + 失败重试）
 
     Args:

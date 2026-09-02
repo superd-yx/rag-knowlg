@@ -18,7 +18,7 @@ LLM 任务类型路由：按任务从 LLM_ROUTING 配置构造 ChatOpenAI 客户
 
 默认行为与改造前完全一致：LLM_ROUTING 为空 dict 时全部任务走全局默认。
 """
-from typing import Dict, Optional
+from typing import Optional
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -40,7 +40,7 @@ ALL_TASKS = (
 )
 
 # per-task 单例缓存
-_llm_cache: Dict[str, Optional["ChatOpenAI"]] = {}
+_llm_cache: dict[str, Optional["ChatOpenAI"]] = {}
 
 _langchain_available = False
 try:
@@ -50,7 +50,7 @@ except ImportError:
     ChatOpenAI = None
 
 
-def _build_llm(model: str, base_url: Optional[str], api_key: str,
+def _build_llm(model: str, base_url: str | None, api_key: str,
                temperature: float, max_tokens: int) -> Optional["ChatOpenAI"]:
     """构造 ChatOpenAI 客户端（seed 必须作为顶层参数传入，不能放 model_kwargs）"""
     if not _langchain_available or not api_key:

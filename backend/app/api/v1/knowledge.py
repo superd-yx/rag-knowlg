@@ -1,38 +1,53 @@
 """
 知识库管理 API
 """
-import os
-import io
-import uuid
-import hashlib
-import difflib
 import asyncio
-import aiofiles
+import difflib
+import hashlib
+import io
+import os
+import uuid
 from datetime import datetime
-from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Header
+
+import aiofiles
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_, update, delete
 from sqlalchemy.orm import aliased
+
 from app.core.database import get_db
+from app.core.item_status_machine import transition_status
 from app.core.logging import logger
 from app.core.security import get_current_user, verify_file_access_token
-from app.core.item_status_machine import transition_status, InvalidTransitionError
+from app.models.approval import ApprovalRequest, ApprovalWorkflow
 from app.models.knowledge import (
-    KnowledgeBase, KnowledgeItem, DocumentChunk, QAPair, KnowledgeVersion,
-    KnowledgeBaseMember, DocumentAccessToken,
+    DocumentAccessToken,
+    DocumentChunk,
+    KnowledgeBase,
+    KnowledgeBaseMember,
+    KnowledgeItem,
+    KnowledgeVersion,
+    QAPair,
 )
-from app.models.approval import ApprovalWorkflow, ApprovalRequest
 from app.models.user import User
 from app.schemas import (
-    KnowledgeBaseCreate, KnowledgeBaseUpdate, KnowledgeBaseResponse,
-    KnowledgeItemCreate, KnowledgeItemUpdate, KnowledgeItemResponse,
-    KnowledgeVersionResponse,
-    QAPairResponse, QAPairCreate, QAPairBatchImport, QAPairUpdate,
-    KnowledgeBaseMemberCreate, KnowledgeBaseMemberUpdate, KnowledgeBaseMemberResponse,
+    ApiResponse,
     DocumentAccessRequest,
-    ApiResponse, PaginatedResponse, to_utc_iso,
+    KnowledgeBaseCreate,
+    KnowledgeBaseMemberCreate,
+    KnowledgeBaseMemberUpdate,
+    KnowledgeBaseResponse,
+    KnowledgeBaseUpdate,
+    KnowledgeItemCreate,
+    KnowledgeItemResponse,
+    KnowledgeItemUpdate,
+    KnowledgeVersionResponse,
+    QAPairBatchImport,
+    QAPairCreate,
+    QAPairResponse,
+    QAPairUpdate,
+    to_utc_iso,
 )
 
 router = APIRouter()
@@ -99,7 +114,7 @@ async def _check_kb_admin(db: AsyncSession, kb_id: uuid.UUID, current_user: dict
 
 async def _check_kb_member(
     db: AsyncSession, kb_id: uuid.UUID, current_user: dict
-) -> Optional[KnowledgeBaseMember]:
+) -> KnowledgeBaseMember | None:
     """返回当前用户在该 KB 的成员关系；非成员返回 None（全局 admin 返回虚拟 admin）"""
     if current_user.get("role") in _GLOBAL_ADMIN_ROLES:
         # 虚拟 admin 关系，不落库
@@ -122,7 +137,7 @@ async def _get_active_access_token(
     item_id: uuid.UUID,
     user_id: uuid.UUID,
     access_type: str,
-) -> Optional[DocumentAccessToken]:
+) -> DocumentAccessToken | None:
     """查询当前用户对该条目指定访问类型的有效令牌"""
     result = await db.execute(
         select(DocumentAccessToken).where(
@@ -194,7 +209,7 @@ async def _check_document_access_permission(
 async def list_knowledge_bases(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    status: Optional[str] = None,
+    status: str | None = None,
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -361,11 +376,11 @@ async def delete_knowledge_base(
 
 @router.get("/items", response_model=ApiResponse)
 async def list_knowledge_items(
-    kb_id: Optional[uuid.UUID] = None,
+    kb_id: uuid.UUID | None = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    status: Optional[str] = None,
-    classification: Optional[str] = Query(None, description="密级筛选，多值用逗号分隔，如 confidential,secret"),
+    status: str | None = None,
+    classification: str | None = Query(None, description="密级筛选，多值用逗号分隔，如 confidential,secret"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -650,8 +665,8 @@ async def delete_knowledge_item(
         await db.execute(delete(DocumentChunk).where(DocumentChunk.knowledge_id == item_id_uuid))
         # 异步清理 Milvus/ES 向量（失败不阻塞）
         try:
-            from app.rag.milvus_client import delete_chunks_from_milvus
             from app.rag.es_client import delete_chunks_from_es
+            from app.rag.milvus_client import delete_chunks_from_milvus
             delete_chunks_from_milvus(chunk_ids)
             delete_chunks_from_es(chunk_ids)
         except Exception as e:
@@ -664,7 +679,7 @@ async def delete_knowledge_item(
     req_ids = [row[0] for row in req_result.all()]
     if req_ids:
         # 3a) 清理 ApprovalRecord（FK -> approval_requests.id）
-        from app.models.approval import ApprovalRecord, ApprovalAssignee, ApprovalNotification
+        from app.models.approval import ApprovalAssignee, ApprovalNotification, ApprovalRecord
         await db.execute(
             delete(ApprovalRecord).where(ApprovalRecord.request_id.in_(req_ids))
         )
@@ -709,9 +724,9 @@ _MEDIA_TYPE_BY_FILE_TYPE = {
 
 
 async def _get_user_from_header_or_token(
-    authorization: Optional[str] = Header(None),
-    token: Optional[str] = Query(None),
-    x_tenant: Optional[str] = Header(None, alias="X-Tenant-Id"),
+    authorization: str | None = Header(None),
+    token: str | None = Query(None),
+    x_tenant: str | None = Header(None, alias="X-Tenant-Id"),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Part A Task 2.2: 文件下载鉴权双模式
@@ -761,7 +776,7 @@ async def download_item_file(
     item = await _get_item_with_tenant_check(item_id, current_user, db)
 
     # 审批人预览权限豁免：如果当前用户是该条目的审批人，跳过密级权限校验
-    from app.models.approval import ApprovalRequest, ApprovalAssignee
+    from app.models.approval import ApprovalRequest
     is_approver = await db.execute(
         select(func.count()).select_from(ApprovalRequest).where(
             ApprovalRequest.knowledge_id == item_id,
@@ -866,7 +881,7 @@ async def list_item_versions(
 async def rollback_item_version(
     item_id: uuid.UUID,
     version: int = Query(..., ge=1, description="要回滚到的目标版本号"),
-    change_reason: Optional[str] = Query(None, max_length=500),
+    change_reason: str | None = Query(None, max_length=500),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -993,7 +1008,7 @@ def _build_upload_path(kb_id: uuid.UUID, item_id: uuid.UUID, ext: str) -> str:
 async def upload_document(
     kb_id: uuid.UUID,
     file: UploadFile = File(...),
-    classification: Optional[str] = Form(None, description="密级 public/internal/confidential/secret；为空时取 KB.default_classification"),
+    classification: str | None = Form(None, description="密级 public/internal/confidential/secret；为空时取 KB.default_classification"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1229,7 +1244,7 @@ async def upload_document(
 async def reupload_document(
     item_id: uuid.UUID,
     file: UploadFile = File(...),
-    classification: Optional[str] = Form(None, description="密级，为空时保持原有密级"),
+    classification: str | None = Form(None, description="密级，为空时保持原有密级"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1351,8 +1366,8 @@ async def reupload_document(
 @router.post("/bases/{kb_id}/upload-batch", response_model=ApiResponse)
 async def upload_documents_batch(
     kb_id: uuid.UUID,
-    files: List[UploadFile] = File(...),
-    classification: Optional[str] = Form(None, description="密级 public/internal/confidential/secret；为空时取 KB.default_classification"),
+    files: list[UploadFile] = File(...),
+    classification: str | None = Form(None, description="密级 public/internal/confidential/secret；为空时取 KB.default_classification"),
     auto_approve: bool = Form(False, description="批量上传跳过自动建审批，用户可后续统一提交审批"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -1603,6 +1618,7 @@ async def get_upload_status(
 ):
     """查询文档异步处理 Celery 任务状态（PENDING/STARTED/SUCCESS/FAILURE）"""
     from celery.result import AsyncResult
+
     from app.workers.celery_app import celery_app
     result = AsyncResult(task_id, app=celery_app)
     return ApiResponse(
@@ -1619,10 +1635,10 @@ async def get_upload_status(
 
 @router.get("/qa-pairs", response_model=ApiResponse)
 async def list_qa_pairs(
-    knowledge_id: Optional[uuid.UUID] = None,
-    kb_id: Optional[uuid.UUID] = None,
-    status: Optional[str] = Query(None, description="按状态筛选: pending_review/approved/rejected/pending_deletion"),
-    qa_type: Optional[str] = Query(None, description="按类型筛选: auto/manual/factual/reasoning/procedural"),
+    knowledge_id: uuid.UUID | None = None,
+    kb_id: uuid.UUID | None = None,
+    status: str | None = Query(None, description="按状态筛选: pending_review/approved/rejected/pending_deletion"),
+    qa_type: str | None = Query(None, description="按类型筛选: auto/manual/factual/reasoning/procedural"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
@@ -1863,7 +1879,7 @@ async def download_qa_import_template(
     """下载问答对 Excel 导入模板"""
     logger.info(f"[QA模板下载] 用户={current_user.get('user_id')} 请求下载 Excel 导入模板")
     from openpyxl import Workbook
-    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.styles import Alignment, Font, PatternFill
 
     wb = Workbook()
     ws = wb.active
@@ -2330,8 +2346,8 @@ async def batch_delete_qa_pairs(
 @router.get("/qa-pairs/search", response_model=ApiResponse)
 async def search_qa_pairs(
     keyword: str = Query(..., min_length=1),
-    status: Optional[str] = Query(None, description="按状态筛选: pending_review/approved/rejected/pending_deletion"),
-    qa_type: Optional[str] = Query(None, description="按类型筛选: auto/manual/factual/reasoning/procedural"),
+    status: str | None = Query(None, description="按状态筛选: pending_review/approved/rejected/pending_deletion"),
+    qa_type: str | None = Query(None, description="按类型筛选: auto/manual/factual/reasoning/procedural"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
@@ -2393,7 +2409,7 @@ async def search_qa_pairs(
 @router.post("/search", response_model=ApiResponse)
 async def search_knowledge(
     keyword: str = Query(..., min_length=1),
-    kb_id: Optional[uuid.UUID] = None,
+    kb_id: uuid.UUID | None = None,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=50),
     current_user: dict = Depends(get_current_user),
@@ -2467,7 +2483,7 @@ async def list_kb_members(
     db: AsyncSession = Depends(get_db),
 ):
     """列出 KB 成员（kb_admin / super_admin / admin 可查看）"""
-    kb = await _check_kb_admin(db, kb_id, current_user)
+    await _check_kb_admin(db, kb_id, current_user)
     result = await db.execute(
         select(
             KnowledgeBaseMember,
@@ -2803,7 +2819,6 @@ async def parse_document_content(content_bytes: bytes, ext: str, filename: str) 
             return "\n".join(texts)
         elif ext in ("pptx", "ppt"):
             from pptx import Presentation
-            from pptx.table import Table as PptxTable
             prs = Presentation(io.BytesIO(content_bytes))
             texts = []
             for slide_idx, slide in enumerate(prs.slides, 1):

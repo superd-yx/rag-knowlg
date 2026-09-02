@@ -7,9 +7,9 @@
 """
 from datetime import datetime, timedelta
 
+from app.core.logging import logger
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
-from app.core.logging import logger
 
 
 @celery_app.task(name="approval_timeout_check")
@@ -18,7 +18,8 @@ def approval_timeout_check_task():
     try:
         with sync_session_scope() as db:
             from app.models.approval import (
-                ApprovalRequest, ApprovalNotification,
+                ApprovalNotification,
+                ApprovalRequest,
             )
             pending_requests = db.query(ApprovalRequest).filter(
                 ApprovalRequest.status == "pending",

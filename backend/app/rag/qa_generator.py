@@ -6,10 +6,9 @@
 - 阶段 B：规则辅助补充（仅提取 LLM 可能遗漏的数值型 QA）
 - 阶段 C：语义去重 + 多维质量打分（含 faithfulness 检查）
 """
-import json
-import re
 import difflib
-from typing import List, Dict, Any
+import re
+from typing import Any
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -36,20 +35,20 @@ class QAGenerator:
             except Exception as e:
                 logger.warning(f"jieba 词典加载失败: {e}")
 
-    def async_generate_qa_pairs(self, chunk: str, metadata: dict = None) -> List[Dict[str, Any]]:
+    def async_generate_qa_pairs(self, chunk: str, metadata: dict = None) -> list[dict[str, Any]]:
         import asyncio
         return asyncio.run(self.generate_qa_pairs(chunk, metadata))
 
-    async def generate_qa_pairs(self, chunk: str, metadata: dict = None) -> List[Dict[str, Any]]:
+    async def generate_qa_pairs(self, chunk: str, metadata: dict = None) -> list[dict[str, Any]]:
         return await self._generate(chunk, metadata or {})
 
-    async def _generate(self, chunk: str, metadata: dict) -> List[Dict[str, Any]]:
+    async def _generate(self, chunk: str, metadata: dict) -> list[dict[str, Any]]:
         if not chunk or len(chunk.strip()) < 10:
             return []
 
         title = metadata.get("title", "")
         section = metadata.get("section", "")
-        qa_pairs: List[Dict[str, Any]] = []
+        qa_pairs: list[dict[str, Any]] = []
 
         # ===== 阶段 A（重构）：LLM 主路径生成 =====
         if settings.QA_LLM_FALLBACK_ENABLED and len(chunk) > 80:
@@ -82,12 +81,12 @@ class QAGenerator:
 
     # ==================== 语义去重 ====================
 
-    def _semantic_dedup(self, qa_pairs: List[Dict], max_per_chunk: int = 8) -> List[Dict]:
+    def _semantic_dedup(self, qa_pairs: list[dict], max_per_chunk: int = 8) -> list[dict]:
         """基于问题相似度的语义去重（替代 question[:30] 前缀匹配）"""
         if not qa_pairs:
             return []
 
-        unique: List[Dict] = []
+        unique: list[dict] = []
         for qa in qa_pairs:
             q = qa["question"]
             is_dup = False
@@ -107,7 +106,7 @@ class QAGenerator:
 
     # ==================== 规则 Extractor（仅保留数值型） ====================
 
-    def _extract_parameter_qa(self, sent: str, title: str, words: list) -> List[Dict]:
+    def _extract_parameter_qa(self, sent: str, title: str, words: list) -> list[dict]:
         """提取数值/参数型问答（LLM 可能遗漏的精确数值型）"""
         results = []
         nums = re.findall(
@@ -139,15 +138,15 @@ class QAGenerator:
 
     # ==================== LLM 增强生成（few-shot + 类型引导） ====================
 
-    async def _llm_generate_enhanced(self, chunk_text: str, title: str, section: str) -> List[Dict]:
+    async def _llm_generate_enhanced(self, chunk_text: str, title: str, section: str) -> list[dict]:
         """LLM 增强 QA 生成：few-shot 示例 + 类型引导 + 文档上下文"""
         try:
             from langchain_core.messages import HumanMessage
         except ImportError:
             return []
 
-        from app.rag.llm_router import get_llm_for, TASK_QA_GENERATE
         from app.rag.llm_output import parse_json_llm_output
+        from app.rag.llm_router import TASK_QA_GENERATE, get_llm_for
         llm = get_llm_for(TASK_QA_GENERATE)
         if llm is None:
             return []
@@ -209,7 +208,7 @@ class QAGenerator:
             middle = "\n".join([s for s, _ in scored[:5]])
         return f"{head}\n...\n{middle}\n...\n{tail}"
 
-    def _parse_llm_qa_response(self, parsed: Any) -> List[Dict]:
+    def _parse_llm_qa_response(self, parsed: Any) -> list[dict]:
         """解析 LLM 返回的 QA JSON"""
         if not isinstance(parsed, list):
             return []
@@ -230,7 +229,7 @@ class QAGenerator:
 
     # ==================== 增强打分（含 faithfulness 检查） ====================
 
-    def _score_enhanced(self, qa: Dict, original_chunk: str) -> float:
+    def _score_enhanced(self, qa: dict, original_chunk: str) -> float:
         """多维质量评分：基础分 + 答案支撑度 + 问题质量 + 信息密度 + 来源加权"""
         source = qa.get("source", "rule")
         q = qa["question"]
@@ -278,7 +277,7 @@ class QAGenerator:
 
     # ==================== P2: 跨 chunk 全局 QA 生成 ====================
 
-    async def generate_global_qa(self, chunks: List[str], metadata: dict = None) -> List[Dict[str, Any]]:
+    async def generate_global_qa(self, chunks: list[str], metadata: dict = None) -> list[dict[str, Any]]:
         """[P2] 跨 chunk 全局 QA：基于文档级摘要生成宏观问答对
 
         取每个 chunk 首句拼接为文档摘要，LLM 生成 2-3 个全局性问答对，
@@ -303,8 +302,9 @@ class QAGenerator:
 
         try:
             from langchain_core.messages import HumanMessage
-            from app.rag.llm_router import get_llm_for, TASK_QA_GENERATE
+
             from app.rag.llm_output import parse_json_llm_output
+            from app.rag.llm_router import TASK_QA_GENERATE, get_llm_for
 
             llm = get_llm_for(TASK_QA_GENERATE)
             if llm is None:

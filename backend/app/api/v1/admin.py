@@ -1,29 +1,36 @@
 """
 管理 API：用户管理、系统设置、审计日志
 """
-import io
 import csv
+import io
 import json
-import os
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional, List
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, UploadFile, File
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import Text, func, or_, select
+from sqlalchemy import true as sqlalchemy_true
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_, Text, true as sqlalchemy_true
+
 from app.core.database import get_db
-from app.core.security import get_current_user, hash_password, PermissionChecker, ROLE_PERMISSIONS, PERMISSION_LABELS, ROLE_LABELS
-from app.models.user import User
+from app.core.security import (
+    PERMISSION_LABELS,
+    ROLE_LABELS,
+    ROLE_PERMISSIONS,
+    PermissionChecker,
+    get_current_user,
+    hash_password,
+)
 from app.models.analytics import AuditLog
-from app.models.tenant_config import TenantConfig, TenantQuota  # noqa: F401  确保 SQLite create_all 注册新表
 from app.models.department import Department  # noqa: F401  部门组织（SQLite create_all 注册）
 from app.models.integration import Integration  # noqa: F401  集成管理（SQLite create_all 注册）
 from app.models.role import CustomRole  # noqa: F401  自定义角色（SQLite create_all 注册）
-from app.schemas import UserCreate, UserResponse, ApiResponse, to_utc_iso
+from app.models.tenant_config import TenantConfig, TenantQuota  # noqa: F401  确保 SQLite create_all 注册新表
+from app.models.user import User
+from app.schemas import ApiResponse, UserCreate, to_utc_iso
 
 router = APIRouter()
 
@@ -31,7 +38,7 @@ router = APIRouter()
 _ROLE_PERMISSIONS_CONFIG_PATH = Path(__file__).resolve().parent.parent.parent.parent / "config" / "role_permissions.json"
 
 
-def _get_tenant_scope(current_user: dict) -> Optional[uuid.UUID]:
+def _get_tenant_scope(current_user: dict) -> uuid.UUID | None:
     """确定当前用户可操作的数据租户作用域。
 
     - 显式切换租户(switched_tenant_id, 平台级 X-Tenant-Id)：使用该租户
@@ -154,7 +161,6 @@ async def _get_or_create_system_config(db: AsyncSession):
 
 async def _get_or_create_tenant_config(db: AsyncSession, tenant_id: uuid.UUID):
     """获取租户配置，不存在则创建默认配置（用于租户初始化）"""
-    from app.models.tenant_config import TenantConfig
     result = await db.execute(select(TenantConfig).where(TenantConfig.tenant_id == tenant_id))
     cfg = result.scalar_one_or_none()
     if cfg is None:
@@ -169,7 +175,6 @@ async def _get_or_create_tenant_config(db: AsyncSession, tenant_id: uuid.UUID):
 
 async def _get_or_create_tenant_quota(db: AsyncSession, tenant_id: uuid.UUID):
     """获取租户配额，不存在则创建默认配额（用于租户初始化）"""
-    from app.models.tenant_config import TenantQuota
     result = await db.execute(select(TenantQuota).where(TenantQuota.tenant_id == tenant_id))
     quota = result.scalar_one_or_none()
     if quota is None:
@@ -179,7 +184,7 @@ async def _get_or_create_tenant_quota(db: AsyncSession, tenant_id: uuid.UUID):
     return quota
 
 
-def _ensure_tenant_access(scope_tid: Optional[uuid.UUID], tenant_id: uuid.UUID):
+def _ensure_tenant_access(scope_tid: uuid.UUID | None, tenant_id: uuid.UUID):
     """租户作用域校验：租户管理员只能访问本租户的资源"""
     if scope_tid is not None and scope_tid != tenant_id:
         raise HTTPException(status_code=403, detail="无权访问其他租户的配置")
@@ -199,7 +204,7 @@ def _load_role_permissions_overrides() -> dict:
     if not _ROLE_PERMISSIONS_CONFIG_PATH.exists():
         return {}
     try:
-        with open(_ROLE_PERMISSIONS_CONFIG_PATH, "r", encoding="utf-8") as f:
+        with open(_ROLE_PERMISSIONS_CONFIG_PATH, encoding="utf-8") as f:
             return json.load(f)
     except Exception:
         return {}
@@ -228,10 +233,10 @@ def _get_effective_roles():
 async def list_users(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    role: Optional[str] = None,
-    status: Optional[str] = None,
-    department: Optional[str] = Query(None, description="按部门名称筛选"),
-    keyword: Optional[str] = None,
+    role: str | None = None,
+    status: str | None = None,
+    department: str | None = Query(None, description="按部门名称筛选"),
+    keyword: str | None = None,
     current_user: dict = Depends(PermissionChecker(["user:manage", "tenant:user:manage"], any_of=True)),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
@@ -398,8 +403,8 @@ async def create_user(
 
 @router.get("/users/simple", response_model=ApiResponse)
 async def list_users_simple(
-    keyword: Optional[str] = Query(None, description="模糊搜索 username/display_name/employee_no"),
-    role: Optional[str] = Query(None),
+    keyword: str | None = Query(None, description="模糊搜索 username/display_name/employee_no"),
+    role: str | None = Query(None),
     limit: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(PermissionChecker(["knowledge:view", "tenant:user:manage"], any_of=True)),  # 权限放宽到 knowledge:view，供 KB 成员管理使用
     db: AsyncSession = Depends(get_db),
@@ -504,7 +509,7 @@ async def delete_user(
 class UserBatchAction(BaseModel):
     user_ids: list[str]
     action: str  # reset_password / disable / enable
-    password: Optional[str] = None
+    password: str | None = None
 
 
 @router.post("/users/batch-action", response_model=ApiResponse)
@@ -610,7 +615,7 @@ async def set_user_tenant_access(
     db: AsyncSession = Depends(get_db),
 ):
     """设置用户可访问的租户授权（覆盖式替换，全局管理员维护）"""
-    from app.models.user import UserTenantAccess, Tenant
+    from app.models.user import Tenant, UserTenantAccess
     if not (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none():
         raise HTTPException(status_code=404, detail="用户不存在")
     target_ids = data.get("tenant_ids") or []
@@ -664,8 +669,8 @@ async def apply_tenant_access(
     db: AsyncSession = Depends(get_db),
 ):
     """提交租户访问申请（单级：由目标租户任一租户管理员审批）"""
-    from app.models.user import Tenant
     from app.models.tenant_config import TenantAccessApplication
+    from app.models.user import Tenant
     requester_id = uuid.UUID(current_user["user_id"])
     try:
         tenant_id = uuid.UUID(data.get("tenant_id"))
@@ -695,16 +700,16 @@ async def apply_tenant_access(
 
 @router.get("/tenant-applications", response_model=ApiResponse)
 async def list_tenant_applications(
-    status: Optional[str] = Query(None, description="pending/approved/rejected"),
-    scope: Optional[str] = Query("all", description="all: 审批视图; mine: 我的申请"),
+    status: str | None = Query(None, description="pending/approved/rejected"),
+    scope: str | None = Query("all", description="all: 审批视图; mine: 我的申请"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """租户申请列表：scope=all 仅租户管理员（可审租户）/super_admin 可见；scope=mine 看我的申请"""
-    from app.models.user import Tenant, UserTenantAccess
     from app.models.tenant_config import TenantAccessApplication
+    from app.models.user import Tenant, UserTenantAccess
     query = select(TenantAccessApplication)
     count_query = select(func.count()).select_from(TenantAccessApplication)
     role = current_user.get("role")
@@ -776,8 +781,8 @@ async def approve_tenant_application(
     db: AsyncSession = Depends(get_db),
 ):
     """通过租户申请：写 user_tenant_access 授权（单级，目标租户任一租户管理员即可）"""
-    from app.models.user import UserTenantAccess
     from app.models.tenant_config import TenantAccessApplication
+    from app.models.user import UserTenantAccess
     app = (await db.execute(select(TenantAccessApplication).where(TenantAccessApplication.id == app_id))).scalar_one_or_none()
     if not app:
         raise HTTPException(status_code=404, detail="申请不存在")
@@ -837,8 +842,8 @@ async def batch_tenant_application_action(
     body: {app_ids: [...], action: "approve" | "reject", comment?: str}
     仅处理 status=pending 的申请；跳过无权限/已处理的项。
     """
-    from app.models.user import User, UserTenantAccess
     from app.models.tenant_config import TenantAccessApplication
+    from app.models.user import UserTenantAccess
     ids_str = data.get("app_ids") or []
     action = data.get("action")
     if action not in ("approve", "reject"):
@@ -899,15 +904,15 @@ async def batch_tenant_application_action(
 
 @router.get("/users/export")
 async def export_users(
-    keyword: Optional[str] = Query(None),
-    role: Optional[str] = Query(None),
-    status: Optional[str] = Query(None),
+    keyword: str | None = Query(None),
+    role: str | None = Query(None),
+    status: str | None = Query(None),
     current_user: dict = Depends(PermissionChecker(["user:manage", "tenant:user:manage"], any_of=True)),
     db: AsyncSession = Depends(get_db),
 ):
     """导出用户列表为 Excel（CSV 格式），按租户作用域隔离"""
     from openpyxl import Workbook
-    from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
     query = select(User)
     scope_tid = _get_tenant_scope(current_user)
@@ -1107,10 +1112,10 @@ class RolePermissionsUpdate(BaseModel):
 
 class RoleCreate(BaseModel):
     name: str
-    code: Optional[str] = None
-    description: Optional[str] = None
+    code: str | None = None
+    description: str | None = None
     permissions: list[str] = []
-    copy_from: Optional[str] = None  # 复制源角色（内置或自定义）
+    copy_from: str | None = None  # 复制源角色（内置或自定义）
 
 
 def _role_code(name: str, existing_codes: set[str]) -> str:
@@ -1126,7 +1131,7 @@ def _role_code(name: str, existing_codes: set[str]) -> str:
 
 @router.get("/roles", response_model=ApiResponse)
 async def list_roles(
-    status: Optional[str] = Query(None, description="active/disabled，为空返回全部"),
+    status: str | None = Query(None, description="active/disabled，为空返回全部"),
     current_user: dict = Depends(PermissionChecker(["user:manage"])),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
@@ -1340,11 +1345,11 @@ async def update_role_permissions(
 async def list_audit_logs(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
-    action: Optional[str] = None,
-    keyword: Optional[str] = Query(None, description="搜索操作人/资源类型/对象ID/详情"),
-    user_id: Optional[str] = Query(None, description="按操作人过滤"),
-    since: Optional[str] = Query(None, description="开始时间（ISO 8601）"),
-    until: Optional[str] = Query(None, description="结束时间（ISO 8601）"),
+    action: str | None = None,
+    keyword: str | None = Query(None, description="搜索操作人/资源类型/对象ID/详情"),
+    user_id: str | None = Query(None, description="按操作人过滤"),
+    since: str | None = Query(None, description="开始时间（ISO 8601）"),
+    until: str | None = Query(None, description="结束时间（ISO 8601）"),
     current_user: dict = Depends(PermissionChecker(["audit:view", "tenant:analytics:view"], any_of=True)),  # S-3: 管理接口强制授权
     db: AsyncSession = Depends(get_db),
 ):
@@ -1433,22 +1438,22 @@ async def list_audit_logs(
 
 class DepartmentCreate(BaseModel):
     name: str
-    parent_id: Optional[str] = None
-    leader_id: Optional[str] = None
-    description: Optional[str] = None
+    parent_id: str | None = None
+    leader_id: str | None = None
+    description: str | None = None
     sort_order: int = 0
 
 
 class DepartmentUpdate(BaseModel):
-    name: Optional[str] = None
-    parent_id: Optional[str] = None
-    leader_id: Optional[str] = None
-    description: Optional[str] = None
-    sort_order: Optional[int] = None
+    name: str | None = None
+    parent_id: str | None = None
+    leader_id: str | None = None
+    description: str | None = None
+    sort_order: int | None = None
 
 
 class DepartmentMemberAssign(BaseModel):
-    user_ids: List[str] = Field(default_factory=list, description="要分配到该部门的用户 ID 列表")
+    user_ids: list[str] = Field(default_factory=list, description="要分配到该部门的用户 ID 列表")
 
 
 def _dept_payload(d: Department, counts: dict) -> dict:
@@ -1762,16 +1767,16 @@ async def update_settings(
 
 @router.get("/tenants", response_model=ApiResponse)
 async def list_tenants(
-    keyword: Optional[str] = Query(None, description="按名称/编码模糊搜索"),
-    status: Optional[str] = Query(None, description="active/disabled"),
+    keyword: str | None = Query(None, description="按名称/编码模糊搜索"),
+    status: str | None = Query(None, description="active/disabled"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(PermissionChecker(["tenant:manage"])),
     db: AsyncSession = Depends(get_db),
 ):
     """获取租户列表（含成员数/知识库数统计）"""
-    from app.models.user import Tenant
     from app.models.knowledge import KnowledgeBase
+    from app.models.user import Tenant
 
     count_query = select(func.count()).select_from(Tenant)
     query = select(Tenant)
@@ -1869,9 +1874,9 @@ async def get_tenant(
     db: AsyncSession = Depends(get_db),
 ):
     """租户详情"""
-    from app.models.user import Tenant
     from app.models.knowledge import KnowledgeBase
     from app.models.skill import Skill
+    from app.models.user import Tenant
 
     result = await db.execute(select(Tenant).where(Tenant.id == tenant_id))
     t = result.scalar_one_or_none()
@@ -1916,8 +1921,8 @@ async def update_tenant(
     - semantic_cache_threshold：A3 租户级语义缓存阈值（NULL 用全局默认，0.0~1.0）
     更新后自动失效 Redis 中的租户阈值缓存（key: tenant:cache_threshold:{tid}），下次请求重新加载
     """
-    from app.models.user import Tenant
     from app.core.security import get_redis
+    from app.models.user import Tenant
 
     result = await db.execute(select(Tenant).where(Tenant.id == tenant_id))
     tenant = result.scalar_one_or_none()
@@ -2087,10 +2092,10 @@ async def get_tenant_stats(
     db: AsyncSession = Depends(get_db),
 ):
     """租户数据洞察：用户/知识库/知识条目/技能/审批工作流 规模统计（租户管理员仅可查看本租户）"""
-    from app.models.user import Tenant
+    from app.models.approval import ApprovalWorkflow
     from app.models.knowledge import KnowledgeBase, KnowledgeItem
     from app.models.skill import Skill
-    from app.models.approval import ApprovalWorkflow
+    from app.models.user import Tenant
     _ensure_admin_tenant_access(current_user, tenant_id)
 
     tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
@@ -2204,8 +2209,8 @@ async def get_tenant_quota(
     db: AsyncSession = Depends(get_db),
 ):
     """获取租户资源配额及当前使用量（租户管理员仅可查看本租户）"""
-    from app.models.user import Tenant
     from app.models.knowledge import KnowledgeBase, KnowledgeItem
+    from app.models.user import Tenant
     _ensure_admin_tenant_access(current_user, tenant_id)
     tenant = (await db.execute(select(Tenant).where(Tenant.id == tenant_id))).scalar_one_or_none()
     if not tenant:
@@ -2229,9 +2234,9 @@ async def get_tenant_quota(
     )).scalar() or 0
     storage_mb = round((storage_bytes or 0) / (1024 * 1024), 2)
 
-    from app.models.skill import Skill
     from app.models.agent import AgentTemplate
     from app.models.chat import ChatSession
+    from app.models.skill import Skill
     skill_count = (await db.execute(
         select(func.count(Skill.id)).where(Skill.tenant_id == tenant_id)
     )).scalar() or 0
@@ -2297,7 +2302,7 @@ async def update_tenant_quota(
 
 # ==================== 对话配置：热门问题 ====================
 
-def _resolve_tenant_id(current_user: dict) -> Optional[uuid.UUID]:
+def _resolve_tenant_id(current_user: dict) -> uuid.UUID | None:
     """super_admin 走全局视角（None）；其他用户取 tenant_id"""
     if current_user.get("role") == "super_admin":
         return None
@@ -2347,7 +2352,7 @@ async def update_hot_questions_config(
     - 同时传：先覆盖 manual，再切换策略
     - 任意写操作都会清空 Redis 结果缓存，下次请求重新加载
     """
-    from app.services.hot_questions import set_strategy, replace_manual_config, invalidate_cache, set_count
+    from app.services.hot_questions import invalidate_cache, replace_manual_config, set_count, set_strategy
 
     tenant_id = _resolve_tenant_id(current_user)
     strategy = data.get("strategy")
@@ -2410,7 +2415,7 @@ async def refresh_auto_hot_questions(
     场景：管理员从 manual 切到 auto 后，希望立即看到统计结果，无需等待 Celery beat 整点触发
     可携带 count 指定展示条数，并同步刷新首页热门问题数量
     """
-    from app.services.hot_questions import trigger_auto_refresh, set_strategy, set_count
+    from app.services.hot_questions import set_count, set_strategy, trigger_auto_refresh
     tenant_id = _resolve_tenant_id(current_user)
 
     # 切换/保持 auto 策略（管理员手动触发意味着希望走自动排名）
@@ -2435,7 +2440,7 @@ async def refresh_auto_hot_questions(
 
 @router.post("/rebuild-embeddings", response_model=ApiResponse)
 async def rebuild_embeddings(
-    kb_id: Optional[str] = Query(None, description="指定知识库 ID；为空时全量重建"),
+    kb_id: str | None = Query(None, description="指定知识库 ID；为空时全量重建"),
     current_user: dict = Depends(PermissionChecker(["system:config"])),  # S-3: 仅管理员可触发
 ):
     """A6: 触发全量重向量任务
@@ -2602,7 +2607,7 @@ INTEGRATION_PRESETS = [
 INTEGRATION_TYPE_LABELS = {p["type"]: p["name"] for p in INTEGRATION_PRESETS}
 
 
-def _integration_payload(db_row: Optional[Integration], ptype: str) -> dict:
+def _integration_payload(db_row: Integration | None, ptype: str) -> dict:
     preset = next((p for p in INTEGRATION_PRESETS if p["type"] == ptype), {})
     if not db_row:
         return {

@@ -14,7 +14,7 @@ import asyncio
 import json
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any
 from urllib.parse import urlparse
 
 from sqlalchemy import text as sa_text
@@ -22,7 +22,6 @@ from sqlalchemy import text as sa_text
 from app.core.config import settings
 from app.core.logging import logger
 from app.models.agent import AgentDataSource
-
 
 # ===== SQL 只读校验 =====
 # 禁止的关键字（词边界匹配，避免误伤 updated_at 等列名）
@@ -78,18 +77,18 @@ def _resolve_template(value: str, runtime_ctx: dict) -> str:
                 return ""
         if node is None:
             return ""
-        if isinstance(node, (dict, list)):
+        if isinstance(node, dict | list):
             return json.dumps(node, ensure_ascii=False, default=str)
         return str(node)
     return _TEMPLATE_RE.sub(_repl, value)
 
 
 def _resolve_params(params: dict, runtime_ctx: dict) -> dict:
-    resolved: Dict[str, Any] = {}
+    resolved: dict[str, Any] = {}
     for k, v in params.items():
         if isinstance(v, str):
             resolved[k] = _resolve_template(v, runtime_ctx)
-        elif isinstance(v, (dict, list)):
+        elif isinstance(v, dict | list):
             resolved[k] = json.dumps(v, ensure_ascii=False, default=str)
         else:
             resolved[k] = v
@@ -98,7 +97,7 @@ def _resolve_params(params: dict, runtime_ctx: dict) -> dict:
 
 def _jsonable(value: Any) -> Any:
     """将 DB/HTTP 返回的不可 JSON 序列化值（datetime/UUID/Decimal/bytes）转为 str"""
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if value is None or isinstance(value, bool | int | float | str):
         return value
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
@@ -109,7 +108,7 @@ def _jsonable(value: Any) -> Any:
         return str(value)
 
 
-def _normalize_data(data: Any, max_rows: Optional[int] = None) -> dict:
+def _normalize_data(data: Any, max_rows: int | None = None) -> dict:
     """将任意来源数据规范化为 {columns, rows, row_count}"""
     if isinstance(data, list):
         if not data:
@@ -154,11 +153,11 @@ def _check_ssrf(url: str) -> None:
 # ===== ORM 白名单 =====
 def _orm_whitelist() -> dict:
     """懒加载系统模型白名单：模型名 -> (模型类, 允许的输出字段, 允许的过滤字段)"""
-    from app.models.knowledge import KnowledgeItem, QAPair, KnowledgeBase
     from app.models.agent import AgentSession
     from app.models.chat import ChatMessage
+    from app.models.knowledge import KnowledgeBase, KnowledgeItem, QAPair
 
-    def _col_names(model) -> List[str]:
+    def _col_names(model) -> list[str]:
         return [c.name for c in model.__table__.columns]
 
     return {
@@ -172,7 +171,8 @@ def _orm_whitelist() -> dict:
 
 def _run_sync_sql(dsn: str, sql: str, params: dict, max_rows: int) -> list:
     """同步 SQLAlchemy 执行只读查询（适用于 mysql/oracle 等 sync 驱动），在 to_thread 中运行"""
-    from sqlalchemy import create_engine, text as sa_text
+    from sqlalchemy import create_engine
+    from sqlalchemy import text as sa_text
     _assert_read_only(sql)
     sql = _enforce_limit(sql, max_rows)
     eng = create_engine(dsn, pool_pre_ping=True)
@@ -187,7 +187,7 @@ def _run_sync_sql(dsn: str, sql: str, params: dict, max_rows: int) -> list:
 class DataSourceEngine:
     """数据源执行器（单例）"""
 
-    async def execute(self, ds: AgentDataSource, runtime_ctx: Optional[dict] = None) -> dict:
+    async def execute(self, ds: AgentDataSource, runtime_ctx: dict | None = None) -> dict:
         """执行数据源查询，返回规范化结果；失败返回 {"error": ...}（不抛异常）"""
         start = time.time()
         ctx = runtime_ctx or {}
@@ -210,7 +210,7 @@ class DataSourceEngine:
                 result = await self._execute_orm(config, ctx)
             else:
                 return {"error": f"不支持的数据源类型: {st}"}
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning(f"数据源 {ds.name} 查询超时")
             return {"error": "数据源查询超时"}
         except Exception as e:
@@ -365,7 +365,7 @@ class DataSourceEngine:
             resp = await client.get(url)
             resp.raise_for_status()
             text = resp.text
-        rows = [{"line": " | ".join(l.split(sep))} for l in text.splitlines() if l.strip()]
+        rows = [{"line": " | ".join(line.split(sep))} for line in text.splitlines() if line.strip()]
         return _normalize_data(rows)
 
     # ---- orm ----

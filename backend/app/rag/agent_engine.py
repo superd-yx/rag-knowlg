@@ -12,24 +12,22 @@ Agent 执行引擎 - Phase 1 MVP
 - multi_doc_summary: 多文档摘要（并行摘要 → 合并）
 - free_qa: 普通知识问答（RAG 检索 → LLM 生成）
 """
-import asyncio
+import json
+import re
 import time
 import uuid
-import re
-import json
+from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from datetime import datetime
-from dataclasses import dataclass, field
-from typing import Dict, Any, Optional, AsyncGenerator, List, Union, Tuple
 
-from sqlalchemy import select, func
+from sqlalchemy import select
 
-from app.core.logging import logger
 from app.core.config import settings
 from app.core.database import async_session_factory
-from app.models.agent import AgentTemplate, AgentSession, AgentStep
+from app.core.logging import logger
+from app.models.agent import AgentSession, AgentStep, AgentTemplate
 from app.models.skill import Skill, SkillTemplate
-from app.rag.skill_engine import skill_engine, SkillProgressEvent
-
+from app.rag.skill_engine import skill_engine
 
 # ===== 预设计划模板 =====
 PLAN_TEMPLATES = {
@@ -223,7 +221,6 @@ class Planner:
 
         # 2. LLM 兜底分类（复用 intent classifier）
         try:
-            from app.rag.intent import IntentClassifier
             # 仅使用 LLM 部分做简单分类
             # 如果意图是 knowledge_qa，则返回 free_qa
             return "free_qa"
@@ -231,7 +228,7 @@ class Planner:
             return "free_qa"
 
     @classmethod
-    def build_plan(cls, task_type: str, template_plan: Optional[dict] = None) -> dict:
+    def build_plan(cls, task_type: str, template_plan: dict | None = None) -> dict:
         """根据任务类型构建执行计划
 
         优先使用 Agent 模板自定义的 plan_template，
@@ -366,9 +363,9 @@ class ToolOrchestrator:
         skill_name: str,
         user_context: dict,
         rag_context: str = "",
-        knowledge_texts: Optional[List[str]] = None,
-        attachment_texts: Optional[List[str]] = None,
-        skill_id: Optional[str] = None,
+        knowledge_texts: list[str] | None = None,
+        attachment_texts: list[str] | None = None,
+        skill_id: str | None = None,
     ) -> str:
         """执行 prompt_skill 工具：按 skill_id（优先）或 skill_name 查找技能并调用 SkillEngine"""
         try:
@@ -446,7 +443,7 @@ class ToolOrchestrator:
         """执行纯函数工具"""
         if function_name == "merge_summaries":
             # 合并多个步骤结果
-            strategy = params.get("strategy", "simple")
+            params.get("strategy", "simple")
             parts = []
             for step_idx, result in sorted(working_memory.items()):
                 parts.append(str(result))
@@ -506,8 +503,8 @@ class ToolOrchestrator:
         working_memory: dict,
         user_context: dict,
         template: AgentTemplate,
-        session_id: Optional[str],
-        depends_on: Optional[List[int]] = None,
+        session_id: str | None,
+        depends_on: list[int] | None = None,
     ) -> str:
         """执行 docx 渲染：读取模板 + 引用数据 → 生成报告 → 返回下载提示"""
         try:
@@ -580,9 +577,9 @@ class ToolOrchestrator:
         user_context: dict,
         working_memory: dict,
         template: AgentTemplate,
-        knowledge_texts: Optional[List[str]] = None,
-        attachment_texts: Optional[List[str]] = None,
-        session_id: Optional[str] = None,
+        knowledge_texts: list[str] | None = None,
+        attachment_texts: list[str] | None = None,
+        session_id: str | None = None,
     ) -> str:
         """执行单个步骤"""
         tool_type = step.get("tool_type", "rag_search")
@@ -669,11 +666,11 @@ class AgentOrchestrator:
         cls,
         template: AgentTemplate,
         user_input: str,
-        chat_session_id: Optional[str],
+        chat_session_id: str | None,
         user_context: dict,
-        knowledge_texts: Optional[List[str]] = None,
-        attachment_texts: Optional[List[str]] = None,
-    ) -> AsyncGenerator[Union[str, AgentProgressEvent], None]:
+        knowledge_texts: list[str] | None = None,
+        attachment_texts: list[str] | None = None,
+    ) -> AsyncGenerator[str | AgentProgressEvent, None]:
         """Agent 流式执行主流程"""
         from app.metrics import inc_service
         inc_service("Agent调度")
@@ -702,13 +699,13 @@ class AgentOrchestrator:
 
         # 3. 读取 L2 短期记忆
         if template.enable_memory:
-            short_mem = await MemoryManager.read_short_term(str(session.id))
+            await MemoryManager.read_short_term(str(session.id))
         else:
-            short_mem = {}
+            pass
 
         # 4. 执行计划
         await cls._update_session(session.id, status="executing")
-        working_memory: Dict[int, str] = {}
+        working_memory: dict[int, str] = {}
 
         for step in steps:
             step_index = step.get("step_index", 0)
@@ -807,7 +804,7 @@ class AgentOrchestrator:
     async def _create_session(
         template: AgentTemplate,
         user_input: str,
-        chat_session_id: Optional[str],
+        chat_session_id: str | None,
         user_context: dict,
     ) -> AgentSession:
         async with async_session_factory() as db:
@@ -830,13 +827,13 @@ class AgentOrchestrator:
     @staticmethod
     async def _update_session(
         session_id: uuid.UUID,
-        status: Optional[str] = None,
-        task_type: Optional[str] = None,
-        plan: Optional[dict] = None,
-        final_output: Optional[str] = None,
-        total_duration_ms: Optional[int] = None,
-        tool_call_count: Optional[int] = None,
-        error_message: Optional[str] = None,
+        status: str | None = None,
+        task_type: str | None = None,
+        plan: dict | None = None,
+        final_output: str | None = None,
+        total_duration_ms: int | None = None,
+        tool_call_count: int | None = None,
+        error_message: str | None = None,
     ):
         async with async_session_factory() as db:
             session = await db.get(AgentSession, session_id)
@@ -889,10 +886,10 @@ class AgentOrchestrator:
     async def _update_step_record(
         step_id: uuid.UUID,
         status: str,
-        output_text: Optional[str] = None,
-        duration_ms: Optional[int] = None,
+        output_text: str | None = None,
+        duration_ms: int | None = None,
         tokens_used: int = 0,
-        error_message: Optional[str] = None,
+        error_message: str | None = None,
     ):
         async with async_session_factory() as db:
             record = await db.get(AgentStep, step_id)

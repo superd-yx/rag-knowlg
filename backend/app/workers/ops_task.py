@@ -3,12 +3,12 @@ import os
 import subprocess
 import time
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
-from app.workers.celery_app import celery_app
-from app.workers.db import sync_session_scope
 from app.core.logging import logger
 from app.models.ops import DeployHistory, TestRun
+from app.workers.celery_app import celery_app
+from app.workers.db import sync_session_scope
 
 
 @celery_app.task(name="ops.deploy")
@@ -65,7 +65,7 @@ def deploy_task(deploy_id: str):
             logger.error(f"[ops.deploy] 部署失败 deploy_id={deploy_id}: {e}")
         finally:
             deploy.log = "\n".join(log_lines)
-            deploy.finished_at = datetime.now(timezone.utc)
+            deploy.finished_at = datetime.now(UTC)
             db.commit()
             logger.info(
                 f"[ops.deploy] 部署结束 deploy_id={deploy_id} "
@@ -138,7 +138,7 @@ def run_tests_task(test_run_id: str, scope: str, scripts: list = None):
             logger.error(f"[ops.run_tests] 测试失败 test_run_id={test_run_id}: {e}")
         finally:
             run.duration_ms = int((time.time() - started_at) * 1000)
-            run.finished_at = datetime.now(timezone.utc)
+            run.finished_at = datetime.now(UTC)
             db.commit()
             # 失败时发送邮件通知（SMTP 未配置时降级为 warning 日志）
             if run.status == "failed":
@@ -194,7 +194,7 @@ def _run_test_case_scripts(scripts: list) -> dict:
         r = subprocess.run(pytest_args, cwd="/app", capture_output=True, text=True, timeout=1800)
         logger.info(f"[ops.run_tests] pytest (cases) returncode={r.returncode}")
     except subprocess.TimeoutExpired:
-        logger.error(f"[ops.run_tests] pytest (cases) 超时")
+        logger.error("[ops.run_tests] pytest (cases) 超时")
         return {"testsuites": [{"name": "test_cases", "tests": 0, "errors": 1, "failures": 0, "skipped": 0, "error_msg": "pytest 执行超时"}]}
 
     if not os.path.exists(xml_path):
@@ -264,8 +264,8 @@ def _send_test_failure_email(run, report: dict) -> None:
     """测试失败时发送邮件通知。SMTP 未配置时仅 warning 不抛错。"""
     import os
     import smtplib
-    from email.mime.text import MIMEText
     from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
 
     smtp_host = os.getenv("SMTP_HOST")
     smtp_port = int(os.getenv("SMTP_PORT", "587"))

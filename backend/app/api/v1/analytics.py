@@ -1,27 +1,28 @@
 """
 数据看板与埋点 API
 """
+import hashlib
 import io
 import json
 import uuid
-import hashlib
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import Integer, cast, distinct, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, cast, Integer, or_, text, distinct
 from sqlalchemy.orm import aliased
-from app.core.database import get_db, async_session_factory
-from app.core.security import get_current_user
+
 from app.core.config import settings
-from app.models.analytics import TrackingEvent, AuditLog
+from app.core.database import get_db
+from app.core.security import get_current_user
+from app.metrics import approval_pending_count
+from app.models.analytics import TrackingEvent
 from app.models.approval import ApprovalRequest, ApprovalWorkflow
-from app.models.chat import ChatSession, ChatMessage, ChatFeedback, ChatAttachment
-from app.models.knowledge import KnowledgeBase, KnowledgeItem, DocumentChunk
+from app.models.chat import ChatFeedback, ChatMessage, ChatSession
+from app.models.knowledge import DocumentChunk, KnowledgeBase, KnowledgeItem
 from app.models.user import User
 from app.schemas import ApiResponse, to_utc_iso
-from app.metrics import approval_pending_count
 
 router = APIRouter()
 
@@ -89,7 +90,7 @@ def _tenant_or_empty(query, model_tenant_field, current_user):
     return query
 
 
-def _parse_date(s: Optional[str]) -> Optional[datetime]:
+def _parse_date(s: str | None) -> datetime | None:
     """解析 YYYY-MM-DD 字符串为 naive datetime（数据库列无时区，避免 can't subtract offset-naive and offset-aware 错误）"""
     if not s:
         return None
@@ -101,9 +102,9 @@ def _parse_date(s: Optional[str]) -> Optional[datetime]:
 
 def _compute_range(
     days: int,
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
-) -> tuple[Optional[datetime], Optional[datetime]]:
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> tuple[datetime | None, datetime | None]:
     """计算时间范围 [since, until)
 
     - 优先使用 start_date/end_date（精确到日，end_date 取当日 23:59:59）
@@ -127,8 +128,8 @@ def _compute_range(
 @router.get("/overview", response_model=ApiResponse)
 async def get_overview(
     days: int = Query(30, ge=1, le=365),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD，与 end_date 同时提供时覆盖 days"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD，与 end_date 同时提供时覆盖 days"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -405,8 +406,8 @@ async def get_overview(
 @router.get("/knowledge", response_model=ApiResponse)
 async def get_knowledge_analytics(
     days: int = Query(30, ge=1, le=365),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -469,8 +470,8 @@ async def get_knowledge_analytics(
 @router.get("/chat", response_model=ApiResponse)
 async def get_chat_analytics(
     days: int = Query(30, ge=1, le=365),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -580,8 +581,8 @@ async def get_chat_analytics(
 @router.get("/quality", response_model=ApiResponse)
 async def get_quality_analytics(
     days: int = Query(30, ge=1, le=365),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -661,8 +662,8 @@ async def get_quality_analytics(
 @router.get("/users", response_model=ApiResponse)
 async def get_user_analytics(
     days: int = Query(30, ge=1, le=365),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -901,8 +902,8 @@ async def get_hot_knowledge(
 @router.get("/quality/trend", response_model=ApiResponse)
 async def get_quality_trend(
     days: int = Query(30, ge=1, le=365),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1001,8 +1002,8 @@ async def get_quality_trend(
 @router.get("/chat/missed", response_model=ApiResponse)
 async def get_missed_questions(
     limit: int = Query(20, ge=1, le=100),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1102,8 +1103,8 @@ async def get_missed_questions(
 @router.get("/quality/low_dist", response_model=ApiResponse)
 async def get_low_quality_distribution(
     days: int = Query(30, ge=1, le=365),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1139,8 +1140,8 @@ async def get_low_quality_distribution(
 @router.get("/quality/ttft_top", response_model=ApiResponse)
 async def get_ttft_top(
     limit: int = Query(20, ge=1, le=100),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1209,8 +1210,8 @@ async def get_ttft_top(
 @router.get("/feedback/negative", response_model=ApiResponse)
 async def get_negative_feedback(
     limit: int = Query(100, ge=1, le=500),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1306,8 +1307,8 @@ async def get_negative_feedback(
 @router.get("/users/new_trend", response_model=ApiResponse)
 async def get_new_user_trend(
     days: int = Query(30, ge=1, le=365),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1356,8 +1357,8 @@ _DURATION_BUCKETS = [
 @router.get("/extra", response_model=ApiResponse)
 async def get_extra_analytics(
     days: int = Query(30, ge=1, le=365),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1782,7 +1783,7 @@ async def track_event(
 
 @router.get("/events", response_model=ApiResponse)
 async def query_events(
-    event_type: Optional[str] = None,
+    event_type: str | None = None,
     days: int = Query(7, ge=1, le=90),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
@@ -1833,8 +1834,8 @@ async def query_events(
 async def drilldown_metric(
     metric: str = Query(..., description="下钻指标类型"),
     days: int = Query(30, ge=1, le=365),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
     limit: int = Query(50, ge=1, le=200),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -2249,9 +2250,9 @@ async def drilldown_metric(
 @router.get("/export")
 async def export_analytics(
     days: int = Query(30, ge=1, le=365),
-    start_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    end_date: Optional[str] = Query(None, description="YYYY-MM-DD"),
-    tabs: Optional[str] = Query(None, description="逗号分隔的 tab 名称，如 knowledge,chat,quality,users,system"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    tabs: str | None = Query(None, description="逗号分隔的 tab 名称，如 knowledge,chat,quality,users,system"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -2259,9 +2260,9 @@ async def export_analytics(
 
     支持的 tabs：knowledge, chat, quality, users, system（默认全部）
     """
-    from openpyxl import Workbook
-    from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
     from fastapi.responses import StreamingResponse
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 
     since, until = _compute_range(days, start_date, end_date)
     requested = [t.strip() for t in (tabs or "").split(",") if t.strip()]
@@ -2477,7 +2478,7 @@ async def get_compare(
     since_a, until_a = _range(start_a, end_a)
     since_b, until_b = _range(start_b, end_b)
 
-    tenant_filter = _user_tenant_filter(current_user)
+    _user_tenant_filter(current_user)
 
     async def _stats_for_range(since: datetime, until: datetime) -> dict:
         """计算指定时间范围内的核心指标"""
@@ -2683,10 +2684,10 @@ async def generate_weekly_report(
     report_type: str = Query("weekly", description="daily|weekly|monthly"),
     start_date: str = Query(..., description="YYYY-MM-DD"),
     end_date: str = Query(..., description="YYYY-MM-DD"),
-    template_name: Optional[str] = Query(None, description="模板名 simple|standard|detailed"),
+    template_name: str | None = Query(None, description="模板名 simple|standard|detailed"),
     format: str = Query("docx", description="docx|pptx|pdf|png"),
-    scope: Optional[str] = Query(None, description="数据范围多选，逗号分隔：knowledge,chat,quality,user,system"),
-    include: Optional[str] = Query(None, description="包含内容勾选，逗号分隔：kpi,charts,top,detail"),
+    scope: str | None = Query(None, description="数据范围多选，逗号分隔：knowledge,chat,quality,user,system"),
+    include: str | None = Query(None, description="包含内容勾选，逗号分隔：kpi,charts,top,detail"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -2748,7 +2749,7 @@ async def generate_weekly_report(
 async def list_weekly_reports(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
-    report_type: Optional[str] = None,
+    report_type: str | None = None,
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -2786,6 +2787,7 @@ async def download_weekly_report(
 ):
     """下载运营周报文件"""
     from fastapi.responses import FileResponse
+
     from app.models.analytics import WeeklyReport
 
     try:

@@ -9,7 +9,7 @@ Milvus 向量数据库客户端
     使用 VARCHAR(64) 存储 UUID 字符串（而非规格中建议的 INT64），以便检索后
     能直接用 chunk_id 回查 document_chunks 表获取 content。
 """
-from typing import List, Dict, Any, Optional
+from typing import Any
 
 from app.core.config import settings
 from app.core.logging import logger
@@ -55,7 +55,11 @@ class MilvusClientManager:
             return
         try:
             from pymilvus import (
-                utility, Collection, FieldSchema, CollectionSchema, DataType,
+                Collection,
+                CollectionSchema,
+                DataType,
+                FieldSchema,
+                utility,
             )
 
             if utility.has_collection(COLLECTION_NAME):
@@ -118,9 +122,9 @@ class MilvusClientManager:
         return self._collection
 
     def search(
-        self, query_vector: List[float], top_k: int = 10,
-        filter_expr: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
+        self, query_vector: list[float], top_k: int = 10,
+        filter_expr: str | None = None,
+    ) -> list[dict[str, Any]]:
         """向量近邻检索，返回 [{chunk_id, score, source, classification?, tenant_id?}]
 
         A1: 支持 filter_expr 参数进行密级权限过滤。
@@ -148,7 +152,7 @@ class MilvusClientManager:
             if filter_expr:
                 search_kwargs["expr"] = filter_expr
             results = collection.search(**search_kwargs)
-            hits: List[Dict[str, Any]] = []
+            hits: list[dict[str, Any]] = []
             for hit in results[0]:
                 chunk_id = None
                 classification = None
@@ -176,7 +180,7 @@ class MilvusClientManager:
 milvus_client = MilvusClientManager()
 
 
-def upsert_chunks_to_milvus(chunks: List[Dict]) -> int:
+def upsert_chunks_to_milvus(chunks: list[dict]) -> int:
     """批量写入 chunks 到 Milvus
 
     A1: chunks 现含 classification/tenant_id 元数据字段，写入 collection 用于权限过滤。
@@ -210,7 +214,7 @@ def upsert_chunks_to_milvus(chunks: List[Dict]) -> int:
         return 0
 
 
-def delete_chunks_from_milvus(chunk_ids: List[str]) -> int:
+def delete_chunks_from_milvus(chunk_ids: list[str]) -> int:
     """按 chunk_id 删除 Milvus 中的向量
 
     用于 QA 对/文档删除时清理索引，避免被检索器召回。

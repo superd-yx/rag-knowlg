@@ -2,36 +2,47 @@
 对话 API 接口
 """
 import asyncio
-import re
-import uuid
-import json
-import time
 import hashlib
+import json
 import os
-from typing import Optional, List, Dict, Any
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
+import re
+import time
+import uuid
+from typing import Any
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_
+
 from app.core.config import settings
-from app.core.database import get_db, async_session_factory
+from app.core.database import async_session_factory, get_db
+from app.core.item_status_machine import InvalidTransitionError, transition_status
+from app.core.logging import logger
 from app.core.security import get_current_user, get_redis
-from app.core.item_status_machine import transition_status, InvalidTransitionError
-from app.models.chat import ChatSession, ChatMessage, ChatFeedback, HotQuestion, ChatAttachment
+from app.metrics import (
+    chat_cache_hits_total,
+    chat_cache_requests_total,
+    chat_messages_total,
+    rag_ttft_seconds,
+)
+from app.models.agent import AgentTemplate
+from app.models.chat import ChatAttachment, ChatFeedback, ChatMessage, ChatSession
 from app.models.knowledge import QueryCache
 from app.models.skill import Skill
-from app.schemas import (
-    ChatSessionCreate, ChatMessageRequest, ChatSessionResponse,
-    ChatMessageResponse, ChatFeedbackCreate, ChatSessionUpdate, ApiResponse
-)
-from app.core.logging import logger
-from app.rag.retriever import HybridRetriever
-from app.rag.generator import generator
+from app.models.user import User
 from app.rag.embedding import embedding_manager
-from app.rag.skill_engine import skill_engine, SkillProgressEvent
-from app.metrics import (
-    rag_ttft_seconds, chat_cache_hits_total, chat_messages_total,
-    chat_cache_requests_total,
+from app.rag.generator import generator
+from app.rag.retriever import HybridRetriever
+from app.rag.skill_engine import SkillProgressEvent, skill_engine
+from app.schemas import (
+    ApiResponse,
+    ChatFeedbackCreate,
+    ChatMessageRequest,
+    ChatMessageResponse,
+    ChatSessionCreate,
+    ChatSessionResponse,
+    ChatSessionUpdate,
 )
 
 router = APIRouter()
@@ -72,23 +83,23 @@ class _TraceCollector:
         ("agent_memory_write", "Agent 记忆写入", 17),
     ]
 
-    def __init__(self, session_id: uuid.UUID, tenant_id: Optional[uuid.UUID], user_id: Optional[uuid.UUID]):
+    def __init__(self, session_id: uuid.UUID, tenant_id: uuid.UUID | None, user_id: uuid.UUID | None):
         self.trace_id = uuid.uuid4()
         self.session_id = session_id
         self.tenant_id = tenant_id
         self.user_id = user_id
-        self.user_query: Optional[str] = None  # 由 send_message 设置（用户原始问题）
-        self.intent: Optional[str] = None      # 由 send_message 设置（意图识别结果）
-        self.records: List[dict] = []
+        self.user_query: str | None = None  # 由 send_message 设置（用户原始问题）
+        self.intent: str | None = None      # 由 send_message 设置（意图识别结果）
+        self.records: list[dict] = []
         self._node_map = {name: (label, order) for name, label, order in self.NODE_DEFINITIONS}
 
     async def record(
         self,
         node_name: str,
         status: str,
-        duration_ms: Optional[int] = None,
-        error_message: Optional[str] = None,
-        metadata: Optional[dict] = None,
+        duration_ms: int | None = None,
+        error_message: str | None = None,
+        metadata: dict | None = None,
     ):
         """记录一个节点（仅存内存，不立即写库）"""
         if node_name not in self._node_map:
@@ -110,7 +121,7 @@ class _TraceCollector:
             "intent": self.intent,
         })
 
-    async def flush(self, message_id: Optional[uuid.UUID] = None):
+    async def flush(self, message_id: uuid.UUID | None = None):
         """批量写入 chat_traces 表（独立 session，失败仅 warning）"""
         if not self.records:
             return
@@ -153,7 +164,7 @@ async def _chat_tenant_scope(db: AsyncSession, current_user: dict):
     return None
 
 
-async def _knowledge_fingerprint(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> str:
+async def _knowledge_fingerprint(db: AsyncSession, tenant_id: uuid.UUID | None) -> str:
     """计算租户知识库版本指纹：MAX(updated_at) + 总 chunk 数 + RAG 缓存版本
 
     知识库变更时指纹变化，自动失效缓存。
@@ -173,8 +184,9 @@ async def _knowledge_fingerprint(db: AsyncSession, tenant_id: Optional[uuid.UUID
     except Exception as e:
         logger.warning(f"读取 fingerprint 缓存失败: {e}")
 
-    from app.models.knowledge import KnowledgeItem, KnowledgeBase, DocumentChunk
-    from sqlalchemy import select, func
+    from sqlalchemy import func, select
+
+    from app.models.knowledge import DocumentChunk, KnowledgeBase, KnowledgeItem
     item_q = select(func.max(KnowledgeItem.updated_at), func.count()).select_from(KnowledgeItem)
     chunk_q = select(func.count()).select_from(DocumentChunk)
     if tenant_id is not None:
@@ -197,18 +209,18 @@ async def _knowledge_fingerprint(db: AsyncSession, tenant_id: Optional[uuid.UUID
     return fp
 
 
-def _cache_key(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, permission_key: str = "") -> str:
+def _cache_key(tenant_id: uuid.UUID | None, query: str, fingerprint: str, permission_key: str = "") -> str:
     """构造 Redis 缓存 key: chat:answer:{tenant_id}:{sha256(query+fingerprint+permission_key)}
 
     A5: permission_key 加入权限维度，避免不同权限用户命中同一缓存导致越权。
     super_admin/admin 权限范围相同，permission_key 一致，仍可共享缓存。
     """
     tid = str(tenant_id) if tenant_id else "global"
-    digest = hashlib.sha256(f"{query}|{fingerprint}|{permission_key}".encode("utf-8")).hexdigest()[:32]
+    digest = hashlib.sha256(f"{query}|{fingerprint}|{permission_key}".encode()).hexdigest()[:32]
     return f"chat:answer:{tid}:{digest}"
 
 
-async def _get_cached_answer(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, permission_key: str = "") -> Optional[dict]:
+async def _get_cached_answer(tenant_id: uuid.UUID | None, query: str, fingerprint: str, permission_key: str = "") -> dict | None:
     """从 Redis 读取缓存的答案；未命中返回 None"""
     try:
         redis = await get_redis()
@@ -222,7 +234,7 @@ async def _get_cached_answer(tenant_id: Optional[uuid.UUID], query: str, fingerp
     return None
 
 
-async def _set_cached_answer(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, data: dict, ttl: int, permission_key: str = "") -> None:
+async def _set_cached_answer(tenant_id: uuid.UUID | None, query: str, fingerprint: str, data: dict, ttl: int, permission_key: str = "") -> None:
     """写入答案缓存到 Redis"""
     try:
         redis = await get_redis()
@@ -233,18 +245,18 @@ async def _set_cached_answer(tenant_id: Optional[uuid.UUID], query: str, fingerp
         logger.warning(f"写入答案缓存失败: {e}")
 
 
-def _negative_cache_key(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, permission_key: str = "") -> str:
+def _negative_cache_key(tenant_id: uuid.UUID | None, query: str, fingerprint: str, permission_key: str = "") -> str:
     """A1: 构造负缓存 key: chat:neg:{tenant_id}:{sha256(query+fingerprint+permission_key)}
 
     与精确缓存 key 区分（chat:answer:* vs chat:neg:*），避免命名空间冲突。
     A5: permission_key 加入权限维度——某用户因无权限被过滤不应影响有权限用户的负缓存判断。
     """
     tid = str(tenant_id) if tenant_id else "global"
-    digest = hashlib.sha256(f"{query}|{fingerprint}|{permission_key}".encode("utf-8")).hexdigest()[:32]
+    digest = hashlib.sha256(f"{query}|{fingerprint}|{permission_key}".encode()).hexdigest()[:32]
     return f"chat:neg:{tid}:{digest}"
 
 
-async def _get_negative_cache(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, permission_key: str = "") -> bool:
+async def _get_negative_cache(tenant_id: uuid.UUID | None, query: str, fingerprint: str, permission_key: str = "") -> bool:
     """A1: 查询负缓存标记。命中返回 True（表示近期该 query 已被标记为 miss），未命中返回 False"""
     try:
         redis = await get_redis()
@@ -255,7 +267,7 @@ async def _get_negative_cache(tenant_id: Optional[uuid.UUID], query: str, finger
         return False
 
 
-async def _set_negative_cache(tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, ttl: int, permission_key: str = "") -> None:
+async def _set_negative_cache(tenant_id: uuid.UUID | None, query: str, fingerprint: str, ttl: int, permission_key: str = "") -> None:
     """A1: 写入负缓存标记。RAG 召回为空或 LLM 异常时调用，TTL 内相同 query 直接返回降级响应"""
     try:
         redis = await get_redis()
@@ -265,7 +277,7 @@ async def _set_negative_cache(tenant_id: Optional[uuid.UUID], query: str, finger
         logger.warning(f"写入负缓存失败: {e}")
 
 
-def _build_permission_key(user_context: Optional[Dict[str, Any]]) -> str:
+def _build_permission_key(user_context: dict[str, Any] | None) -> str:
     """A5: 根据用户权限上下文构造权限指纹
 
     - super_admin/admin：返回 "role:admin"（同类角色共享缓存）
@@ -286,7 +298,7 @@ def _build_permission_key(user_context: Optional[Dict[str, Any]]) -> str:
     return "role:user|kb:none"
 
 
-async def _build_user_context(db: AsyncSession, current_user: dict, tenant_id: Optional[uuid.UUID]) -> Dict[str, Any]:
+async def _build_user_context(db: AsyncSession, current_user: dict, tenant_id: uuid.UUID | None) -> dict[str, Any]:
     """A5: 构造 RAG 检索权限上下文
 
     返回 {user_id, tenant_id, role, kb_memberships}：
@@ -337,7 +349,7 @@ async def _build_user_context(db: AsyncSession, current_user: dict, tenant_id: O
     return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": kb_ids, "switched_tenant_id": switched_tenant_id}
 
 
-async def _get_tenant_cache_threshold(db: AsyncSession, tenant_id: Optional[uuid.UUID]) -> float:
+async def _get_tenant_cache_threshold(db: AsyncSession, tenant_id: uuid.UUID | None) -> float:
     """A3: 获取租户级语义缓存相似度阈值
 
     优先级：租户配置（Tenant.semantic_cache_threshold） > 全局 settings.SEMANTIC_CACHE_THRESHOLD
@@ -383,9 +395,9 @@ async def _get_tenant_cache_threshold(db: AsyncSession, tenant_id: Optional[uuid
 
 
 async def _semantic_cache_lookup(
-    db: AsyncSession, tenant_id: Optional[uuid.UUID], query_embedding: List[float],
+    db: AsyncSession, tenant_id: uuid.UUID | None, query_embedding: list[float],
     fingerprint: str, threshold: float, ttl: int
-) -> Optional[dict]:
+) -> dict | None:
     """语义缓存查询：在 query_cache 表中按 tenant+fingerprint 过滤后 KNN 检索 top-1
 
     余弦相似度 = 1 - pgvector <=> 距离，>= threshold 返回结果，否则 None
@@ -405,6 +417,7 @@ async def _semantic_cache_lookup(
     try:
         async with async_session_factory() as cache_db:
             from sqlalchemy import text
+
             from app.core.config import settings as _settings
             # 语义缓存走 HNSW 索引（migration 0010 已从 ivfflat 升级为 HNSW）。
             # SET LOCAL 在独立事务内对 KNN 查询设置 ef_search（召回/速度平衡），
@@ -457,9 +470,9 @@ async def _semantic_cache_lookup(
 
 
 async def _semantic_cache_store(
-    db: AsyncSession, tenant_id: Optional[uuid.UUID], query: str,
-    query_embedding: List[float], answer: str, sources, fingerprint: str,
-    ttft_ms: Optional[int], rag_ms: Optional[int], ttl: int,
+    db: AsyncSession, tenant_id: uuid.UUID | None, query: str,
+    query_embedding: list[float], answer: str, sources, fingerprint: str,
+    ttft_ms: int | None, rag_ms: int | None, ttl: int,
     max_entries: int = 10000,
 ) -> None:
     """写入语义缓存到 query_cache 表
@@ -474,6 +487,7 @@ async def _semantic_cache_store(
     try:
         async with async_session_factory() as cache_db:
             from datetime import datetime, timedelta
+
             from sqlalchemy import text
 
             # 严格租户隔离（A3）：super_admin 操作 tenant_id IS NULL，普通租户操作 tenant_id = :tid
@@ -531,7 +545,7 @@ async def _semantic_cache_store(
                 query_text=query,
                 query_embedding=query_embedding,
                 answer=answer,
-                sources=sources if isinstance(sources, (dict, list)) else None,
+                sources=sources if isinstance(sources, dict | list) else None,
                 fingerprint=fingerprint,
                 ttft_ms=ttft_ms,
                 rag_ms=rag_ms,
@@ -544,7 +558,7 @@ async def _semantic_cache_store(
 
 
 async def _refresh_cache_ttl(
-    tenant_id: Optional[uuid.UUID], query: str, fingerprint: str, ttl: int
+    tenant_id: uuid.UUID | None, query: str, fingerprint: str, ttl: int
 ) -> None:
     """A2: 异步刷新缓存 TTL，防止热点 key 过期触发 cache stampede
 
@@ -563,6 +577,7 @@ async def _refresh_cache_ttl(
     # 2. 刷新 pgvector 语义缓存 TTL（同 tenant+fingerprint+query 的最近一条）
     try:
         from sqlalchemy import text as sa_text
+
         from app.core.database import async_session_factory
         if tenant_id is None:
             tenant_filter = "tenant_id IS NULL"
@@ -800,7 +815,7 @@ def _try_parse_skill_command(query: str):
     return None
 
 
-async def _find_skill_by_name(db: AsyncSession, skill_name: str, current_user: dict) -> Optional[Skill]:
+async def _find_skill_by_name(db: AsyncSession, skill_name: str, current_user: dict) -> Skill | None:
     """按 skill_name 查询技能（同租户 + 权限校验）
 
     可见性规则：
@@ -914,8 +929,9 @@ async def _handle_agent_config_modify(
 ):
     """解析"修改 Agent 配置"指令 → 定位 Agent → 校验 modify 权限 → 更新 schedule → 回复确认"""
     import json as _json
-    from app.rag.llm_router import get_task_llm_config, TASK_AGENT_PLAN
+
     from app.rag.llm_output import parse_json_llm_output
+    from app.rag.llm_router import TASK_AGENT_PLAN, get_task_llm_config
 
     parsed = None
     try:
@@ -1089,7 +1105,7 @@ async def _execute_agent_in_chat(
     5. 持久化 assistant 消息
     """
     from app.models.agent import AgentTemplate
-    from app.rag.agent_engine import agent_orchestrator, AgentProgressEvent
+    from app.rag.agent_engine import AgentProgressEvent, agent_orchestrator
 
     # 加载 Agent 模板
     try:
@@ -1137,7 +1153,7 @@ async def _execute_agent_in_chat(
     trace.intent = "agent"
 
     # 收集附件文本
-    attachment_texts: List[str] = []
+    attachment_texts: list[str] = []
     attachment_meta: list = []
     if data.attachment_ids:
         att_result = await db.execute(
@@ -1160,7 +1176,7 @@ async def _execute_agent_in_chat(
         user_msg.attachments = attachment_meta
 
     # 收集知识条目文本
-    knowledge_texts: List[str] = []
+    knowledge_texts: list[str] = []
     if data.knowledge_item_ids:
         from app.models.knowledge import KnowledgeItem
         try:
@@ -1292,10 +1308,10 @@ async def _execute_skill_stream(
     current_user: dict,
     trace: "_TraceCollector",
     user_msg: ChatMessage,
-    attachment_texts: Optional[List[str]] = None,
-    knowledge_texts: Optional[List[str]] = None,
-    attachment_names: Optional[List[str]] = None,
-    knowledge_names: Optional[List[str]] = None,
+    attachment_texts: list[str] | None = None,
+    knowledge_texts: list[str] | None = None,
+    attachment_names: list[str] | None = None,
+    knowledge_names: list[str] | None = None,
 ):
     """执行技能并返回 StreamingResponse 生成器
 
@@ -1522,9 +1538,9 @@ async def send_message(
 
     # ===== 技能调用检测（双路径）=====
     # 路径 A：UI 选择器传入 skill_id（优先）；路径 B：回退到 /skill_name 文本解析
-    skill_to_execute: Optional[Skill] = None
+    skill_to_execute: Skill | None = None
     skill_input_text: str = query  # 默认整个 content 作为技能输入
-    skill_not_found_name: Optional[str] = None  # 文本命令未命中时记录技能名
+    skill_not_found_name: str | None = None  # 文本命令未命中时记录技能名
 
     if data.skill_id:
         try:
@@ -1634,8 +1650,8 @@ async def send_message(
         trace.user_query = data.content
         trace.intent = "skill"
         # 收集附件文本（技能路径下附件作为上下文段送入 skill_engine）
-        attachment_texts_for_skill: List[str] = []
-        attachment_names_for_skill: List[str] = []  # 与 attachment_texts 平行的文件名列表
+        attachment_texts_for_skill: list[str] = []
+        attachment_names_for_skill: list[str] = []  # 与 attachment_texts 平行的文件名列表
         attachment_meta: list = []
         if data.attachment_ids:
             att_result = await db.execute(
@@ -1660,8 +1676,8 @@ async def send_message(
             user_msg.attachments = attachment_meta
 
         # 收集知识条目文本（# 引用的条目）
-        knowledge_texts_for_skill: List[str] = []
-        knowledge_names_for_skill: List[str] = []  # 与 knowledge_texts 平行的标题列表
+        knowledge_texts_for_skill: list[str] = []
+        knowledge_names_for_skill: list[str] = []  # 与 knowledge_texts 平行的标题列表
         if data.knowledge_item_ids:
             from app.models.knowledge import KnowledgeItem
             try:
@@ -1743,7 +1759,7 @@ async def send_message(
         return StreamingResponse(_skill_not_found_stream(), media_type="text/event-stream")
 
     # 未命中技能命令，继续原有附件处理 + 意图识别流程
-    attachment_texts: List[str] = []
+    attachment_texts: list[str] = []
     attachment_meta: list = []  # [{attachment_id, file_name, file_type}]
     attachment_ids = data.attachment_ids or []
     legacy_attachments = data.attachments or []  # 兼容旧前端纯文本
@@ -1790,7 +1806,7 @@ async def send_message(
 
     # 引用历史消息继续提问：把被引用消息关联的附件解析文本作为上下文段送入 LLM
     quoted_message_id = data.quoted_message_id
-    quoted_meta: Optional[dict] = None  # {message_id, role, content_preview, attachments:[...]}
+    quoted_meta: dict | None = None  # {message_id, role, content_preview, attachments:[...]}
     quoted_msg = None           # 被引用的消息对象（供后续 history 过滤使用）
     source_msg_for_atts = None  # 附件来源消息（引用 assistant 时为其前一条 user 消息）
     if quoted_message_id:
@@ -1883,7 +1899,7 @@ async def send_message(
 
     intent_result = None
     # 提前 import，确保 except 分支也能使用
-    from app.rag.intent import intent_classifier, INTENT_CHITCHAT, INTENT_OTHER, INTENT_KNOWLEDGE_QA
+    from app.rag.intent import INTENT_CHITCHAT, INTENT_KNOWLEDGE_QA, INTENT_OTHER, intent_classifier
     try:
         ir_start = time.time()
         intent_result = await intent_classifier.classify(query, history_dicts)
@@ -2672,7 +2688,7 @@ class PromoteAttachmentRequest(PydBaseModel):
     """附件转知识库入库请求"""
     kb_id: str
     classification: str = "internal"
-    title: Optional[str] = None
+    title: str | None = None
 
 
 @router.post("/attachments/{attachment_id}/promote", response_model=ApiResponse)
@@ -2693,13 +2709,16 @@ async def promote_attachment_to_knowledge(
     6. 返回 knowledge_id + approval_request_id + ticket_id
     """
     import shutil
-    from app.api.v1.knowledge import _check_tenant_access, _check_kb_member
+
     from app.api.v1.approval import (
-        auto_check_item, _find_first_manual_step, _resolve_next_assignees,
+        _find_first_manual_step,
         _generate_ticket_id,
+        _resolve_next_assignees,
+        auto_check_item,
     )
-    from app.models.knowledge import KnowledgeItem, KnowledgeBase
-    from app.models.approval import ApprovalWorkflow, ApprovalRequest, ApprovalAssignee
+    from app.api.v1.knowledge import _check_kb_member, _check_tenant_access
+    from app.models.approval import ApprovalAssignee, ApprovalRequest, ApprovalWorkflow
+    from app.models.knowledge import KnowledgeBase, KnowledgeItem
     from app.workers.document_parser import parse_document_task
 
     # 1. 校验附件归属
@@ -2900,8 +2919,8 @@ async def get_chat_history(
 
 @router.get("/hot-questions", response_model=ApiResponse)
 async def get_hot_questions(
-    start_date: Optional[str] = Query(None, description="按该日期起统计热门话题（YYYY-MM-DD）"),
-    end_date: Optional[str] = Query(None, description="按该日期止统计热门话题（YYYY-MM-DD），含当日"),
+    start_date: str | None = Query(None, description="按该日期起统计热门话题（YYYY-MM-DD）"),
+    end_date: str | None = Query(None, description="按该日期止统计热门话题（YYYY-MM-DD），含当日"),
     limit: int = Query(10, ge=1, le=50),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),

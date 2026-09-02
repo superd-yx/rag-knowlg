@@ -1,10 +1,8 @@
 """
 认证中间件
 """
-from fastapi import Request, HTTPException, status
+from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
-from app.core.security import decode_token
-from app.core.logging import logger
 
 
 class AuthMiddleware(BaseHTTPMiddleware):

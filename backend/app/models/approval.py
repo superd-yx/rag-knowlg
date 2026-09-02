@@ -4,20 +4,23 @@
 import uuid
 from datetime import datetime
 from typing import Optional
+
 from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
     String,
     Text,
-    Integer,
-    DateTime,
-    Boolean,
-    ForeignKey,
     UniqueConstraint,
-    func,
     Uuid,
-    JSON,
+    func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
 from app.core.database import Base
+from app.models.user import User
 
 
 class ApprovalWorkflow(Base):
@@ -36,7 +39,7 @@ class ApprovalRequest(Base):
     __tablename__ = "approval_requests"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    workflow_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, ForeignKey("approval_workflows.id"), nullable=True)
+    workflow_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("approval_workflows.id"), nullable=True)
     knowledge_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("knowledge_items.id"), nullable=False)
     submitter_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="pending")
@@ -46,19 +49,19 @@ class ApprovalRequest(Base):
     # knowledge_item | qa_pairs | qa_deletion | document_access | batch_upload | knowledge_deletion
     request_type: Mapped[str] = mapped_column(String(20), default="knowledge_item")
     # 批量上传分组：同一批上传的多个审批请求共享同一 batch_group
-    batch_group: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, nullable=True)
+    batch_group: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     # 审批超时配置（小时数）
-    timeout_hours: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    timeout_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # 超时处理动作：'auto_approve' | 'auto_reject' | 'notify_only'
     timeout_action: Mapped[str] = mapped_column(String(20), nullable=True)
     # Part B: 当前步骤主审批人（单人选一人主负责），由应用层在提交/推进/转审时设置
-    current_assignee_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    current_assignee_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("users.id"), nullable=True
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
     # 流程完成时间（approved/rejected 终态时间，用于统计平均耗时/今日/本周已审）
-    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     # 当前处理人关系（与 submitter_id 的隐式关系区分开，需显式指定 foreign_keys）
     current_assignee: Mapped[Optional["User"]] = relationship(
@@ -77,10 +80,10 @@ class ApprovalRecord(Base):
     comment: Mapped[str] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     # Part B: 转审审计字段
-    delegate_to_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    delegate_to_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("users.id"), nullable=True
     )
-    delegate_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    delegate_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # 转审目标用户关系（与 approver_id 的隐式关系区分开，需显式指定 foreign_keys）
     delegate_to: Mapped[Optional["User"]] = relationship(
@@ -120,7 +123,7 @@ class ApprovalNotification(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
-    request_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+    request_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("approval_requests.id"), nullable=True
     )
     title: Mapped[str] = mapped_column(String(200), nullable=False)

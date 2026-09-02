@@ -3,9 +3,10 @@
 """
 import uuid
 from datetime import datetime
-from typing import Optional
-from sqlalchemy import String, Boolean, DateTime, ForeignKey, func, Uuid, JSON, Float, UniqueConstraint
+
+from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, String, UniqueConstraint, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
 from app.core.database import Base
 
 
@@ -20,7 +21,7 @@ class Tenant(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     # A3: 租户级语义缓存相似度阈值（NULL 表示用全局 settings.SEMANTIC_CACHE_THRESHOLD）
     # 允许不同租户按业务场景调整：FAQ 类可降至 0.90，技术文档类保持 0.95
-    semantic_cache_threshold: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    semantic_cache_threshold: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     users: Mapped[list["User"]] = relationship(back_populates="tenant")
 
@@ -42,12 +43,12 @@ class User(Base):
     last_login_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     # 工号字段：用于审批流程中展示审批人姓名+工号，历史数据由迁移 0005 回填为 username
-    employee_no: Mapped[Optional[str]] = mapped_column(String(50), unique=True, nullable=True)
+    employee_no: Mapped[str | None] = mapped_column(String(50), unique=True, nullable=True)
     # 部门字段：用于数据看板部门活跃度统计（P0 任务）
-    department: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    department: Mapped[str | None] = mapped_column(String(100), nullable=True)
     # 个人中心补充字段（v2 P1）：手机号 / 职位
-    phone: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
-    position: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    phone: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    position: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
     tenant: Mapped["Tenant"] = relationship(back_populates="users")
 
@@ -80,9 +81,9 @@ class UserSession(Base):
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     sid: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
-    device_name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
-    ip_address: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    user_agent: Mapped[Optional[str]] = mapped_column(String(300), nullable=True)
+    device_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_agent: Mapped[str | None] = mapped_column(String(300), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     last_active_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     is_revoked: Mapped[bool] = mapped_column(Boolean, default=False)
