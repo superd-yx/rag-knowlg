@@ -167,7 +167,7 @@ jobs:
         run: npm audit --omit=dev || true   # 存量告警先放行，可在分支保护中逐步收紧
 
       - name: Trivy fs scan (后端/前端源码)
-        uses: aquasecurity/trivy-action@0.19.0
+        uses: aquasecurity/trivy-action@0.35.0   # 0.35.0 为供应链投毒后官方确认的安全版本
         with:
           scan-type: fs
           scan-ref: backend
