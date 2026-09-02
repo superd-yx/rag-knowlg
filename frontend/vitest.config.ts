@@ -11,27 +11,29 @@ export default defineConfig({
     globals: true,
     setupFiles: ['./vitest.setup.ts'],
     css: false,
-    // CI 显式传 VITEST_COVERAGE=1 时启用覆盖率门禁；本地 npm test 保持快速
-    coverage: COVERAGE_ON
+    // CI 显式传 VITEST_COVERAGE=1 时启用覆盖率；否则整键省略，避免 Vitest 读 coverage.reporter 崩溃
+    ...(COVERAGE_ON
       ? {
-          provider: 'v8',
-          reporter: ['text', 'html'],
-          include: ['src/**/*.{ts,tsx}'],
-          exclude: [
-            'src/app/**/*.tsx',
-            '**/*.d.ts',
-            '**/__tests__/**',
-            'src/lib/time.ts',
-            'src/utils/errorMessage.ts',
-          ],
-          thresholds: {
-            lines: 60,
-            functions: 55,
-            statements: 60,
-            branches: 45,
+          coverage: {
+            provider: 'v8' as const,
+            reporter: ['text', 'html'],
+            include: ['src/**/*.{ts,tsx}'],
+            exclude: [
+              'src/app/**/*.tsx',
+              '**/*.d.ts',
+              '**/__tests__/**',
+              'src/lib/time.ts',
+              'src/utils/errorMessage.ts',
+            ],
+            thresholds: {
+              lines: 60,
+              functions: 55,
+              statements: 60,
+              branches: 45,
+            },
           },
         }
-      : undefined,
+      : {}),
   },
   resolve: {
     alias: {
