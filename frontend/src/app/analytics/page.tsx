@@ -55,6 +55,18 @@ const trendDeltaPct = (arr?: number[]): number | null => {
 };
 
 /**
+ * 手动刷新缓存旁路钩子：父组件 manualSeq 递增表示一次「手动刷新」。
+ * 本次渲染与前值不一致时返回 true（该次请求应带 refresh=1 强制绕过后端 Redis 缓存），
+ * 后续 30s 自动轮询（manualSeq 不变）返回 false，继续走缓存以控制数据库负载。
+ */
+function useManualCacheRefresh(seq: number): boolean {
+  const last = React.useRef(seq);
+  const isManual = seq !== last.current;
+  last.current = seq;
+  return isManual;
+}
+
+/**
  * 高保真 KPI 指标卡：对齐 analytics.html 的 .kpi-stat 设计
  * 结构 = 指标名/说明 + 数值(+单位) + 趋势变化(delta) + Sparkline
  */
@@ -344,9 +356,11 @@ const UsageHeatmap: React.FC<{ data: Array<{ weekday: number; hour: number; coun
 };
 
 // ==================== Tab 1: 知识库概览 ====================
-const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
+const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number; manualRefreshSeq: number }> = ({ timeRange, refreshKey, manualRefreshSeq }) => {
   const days = rangeToDays(timeRange);
   const timeParams = rangeToParams(timeRange);
+  const manualRefresh = useManualCacheRefresh(manualRefreshSeq);
+  const forceParams = manualRefresh ? { refresh: 1 } : {};
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [knowledgeData, setKnowledgeData] = useState<any>(null);
   const [hotKnowledge, setHotKnowledge] = useState<{ name: string; value: number }[]>([]);
@@ -380,11 +394,11 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
       setLoading(true);
       try {
         const [ov, kn, hot, extra, qt] = await Promise.all([
-          analyticsApi.getOverview(timeParams),
-          analyticsApi.getKnowledge(timeParams),
-          analyticsApi.getHotKnowledge(10),
-          analyticsApi.getExtra(timeParams),
-          analyticsApi.getQualityTrend(timeParams),
+          analyticsApi.getOverview({ ...timeParams, ...forceParams }),
+          analyticsApi.getKnowledge({ ...timeParams, ...forceParams }),
+          analyticsApi.getHotKnowledge(10, manualRefresh),
+          analyticsApi.getExtra({ ...timeParams, ...forceParams }),
+          analyticsApi.getQualityTrend({ ...timeParams, ...forceParams }),
         ]);
         setOverview(ov.data.data);
         setKnowledgeData(kn.data.data);
@@ -568,9 +582,11 @@ const KnowledgeOverviewTab: React.FC<{ timeRange: TimeRange; refreshKey: number 
 };
 
 // ==================== Tab 2: 对话分析 ====================
-const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
+const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number; manualRefreshSeq: number }> = ({ timeRange, refreshKey, manualRefreshSeq }) => {
   const days = rangeToDays(timeRange);
   const timeParams = rangeToParams(timeRange);
+  const manualRefresh = useManualCacheRefresh(manualRefreshSeq);
+  const forceParams = manualRefresh ? { refresh: 1 } : {};
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [chatData, setChatData] = useState<any>(null);
   const [hotQuestions, setHotQuestions] = useState<HotQuestion[]>([]);
@@ -605,12 +621,12 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
       setLoading(true);
       try {
         const [ov, ch, hq, qt, mq, extra] = await Promise.all([
-          analyticsApi.getOverview(timeParams),
-          analyticsApi.getChat(timeParams),
+          analyticsApi.getOverview({ ...timeParams, ...forceParams }),
+          analyticsApi.getChat({ ...timeParams, ...forceParams }),
           chatApi.getHotQuestions({ start_date: timeParams.start_date, end_date: timeParams.end_date, limit: 10 }),
-          analyticsApi.getQualityTrend(timeParams),
-          analyticsApi.getMissedQuestions({ ...timeParams, limit: 20 }),
-          analyticsApi.getExtra(timeParams),
+          analyticsApi.getQualityTrend({ ...timeParams, ...forceParams }),
+          analyticsApi.getMissedQuestions({ ...timeParams, limit: 20, ...forceParams }),
+          analyticsApi.getExtra({ ...timeParams, ...forceParams }),
         ]);
         setOverview(ov.data.data);
         setChatData(ch.data.data);
@@ -835,9 +851,11 @@ const ChatAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
 };
 
 // ==================== Tab 3: 质量分析 ====================
-const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
+const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number; manualRefreshSeq: number }> = ({ timeRange, refreshKey, manualRefreshSeq }) => {
   const days = rangeToDays(timeRange);
   const timeParams = rangeToParams(timeRange);
+  const manualRefresh = useManualCacheRefresh(manualRefreshSeq);
+  const forceParams = manualRefresh ? { refresh: 1 } : {};
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [qualityData, setQualityData] = useState<any>(null);
   const [qualityTrend, setQualityTrend] = useState<any[]>([]);
@@ -873,13 +891,13 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
       setLoading(true);
       try {
         const [ov, ql, qt, lq, tt, nf, extra] = await Promise.all([
-          analyticsApi.getOverview(timeParams),
-          analyticsApi.getQuality(timeParams),
-          analyticsApi.getQualityTrend(timeParams),
-          analyticsApi.getLowQualityDist(timeParams),
-          analyticsApi.getTtftTop({ ...timeParams, limit: 20 }),
-          analyticsApi.getNegativeFeedback({ ...timeParams, limit: 100 }),
-          analyticsApi.getExtra(timeParams),
+          analyticsApi.getOverview({ ...timeParams, ...forceParams }),
+          analyticsApi.getQuality({ ...timeParams, ...forceParams }),
+          analyticsApi.getQualityTrend({ ...timeParams, ...forceParams }),
+          analyticsApi.getLowQualityDist({ ...timeParams, ...forceParams }),
+          analyticsApi.getTtftTop({ ...timeParams, limit: 20, ...forceParams }),
+          analyticsApi.getNegativeFeedback({ ...timeParams, limit: 100, ...forceParams }),
+          analyticsApi.getExtra({ ...timeParams, ...forceParams }),
         ]);
         setOverview(ov.data.data);
         setQualityData(ql.data.data);
@@ -1010,8 +1028,8 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
           <KpiStatCard
             title="检索准确率"
             tip="有引用来源的 assistant 消息数 / 全部 assistant 消息数，点击查看详情"
-            value={overview?.quality?.accuracy_rate != null ? `${(overview.quality.accuracy_rate * 100).toFixed(1)}` : '--'}
-            unit={overview?.quality?.accuracy_rate != null ? '%' : ''}
+            value={overview?.quality?.hit_rate != null ? `${(overview.quality.hit_rate * 100).toFixed(1)}` : '--'}
+            unit={overview?.quality?.hit_rate != null ? '%' : ''}
             spark={qualityTrend.map((it: any) => Math.round((it.hit_rate || 0) * 100))}
             deltaPct={trendDeltaPct(qualityTrend.map((it: any) => Math.round((it.hit_rate || 0) * 100)))}
             deltaLabel="较上月"
@@ -1169,9 +1187,11 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }>
 };
 
 // ==================== Tab 4: 用户分析 ====================
-const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
+const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number; manualRefreshSeq: number }> = ({ timeRange, refreshKey, manualRefreshSeq }) => {
   const days = rangeToDays(timeRange);
   const timeParams = rangeToParams(timeRange);
+  const manualRefresh = useManualCacheRefresh(manualRefreshSeq);
+  const forceParams = manualRefresh ? { refresh: 1 } : {};
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [usersData, setUsersData] = useState<any>(null);
   const [newUsersCount, setNewUsersCount] = useState(0);
@@ -1205,10 +1225,10 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
       setLoading(true);
       try {
         const [ov, us, nut, extra] = await Promise.all([
-          analyticsApi.getOverview(timeParams),
-          analyticsApi.getUsers(timeParams),
-          analyticsApi.getNewUserTrend(timeParams),
-          analyticsApi.getExtra(timeParams),
+          analyticsApi.getOverview({ ...timeParams, ...forceParams }),
+          analyticsApi.getUsers({ ...timeParams, ...forceParams }),
+          analyticsApi.getNewUserTrend({ ...timeParams, ...forceParams }),
+          analyticsApi.getExtra({ ...timeParams, ...forceParams }),
         ]);
         setOverview(ov.data.data);
         setUsersData(us.data.data);
@@ -1386,9 +1406,11 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = 
 };
 
 // ==================== Tab 5: 系统监控 ====================
-const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> = ({ timeRange, refreshKey }) => {
+const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number; manualRefreshSeq: number }> = ({ timeRange, refreshKey, manualRefreshSeq }) => {
   const hours = rangeToHours(timeRange);
   const timeParams = rangeToParams(timeRange);
+  const manualRefresh = useManualCacheRefresh(manualRefreshSeq);
+  const forceParams = manualRefresh ? { refresh: 1 } : {};
   const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
   const [systemMetrics, setSystemMetrics] = useState<{
     error_rate: number | null;
@@ -1414,7 +1436,7 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number }> =
       try {
         // 平均延迟走 overview；其余指标走 ops 系统监控端点
         const [ov, sys, res, dist] = await Promise.all([
-          analyticsApi.getOverview(timeParams),
+          analyticsApi.getOverview({ ...timeParams, ...forceParams }),
           opsApi.getSystemMetrics({ hours }),
           opsApi.getResourceMetrics({ hours }),
           analyticsApi.getOpsDist(),
@@ -1622,6 +1644,8 @@ export default function AnalyticsPage() {
   const [timeRange, setTimeRange] = useState<TimeRange>([dayjs().subtract(6, 'day'), dayjs()]);
   const [refreshKey, setRefreshKey] = useState(0);
   const [lastUpdate, setLastUpdate] = useState<Dayjs>(dayjs());
+  // 手动刷新序号：仅由「刷新」按钮递增，用于旁路后端缓存；30s 自动轮询不递增
+  const [manualRefreshSeq, setManualRefreshSeq] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeTabKey, setActiveTabKey] = useState(() => {
     // 支持 ?tab=xxx 直达指定页签（如运维面板跳转 ?tab=custom）
@@ -1710,6 +1734,7 @@ export default function AnalyticsPage() {
   // 手动刷新
   const handleRefresh = () => {
     setRefreshKey(k => k + 1);
+    setManualRefreshSeq(s => s + 1); // 触发旁路缓存，强制拉取最新数据
     setLastUpdate(dayjs());
   };
 
@@ -1789,12 +1814,12 @@ export default function AnalyticsPage() {
   }, []);
 
   const items = [
-    { key: 'knowledge', label: '知识分析', children: <KnowledgeOverviewTab timeRange={timeRange} refreshKey={refreshKey} /> },
-    { key: 'chat', label: '对话分析', children: <ChatAnalysisTab timeRange={timeRange} refreshKey={refreshKey} /> },
-    { key: 'quality', label: '质量评估', children: <QualityAnalysisTab timeRange={timeRange} refreshKey={refreshKey} /> },
-    { key: 'user', label: '用户活跃', children: <UserAnalysisTab timeRange={timeRange} refreshKey={refreshKey} /> },
-    { key: 'system', label: '系统指标', children: <SystemMonitorTab timeRange={timeRange} refreshKey={refreshKey} /> },
-    { key: 'custom', label: '自定义看板', children: <CustomDashboardTab timeRange={timeRange} refreshKey={refreshKey} /> },
+    { key: 'knowledge', label: '知识分析', children: <KnowledgeOverviewTab timeRange={timeRange} refreshKey={refreshKey} manualRefreshSeq={manualRefreshSeq} /> },
+    { key: 'chat', label: '对话分析', children: <ChatAnalysisTab timeRange={timeRange} refreshKey={refreshKey} manualRefreshSeq={manualRefreshSeq} /> },
+    { key: 'quality', label: '质量评估', children: <QualityAnalysisTab timeRange={timeRange} refreshKey={refreshKey} manualRefreshSeq={manualRefreshSeq} /> },
+    { key: 'user', label: '用户活跃', children: <UserAnalysisTab timeRange={timeRange} refreshKey={refreshKey} manualRefreshSeq={manualRefreshSeq} /> },
+    { key: 'system', label: '系统指标', children: <SystemMonitorTab timeRange={timeRange} refreshKey={refreshKey} manualRefreshSeq={manualRefreshSeq} /> },
+    { key: 'custom', label: '自定义看板', children: <CustomDashboardTab timeRange={timeRange} refreshKey={refreshKey} manualRefreshSeq={manualRefreshSeq} /> },
   ];
 
   // 时段对比

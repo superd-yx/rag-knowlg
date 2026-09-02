@@ -294,6 +294,8 @@ export interface AnalyticsTimeParams {
   days?: number;
   start_date?: string;
   end_date?: string;
+  /** 手动刷新时置 1：跳过后端 Redis 缓存强制重算 */
+  refresh?: number;
 }
 
 export const analyticsApi = {
@@ -305,7 +307,8 @@ export const analyticsApi = {
   trackEvent: (data: any) => api.post('/analytics/events', data),
   getEvents: (params?: any) => api.get('/analytics/events', { params }),
   // B5: 扩展指标（真实 DB 数据）
-  getHotKnowledge: (limit?: number) => api.get('/analytics/knowledge/hot', { params: { limit } }),
+  getHotKnowledge: (limit?: number, refresh?: boolean) =>
+    api.get('/analytics/knowledge/hot', { params: refresh ? { limit, refresh: 1 } : { limit } }),
   getQualityTrend: (params?: AnalyticsTimeParams) => api.get('/analytics/quality/trend', { params }),
   getMissedQuestions: (params?: AnalyticsTimeParams & { limit?: number }) => api.get('/analytics/chat/missed', { params }),
   getLowQualityDist: (params?: AnalyticsTimeParams) => api.get('/analytics/quality/low_dist', { params }),

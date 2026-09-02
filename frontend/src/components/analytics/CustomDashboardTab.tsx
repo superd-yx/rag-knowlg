@@ -65,8 +65,13 @@ const rangeToParams = (range: TimeRange) => ({
   end_date: range[1].format('YYYY-MM-DD'),
 });
 
-export default function CustomDashboardTab({ timeRange, refreshKey }: { timeRange: TimeRange; refreshKey: number }) {
+export default function CustomDashboardTab({ timeRange, refreshKey, manualRefreshSeq }: { timeRange: TimeRange; refreshKey: number; manualRefreshSeq: number }) {
   const router = useRouter();
+  // 手动刷新时旁路后端 Redis 缓存，强制拉取最新数据
+  const lastSeqRef = React.useRef(manualRefreshSeq);
+  const manualRefresh = manualRefreshSeq !== lastSeqRef.current;
+  lastSeqRef.current = manualRefreshSeq;
+  const forceParams = manualRefresh ? { refresh: 1 } : {};
   const [widgets, setWidgets] = useState<WidgetType[]>(() => {
     try {
       const active = localStorage.getItem(LS_ACTIVE);
@@ -98,11 +103,11 @@ export default function CustomDashboardTab({ timeRange, refreshKey }: { timeRang
       try {
         const params = rangeToParams(timeRange);
         const [ov, ch, kn, hot, mq] = await Promise.all([
-          analyticsApi.getOverview(params),
-          analyticsApi.getChat(params),
-          analyticsApi.getKnowledge(params),
-          analyticsApi.getHotKnowledge(10),
-          analyticsApi.getMissedQuestions({ ...params, limit: 10 }),
+          analyticsApi.getOverview({ ...params, ...forceParams }),
+          analyticsApi.getChat({ ...params, ...forceParams }),
+          analyticsApi.getKnowledge({ ...params, ...forceParams }),
+          analyticsApi.getHotKnowledge(10, manualRefresh),
+          analyticsApi.getMissedQuestions({ ...params, limit: 10, ...forceParams }),
         ]);
         setData({
           overview: ov.data?.data || null,

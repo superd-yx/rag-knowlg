@@ -36,7 +36,7 @@ async def _get_redis():
     return aioredis.from_url(settings.REDIS_URL, decode_responses=False)
 
 
-async def _cache_get_or_set(cache_key: str, ttl: int = ANALYTICS_CACHE_TTL):
+async def _cache_get_or_set(cache_key: str, ttl: int = ANALYTICS_CACHE_TTL, skip_read: bool = False):
     """返回 (cache, set_fn) 元组。
 
     用法:
@@ -46,14 +46,17 @@ async def _cache_get_or_set(cache_key: str, ttl: int = ANALYTICS_CACHE_TTL):
         result = await expensive_query()
         await set_fn(result)
         return result
+
+    skip_read=True 时跳过缓存读取（强制重算并回写缓存），用于手动刷新强制拿最新数据。
     """
     r = await _get_redis()
-    try:
-        cached = await r.get(cache_key)
-        if cached:
-            return json.loads(cached), None
-    except Exception:
-        pass
+    if not skip_read:
+        try:
+            cached = await r.get(cache_key)
+            if cached:
+                return json.loads(cached), None
+        except Exception:
+            pass
 
     async def set_fn(data):
         try:
@@ -130,6 +133,7 @@ async def get_overview(
     days: int = Query(30, ge=1, le=365),
     start_date: str | None = Query(None, description="YYYY-MM-DD，与 end_date 同时提供时覆盖 days"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -141,7 +145,7 @@ async def get_overview(
     """
     # 缓存检查
     cache_key = _make_cache_key("overview", days=days, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key)
+    cached, set_cache = await _cache_get_or_set(cache_key, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -408,6 +412,7 @@ async def get_knowledge_analytics(
     days: int = Query(30, ge=1, le=365),
     start_date: str | None = Query(None, description="YYYY-MM-DD"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -418,7 +423,7 @@ async def get_knowledge_analytics(
     """
     # 缓存检查
     cache_key = _make_cache_key("knowledge", days=days, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key)
+    cached, set_cache = await _cache_get_or_set(cache_key, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -472,6 +477,7 @@ async def get_chat_analytics(
     days: int = Query(30, ge=1, le=365),
     start_date: str | None = Query(None, description="YYYY-MM-DD"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -482,7 +488,7 @@ async def get_chat_analytics(
     """
     # 缓存检查
     cache_key = _make_cache_key("chat", days=days, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key)
+    cached, set_cache = await _cache_get_or_set(cache_key, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -583,6 +589,7 @@ async def get_quality_analytics(
     days: int = Query(30, ge=1, le=365),
     start_date: str | None = Query(None, description="YYYY-MM-DD"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -592,7 +599,7 @@ async def get_quality_analytics(
     """
     # 缓存检查
     cache_key = _make_cache_key("quality", days=days, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key)
+    cached, set_cache = await _cache_get_or_set(cache_key, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -664,6 +671,7 @@ async def get_user_analytics(
     days: int = Query(30, ge=1, le=365),
     start_date: str | None = Query(None, description="YYYY-MM-DD"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -674,7 +682,7 @@ async def get_user_analytics(
     """
     # 缓存检查
     cache_key = _make_cache_key("users", days=days, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key)
+    cached, set_cache = await _cache_get_or_set(cache_key, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -825,13 +833,14 @@ async def get_user_analytics(
 @router.get("/knowledge/hot", response_model=ApiResponse)
 async def get_hot_knowledge(
     limit: int = Query(10, ge=1, le=50),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """知识热度 TOP10：按 document_chunks 被 chat_messages.sources 引用次数排序"""
     # 缓存检查
     cache_key = _make_cache_key("hot_knowledge", limit=limit, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key, ttl=600)
+    cached, set_cache = await _cache_get_or_set(cache_key, ttl=600, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -904,6 +913,7 @@ async def get_quality_trend(
     days: int = Query(30, ge=1, le=365),
     start_date: str | None = Query(None, description="YYYY-MM-DD"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -913,7 +923,7 @@ async def get_quality_trend(
     """
     # 缓存检查
     cache_key = _make_cache_key("quality_trend", days=days, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key)
+    cached, set_cache = await _cache_get_or_set(cache_key, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -1004,6 +1014,7 @@ async def get_missed_questions(
     limit: int = Query(20, ge=1, le=100),
     start_date: str | None = Query(None, description="YYYY-MM-DD"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1014,7 +1025,7 @@ async def get_missed_questions(
     """
     # 缓存检查
     cache_key = _make_cache_key("missed_questions", limit=limit, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key, ttl=600)
+    cached, set_cache = await _cache_get_or_set(cache_key, ttl=600, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -1105,6 +1116,7 @@ async def get_low_quality_distribution(
     days: int = Query(30, ge=1, le=365),
     start_date: str | None = Query(None, description="YYYY-MM-DD"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1114,7 +1126,7 @@ async def get_low_quality_distribution(
     """
     # 缓存检查
     cache_key = _make_cache_key("low_quality", days=days, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key)
+    cached, set_cache = await _cache_get_or_set(cache_key, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -1142,6 +1154,7 @@ async def get_ttft_top(
     limit: int = Query(20, ge=1, le=100),
     start_date: str | None = Query(None, description="YYYY-MM-DD"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1152,7 +1165,7 @@ async def get_ttft_top(
     """
     # 缓存检查
     cache_key = _make_cache_key("ttft_top", limit=limit, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key, ttl=600)
+    cached, set_cache = await _cache_get_or_set(cache_key, ttl=600, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -1212,6 +1225,7 @@ async def get_negative_feedback(
     limit: int = Query(100, ge=1, le=500),
     start_date: str | None = Query(None, description="YYYY-MM-DD"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1223,7 +1237,7 @@ async def get_negative_feedback(
     """
     # 缓存检查
     cache_key = _make_cache_key("negative_feedback", limit=limit, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key, ttl=600)
+    cached, set_cache = await _cache_get_or_set(cache_key, ttl=600, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -1309,6 +1323,7 @@ async def get_new_user_trend(
     days: int = Query(30, ge=1, le=365),
     start_date: str | None = Query(None, description="YYYY-MM-DD"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1318,7 +1333,7 @@ async def get_new_user_trend(
     """
     # 缓存检查
     cache_key = _make_cache_key("new_user_trend", days=days, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key)
+    cached, set_cache = await _cache_get_or_set(cache_key, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
@@ -1359,6 +1374,7 @@ async def get_extra_analytics(
     days: int = Query(30, ge=1, le=365),
     start_date: str | None = Query(None, description="YYYY-MM-DD"),
     end_date: str | None = Query(None, description="YYYY-MM-DD"),
+    refresh: bool = Query(False, description="为 true 时跳过 Redis 缓存强制重算，用于手动刷新"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1372,7 +1388,7 @@ async def get_extra_analytics(
     - kb_quality_rank: 知识库质量排名（assistant 消息引用片段归属的知识库，按命中量/平均耗时）
     """
     cache_key = _make_cache_key("extra", days=days, start_date=start_date, end_date=end_date, tenant_id=str(current_user.get("tenant_id", "")))
-    cached, set_cache = await _cache_get_or_set(cache_key)
+    cached, set_cache = await _cache_get_or_set(cache_key, skip_read=refresh)
     if cached:
         return ApiResponse(data=cached)
 
