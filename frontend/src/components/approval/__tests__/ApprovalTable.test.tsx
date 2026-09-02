@@ -12,16 +12,10 @@ describe('ApprovalTable', () => {
   it('test_renders_table_headers', () => {
     render(<ApprovalTable dataSource={[]} loading={false} />);
 
-    // 验证核心表头列标题渲染
-    expect(screen.getByText('审批电子流ID')).toBeInTheDocument();
-    expect(screen.getByText('类型')).toBeInTheDocument();
-    expect(screen.getByText('知识条目/QA对所属')).toBeInTheDocument();
-    expect(screen.getByText('QA数量')).toBeInTheDocument();
-    expect(screen.getByText('提交人')).toBeInTheDocument();
-    expect(screen.getByText('状态')).toBeInTheDocument();
-    expect(screen.getByText('当前步骤')).toBeInTheDocument();
-    expect(screen.getByText('当前处理人')).toBeInTheDocument();
-    expect(screen.getByText('提交时间')).toBeInTheDocument();
-    expect(screen.getByText('操作')).toBeInTheDocument();
+    // 验证当前列标题（对齐 v2 改版：类型/标题/申请人/提交时间/优先级/状态/操作）
+    const expects = ['类型', '标题', '申请人', '提交时间', '优先级', '状态', '操作'];
+    for (const text of expects) {
+      expect(screen.getByText(text)).toBeInTheDocument();
+    }
   });
 });

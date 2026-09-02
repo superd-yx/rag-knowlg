@@ -11,6 +11,8 @@ export default defineConfig({
     globals: true,
     setupFiles: ['./vitest.setup.ts'],
     css: false,
+    // e2e 由 Playwright 单独跑，vitest 不收集（避免解析 @playwright/test 失败）
+    exclude: ['node_modules/**', 'dist/**', 'e2e/**'],
     // CI 显式传 VITEST_COVERAGE=1 时启用覆盖率；否则整键省略，避免 Vitest 读 coverage.reporter 崩溃
     ...(COVERAGE_ON
       ? {

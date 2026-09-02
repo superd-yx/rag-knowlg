@@ -1,27 +1,24 @@
-import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
-import { authApi, clearToken, opsApi, setToken } from '../api';
-import axios from 'axios';
+import { afterEach, describe, expect, it, beforeEach } from 'vitest';
+import api, { authApi, clearToken, opsApi, setToken } from '../api';
 
-/** 用 mock adapter 捕获请求，断言拦截器正确注入鉴权/租户头 */
-export function installMockAdapter() {
+/** 对 api 实例注入 mock adapter，捕获请求并返回固定响应 */
+function installMockAdapter() {
   const calls: any[] = [];
-  axios.defaults.adapter = async (config: any) => {
+  api.defaults.adapter = (async (config: any) => {
     calls.push(config);
-    return { data: { data: {} }, status: 200, statusText: 'OK', headers: {}, config };
-  };
+    return { data: { data: {} }, status: 200, statusText: 'OK', headers: {} as any, config };
+  }) as any;
   return calls;
 }
 
 describe('services/api 拦截器与 token 管理', () => {
   beforeEach(() => {
     localStorage.clear();
-    vi.resetModules();
     setToken('token-abc');
   });
 
   afterEach(() => {
-    // 恢复 axios 默认 adapter
-    (axios.defaults.adapter as any) = undefined;
+    api.defaults.adapter = undefined; // 还原，避免影响其他用例
   });
 
   it('authApi.login 请求携带 Authorization + X-Tenant-Id 头', async () => {
