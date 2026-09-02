@@ -124,7 +124,9 @@ class ESClientManager:
         转换为 ES bool.must 的 term/terms 过滤。
         """
         if self._client is None:
-            return []
+            # 未连接属于降级失败，抛出让上层把 keyword_search 标记 failed
+            # （业务降级由 retriever 的 _keyword_with_trace 的 return [] 完成）
+            raise ConnectionError("Elasticsearch 未连接（关键词检索降级）")
         try:
             # A2: 构建带过滤条件的查询
             must_clause = [{"match": {"content": query}}]
@@ -167,7 +169,7 @@ class ESClientManager:
             return hits
         except Exception as e:
             logger.warning(f"ES 检索失败: {e}")
-            return []
+            raise
 
 
 # 模块级单例

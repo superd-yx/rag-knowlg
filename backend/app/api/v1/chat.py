@@ -221,16 +221,16 @@ def _cache_key(tenant_id: uuid.UUID | None, query: str, fingerprint: str, permis
 
 
 async def _get_cached_answer(tenant_id: uuid.UUID | None, query: str, fingerprint: str, permission_key: str = "") -> dict | None:
-    """从 Redis 读取缓存的答案；未命中返回 None"""
-    try:
-        redis = await get_redis()
-        key = _cache_key(tenant_id, query, fingerprint, permission_key)
-        raw = await redis.get(key)
-        if raw:
-            import json as _json
-            return _json.loads(raw)
-    except Exception as e:
-        logger.warning(f"读取答案缓存失败: {e}")
+    """从 Redis 读取缓存的答案；未命中返回 None
+
+    Redis 故障时不吞错、向上抛，由调用方在 cache_exact 链路节点标记 failed（业务降级由调用方处理）。
+    """
+    redis = await get_redis()
+    key = _cache_key(tenant_id, query, fingerprint, permission_key)
+    raw = await redis.get(key)
+    if raw:
+        import json as _json
+        return _json.loads(raw)
     return None
 
 
@@ -465,8 +465,10 @@ async def _semantic_cache_lookup(
                     "similarity": float(row.similarity),
                 }
     except Exception as e:
+        # 上抛（而非返回 None）：供 cache_semantic 链路节点标记 failed。
+        # 正常未命中仍走函数末尾 return None，调用方据此记 skipped
         logger.warning(f"语义缓存查询失败: {e}")
-    return None
+        raise
 
 
 async def _semantic_cache_store(
@@ -2040,11 +2042,20 @@ async def send_message(
         fingerprint = f"{fingerprint}|{permission_key}"
         # ===== 链路追踪：节点 2 cache_exact =====
         ce_start = time.time()
-        cached = await _get_cached_answer(tenant_id, data.content, fingerprint)
-        ce_status = "success" if cached else "skipped"
-        await trace.record("cache_exact", ce_status,
-                           duration_ms=int((time.time() - ce_start) * 1000),
-                           metadata={"cache_hit": bool(cached), "hit_type": "exact" if cached else None})
+        try:
+            cached = await _get_cached_answer(tenant_id, data.content, fingerprint)
+            ce_status = "success" if cached else "skipped"
+            await trace.record("cache_exact", ce_status,
+                               duration_ms=int((time.time() - ce_start) * 1000),
+                               metadata={"cache_hit": bool(cached), "hit_type": "exact" if cached else None})
+        except Exception as e:
+            # Redis 故障：链路标记 failed，业务按未命中降级继续走 RAG
+            logger.warning(f"[链路] cache_exact 读取失败，标记 failed 并降级: {e}")
+            cached = None
+            await trace.record("cache_exact", "failed",
+                               duration_ms=int((time.time() - ce_start) * 1000),
+                               error_message=str(e),
+                               metadata={"cache_hit": False, "degraded": True})
         if cached is None and settings.SEMANTIC_CACHE_ENABLED:
             # 精确未命中 → 语义缓存
             # ===== 链路追踪：节点 4 embedding（语义缓存路径）=====
@@ -2063,15 +2074,31 @@ async def send_message(
             cache_threshold = await _get_tenant_cache_threshold(db, tenant_id)
             # ===== 链路追踪：节点 3 cache_semantic =====
             cs_start = time.time()
-            cached = await _semantic_cache_lookup(
-                db, tenant_id, query_embedding, fingerprint,
-                cache_threshold, settings.CHAT_ANSWER_CACHE_TTL,
-            )
-            cs_status = "success" if cached else "skipped"
-            await trace.record("cache_semantic", cs_status,
-                               duration_ms=int((time.time() - cs_start) * 1000),
-                               metadata={"cache_hit": bool(cached), "hit_type": "semantic" if cached else None,
-                                         "similarity": cached.get("similarity") if cached else None})
+            if not query_embedding:
+                # embedding 已失败则无法语义检索，标记 skipped（非故障）
+                cached = None
+                await trace.record("cache_semantic", "skipped",
+                                   duration_ms=int((time.time() - cs_start) * 1000),
+                                   metadata={"reason": "no_embedding", "cache_hit": False})
+            else:
+                try:
+                    cached = await _semantic_cache_lookup(
+                        db, tenant_id, query_embedding, fingerprint,
+                        cache_threshold, settings.CHAT_ANSWER_CACHE_TTL,
+                    )
+                    cs_status = "success" if cached else "skipped"
+                    await trace.record("cache_semantic", cs_status,
+                                       duration_ms=int((time.time() - cs_start) * 1000),
+                                       metadata={"cache_hit": bool(cached), "hit_type": "semantic" if cached else None,
+                                                 "similarity": cached.get("similarity") if cached else None})
+                except Exception as e:
+                    # PostgreSQL/pgvector 故障：链路标记 failed，业务按未命中降级继续走 RAG
+                    logger.warning(f"[链路] cache_semantic 查询失败，标记 failed 并降级: {e}")
+                    cached = None
+                    await trace.record("cache_semantic", "failed",
+                                       duration_ms=int((time.time() - cs_start) * 1000),
+                                       error_message=str(e),
+                                       metadata={"cache_hit": False, "degraded": True})
             if cached:
                 cached["_semantic_hit"] = True
                 cached["_effective_threshold"] = cache_threshold  # 供 refresh_cache_ttl 阈值判断

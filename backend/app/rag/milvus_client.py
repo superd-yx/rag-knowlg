@@ -135,7 +135,9 @@ class MilvusClientManager:
         """
         collection = self.get_collection()
         if collection is None:
-            return []
+            # 未连接/collection 不可用属于降级失败，抛出让上层把 vector_search 标记 failed
+            # （业务降级由 retriever 的 _vector_with_trace 的 return [] 完成）
+            raise ConnectionError("Milvus 未连接或 collection 不可用（向量检索降级）")
         try:
             # 仅首次搜索时 load，避免重复加载卡住
             if not self._loaded:
@@ -173,7 +175,7 @@ class MilvusClientManager:
             return hits
         except Exception as e:
             logger.warning(f"Milvus 检索失败: {e}")
-            return []
+            raise
 
 
 # 模块级单例

@@ -221,7 +221,11 @@ class HybridRetriever:
         async def _graph_with_trace():
             gs_start = time.time()
             try:
-                result = await self.graph_search(query, settings.RAG_GRAPH_TOP_K)
+                # 独立短超时：图谱检索故障/慢时必须快速失败并标记降级，
+                # 不能阻塞 15s 外层 gather 超时把已完成的向量/关键词结果也连坐 cancel 掉
+                result = await asyncio.wait_for(
+                    self.graph_search(query, settings.RAG_GRAPH_TOP_K), timeout=5.0
+                )
                 self.last_trace["graph_search"] = {
                     "status": "success",
                     "duration_ms": int((time.time() - gs_start) * 1000),
@@ -230,12 +234,17 @@ class HybridRetriever:
                 }
                 return result
             except Exception as e:
+                # TimeoutError 的 str() 为空，补充可读的降级说明，便于链路追踪展示
+                err = str(e).strip()
+                if not err:
+                    err = "知识图谱检索超时或 Neo4j 不可用，已降级跳过"
                 self.last_trace["graph_search"] = {
                     "status": "failed",
                     "duration_ms": int((time.time() - gs_start) * 1000),
-                    "error": str(e),
+                    "error": err,
                     "count": 0,
                 }
+                logger.warning(f"知识图谱链路节点降级失败: {err}")
                 return []
 
         tasks = []
@@ -670,11 +679,12 @@ class HybridRetriever:
                 timeout=10.0,
             )
         except TimeoutError:
-            logger.warning("向量检索超时（10s），Milvus 可能不可用，降级跳过")
-            return []
+            # 上抛供 _vector_with_trace 捕获并标记链路 failed（业务降级由 wrapper 的 return [] 完成）
+            logger.warning("向量检索超时（10s），Milvus 可能不可用")
+            raise TimeoutError("向量检索超时(10s)，Milvus 可能不可用") from None
         except Exception as e:
             logger.warning(f"向量检索失败: {e}")
-            return []
+            raise
 
     async def keyword_search(
         self, query: str, top_k: int = 10,
@@ -692,11 +702,12 @@ class HybridRetriever:
                 timeout=10.0,
             )
         except TimeoutError:
-            logger.warning("关键词检索超时（10s），ES 可能不可用，降级跳过")
-            return []
+            # 上抛供 _keyword_with_trace 捕获并标记链路 failed（业务降级由 wrapper 的 return [] 完成）
+            logger.warning("关键词检索超时（10s），ES 可能不可用")
+            raise TimeoutError("关键词检索超时(10s)，ES 可能不可用") from None
         except Exception as e:
             logger.warning(f"关键词检索失败: {e}")
-            return []
+            raise
 
     async def graph_search(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
         """知识图谱检索：从 query 抽取实体后查询 Neo4j 关联的知识项
@@ -736,8 +747,10 @@ class HybridRetriever:
                 for r in results
             ]
         except Exception as e:
+            # 需要向上抛（而不是吞掉），否则 _graph_with_trace 只能看到空列表，
+            # 把"图谱不可用降级"误记成 success/0 结果，链路追踪无法告警
             logger.warning(f"知识图谱检索失败: {e}")
-            return []
+            raise
 
     async def _enrich_content(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """对缺少 content 的检索结果回查 PostgreSQL 补充 content/title/chunk_index

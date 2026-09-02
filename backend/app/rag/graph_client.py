@@ -15,6 +15,10 @@ from app.core.config import settings
 from app.core.logging import logger
 
 
+class GraphUnavailableError(RuntimeError):
+    """Neo4j 不可用（连接/查询失败）时抛出，供上层链路追踪识别为降级失败而非空结果"""
+
+
 class GraphClient:
     """Neo4j 客户端（懒加载 + 降级）"""
 
@@ -35,9 +39,12 @@ class GraphClient:
 
         try:
             from neo4j import AsyncGraphDatabase
+            # connection_timeout 短超时：Neo4j 不可达时连接快速失败，
+            # 避免阻塞 60s 拖垮整个 RAG 检索（retrieve 外层 15s gather 超时会连坐 cancel 其他路）
             self._driver = AsyncGraphDatabase.driver(
                 settings.NEO4J_URI,
                 auth=(settings.NEO4J_USER, settings.NEO4J_PASSWORD),
+                connection_timeout=3.0,
             )
             self._available = True
             logger.info(f"[graph] Neo4j 驱动初始化: {settings.NEO4J_URI}")
@@ -104,8 +111,10 @@ class GraphClient:
                 for r in records
             ]
         except Exception as e:
+            # 注意：Neo4j 不可达是"降级失败"，必须向上抛 GraphUnavailableError，
+            # 否则 retriever/链路追踪看到的只是空列表，无法区分"无结果"与"图谱挂了"
             logger.warning(f"[graph] 实体检索失败: {e}")
-            return []
+            raise GraphUnavailableError(f"Neo4j 不可用: {e}") from e
 
     async def upsert_knowledge_item(
         self, kid: str, title: str, entities: list[dict[str, str]]
