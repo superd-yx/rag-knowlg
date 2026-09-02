@@ -154,7 +154,10 @@ jobs:
       - name: pip-audit (Python 依赖漏洞)
         run: |
           pip install pip-audit
-          pip-audit -r backend/requirements.txt -r backend/requirements-dev.txt
+          # --ignore-vuln PYSEC-2026-1325：ecdsa 0.19.2（当前最新）已含 CVE-2026-33936
+          # 修复，但 advisory DB 仍误标旧版本区间；此处无可升级版本，先记录白名单，后续随仓库升级复评。
+          pip-audit -r backend/requirements.txt -r backend/requirements-dev.txt \
+            --ignore-vuln PYSEC-2026-1325
 
       - name: Setup Node 20
         uses: actions/setup-node@v4
