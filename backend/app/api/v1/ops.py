@@ -23,6 +23,7 @@ from app.core.database import get_db
 from app.core.security import PermissionChecker
 from app.models.analytics import AuditLog
 from app.models.audit import AuditAlert, AuditReport, AuditRetentionHold, AuditRule
+from app.models.chat import ChatTrace
 from app.models.ops import (
     BackupRecord,
     DeployHistory,
@@ -50,6 +51,37 @@ from app.schemas import (
 router = APIRouter()
 
 logger = logging.getLogger("app.ops")
+
+
+# ==================== 租户隔离辅助（C 组：运维测试 / 对话链路） ====================
+
+def _effective_tenant(current_user: dict):
+    """当前生效租户：显式切换优先，否则归租户；super_admin 无租户时为 None（平台级）"""
+    switched = current_user.get("switched_tenant_id")
+    if switched:
+        return uuid.UUID(str(switched))
+    tid = current_user.get("tenant_id")
+    return uuid.UUID(str(tid)) if tid else None
+
+
+def _tenant_where(model, current_user: dict):
+    """构造租户隔离 where 条件。
+
+    - 显式切换租户：按切换租户过滤
+    - 平台级 super_admin（无归属租户）：返回 None（全局可见）
+    - 归属租户的 admin/user：按自身租户过滤
+    - 无租户的普通用户：返回恒假条件（不可见任何数据）
+    """
+    switched = current_user.get("switched_tenant_id")
+    if switched:
+        return model.tenant_id == uuid.UUID(str(switched))
+    role = current_user.get("role")
+    tid = current_user.get("tenant_id")
+    if role == "super_admin" and not tid:
+        return None
+    if not tid:
+        return model.tenant_id == uuid.UUID(int=0)  # 任何有效租户 id 都不等于 0，等价于空
+    return model.tenant_id == uuid.UUID(str(tid))
 
 
 # ==================== 3.1.1 监控接口 ====================
@@ -1696,6 +1728,11 @@ async def test_runs(
         q = q.where(TestRun.baseline_id == bid)
         count_q = count_q.where(TestRun.baseline_id == bid)
 
+    cond = _tenant_where(TestRun, current_user)
+    if cond is not None:
+        q = q.where(cond)
+        count_q = count_q.where(cond)
+
     total = (await db.execute(count_q)).scalar()
     rows = (
         await db.execute(
@@ -1737,7 +1774,11 @@ async def test_run_detail(
         rid = uuid.UUID(run_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 run_id")
-    r = (await db.execute(select(TestRun).where(TestRun.id == rid))).scalar_one_or_none()
+    q = select(TestRun).where(TestRun.id == rid)
+    cond = _tenant_where(TestRun, current_user)
+    if cond is not None:
+        q = q.where(cond)
+    r = (await db.execute(q)).scalar_one_or_none()
     if not r:
         raise HTTPException(status_code=404, detail="测试运行不存在")
     return ApiResponse(data={
@@ -1766,7 +1807,11 @@ async def test_run_report(
         rid = uuid.UUID(run_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 run_id")
-    r = (await db.execute(select(TestRun).where(TestRun.id == rid))).scalar_one_or_none()
+    q = select(TestRun).where(TestRun.id == rid)
+    cond = _tenant_where(TestRun, current_user)
+    if cond is not None:
+        q = q.where(cond)
+    r = (await db.execute(q)).scalar_one_or_none()
     if not r:
         raise HTTPException(status_code=404, detail="测试运行不存在")
     return ApiResponse(data=r.report_json)
@@ -1787,6 +1832,7 @@ async def run_tests(
         scope=scope,
         triggered_by=uuid.UUID(current_user["user_id"]),
         status="pending",
+        tenant_id=_effective_tenant(current_user),
     )
     db.add(run)
     await db.commit()
@@ -1946,6 +1992,10 @@ async def list_test_cases(
         # PostgreSQL JSON 数组包含查询
         conditions.append(TestCase.tags.contains([tag]))
 
+    cond = _tenant_where(TestCase, current_user)
+    if cond is not None:
+        conditions.append(cond)
+
     if conditions:
         q = q.where(and_(*conditions))
         count_q = count_q.where(and_(*conditions))
@@ -1991,9 +2041,11 @@ async def create_test_case(
         raise HTTPException(status_code=400, detail=f"无效 status: {status}，可选 {sorted(_VALID_CASE_STATUS)}")
 
     # 检查 name+module 唯一
-    existing = (
-        await db.execute(select(TestCase).where(and_(TestCase.name == name, TestCase.module == module)))
-    ).scalar_one_or_none()
+    existing_q = select(TestCase).where(and_(TestCase.name == name, TestCase.module == module))
+    cond = _tenant_where(TestCase, current_user)
+    if cond is not None:
+        existing_q = existing_q.where(cond)
+    existing = (await db.execute(existing_q)).scalar_one_or_none()
     if existing:
         raise HTTPException(status_code=409, detail=f"用例已存在: name='{name}', module='{module}'")
 
@@ -2011,6 +2063,7 @@ async def create_test_case(
         auto=bool(payload.get("auto", False)),
         status=status,
         created_by=uuid.UUID(current_user["user_id"]),
+        tenant_id=_effective_tenant(current_user),
     )
     db.add(tc)
     await db.commit()
@@ -2030,7 +2083,11 @@ async def update_test_case(
         cid = uuid.UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 case_id")
-    tc = (await db.execute(select(TestCase).where(TestCase.id == cid))).scalar_one_or_none()
+    tc_q = select(TestCase).where(TestCase.id == cid)
+    _cond = _tenant_where(TestCase, current_user)
+    if _cond is not None:
+        tc_q = tc_q.where(_cond)
+    tc = (await db.execute(tc_q)).scalar_one_or_none()
     if not tc:
         raise HTTPException(status_code=404, detail="测试用例不存在")
 
@@ -2040,16 +2097,16 @@ async def update_test_case(
         if not new_name:
             raise HTTPException(status_code=400, detail="name 不能为空")
         # 唯一性校验（排除自身）
+        dup_conds = [
+            TestCase.name == new_name,
+            TestCase.module == payload.get("module", tc.module),
+            TestCase.id != cid,
+        ]
+        _cond = _tenant_where(TestCase, current_user)
+        if _cond is not None:
+            dup_conds.append(_cond)
         dup = (
-            await db.execute(
-                select(TestCase).where(
-                    and_(
-                        TestCase.name == new_name,
-                        TestCase.module == payload.get("module", tc.module),
-                        TestCase.id != cid,
-                    )
-                )
-            )
+            await db.execute(select(TestCase).where(and_(*dup_conds)))
         ).scalar_one_or_none()
         if dup:
             raise HTTPException(status_code=409, detail=f"用例已存在: name='{new_name}'")
@@ -2101,7 +2158,11 @@ async def delete_test_case(
         cid = uuid.UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 case_id")
-    tc = (await db.execute(select(TestCase).where(TestCase.id == cid))).scalar_one_or_none()
+    q = select(TestCase).where(TestCase.id == cid)
+    _cond = _tenant_where(TestCase, current_user)
+    if _cond is not None:
+        q = q.where(_cond)
+    tc = (await db.execute(q)).scalar_one_or_none()
     if not tc:
         raise HTTPException(status_code=404, detail="测试用例不存在")
     await db.delete(tc)
@@ -2123,12 +2184,16 @@ async def batch_delete_test_cases(
     if not case_ids or not isinstance(case_ids, list):
         raise HTTPException(status_code=400, detail="case_ids 必须为非空数组")
     deleted = 0
+    _cond = _tenant_where(TestCase, current_user)
     for cid_str in case_ids:
         try:
             cid = uuid.UUID(cid_str)
         except ValueError:
             continue
-        tc = (await db.execute(select(TestCase).where(TestCase.id == cid))).scalar_one_or_none()
+        q = select(TestCase).where(TestCase.id == cid)
+        if _cond is not None:
+            q = q.where(_cond)
+        tc = (await db.execute(q)).scalar_one_or_none()
         if tc:
             await db.delete(tc)
             deleted += 1
@@ -2169,6 +2234,9 @@ async def export_test_cases(
         ))
     if tag:
         conditions.append(TestCase.tags.contains([tag]))
+    _cond = _tenant_where(TestCase, current_user)
+    if _cond is not None:
+        conditions.append(_cond)
     if conditions:
         q = q.where(and_(*conditions))
     rows = (await db.execute(q.order_by(TestCase.updated_at.desc()))).scalars().all()
@@ -2220,7 +2288,11 @@ async def get_test_case(
         cid = uuid.UUID(case_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 case_id")
-    tc = (await db.execute(select(TestCase).where(TestCase.id == cid))).scalar_one_or_none()
+    q = select(TestCase).where(TestCase.id == cid)
+    _cond = _tenant_where(TestCase, current_user)
+    if _cond is not None:
+        q = q.where(_cond)
+    tc = (await db.execute(q)).scalar_one_or_none()
     if not tc:
         raise HTTPException(status_code=404, detail="测试用例不存在")
     return ApiResponse(data=_serialize_test_case(tc))
@@ -2244,6 +2316,7 @@ async def import_test_cases(
         raise HTTPException(status_code=400, detail="cases 必须为非空数组")
 
     uid = uuid.UUID(current_user["user_id"])
+    case_cond = _tenant_where(TestCase, current_user)
     created = 0
     updated = 0
     skipped = 0
@@ -2272,11 +2345,10 @@ async def import_test_cases(
                 errors.append(f"第 {idx+1} 条：status '{status}' 非法，跳过")
                 continue
 
-            existing = (
-                await db.execute(
-                    select(TestCase).where(and_(TestCase.name == name, TestCase.module == module))
-                )
-            ).scalar_one_or_none()
+            existing_q = select(TestCase).where(and_(TestCase.name == name, TestCase.module == module))
+            if case_cond is not None:
+                existing_q = existing_q.where(case_cond)
+            existing = (await db.execute(existing_q)).scalar_one_or_none()
 
             if existing:
                 if overwrite:
@@ -2309,6 +2381,7 @@ async def import_test_cases(
                     auto=bool(c.get("auto", False)),
                     status=status,
                     created_by=uid,
+                    tenant_id=_effective_tenant(current_user),
                 )
                 db.add(tc)
                 created += 1
@@ -2356,9 +2429,11 @@ async def batch_execute_test_cases(
     if not cids:
         raise HTTPException(status_code=400, detail="case_ids 中无有效 UUID")
 
-    rows = (
-        await db.execute(select(TestCase).where(TestCase.id.in_(cids)))
-    ).scalars().all()
+    case_q = select(TestCase).where(TestCase.id.in_(cids))
+    case_cond = _tenant_where(TestCase, current_user)
+    if case_cond is not None:
+        case_q = case_q.where(case_cond)
+    rows = (await db.execute(case_q)).scalars().all()
 
     # 收集可执行的脚本路径（auto=true 且 script_path）
     scripts = []
@@ -2378,6 +2453,7 @@ async def batch_execute_test_cases(
         skipped=len(skipped_cases),
         total=len(scripts),
         report_json={"scripts": scripts, "skipped_cases": skipped_cases, "case_ids": [str(c) for c in cids]},
+        tenant_id=_effective_tenant(current_user),
     )
     db.add(run)
     await db.commit()
@@ -2447,7 +2523,11 @@ async def list_test_suites(
     db: AsyncSession = Depends(get_db),
 ):
     """测试套件列表"""
-    rows = (await db.execute(select(TestSuite).order_by(TestSuite.created_at.desc()))).scalars().all()
+    q = select(TestSuite)
+    cond = _tenant_where(TestSuite, current_user)
+    if cond is not None:
+        q = q.where(cond)
+    rows = (await db.execute(q.order_by(TestSuite.created_at.desc()))).scalars().all()
     return ApiResponse(data={"items": [_serialize_test_suite(r) for r in rows], "total": len(rows)})
 
 
@@ -2472,6 +2552,7 @@ async def create_test_suite(
         case_ids=[str(c) for c in case_ids],
         status=payload.get("status", "active"),
         created_by=uuid.UUID(current_user["user_id"]),
+        tenant_id=_effective_tenant(current_user),
     )
     db.add(suite)
     await db.commit()
@@ -2491,7 +2572,11 @@ async def update_test_suite(
         sid = uuid.UUID(suite_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 suite_id")
-    suite = (await db.execute(select(TestSuite).where(TestSuite.id == sid))).scalar_one_or_none()
+    suite_q = select(TestSuite).where(TestSuite.id == sid)
+    suite_cond = _tenant_where(TestSuite, current_user)
+    if suite_cond is not None:
+        suite_q = suite_q.where(suite_cond)
+    suite = (await db.execute(suite_q)).scalar_one_or_none()
     if not suite:
         raise HTTPException(status_code=404, detail="测试套件不存在")
     if "name" in payload:
@@ -2526,7 +2611,11 @@ async def delete_test_suite(
         sid = uuid.UUID(suite_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 suite_id")
-    suite = (await db.execute(select(TestSuite).where(TestSuite.id == sid))).scalar_one_or_none()
+    suite_q = select(TestSuite).where(TestSuite.id == sid)
+    suite_cond = _tenant_where(TestSuite, current_user)
+    if suite_cond is not None:
+        suite_q = suite_q.where(suite_cond)
+    suite = (await db.execute(suite_q)).scalar_one_or_none()
     if not suite:
         raise HTTPException(status_code=404, detail="测试套件不存在")
     await db.delete(suite)
@@ -2540,8 +2629,16 @@ async def list_test_baselines(
     db: AsyncSession = Depends(get_db),
 ):
     """版本基线列表（多基线并存，各自独立）"""
-    rows = (await db.execute(select(TestBaseLine).order_by(TestBaseLine.created_at.desc()))).scalars().all()
-    suites = {str(s.id): s for s in (await db.execute(select(TestSuite))).scalars().all()}
+    bl_q = select(TestBaseLine)
+    bl_cond = _tenant_where(TestBaseLine, current_user)
+    if bl_cond is not None:
+        bl_q = bl_q.where(bl_cond)
+    rows = (await db.execute(bl_q.order_by(TestBaseLine.created_at.desc()))).scalars().all()
+    suites_q = select(TestSuite)
+    suite_cond = _tenant_where(TestSuite, current_user)
+    if suite_cond is not None:
+        suites_q = suites_q.where(suite_cond)
+    suites = {str(s.id): s for s in (await db.execute(suites_q)).scalars().all()}
     return ApiResponse(data={
         "items": [
             _serialize_test_baseline(b, suites.get(str(b.suite_id)) and suites[str(b.suite_id)].name)
@@ -2572,6 +2669,7 @@ async def create_test_baseline(
         case_ids=[],
         status=payload.get("status", "active"),
         created_by=uuid.UUID(current_user["user_id"]),
+        tenant_id=_effective_tenant(current_user),
     )
     if payload.get("suite_id"):
         try:
@@ -2598,7 +2696,11 @@ async def update_test_baseline(
         bid = uuid.UUID(baseline_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 baseline_id")
-    bl = (await db.execute(select(TestBaseLine).where(TestBaseLine.id == bid))).scalar_one_or_none()
+    bl_q = select(TestBaseLine).where(TestBaseLine.id == bid)
+    bl_cond = _tenant_where(TestBaseLine, current_user)
+    if bl_cond is not None:
+        bl_q = bl_q.where(bl_cond)
+    bl = (await db.execute(bl_q)).scalar_one_or_none()
     if not bl:
         raise HTTPException(status_code=404, detail="版本基线不存在")
     if "name" in payload:
@@ -2637,7 +2739,11 @@ async def delete_test_baseline(
         bid = uuid.UUID(baseline_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 baseline_id")
-    bl = (await db.execute(select(TestBaseLine).where(TestBaseLine.id == bid))).scalar_one_or_none()
+    bl_q = select(TestBaseLine).where(TestBaseLine.id == bid)
+    bl_cond = _tenant_where(TestBaseLine, current_user)
+    if bl_cond is not None:
+        bl_q = bl_q.where(bl_cond)
+    bl = (await db.execute(bl_q)).scalar_one_or_none()
     if not bl:
         raise HTTPException(status_code=404, detail="版本基线不存在")
     await db.delete(bl)
@@ -2685,7 +2791,11 @@ async def execute_test_baseline(
         bid = uuid.UUID(baseline_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 baseline_id")
-    bl = (await db.execute(select(TestBaseLine).where(TestBaseLine.id == bid))).scalar_one_or_none()
+    bl_q = select(TestBaseLine).where(TestBaseLine.id == bid)
+    bl_cond = _tenant_where(TestBaseLine, current_user)
+    if bl_cond is not None:
+        bl_q = bl_q.where(bl_cond)
+    bl = (await db.execute(bl_q)).scalar_one_or_none()
     if not bl:
         raise HTTPException(status_code=404, detail="版本基线不存在")
 
@@ -2716,6 +2826,7 @@ async def execute_test_baseline(
             "case_ids": [str(c.id) for c in cases],
             "baseline_name": bl.name,
         },
+        tenant_id=_effective_tenant(current_user),
     )
     db.add(run)
     await db.commit()
@@ -5173,6 +5284,9 @@ async def list_chat_traces(
         et = _parse_iso_datetime(end_time)
         if et:
             conditions.append(ChatTrace.created_at <= et)
+    cond = _tenant_where(ChatTrace, current_user)
+    if cond is not None:
+        conditions.append(cond)
 
     # 按 trace_id 聚合的子查询
     # status 筛选：若有 status，则只返回包含该状态节点的 trace
@@ -5282,9 +5396,11 @@ async def get_chat_trace(
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 trace_id")
 
-    result = await db.execute(
-        select(ChatTrace).where(ChatTrace.trace_id == tid).order_by(ChatTrace.node_order.asc())
-    )
+    q = select(ChatTrace).where(ChatTrace.trace_id == tid)
+    cond = _tenant_where(ChatTrace, current_user)
+    if cond is not None:
+        q = q.where(cond)
+    result = await db.execute(q.order_by(ChatTrace.node_order.asc()))
     nodes = result.scalars().all()
     if not nodes:
         raise HTTPException(status_code=404, detail="追踪记录不存在")
@@ -5329,9 +5445,11 @@ async def get_chat_trace_nodes(
     except ValueError:
         raise HTTPException(status_code=400, detail="无效的 trace_id")
 
-    result = await db.execute(
-        select(ChatTrace).where(ChatTrace.trace_id == tid).order_by(ChatTrace.node_order.asc())
-    )
+    q = select(ChatTrace).where(ChatTrace.trace_id == tid)
+    cond = _tenant_where(ChatTrace, current_user)
+    if cond is not None:
+        q = q.where(cond)
+    result = await db.execute(q.order_by(ChatTrace.node_order.asc()))
     nodes = result.scalars().all()
     if not nodes:
         raise HTTPException(status_code=404, detail="追踪记录不存在")
@@ -5374,19 +5492,22 @@ async def diagnose_trace_node(
         raise HTTPException(status_code=400, detail="无效的 trace_id")
 
     # 查目标节点
-    target_result = await db.execute(
-        select(ChatTrace).where(
-            and_(ChatTrace.trace_id == tid, ChatTrace.node_name == node_name)
-        )
+    target_q = select(ChatTrace).where(
+        and_(ChatTrace.trace_id == tid, ChatTrace.node_name == node_name)
     )
+    cond = _tenant_where(ChatTrace, current_user)
+    if cond is not None:
+        target_q = target_q.where(cond)
+    target_result = await db.execute(target_q)
     target_node = target_result.scalar_one_or_none()
     if not target_node:
         raise HTTPException(status_code=404, detail=f"追踪记录中未找到节点: {node_name}")
 
     # 查所有节点（供 prompt 上下文）
-    all_nodes_result = await db.execute(
-        select(ChatTrace).where(ChatTrace.trace_id == tid).order_by(ChatTrace.node_order.asc())
-    )
+    all_nodes_q = select(ChatTrace).where(ChatTrace.trace_id == tid)
+    if cond is not None:
+        all_nodes_q = all_nodes_q.where(cond)
+    all_nodes_result = await db.execute(all_nodes_q.order_by(ChatTrace.node_order.asc()))
     all_nodes = all_nodes_result.scalars().all()
 
     # 构造诊断 prompt

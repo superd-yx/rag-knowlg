@@ -704,11 +704,15 @@ async def list_market_templates(
     """获取市场中已发布的 Agent 模板（Agent 市场页签）
 
     筛选条件：status='published' 且 visibility in ['marketplace','shared']
+    租户隔离：仅系统模板 + 同租户自定义模板可见（避免跨租户泄漏），与 /templates 保持一致。
     """
     query = select(AgentTemplate).where(
         AgentTemplate.status == "published",
         AgentTemplate.visibility.in_(["marketplace", "shared"]),
     )
+    tenant_filter = _get_tenant_filter(current_user.get("tenant_id"))
+    if tenant_filter is not None:
+        query = query.where(tenant_filter)
     if task_type:
         query = query.where(AgentTemplate.task_type == task_type)
     if keyword:

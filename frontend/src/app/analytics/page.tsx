@@ -1026,7 +1026,7 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number; m
       <Row gutter={[16, 16]}>
         <Col xs={24} sm={12} md={8} lg={6} xl={6}>
           <KpiStatCard
-            title="检索准确率"
+            title="检索命中率"
             tip="有引用来源的 assistant 消息数 / 全部 assistant 消息数，点击查看详情"
             value={overview?.quality?.hit_rate != null ? `${(overview.quality.hit_rate * 100).toFixed(1)}` : '--'}
             unit={overview?.quality?.hit_rate != null ? '%' : ''}
@@ -1034,7 +1034,7 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number; m
             deltaPct={trendDeltaPct(qualityTrend.map((it: any) => Math.round((it.hit_rate || 0) * 100)))}
             deltaLabel="较上月"
             color="var(--accent-teal)"
-            onClick={() => handleDrilldown('quality_hit_rate', '检索准确率明细')}
+            onClick={() => handleDrilldown('quality_hit_rate', '检索命中率明细')}
           />
         </Col>
         <Col xs={24} sm={12} md={8} lg={6} xl={6}>
@@ -1052,15 +1052,11 @@ const QualityAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number; m
         </Col>
         <Col xs={24} sm={12} md={8} lg={6} xl={6}>
           <KpiStatCard
-            title="溯源覆盖率"
-            tip="有引用来源的 assistant 消息占比，点击查看详情"
-            value={overview?.quality?.coverage_rate != null ? `${(overview.quality.coverage_rate * 100).toFixed(1)}` : '--'}
-            unit={overview?.quality?.coverage_rate != null ? '%' : ''}
-            spark={qualityTrend.map((it: any) => Math.round((it.hit_rate || 0) * 100))}
-            deltaPct={trendDeltaPct(qualityTrend.map((it: any) => Math.round((it.hit_rate || 0) * 100)))}
-            deltaLabel="较上月"
+            title="反馈覆盖率"
+            tip="有评分/反馈的 assistant 消息占比，衡量评估样本是否充足"
+            value={overview?.quality?.feedback_coverage != null ? `${(overview.quality.feedback_coverage * 100).toFixed(1)}` : '--'}
+            unit={overview?.quality?.feedback_coverage != null ? '%' : ''}
             color="var(--status-info)"
-            onClick={() => handleDrilldown('quality_coverage', '溯源覆盖率明细')}
           />
         </Col>
         <Col xs={24} sm={12} md={8} lg={6} xl={6}>

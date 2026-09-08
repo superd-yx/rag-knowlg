@@ -61,9 +61,11 @@ class HybridRetriever:
         if switched:
             return f'tenant_id == "{switched}"'
         role = user_context.get("role")
-        if role in ("super_admin", "admin"):
-            return None
         tenant_id = user_context.get("tenant_id")
+        # 租户隔离：仅平台级 super_admin（无归属租户）全局可见；admin 若归属某租户也按租户过滤，
+        # 防止租户级 admin 检索到其他租户（含默认租户）的向量内容
+        if role == "super_admin" and not tenant_id:
+            return None
         if not tenant_id:
             # 无租户的普通用户不返回任何向量结果（安全默认）
             return 'tenant_id == "__none__"'
@@ -77,9 +79,10 @@ class HybridRetriever:
         if switched:
             return {"tenant_id": switched}
         role = user_context.get("role")
-        if role in ("super_admin", "admin"):
-            return None
         tenant_id = user_context.get("tenant_id")
+        # 与 Milvus 同口径：平台级 super_admin 全局可见；归属租户的 admin/user 均按租户隔离
+        if role == "super_admin" and not tenant_id:
+            return None
         if not tenant_id:
             return {"tenant_id": "__none__"}
         return {"tenant_id": tenant_id}

@@ -57,6 +57,7 @@ class TestRun(Base):
     __tablename__ = "ops_test_runs"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
     scope: Mapped[str] = mapped_column(String(20), nullable=False)  # backend|frontend|all|test_cases
     baseline_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("ops_test_baselines.id"), nullable=True)
     triggered_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
@@ -85,6 +86,7 @@ class TestSuite(Base):
     __tablename__ = "ops_test_suites"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=True)
     module: Mapped[str] = mapped_column(String(50), nullable=True, default="general")
@@ -112,6 +114,7 @@ class TestBaseLine(Base):
     __tablename__ = "ops_test_baselines"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=True)
     suite_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("ops_test_suites.id"), nullable=True)
@@ -139,6 +142,7 @@ class TestCase(Base):
     __tablename__ = "ops_test_cases"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=True)
     type: Mapped[str] = mapped_column(String(20), nullable=False, default="functional")  # functional|integration|performance|security|smoke

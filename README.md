@@ -5,116 +5,183 @@
 ## 功能特性
 
 ### 智能对话
+
 - **SSE 流式问答**：首 token 快速返回，支持多轮对话
+
 - **附件问答**：上传文档（9 种格式：TXT/CSV/JSON/MD/PDF/DOCX/DOC/XLSX/XLS，单文件 ≤10MB）→ 服务端解析（截断 50000 字符）→ 作为独立上下文送入 LLM
+
 - **附件转知识库**：临时附件一键提交审批入库
-- **意图识别**：两级分类（规则匹配 <5ms + LLM 兜底 ~180ms），区分知识问答/闲聊/数据查询/计算推理
+
+- **意图识别**：两级分类（规则匹配 <5ms + LLM 兜底 \~180ms），区分知识问答/闲聊/数据查询/计算推理
+
 - **查询改写**：多轮对话场景自动改写 query，与 embedding 并行执行
+
 - **引用追溯**：展示 chunk 内容、相关度百分比、行号区间
+
 - **反馈机制**：点赞/点踩 + 意见收集
+
 - **热门问题**：Redis 缓存 6 个热门问题，管理员可手动修改（manual）或自动排序（auto）两种策略，运维配置中心可视化管理
+
 - **引用历史对话**：支持引用历史 user/assistant 消息作为上下文继续提问
+
 - **会话管理**：会话历史按时间分组（今天/昨天/7 天内/更早）、置顶/重命名/批量管理，新建会话按钮置顶展示
+
 - **技能调用**：对话搜索框输入 `/` 触发技能选择器，选择后输入框显示紫色技能块；支持 `/技能名 任务内容` 文本命令；有技能+知识条目或附件时允许空输入直接执行
+
 - **Agent 调用**：对话中可直接调用 Agent 市场模板执行多步骤任务（流式 SSE）
 
 ### RAG 检索引擎
+
 - **三路混合检索**：Milvus 向量检索 + Elasticsearch BM25 关键词检索 + Neo4j 知识图谱检索，并行执行
+
 - **RRF 融合**：Reciprocal Rank Fusion 合并多路召回（k=60，QA chunk 加权 boost=1.3）
+
 - **BGE-Reranker 重排序**：CPU CrossEncoder 精排，降级为关键词匹配
-- **阈值过滤**：relevance_score < 0.65 丢弃，抑制 LLM 幻觉
+
+- **阈值过滤**：relevance\_score < 0.65 丢弃，抑制 LLM 幻觉
+
 - **全链路降级**：任一检索路失败不阻塞主流程
-- **密级权限过滤**：检索时传入 user_context（KB 成员资格 Redis 缓存 5min），按密级过滤 chunk；super_admin 返回通配符跳过过滤；全过滤时返回专用兜底话术
-- **权限隔离缓存**：精确缓存/语义缓存/负缓存均含权限维度；super_admin/admin 共享 `role:admin` 缓存；普通用户按 KB 成员资格隔离（`role:user|kb:{hash}`）；权限过滤场景不写负缓存
+
+- **密级权限过滤**：检索时传入 user\_context（KB 成员资格 Redis 缓存 5min），按密级过滤 chunk；super\_admin 返回通配符跳过过滤；全过滤时返回专用兜底话术
+
+- **权限隔离缓存**：精确缓存/语义缓存/负缓存均含权限维度；super\_admin/admin 共享 `role:admin` 缓存；普通用户按 KB 成员资格隔离（`role:user|kb:{hash}`）；权限过滤场景不写负缓存
 
 ### 知识管理
+
 - **文档处理流水线**：上传 → 解析 → 切片 → BGE-M3 向量化 → Milvus/ES 双写（Celery 异步，全程幂等）
+
 - **QA 对自动生成**：7 个规则 Extractor（参数/定义/步骤/列表/因果/对比/条件型）+ LLM 兜底，无需人工标注
-- **知识库管理**：CRUD + 成员管理（kb_admin/kb_editor/kb_viewer 三角色）
+
+- **知识库管理**：CRUD + 成员管理（kb\_admin/kb\_editor/kb\_viewer 三角色）
+
 - **4 级密级管控**：public（外部公开）/ internal（内部公开）/ confidential（机密）/ secret（绝密）
-- **版本管理**：修改自动创建快照，支持差异对比（unified_diff）与回滚
+
+- **版本管理**：修改自动创建快照，支持差异对比（unified\_diff）与回滚
+
 - **批量上传**：单次最多 50 个文件，前端自动分批串行调用（2 分钟超时），实时显示进度与错误；支持跳过审批直接入库
+
 - **知识搜索**：支持按标题、内容模糊搜索，也支持直接输入条目 ID（UUID）精确查找；返回结果附带所属知识库名称
 
 ### 技能市场
+
 - **技能模板**：6 个系统预置模板（文档总结/知识问答/数据分析/流程引导/翻译/其他），支持自定义创建
+
 - **技能管理**：从模板创建或自定义技能，支持私有/共享/市场三种可见范围，绑定知识库与 RAG 开关
+
 - **技能执行**：Jinja2 模板渲染 prompt，支持附件文本和知识条目内容作为上下文段注入；执行历史可追溯
+
 - **对话集成**：智能对话搜索框输入 `/` 触发技能选择器；输入 `#` 引用知识条目；技能+知识条目+附件可组合使用
+
 - **参数化调用**：技能 prompt 模板支持参数化，UI 表单动态生成输入项
 
 ### Agent 市场
+
 - **Agent 模板**：模板 CRUD、市场发布/下架、复制、评分与收藏
+
 - **任务类型**：可配置任务类型（含编排），用于 Agent 自动规划
+
 - **成员管理**：模板成员角色（owner/admin > read/modify/execute），支持全局管理员
+
 - **自动规划**：输入任务自动拆解为多步骤执行计划（auto-plan）
+
 - **执行引擎**：流式 SSE 执行、步骤级进度与取消/重试、会话对比（多方案并行）
+
 - **定时调度**：Agent 定时任务（schedules）与运行统计
 
 ### 审批工作流
+
 - **多级审批**：初审 → 复审 → 发布，支持自定义工作流
+
 - **转审 / 撤回**：审批人转交他人处理，提交人主动撤回
+
 - **自动四项检查**：敏感词检测 / 质量评分 / 格式校验 / 合规检查
+
 - **异步联动**：审批通过自动触发向量化 + 知识图谱构建
 
 ### 答案缓存
-- **精确缓存**：Redis SHA256(query+fingerprint+permission_key)，O(1) 查找，知识库变更自动失效
+
+- **精确缓存**：Redis SHA256(query+fingerprint+permission\_key)，O(1) 查找，知识库变更自动失效
+
 - **语义缓存**：pgvector KNN 余弦相似度 ≥0.95，租户级阈值可配置
+
 - **负缓存**：RAG 召回为空时标记，抑制热点 miss 雪崩
+
 - **附件/引用查询跳过缓存**：带附件或引用历史消息的查询完全跳过缓存（精确/语义/负缓存），直接走 RAG 检索
+
 - **权限隔离**：缓存键含权限维度，不同权限用户查询同一问题隔离缓存
 
 ### 全局搜索与通知
+
 - **全局搜索**：统一检索知识库/技能/Agent/审批等模块，聚合结果展示
+
 - **通知中心**：未读数徽标、已读/全部已读、审批类通知实时推送（含审批 ID/类型/知识条目 ID）
 
 ### 运维管控
+
 - **监控总览**：系统监控（overview/system/resources）、服务状态与服务日志、拓扑图、Grafana 仪表盘入口、AI 诊断报告
+
 - **监控面板**：自定义监控面板（monitor-panels CRUD），图表可视化
+
 - **事件管理**：事件（incidents）创建/更新/关闭、时间线、统计
+
 - **告警中心**：告警列表/详情/手动消除、告警历史、测试告警
+
 - **日志搜索**：服务日志检索（logs/search）
+
 - **CI/CD 流水线**：构建记录查看/重跑、部署触发、部署历史
+
 - **自动化测试**：触发 pytest/vitest、通过率趋势、测试用例管理（CRUD + 批量执行 + 导入导出）
+
 - **审计日志**：双写 DB + Redis pubsub 实时推送，4 类异常检测（失败率突增/IP集中/频率突增/非工作时间），操作回放，合规报表，日志留存与归档（retention/archive）
+
 - **链路追踪**：13 节点链路（会话校验/意图识别/缓存查询/查询改写/embedding/三路检索/重排/RAG汇总/LLM生成/持久化），流程图可视化 + 失败节点 AI 诊断
+
 - **配置中心**：监控配置、流水线配置、Prompt 配置（编辑/预览/重置）
-- **备份管理**：PostgreSQL 全量备份（plain SQL 或压缩快照 `-F c`）、MinIO 对象存储备份（tar.gz）、手动/定时备份（可配置时间与周期）、备份进度与耗时、备份保留策略；支持一键恢复（pg_restore/psql、MinIO 回传），恢复后可重建 Milvus/ES 向量与 Neo4j 知识图谱
+
+- **备份管理**：PostgreSQL 全量备份（plain SQL 或压缩快照 `-F c`）、MinIO 对象存储备份（tar.gz）、手动/定时备份（可配置时间与周期）、备份进度与耗时、备份保留策略；支持一键恢复（pg\_restore/psql、MinIO 回传），恢复后可重建 Milvus/ES 向量与 Neo4j 知识图谱
 
 ### 安全合规
-- **JWT + RBAC**：7 角色（super_admin/admin/knowledge_manager/approver/editor/viewer/api_user）× 15 权限码
+
+- **JWT + RBAC**：7 角色（super\_admin/admin/knowledge\_manager/approver/editor/viewer/api\_user）× 15 权限码
+
 - **多认证方式**：MFA（TOTP）/ SSO（SAML）/ LDAP/AD，登录锁定（5 次失败锁 15 分钟）
+
 - **字段级加密**：AES-256-GCM 加密敏感字段，失败降级
+
 - **敏感数据脱敏**：自动识别脱敏手机/身份证/邮箱/银行卡
-- **租户隔离**：数据层 tenant_id 过滤，语义缓存严格租户隔离
+
+- **租户隔离**：数据层 tenant\_id 过滤，语义缓存严格租户隔离
+
 - **限流**：滑动窗口，按路径前缀差异化配置
 
 ## 技术栈
 
-| 层级 | 技术 |
-|------|------|
-| 后端框架 | Python FastAPI + SQLAlchemy 2.0 (async) + Pydantic v2 |
-| 前端框架 | Next.js 14 (App Router) + React 18 + Ant Design 5 + Zustand |
-| LLM | Qwen2.5-1.5B（Q4 量化，Ollama 部署）+ LangChain |
-| Embedding | BGE-M3（CPU，1024 维）|
-| Reranker | BGE-Reranker-Base（CPU CrossEncoder）|
-| 向量数据库 | Milvus 2.4（IVF_FLAT + L2）|
-| 搜索引擎 | Elasticsearch 8.12（ik_max_word / ik_smart 中文分词）|
-| 知识图谱 | Neo4j 5.20（Community + APOC）|
-| 关系数据库 | PostgreSQL 16 + pgvector |
-| 缓存 | Redis 7 |
-| 对象存储 | MinIO |
-| 异步任务 | Celery + Redis（document/embedding/analytics 队列，含定时任务）|
-| 监控 | Prometheus + Grafana + Alertmanager |
-| 部署 | Docker Compose（15+ 服务，Nginx 反向代理）|
-| 认证 | JWT + RBAC + MFA + SSO/SAML + LDAP |
+| 层级        | 技术                                                          |
+| --------- | ----------------------------------------------------------- |
+| 后端框架      | Python FastAPI + SQLAlchemy 2.0 (async) + Pydantic v2       |
+| 前端框架      | Next.js 14 (App Router) + React 18 + Ant Design 5 + Zustand |
+| LLM       | Qwen2.5-1.5B（Q4 量化，Ollama 部署）+ LangChain                    |
+| Embedding | BGE-M3（CPU，1024 维）                                          |
+| Reranker  | BGE-Reranker-Base（CPU CrossEncoder）                         |
+| 向量数据库     | Milvus 2.4（IVF\_FLAT + L2）                                  |
+| 搜索引擎      | Elasticsearch 8.12（ik\_max\_word / ik\_smart 中文分词）          |
+| 知识图谱      | Neo4j 5.20（Community + APOC）                                |
+| 关系数据库     | PostgreSQL 16 + pgvector                                    |
+| 缓存        | Redis 7                                                     |
+| 对象存储      | MinIO                                                       |
+| 异步任务      | Celery + Redis（document/embedding/analytics 队列，含定时任务）       |
+| 监控        | Prometheus + Grafana + Alertmanager                         |
+| 部署        | Docker Compose（15+ 服务，Nginx 反向代理）                           |
+| 认证        | JWT + RBAC + MFA + SSO/SAML + LDAP                          |
 
 ## 快速开始
 
 ### 环境要求
 
 - Python 3.11+
+
 - Node.js 18+
+
 - Docker & Docker Compose（完整部署模式）
 
 ### 方式一：Docker 完整部署（推荐）
@@ -179,8 +246,8 @@ npm run dev
 
 ## 默认账号
 
-| 角色 | 用户名 | 密码 |
-|------|--------|------|
+| 角色    | 用户名   | 密码       |
+| ----- | ----- | -------- |
 | 超级管理员 | admin | admin123 |
 
 ## 项目结构
@@ -269,3 +336,4 @@ rag-knowlg/
 3. 注塑成型工艺参数标准
 4. 设备故障诊断与维修流程
 5. 企业安全生产规范
+

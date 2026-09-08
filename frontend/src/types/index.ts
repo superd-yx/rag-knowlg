@@ -318,6 +318,7 @@ export interface AnalyticsOverview {
     avg_ttft_ms: number;
     adoption_rate?: number;
     coverage_rate?: number;
+    feedback_coverage?: number;
     hallucination_rate?: number | null;
     satisfaction_score?: number;
     quality_radar?: Array<{ dim: string; value: number }>;

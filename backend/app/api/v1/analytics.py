@@ -391,6 +391,7 @@ async def get_overview(
             "avg_ttft_ms": avg_ttft,
             "adoption_rate": accuracy_rate,      # 采纳率=有帮助反馈占比（同准确率）
             "coverage_rate": hit_rate,           # 溯源覆盖率=有来源 assistant 消息占比（同命中率）
+            "feedback_coverage": round(total_feedback / assistant_total, 4) if assistant_total > 0 else 0,  # 反馈覆盖率=有反馈的 assistant 消息占比（评估样本充足度）
             "hallucination_rate": round(1 - hit_rate, 4),  # 幻觉率=无引用来源的 assistant 消息占比（近似评估）
             "satisfaction_score": satisfaction_score,  # 满意度分制（0-5）
             # 质量雷达五维（0-100，可解释映射，均基于真实统计）
