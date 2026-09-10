@@ -31,11 +31,12 @@ const rangeToParams = (range: TimeRange) => ({
 });
 
 /** 将字节数格式化为人类可读的 KB/MB/GB */
-const formatBytes = (bytes: number): string => {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(2)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+const formatBytes = (bytes: number, precision = 2): string => {
+  if (!Number.isFinite(bytes)) return '-';
+  if (bytes < 1024) return `${bytes.toFixed(precision)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(precision)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(precision)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(precision)} GB`;
 };
 
 const EmptyChart: React.FC<{ text?: string }> = ({ text = '本周期暂无数据' }) => (
@@ -1419,6 +1420,15 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number; man
     memory_trend: Array<{ value: number }>;
     disk_trend: Array<{ value: number }>;
     network_trend: Array<{ value: number }>;
+    gpu_trend: Array<{ value: number }>;
+  } | null>(null);
+  // 资源当前使用量（进度条 + used/total 展示），随 15s 静默轮询刷新
+  const [resourceCurrent, setResourceCurrent] = useState<{
+    cpu?: { pct: number | null; used?: string; total?: string };
+    memory?: { pct: number | null; used?: string; total?: string };
+    disk?: { pct: number | null; used?: string; total?: string };
+    network?: { pct: number | null; used?: string; total?: string };
+    gpu?: { pct: number | null; used?: string; total?: string };
   } | null>(null);
   const [opsDist, setOpsDist] = useState<{
     service_dist: Array<{ service: string; count: number }>;
@@ -1440,12 +1450,25 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number; man
         setOverview(ov.data.data);
         setSystemMetrics(sys.data?.data || null);
         setResourceMetrics(res.data?.data || null);
+        setResourceCurrent(res.data?.data?.current || null);
         setOpsDist(dist.data?.data || null);
       } catch { message.error('看板数据加载失败，请刷新重试'); } finally {
         setLoading(false);
       }
     };
     load();
+    // 资源使用率 15s 静默轮询：GPU 利用率/显存随负载动态刷新，不触发全页 loading
+    const timer = setInterval(async () => {
+      try {
+        const res = await opsApi.getResourceMetrics({ hours });
+        const data = res.data?.data;
+        if (data) {
+          setResourceMetrics(data);
+          setResourceCurrent(data.current || null);
+        }
+      } catch { /* 静默，下次轮询重试 */ }
+    }, 15000);
+    return () => clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeParams.start_date, timeParams.end_date, refreshKey]);
 
@@ -1581,8 +1604,8 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number; man
 
       <Row gutter={[16, 16]} style={{ marginTop: 16 }}>
         <Col span={24}>
-          <Card title={<StatisticTitle title="资源使用率" tip={'CPU / 内存 / 磁盘 / 网络 最近 ' + hours + ' 小时末点值（来自 /ops/monitoring/resources）'} />}>
-            <ResourceUsage resourceMetrics={resourceMetrics} />
+          <Card title={<StatisticTitle title="资源使用率" tip={'CPU / 内存 / 磁盘 / 网络 / GPU 最近 ' + hours + ' 小时末点值（来自 /ops/monitoring/resources，15s 自动刷新）'} />}>
+            <ResourceUsage resourceMetrics={resourceMetrics} resourceCurrent={resourceCurrent} />
           </Card>
         </Col>
       </Row>
@@ -1591,7 +1614,16 @@ const SystemMonitorTab: React.FC<{ timeRange: TimeRange; refreshKey: number; man
 };
 
 // ==================== Tab 5.5: 资源使用率 ====================
-const ResourceUsage: React.FC<{ resourceMetrics: Record<string, Array<{ value: number }>> | null }> = ({ resourceMetrics }) => {
+const ResourceUsage: React.FC<{
+  resourceMetrics: Record<string, Array<{ value: number }>> | null;
+  resourceCurrent: {
+    cpu?: { pct: number | null; used?: string; total?: string };
+    memory?: { pct: number | null; used?: string; total?: string };
+    disk?: { pct: number | null; used?: string; total?: string };
+    network?: { pct: number | null; used?: string; total?: string };
+    gpu?: { pct: number | null; used?: string; total?: string };
+  } | null;
+}> = ({ resourceMetrics, resourceCurrent }) => {
   const last = (k: string): number | null => {
     const arr = resourceMetrics?.[k];
     if (!arr || arr.length === 0) return null;
@@ -1601,14 +1633,20 @@ const ResourceUsage: React.FC<{ resourceMetrics: Record<string, Array<{ value: n
   const mem = last('memory_trend');
   const disk = last('disk_trend');
   const net = last('network_trend');
+  const gpu = last('gpu_trend');
   // disk_trend 为 0~1 比例 → 直接转百分数；cpu 为容器 CPU 秒速率 → 单核占比近似（上限 100%）
   const cpuPct = cpu != null ? Math.min(100, Math.round(cpu * 100)) : null;
   const diskPct = disk != null ? Math.min(100, Math.round(disk * 100)) : null;
+  const gpuPct = gpu != null ? Math.min(100, Math.round(gpu)) : null;
+  const gpuMem = resourceCurrent?.gpu?.used && resourceCurrent.gpu.total
+    ? `${resourceCurrent.gpu.used} / ${resourceCurrent.gpu.total}`
+    : null;
   const items = [
     { label: 'CPU 使用率', pct: cpuPct },
     { label: '磁盘使用率', pct: diskPct },
     { label: '内存用量', pct: null, raw: mem != null ? formatBytes(mem) : null },
-    { label: '网络吞吐', pct: null, raw: net != null ? `${formatBytes(net)}/s` : null },
+    { label: '网络吞吐', pct: null, raw: net != null ? `${formatBytes(net, 5)}/s` : null },
+    { label: 'GPU 使用率', pct: gpuPct, sub: gpuMem },
   ];
   return (
     <Row gutter={16}>
@@ -1616,11 +1654,14 @@ const ResourceUsage: React.FC<{ resourceMetrics: Record<string, Array<{ value: n
         const pct = it.pct;
         const status = pct == null ? undefined : pct > 70 ? 'exception' : pct > 50 ? 'active' : 'success';
         return (
-          <Col span={6} key={it.label}>
+          <Col xs={12} md={4} key={it.label}>
             <div style={{ background: 'var(--accent-primary-soft, #F3F5F9)', borderRadius: 8, padding: '12px 16px' }}>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>{it.label}</div>
               {pct != null
-                ? <Progress percent={pct} size="small" status={status} />
+                ? <>
+                    <Progress percent={pct} size="small" status={status} />
+                    {it.sub != null && <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 6 }}>显存 {it.sub}</div>}
+                  </>
                 : it.raw != null
                   ? <div style={{ fontSize: 18, fontWeight: 600 }}>{it.raw}</div>
                   : <div style={{ color: '#999', fontSize: 13 }}>暂无数据</div>}

@@ -149,8 +149,11 @@ from app.api.v1.analytics import router as analytics_router
 from app.api.v1.approval import router as approval_router
 from app.api.v1.auth import router as auth_router
 from app.api.v1.chat import router as chat_router
+from app.api.v1.governance import graph_router as governance_graph_router
+from app.api.v1.governance import router as governance_router
 from app.api.v1.knowledge import router as knowledge_router
 from app.api.v1.notification import router as notification_router
+from app.api.v1.open_api import router as open_api_router
 from app.api.v1.ops import router as ops_router
 from app.api.v1.search import router as search_router
 from app.api.v1.skill import router as skill_router
@@ -159,6 +162,8 @@ app.include_router(auth_router, prefix="/api/v1/auth", tags=["认证"])
 app.include_router(knowledge_router, prefix="/api/v1/knowledge", tags=["知识库"])
 app.include_router(chat_router, prefix="/api/v1/chat", tags=["对话"])
 app.include_router(approval_router, prefix="/api/v1/approval", tags=["审批"])
+app.include_router(governance_router, prefix="/api/v1/governance", tags=["治理合规"])
+app.include_router(governance_graph_router, prefix="/api/v1/knowledge/graph", tags=["治理合规-图谱探查"])
 app.include_router(analytics_router, prefix="/api/v1/analytics", tags=["数据分析"])
 app.include_router(admin_router, prefix="/api/v1/admin", tags=["管理"])
 app.include_router(ops_router, prefix="/api/v1/ops", tags=["运维管控"])
@@ -166,6 +171,15 @@ app.include_router(skill_router, prefix="/api/v1/skill", tags=["技能市场"])
 app.include_router(agent_router, prefix="/api/v1/agent", tags=["Agent"])
 app.include_router(search_router, prefix="/api/v1/search", tags=["搜索"])
 app.include_router(notification_router, prefix="/api/v1", tags=["通知"])
+app.include_router(open_api_router, prefix="/api/v1/open", tags=["开放API"])
+
+# Task 17 (P2-11): MCP Server SSE 挂载（mcp 未安装时跳过，不影响主应用）
+try:
+    from app.mcp.server import get_mcp_app
+
+    app.mount("/mcp", get_mcp_app(), name="mcp")
+except Exception as e:  # noqa: BLE001
+    logger.warning(f"[main] MCP Server 未挂载（依赖缺失或初始化失败）: {e}")
 
 # 头像等上传资源的静态服务（确保目录存在）
 _avatar_dir = os.path.join(os.getcwd(), "data", "avatars")

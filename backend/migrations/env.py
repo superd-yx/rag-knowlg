@@ -17,6 +17,8 @@ from app.models import user, knowledge, chat, approval, analytics, skill  # noqa
 from app.models import tenant_config  # noqa: F401  多租户配置/配额
 from app.models import system_config  # noqa: F401  全局系统配置
 from app.models import department  # noqa: F401  部门组织
+from app.models import pipeline  # noqa: F401  P1-06 知识加工流水线
+from app.models import governance  # noqa: F401  P1-13 数据治理中台
 
 config = context.config
 

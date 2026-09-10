@@ -17,7 +17,7 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import get_current_user
 from app.metrics import approval_pending_count
-from app.models.analytics import TrackingEvent
+from app.models.analytics import QARecord, TrackingEvent
 from app.models.approval import ApprovalRequest, ApprovalWorkflow
 from app.models.chat import ChatFeedback, ChatMessage, ChatSession
 from app.models.knowledge import DocumentChunk, KnowledgeBase, KnowledgeItem
@@ -2835,4 +2835,244 @@ async def download_weekly_report(
         str(fpath),
         media_type=media_map.get(report.format, "application/octet-stream"),
         filename=fpath.name,
+    )
+
+
+# ==================== P0-04: 问答级推理链审计 ====================
+
+def _qa_record_to_dict(rec) -> dict:
+    """QARecord → API dict（列表与详情共用）"""
+    return {
+        "id": str(rec.id),
+        "tenant_id": str(rec.tenant_id) if rec.tenant_id else None,
+        "user_id": str(rec.user_id) if rec.user_id else None,
+        "user_name": rec.user_name,
+        "session_id": str(rec.session_id) if rec.session_id else None,
+        "message_id": str(rec.message_id) if rec.message_id else None,
+        "question": rec.question,
+        "intent_route": rec.intent_route,
+        "hit_documents": rec.hit_documents or [],
+        "hit_chunks": rec.hit_chunks or [],
+        "answer": rec.answer,
+        "citations": rec.citations or [],
+        "chain_trace": rec.chain_trace or {},
+        "feedback": rec.feedback,
+        "retention_hold": rec.retention_hold,
+        "retention_until": to_utc_iso(rec.retention_until),
+        "created_at": to_utc_iso(rec.created_at),
+    }
+
+
+@router.get("/qa-records", response_model=ApiResponse)
+async def list_qa_records(
+    user_id: str | None = Query(None, description="按提问人 user_id 过滤"),
+    start_date: str | None = Query(None, description="YYYY-MM-DD（起始）"),
+    end_date: str | None = Query(None, description="YYYY-MM-DD（截止）"),
+    keyword: str | None = Query(None, description="问题/答案关键词过滤"),
+    page: int = Query(1, ge=1, description="页码（从 1 起）"),
+    page_size: int = Query(20, ge=1, le=100, description="每页条数"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """P0-04 问答级推理链审计：列表（支持 user/租户/时间/关键词过滤）
+
+    鉴权复用现有 analytics 模式（get_current_user + 租户作用域 _tenant_or_empty）。
+    权限隔离：仅 super_admin/admin 可查看当前租户下全部用户记录；
+    其他角色强制仅查看自己提问的记录（忽略传入的 user_id，防越权枚举他人问答）。
+    返回每条记录的问题/提问人/意图路由/命中文档(版本)/时间，供前端审计追溯页使用。
+    """
+    where = []
+    # 权限隔离：非系统管理员只能查看自己提问的记录（证据链/审计追溯列表共用）
+    is_admin = current_user.get("role") in ("super_admin", "admin")
+    if user_id and is_admin:
+        try:
+            where.append(QARecord.user_id == uuid.UUID(user_id))
+        except (ValueError, TypeError, AttributeError):
+            pass
+    elif not is_admin and current_user.get("user_id"):
+        where.append(QARecord.user_id == uuid.UUID(current_user["user_id"]))
+    if start_date or end_date:
+        since, until = _compute_range(days=30, start_date=start_date, end_date=end_date)
+        if since is not None:
+            where.append(QARecord.created_at >= since)
+        if until is not None:
+            where.append(QARecord.created_at <= until)
+    if keyword:
+        kw = f"%{keyword}%"
+        where.append(or_(
+            QARecord.question.ilike(kw),
+            QARecord.answer.ilike(kw),
+            QARecord.user_name.ilike(kw),
+        ))
+
+    query = _tenant_or_empty(select(QARecord), QARecord.tenant_id, current_user)
+    if where:
+        query = query.where(*where)
+
+    total = (await db.execute(select(func.count()).select_from(query.subquery()))).scalar() or 0
+    rows = (
+        await db.execute(
+            query.order_by(QARecord.created_at.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+    ).scalars().all()
+
+    return ApiResponse(data={
+        "items": [_qa_record_to_dict(r) for r in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    })
+
+
+@router.get("/qa-records/{record_id}", response_model=ApiResponse)
+async def get_qa_record(
+    record_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """P0-04 问答级推理链审计：详情（完整回溯链路）
+
+    返回完整记录：提问人 → 问题 → 意图路由 → 命中文档(版本) → 命中段落(高亮行号)
+    → 答案 → 证据链引用 → chain_trace（检索/推理全链路）。
+    """
+    try:
+        rid = uuid.UUID(record_id)
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=404, detail="记录不存在")
+
+    query = _tenant_or_empty(
+        select(QARecord).where(QARecord.id == rid),
+        QARecord.tenant_id,
+        current_user,
+    )
+    # 权限隔离：非系统管理员仅可查看自己提问的记录
+    if current_user.get("role") not in ("super_admin", "admin") and current_user.get("user_id"):
+        query = query.where(QARecord.user_id == uuid.UUID(current_user["user_id"]))
+    rec = (await db.execute(query)).scalar_one_or_none()
+    if rec is None:
+        raise HTTPException(status_code=404, detail="记录不存在")
+
+    return ApiResponse(data=_qa_record_to_dict(rec))
+
+
+# ==================== P2-10 (Task 16): 知识库健康度仪表盘 ====================
+@router.get("/kb-health", response_model=ApiResponse)
+async def kb_health(
+    days: int = Query(30, ge=1, le=365, description="反馈/问答统计窗口（天）"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """知识库健康度仪表盘（P2-10 效果量化运营闭环）
+
+    KPI：
+    - knowledge：知识总量 / 已过期 / 生效中（过期率）
+    - feedback：反馈总数 / 满意度 / 四类问题占比（缺失/检索失败/生成错误/权限，Task 16 自动归类）
+    - quality：问答命中率（有命中文档）/ 平均生成时延 / 问答总量（窗口内）
+    """
+    now = datetime.utcnow()
+    since = now - timedelta(days=days)
+
+    # ---- 知识资产（通过 KnowledgeBase 关联租户过滤） ----
+    item_q = (
+        select(KnowledgeItem)
+        .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+    )
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        item_q = item_q.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        item_q = item_q.where(False)
+
+    total_items = (await db.execute(select(func.count()).select_from(item_q.subquery()))).scalar() or 0
+    expired = (await db.execute(
+        select(func.count()).select_from(
+            item_q.where(
+                KnowledgeItem.expire_at.isnot(None),
+                KnowledgeItem.expire_at < now,
+            ).subquery()
+        )
+    )).scalar() or 0
+    active_items = (await db.execute(
+        select(func.count()).select_from(
+            item_q.where(
+                KnowledgeItem.expire_at.is_(None) | (KnowledgeItem.expire_at >= now),
+                KnowledgeItem.effective_at.is_(None) | (KnowledgeItem.effective_at <= now),
+            ).subquery()
+        )
+    )).scalar() or 0
+
+    # ---- 反馈聚合（窗口内，按消息所属会话租户过滤） ----
+    fb_q = (
+        select(ChatFeedback)
+        .join(ChatMessage, ChatFeedback.message_id == ChatMessage.id)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(ChatFeedback.created_at >= since)
+    )
+    fb_q = _tenant_or_empty(fb_q, ChatSession.tenant_id, current_user)
+    feedbacks = (await db.execute(fb_q)).scalars().all()
+    total_feedback = len(feedbacks)
+    satisfied = sum(1 for f in feedbacks if f.is_helpful is True or (f.rating or 0) >= 4)
+    category_counts = {"missing": 0, "retrieval_failed": 0, "generation_error": 0, "permission": 0, "unclassified": 0}
+    for f in feedbacks:
+        cat = f.category
+        if cat and cat in category_counts:
+            category_counts[cat] += 1
+        else:
+            category_counts["unclassified"] += 1
+    # 未归类反馈：触发一次同步归类（轻量，批量 >50 时交给 Celery 定时任务）
+    if category_counts["unclassified"] > 0:
+        try:
+            from app.workers.feedback_task import classify_single
+
+            msg_ids = {f.message_id for f in feedbacks if not f.category}
+            msgs = {
+                m.id: m
+                for m in (await db.execute(select(ChatMessage).where(ChatMessage.id.in_(msg_ids)))).scalars()
+            }
+            for f in feedbacks:
+                if not f.category:
+                    f.category = classify_single(f, msgs.get(f.message_id), None)
+            await db.commit()
+            category_counts = {k: 0 for k in category_counts}
+            for f in feedbacks:
+                cat = f.category or "unclassified"
+                category_counts[cat] = category_counts.get(cat, 0) + 1
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---- 问答质量（窗口内 QARecord） ----
+    qa_q = _tenant_or_empty(
+        select(QARecord).where(QARecord.created_at >= since),
+        QARecord.tenant_id,
+        current_user,
+    )
+    qa_records = (await db.execute(qa_q)).scalars().all()
+    total_qa = len(qa_records)
+    hit_qa = sum(1 for r in qa_records if r.hit_documents)
+    latency_ms_list = [r.chain_trace.get("generation", {}).get("duration_ms") if isinstance(r.chain_trace, dict) else None for r in qa_records]
+    latency_ms = [v for v in latency_ms_list if isinstance(v, (int, float))]
+    avg_latency_ms = round(sum(latency_ms) / len(latency_ms)) if latency_ms else None
+
+    return ApiResponse(
+        data={
+            "knowledge": {
+                "total_items": total_items,
+                "expired_items": expired,
+                "active_items": active_items,
+                "expiry_rate": round(expired / total_items, 4) if total_items else 0,
+            },
+            "feedback": {
+                "total": total_feedback,
+                "satisfaction_rate": round(satisfied / total_feedback, 4) if total_feedback else 0,
+                "categories": category_counts,
+            },
+            "quality": {
+                "total_qa": total_qa,
+                "hit_rate": round(hit_qa / total_qa, 4) if total_qa else 0,
+                "avg_latency_ms": avg_latency_ms,
+            },
+            "window_days": days,
+        }
     )

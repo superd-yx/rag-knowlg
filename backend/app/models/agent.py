@@ -321,3 +321,36 @@ class AgentFavorite(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     template: Mapped["AgentTemplate"] = relationship(back_populates="favorites")
+
+
+class AgentAction(Base):
+    """P2-18 (Task 19) Agentic 行动记录：检索→生成→申请执行→审批→回写 闭环
+
+    status 状态机：pending → approved → executed | failed
+                    └── rejected
+    - proposed_action: 行动建议文本（含目标/操作/预期结果）
+    - executed_result: 执行结果摘要（回写内容/影响范围）
+    - 全链路经 AuditLog 审计（action=agent.action.apply/approve/execute）
+    """
+    __tablename__ = "agent_actions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    session_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    message_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    # v12 A-1：串联问答级审计（P0-04 QARecord），支撑"对话→审批→行动→回写"全链路追溯
+    qa_record_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("qa_records.id"), nullable=True, index=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False, index=True)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    proposed_action: Mapped[str] = mapped_column(Text, nullable=False)
+    action_type: Mapped[str] = mapped_column(String(30), default="knowledge_writeback", nullable=False)
+    context: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False, index=True)
+    approver_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    executed_result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())

@@ -45,6 +45,10 @@ from app.schemas import (
     ChatSessionUpdate,
 )
 
+# P1-08: 活数据检索（Text-to-SQL）
+from app.rag import text_to_sql
+from app.rag.data_source_engine import data_source_engine
+
 router = APIRouter()
 
 # 技能命令正则：/skill_name input_text
@@ -90,6 +94,8 @@ class _TraceCollector:
         self.user_id = user_id
         self.user_query: str | None = None  # 由 send_message 设置（用户原始问题）
         self.intent: str | None = None      # 由 send_message 设置（意图识别结果）
+        # P0-03: 完整检索/推理链 JSON（由 send_message 设置，仅写在 rag_retrieval 节点上）
+        self.chain_trace: dict | None = None
         self.records: list[dict] = []
         self._node_map = {name: (label, order) for name, label, order in self.NODE_DEFINITIONS}
 
@@ -132,10 +138,132 @@ class _TraceCollector:
                 for rec in self.records:
                     if message_id is not None:
                         rec["message_id"] = message_id
+                    # P0-03: 检索/推理链仅写在 rag_retrieval 汇总节点上，避免全量复制
+                    if rec.get("node_name") == "rag_retrieval" and self.chain_trace is not None:
+                        rec["chain_trace"] = self.chain_trace
                     db.add(ChatTrace(**rec))
                 await db.commit()
         except Exception as e:
             logger.warning(f"[trace] 写入 chat_traces 失败: {e}")
+
+
+# ==================== P0-04: 问答级推理链审计（QARecord） ====================
+
+def _minimal_chain_trace(question: str, route: str) -> dict:
+    """构造最小检索链结构（缓存命中/负缓存/闲聊等未走 RAG 检索的路径）
+
+    结构对齐 retriever.chain_trace：{question, route, recall, fusion, rerank, generation}
+    """
+    return {
+        "question": question,
+        "route": route,
+        "recall": [],
+        "fusion": None,
+        "rerank": {"enabled": False, "count": 0, "status": "skipped"},
+        "generation": None,
+    }
+
+
+def _build_qa_record_payload(
+    *,
+    session_id: uuid.UUID | None,
+    message_id: uuid.UUID | str | None,
+    tenant_id: uuid.UUID | str | None,
+    user_id: uuid.UUID | str | None,
+    question: str,
+    intent_route: str | None,
+    answer: str | None,
+    sources: list,
+    chain_trace: dict | None,
+) -> dict:
+    """P0-04: 从一次对话回答的上下文构建 QARecord 落库 payload
+
+    完整链路：提问人 → 问题 → 意图路由 → 命中文档(版本) → 命中段落 → 答案 → 证据链引用 → chain_trace
+    - hit_chunks:   命中段落（含原文摘要/高亮行号/来源/相关度）
+    - hit_documents:按 (item_id, title) 去重后的命中文档（含当前版本）
+    - citations:    证据链引用（供前端引用列表/审计追溯）
+    """
+    def _to_uuid(v) -> uuid.UUID | None:
+        if v is None:
+            return None
+        try:
+            return uuid.UUID(str(v))
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+    hit_chunks = []
+    hit_documents = []
+    citations = []
+    seen_docs: set[tuple] = set()
+    for s in sources or []:
+        if not isinstance(s, dict):
+            continue
+        hit_chunks.append({
+            "chunk_id": s.get("chunk_id"),
+            "paragraph": (s.get("content") or "")[:500],  # 内容摘要（原文快照截断）
+            "start_line": s.get("start_line"),
+            "end_line": s.get("end_line"),
+            "source": s.get("source", "document"),
+            "relevance_score": s.get("relevance_score"),
+        })
+        citations.append({
+            "chunk_id": s.get("chunk_id"),
+            "title": s.get("title"),
+            "start_line": s.get("start_line"),
+            "end_line": s.get("end_line"),
+            "source": s.get("source", "document"),
+            "relevance_score": s.get("relevance_score"),
+            "version": s.get("version"),
+        })
+        doc_key = (str(s.get("item_id") or ""), str(s.get("title") or ""))
+        if doc_key in seen_docs:
+            continue
+        seen_docs.add(doc_key)
+        hit_documents.append({
+            "item_id": s.get("item_id"),
+            "title": s.get("title"),
+            "version": s.get("version"),
+        })
+
+    return {
+        "tenant_id": _to_uuid(tenant_id),
+        "user_id": _to_uuid(user_id),
+        "user_name": None,  # 由 _write_qa_record_async 异步回查 users 表补齐
+        "session_id": _to_uuid(session_id),
+        "message_id": _to_uuid(message_id),
+        "question": question,
+        "intent_route": intent_route,
+        "hit_documents": hit_documents,
+        "hit_chunks": hit_chunks,
+        "answer": answer,
+        "citations": citations,
+        "chain_trace": chain_trace,
+        "feedback": None,
+    }
+
+
+async def _write_qa_record_async(payload: dict) -> None:
+    """P0-04: fire-and-forget 写入 QARecord（独立 session，失败仅 warning，不阻塞对话）
+
+    性能：由调用方 asyncio.create_task 触发，独立 DB session；
+    复用现有 audit 写入"失败仅告警"的容错模式。
+    """
+    try:
+        from app.core.database import async_session_factory
+        from app.models.analytics import QARecord
+        from app.models.user import User
+        async with async_session_factory() as db:
+            # 提问人姓名：payload 未携带时按 user_id 回查（一次轻量查询，位于写路径之外）
+            if not payload.get("user_name") and payload.get("user_id"):
+                try:
+                    u = await db.get(User, uuid.UUID(str(payload["user_id"])))
+                    payload["user_name"] = (u.display_name or u.username) if u else None
+                except Exception:
+                    payload["user_name"] = None
+            db.add(QARecord(**payload))
+            await db.commit()
+    except Exception as e:
+        logger.warning(f"[qa-record] 写入 QARecord 失败: {e}")
 
 
 def _check_session_owner(session, current_user):
@@ -290,21 +418,29 @@ def _build_permission_key(user_context: dict[str, Any] | None) -> str:
     if role in ("super_admin", "admin"):
         return "role:admin"
     kb_memberships = user_context.get("kb_memberships")
-    if isinstance(kb_memberships, set):
-        # 排序后取 hash 前 8 位，避免 key 过长
-        sorted_kbs = "|".join(sorted(kb_memberships))
-        kb_hash = hashlib.sha256(sorted_kbs.encode("utf-8")).hexdigest()[:8]
+    # 兼容 set（旧结构）与 dict {kb_id: role}（阶段 A 新结构）
+    if isinstance(kb_memberships, dict):
+        # 成员库 + 角色参与指纹，避免不同角色共享检索缓存
+        kb_fp = "|".join(f"{k}:{v}" for k, v in sorted(kb_memberships.items()))
+    elif isinstance(kb_memberships, set):
+        kb_fp = "|".join(sorted(kb_memberships))
+    else:
+        kb_fp = ""
+    if kb_fp:
+        kb_hash = hashlib.sha256(kb_fp.encode("utf-8")).hexdigest()[:8]
         return f"role:user|kb:{kb_hash}"
     return "role:user|kb:none"
 
 
 async def _build_user_context(db: AsyncSession, current_user: dict, tenant_id: uuid.UUID | None) -> dict[str, Any]:
-    """A5: 构造 RAG 检索权限上下文
+    """A5: 构造 RAG 检索权限上下文（密级隔离阶段 A）
 
-    返回 {user_id, tenant_id, role, kb_memberships}：
+    返回 {user_id, tenant_id, role, kb_memberships, kb_policies}：
     - super_admin：kb_memberships 为 "*"（通配符，Retriever 跳过过滤）
-    - 普通用户：查询其所有 KB 成员资格，返回 kb_id 字符串集合
-    用 Redis 缓存（5 分钟 TTL），KB 成员变更时由 knowledge API 主动失效。
+    - 普通用户：kb_memberships = {kb_id: 成员角色}（kb_admin/kb_editor/kb_viewer），
+      kb_policies = {kb_id: {allow_confidential_preview, allow_secret_preview}}（KB 密级直访策略）。
+      检索层据此按「成员角色 + KB 策略」判定 confidential/secret 可见性（阶段 A）。
+    用 Redis 缓存（5 分钟 TTL），KB 成员/策略变更时由 knowledge API 主动失效。
     """
     user_id = current_user.get("user_id")
     role = current_user.get("role", "user")
@@ -314,39 +450,68 @@ async def _build_user_context(db: AsyncSession, current_user: dict, tenant_id: u
     if role == "super_admin":
         return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": "*", "switched_tenant_id": switched_tenant_id}
 
-    # 普通用户：先查 Redis 缓存
-    cache_key = f"user:kb_memberships:{user_id}"
+    # 普通用户：先查 Redis 缓存（缓存结构 v2：{kb_id: role} + policies）
+    cache_key = f"user:kb_access:{user_id}"
     try:
         redis = await get_redis()
         cached = await redis.get(cache_key)
         if cached:
             import json as _json
-            return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": set(_json.loads(cached)), "switched_tenant_id": switched_tenant_id}
+            cached_data = _json.loads(cached)
+            return {
+                "user_id": user_id, "tenant_id": tenant_id, "role": role,
+                "kb_memberships": cached_data.get("members", {}),
+                "kb_policies": cached_data.get("policies", {}),
+                "switched_tenant_id": switched_tenant_id,
+            }
     except Exception as e:
-        logger.warning(f"读取用户 KB 成员资格缓存失败: {e}")
+        logger.warning(f"读取用户 KB 访问上下文缓存失败: {e}")
 
-    # 查 DB
+    # 查 DB：成员角色 + KB 密级策略
+    members: dict[str, str] = {}
+    policies: dict[str, dict] = {}
     try:
-        from app.models.knowledge import KnowledgeBaseMember
+        from app.models.knowledge import KnowledgeBase, KnowledgeBaseMember
         result = await db.execute(
-            select(KnowledgeBaseMember.kb_id).where(
+            select(KnowledgeBaseMember.kb_id, KnowledgeBaseMember.role).where(
                 KnowledgeBaseMember.user_id == uuid.UUID(user_id)
             )
         )
-        kb_ids = {str(row[0]) for row in result.all()}
+        rows = result.all()
+        members = {str(r[0]): r[1] for r in rows}
+        if members:
+            kb_rows = (await db.execute(
+                select(
+                    KnowledgeBase.id,
+                    KnowledgeBase.allow_confidential_preview,
+                    KnowledgeBase.allow_secret_preview,
+                ).where(KnowledgeBase.id.in_([uuid.UUID(k) for k in members.keys()]))
+            )).all()
+            policies = {
+                str(r[0]): {
+                    "allow_confidential_preview": bool(r[1]),
+                    "allow_secret_preview": bool(r[2]),
+                }
+                for r in kb_rows
+            }
     except Exception as e:
-        logger.warning(f"查询用户 KB 成员资格失败: {e}")
-        kb_ids = set()
+        logger.warning(f"查询用户 KB 访问上下文失败: {e}")
+        members = {}
+        policies = {}
 
-    # 写回 Redis 缓存
+    # 写回 Redis 缓存（新 key，与旧 set 结构缓存隔离）
     try:
         redis = await get_redis()
         import json as _json
-        await redis.set(cache_key, _json.dumps(list(kb_ids)), ex=300)
+        await redis.set(cache_key, _json.dumps({"members": members, "policies": policies}), ex=300)
     except Exception as e:
-        logger.warning(f"写入用户 KB 成员资格缓存失败: {e}")
+        logger.warning(f"写入用户 KB 访问上下文缓存失败: {e}")
 
-    return {"user_id": user_id, "tenant_id": tenant_id, "role": role, "kb_memberships": kb_ids, "switched_tenant_id": switched_tenant_id}
+    return {
+        "user_id": user_id, "tenant_id": tenant_id, "role": role,
+        "kb_memberships": members, "kb_policies": policies,
+        "switched_tenant_id": switched_tenant_id,
+    }
 
 
 async def _get_tenant_cache_threshold(db: AsyncSession, tenant_id: uuid.UUID | None) -> float:
@@ -682,9 +847,33 @@ async def get_session(
     )
     messages = messages_result.scalars().all()
 
+    message_dicts = [ChatMessageResponse.model_validate(m).model_dump(mode="json") for m in messages]
+
+    # P0-03 回填：历史消息的 chain_trace 未持久化在 chat_messages（仅存于 QARecord 审计），
+    # 按 message_id 从 QARecord 批量反查补全，保证历史会话也能查看证据链（复用 QA 审计追溯数据）
+    try:
+        from app.models.analytics import QARecord
+
+        msg_ids = [m.get("id") for m in message_dicts if m.get("role") == "assistant" and not m.get("chain_trace")]
+        if msg_ids:
+            qa_rows = (
+                await db.execute(
+                    select(QARecord.message_id, QARecord.chain_trace).where(
+                        QARecord.message_id.in_(msg_ids), QARecord.chain_trace.isnot(None)
+                    )
+                )
+            ).all()
+            ct_by_msg = {str(r[0]): r[1] for r in qa_rows}
+            if ct_by_msg:
+                for m in message_dicts:
+                    if m.get("role") == "assistant" and not m.get("chain_trace"):
+                        m["chain_trace"] = ct_by_msg.get(str(m.get("id")))
+    except Exception as e:
+        logger.warning(f"[get_session] QARecord 证据链回填失败: {e}")
+
     return ApiResponse(data={
         "session": ChatSessionResponse.model_validate(session).model_dump(mode="json"),
-        "messages": [ChatMessageResponse.model_validate(m).model_dump(mode="json") for m in messages],
+        "messages": message_dicts,
     })
 
 
@@ -1450,6 +1639,423 @@ async def _execute_skill_stream(
     return StreamingResponse(_stream(), media_type="text/event-stream")
 
 
+# ==================== P1-08: 活数据检索（Text-to-SQL 数据查询分支） ====================
+
+# 数据源选择关键词（用于 query ↔ 数据源匹配打分）
+_DATA_SOURCE_MATCH_KEYWORDS = ("工单", "订单", "台账", "资产", "库存", "设备", "客户", "报表", "账本", "采购", "销售")
+
+
+async def _list_visible_data_sources(db: AsyncSession, current_user: dict, tenant_id: uuid.UUID | None) -> list:
+    """当前用户可用的只读数据源（沿用租户隔离 + 成员白名单，与 Agent 执行策略一致）
+
+    - 系统级（tenant_id=None）数据源对全部启用租户可见
+    - 全局管理员（super_admin/admin）或数据源 owner 始终可见
+    - 配置了成员白名单的数据源仅白名单成员可见；未配置成员者视为租户内开放
+    """
+    from app.models.agent import AgentDataSource, AgentDataSourceMember
+    query = select(AgentDataSource).where(AgentDataSource.status == "active")
+    if tenant_id is not None:
+        query = query.where(or_(AgentDataSource.tenant_id == tenant_id, AgentDataSource.tenant_id.is_(None)))
+    query = query.order_by(AgentDataSource.created_at.asc())
+    result = await db.execute(query)
+    sources = result.scalars().all()
+
+    role = current_user.get("role")
+    if role in ("super_admin", "admin"):
+        return sources
+    user_id = uuid.UUID(current_user["user_id"])
+    visible: list = []
+    for ds in sources:
+        if ds.owner_id == user_id:
+            visible.append(ds)
+            continue
+        member_res = await db.execute(
+            select(AgentDataSourceMember).where(
+                AgentDataSourceMember.data_source_id == ds.id,
+                AgentDataSourceMember.user_id == user_id,
+            )
+        )
+        if member_res.scalar_one_or_none():
+            visible.append(ds)
+            continue
+        has_members = (await db.execute(
+            select(func.count()).select_from(AgentDataSourceMember)
+            .where(AgentDataSourceMember.data_source_id == ds.id)
+        )).scalar_one() > 0
+        if not has_members:
+            visible.append(ds)
+    return visible
+
+
+def _pick_data_source(ds_list: list, query: str) -> Any:
+    """按 query 与数据源名称/描述/表名包含的业务实体词匹配度选源，无匹配取第一个"""
+    best, best_score = ds_list[0], 0
+    for ds in ds_list:
+        schema_hint = (ds.config or {}).get("schema_hint") or []
+        table_names = " ".join(str(t.get("name", "")) for t in schema_hint)
+        haystack = f"{ds.name} {ds.display_name or ''} {ds.description or ''} {table_names}"
+        score = sum(1 for kw in _DATA_SOURCE_MATCH_KEYWORDS if kw in haystack or kw in query)
+        if score > best_score:
+            best, best_score = ds, score
+    return best
+
+
+def _data_table_to_text(exec_result: dict, max_chars: int = 8000) -> str:
+    """将数据源执行结果格式化为 LLM 摘要可读文本"""
+    columns = exec_result.get("columns") or []
+    rows = exec_result.get("rows") or []
+    header = ", ".join(str(c) for c in columns)
+    lines = [f"字段：{header}", f"共 {exec_result.get('row_count', len(rows))} 行"]
+    for row in rows[:20]:
+        lines.append(" | ".join(f"{k}={v}" for k, v in row.items()))
+    return "\n".join(lines)[:max_chars]
+
+
+def _extract_sql_table(sql: str) -> str:
+    """从只读 SQL 提取主数据表名（溯源展示用），形如 schema.table 或 table"""
+    if not sql:
+        return ""
+    import re
+
+    m = re.search(r"\bFROM\s+([`\"\[]?[\w.]+[`\"\]]?)", sql, re.IGNORECASE)
+    if not m:
+        m = re.search(r"\bJOIN\s+([`\"\[]?[\w.]+[`\"\]]?)", sql, re.IGNORECASE)
+    if not m:
+        return ""
+    return m.group(1).strip('`"[]')
+
+
+async def _build_data_summary(
+    query: str,
+    exec_result: dict,
+    ds: Any,
+    retrieved_docs: list | None = None,
+) -> str:
+    """LLM 生成数据查询结果摘要（混合类附带知识库文档融合）；失败降级为模板摘要"""
+    context = [{"content": f"数据查询结果（{ds.display_name or ds.name}）：\n{_data_table_to_text(exec_result)}"}]
+    if retrieved_docs:
+        docs_text = "\n".join((d.get("content") or "")[:500] for d in retrieved_docs[:5])
+        if docs_text:
+            context.append({"content": f"知识库相关文档（供融合参考）：\n{docs_text}"})
+    try:
+        summary = await generator.generate(query, context, intent="data_query")
+        if summary and summary.strip():
+            return summary.strip()[:600]
+    except Exception as e:
+        logger.warning(f"[data_query] 摘要生成失败，使用模板降级: {e}")
+    # 降级模板（不依赖 LLM）
+    columns = exec_result.get("columns") or []
+    rows = exec_result.get("rows") or []
+    n = exec_result.get("row_count", len(rows))
+    if not rows:
+        return "查询完成，未返回数据。"
+    return f"查询完成：共 {n} 行，字段为 {', '.join(str(c) for c in columns)}。"
+
+
+async def _execute_data_query_branch(
+    *,
+    query: str,
+    session_id: uuid.UUID,
+    session,
+    current_user: dict,
+    trace: _TraceCollector,
+    db: AsyncSession,
+    route: str,
+    intent_label: str,
+) -> StreamingResponse:
+    """data_query 意图执行分支：数据源选择 → Text-to-SQL → 只读执行 → 结构化结果 SSE 透出
+
+    - route == 'mixed'：先 RAG 检索，结果与数据查询融合后由 LLM 生成
+    - route == 'data' ：纯数据查询
+    未配置数据源 / 生成失败 / 校验失败 / 执行失败 → 降级为引导话术（不暴露 SQL 细节）。
+    """
+    async def data_query_stream():
+        # 租户作用域（与主流程一致：切换租户 > 非全局角色自身租户 > 会话租户）
+        _sw = current_user.get("switched_tenant_id")
+        if _sw:
+            tenant_id = uuid.UUID(_sw)
+        elif current_user.get("role") not in ("super_admin", "admin"):
+            tenant_id = (await _chat_tenant_scope(db, current_user)) or session.tenant_id
+        else:
+            tenant_id = session.tenant_id
+        user_context = await _build_user_context(db, current_user, tenant_id)
+
+        yield f"event: thinking\ndata: {json.dumps({'status': 'analyzing', 'intent': intent_label, 'route': route})}\n\n"
+
+        # ---- 数据源选择（沿用租户隔离）----
+        try:
+            ds_list = await _list_visible_data_sources(db, current_user, tenant_id)
+        except Exception as e:
+            logger.warning(f"[data_query] 数据源列表查询失败: {e}")
+            ds_list = []
+
+        if not ds_list:
+            # 未配置数据源：降级引导话术
+            full_response = (
+                "您的问题需要查询业务数据（台账/工单/订单等），但当前租户尚未配置可用的数据源。\n\n"
+                "请联系管理员在「Agent → 数据源管理」中配置数据源（支持 PostgreSQL 只读查询），"
+                "配置完成后即可为您进行活数据检索。"
+            )
+            yield f"event: token\ndata: {json.dumps({'content': full_response, 'index': 0})}\n\n"
+            await trace.record("vector_search", "skipped", metadata={"reason": "data_query_no_source"})
+            await trace.record("keyword_search", "skipped", metadata={"reason": "data_query_no_source"})
+            await trace.record("graph_search", "skipped", metadata={"reason": "data_query_no_source"})
+            await trace.record("rerank", "skipped", metadata={"reason": "data_query_no_source"})
+            await trace.record("rag_retrieval", "skipped", metadata={"reason": "data_query_no_source"})
+            await trace.record("llm_generate", "skipped", metadata={"reason": "data_query_no_source"})
+            # 持久化 + 审计
+            ps_start = time.time()
+            try:
+                from app.core.database import async_session_factory
+                async with async_session_factory() as save_session:
+                    assistant_msg = ChatMessage(
+                        session_id=session_id, role="assistant",
+                        content=full_response, sources=[], intent=intent_label,
+                        tokens_used=len(full_response),
+                    )
+                    save_session.add(assistant_msg)
+                    sess_result = await save_session.execute(select(ChatSession).where(ChatSession.id == session_id))
+                    sess_obj = sess_result.scalar_one_or_none()
+                    if sess_obj:
+                        sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                    await save_session.commit()
+                await trace.record("persist", "success",
+                                   duration_ms=int((time.time() - ps_start) * 1000),
+                                   metadata={"message_id": str(assistant_msg.id), "reason": "data_query_no_source"})
+            except Exception as e:
+                await trace.record("persist", "failed", error_message=str(e))
+            data_chain = _minimal_chain_trace(query, "data_query_no_source")
+            data_chain["generation"] = {"model": settings.LLM_MODEL, "duration_ms": 0, "status": "skipped", "reason": "data_query_no_source"}
+            trace.chain_trace = data_chain
+            await trace.flush(message_id=assistant_msg.id)
+            asyncio.create_task(_write_qa_record_async(_build_qa_record_payload(
+                session_id=session_id, message_id=assistant_msg.id, tenant_id=tenant_id,
+                user_id=current_user.get("user_id"), question=query,
+                intent_route=intent_label, answer=full_response, sources=[],
+                chain_trace=data_chain,
+            )))
+            yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': intent_label, 'chain_trace': data_chain, 'data_result': None})}\n\n"
+            return
+
+        ds = _pick_data_source(ds_list, query)
+
+        # ---- 混合类：先 RAG 检索 ----
+        retrieved_docs: list = []
+        chain_trace = _minimal_chain_trace(query, "data_query")
+        if route == "mixed":
+            yield f"event: retrieving\ndata: {json.dumps({'status': 'retrieving', 'sources_count': 0, 'route': 'mixed'})}\n\n"
+            rag_start = time.time()
+            try:
+                retriever_inst = HybridRetriever()
+                retrieved_docs = await retriever_inst.retrieve(
+                    query, top_k=10, user_context=user_context
+                )
+                chain_trace = getattr(retriever_inst, "chain_trace", None) or chain_trace
+                rag_ms = int((time.time() - rag_start) * 1000)
+                await trace.record("rag_retrieval", "success",
+                                   duration_ms=rag_ms,
+                                   metadata={"retrieved_count": len(retrieved_docs), "route": "mixed"})
+                for node_name in ("vector_search", "keyword_search"):
+                    sub = (getattr(retriever_inst, "last_trace", {}) or {}).get(node_name, {})
+                    await trace.record(node_name, sub.get("status", "skipped"),
+                                       duration_ms=sub.get("duration_ms"),
+                                       metadata={"count": sub.get("count", 0)})
+            except Exception as e:
+                logger.warning(f"[data_query] 混合检索失败，仅用数据查询: {e}")
+                await trace.record("rag_retrieval", "failed", error_message=str(e))
+        else:
+            await trace.record("vector_search", "skipped", metadata={"reason": "data_query_pure"})
+            await trace.record("keyword_search", "skipped", metadata={"reason": "data_query_pure"})
+            await trace.record("graph_search", "skipped", metadata={"reason": "data_query_pure"})
+            await trace.record("rerank", "skipped", metadata={"reason": "data_query_pure"})
+            await trace.record("rag_retrieval", "skipped", metadata={"reason": "data_query_pure"})
+
+        # ---- Text-to-SQL 生成 + 校验 ----
+        llm_start = time.time()
+        gen = await text_to_sql.text_to_sql_query(query, ds)
+        if not gen["ok"]:
+            full_response = (
+                f"抱歉，暂时无法完成这项数据查询：{gen['error']}。\n\n"
+                "您可以尝试更具体的表述，例如「统计本月工单数量」「按状态汇总工单」等。"
+            )
+            yield f"event: token\ndata: {json.dumps({'content': full_response, 'index': 0})}\n\n"
+            await trace.record("llm_generate", "failed",
+                               duration_ms=int((time.time() - llm_start) * 1000),
+                               error_message=gen["error"])
+            ps_start = time.time()
+            try:
+                from app.core.database import async_session_factory
+                async with async_session_factory() as save_session:
+                    assistant_msg = ChatMessage(
+                        session_id=session_id, role="assistant",
+                        content=full_response, sources=[], intent=intent_label,
+                        tokens_used=len(full_response),
+                    )
+                    save_session.add(assistant_msg)
+                    sess_result = await save_session.execute(select(ChatSession).where(ChatSession.id == session_id))
+                    sess_obj = sess_result.scalar_one_or_none()
+                    if sess_obj:
+                        sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                    await save_session.commit()
+                await trace.record("persist", "success",
+                                   duration_ms=int((time.time() - ps_start) * 1000),
+                                   metadata={"message_id": str(assistant_msg.id), "reason": "text2sql_failed"})
+            except Exception as e:
+                await trace.record("persist", "failed", error_message=str(e))
+            chain_trace["generation"] = {"model": settings.LLM_MODEL, "duration_ms": int((time.time() - llm_start) * 1000), "status": "failed", "reason": "text2sql_failed"}
+            trace.chain_trace = chain_trace
+            await trace.flush(message_id=assistant_msg.id)
+            asyncio.create_task(_write_qa_record_async(_build_qa_record_payload(
+                session_id=session_id, message_id=assistant_msg.id, tenant_id=tenant_id,
+                user_id=current_user.get("user_id"), question=query,
+                intent_route=intent_label, answer=full_response, sources=[],
+                chain_trace=chain_trace,
+            )))
+            yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': intent_label, 'chain_trace': chain_trace, 'data_result': None})}\n\n"
+            return
+
+        # ---- 只读执行（data_source_engine 复用全部安全约束）----
+        import copy as _copy
+        ds_exec = _copy.copy(ds)
+        ds_exec.config = dict(ds.config or {})
+        ds_exec.config["sql"] = gen["sql"]
+        runtime_ctx = {"user": user_context or {}, "session": {}}
+        exec_result = await data_source_engine.execute(ds_exec, runtime_ctx)
+
+        if "error" in exec_result:
+            full_response = (
+                "抱歉，数据查询执行失败，请稍后重试或换个方式提问。"
+                "（查询已通过只读白名单校验，具体执行错误请查看系统日志）"
+            )
+            yield f"event: token\ndata: {json.dumps({'content': full_response, 'index': 0})}\n\n"
+            await trace.record("llm_generate", "failed",
+                               duration_ms=int((time.time() - llm_start) * 1000),
+                               error_message=exec_result["error"])
+            ps_start = time.time()
+            try:
+                from app.core.database import async_session_factory
+                async with async_session_factory() as save_session:
+                    assistant_msg = ChatMessage(
+                        session_id=session_id, role="assistant",
+                        content=full_response, sources=[], intent=intent_label,
+                        tokens_used=len(full_response),
+                    )
+                    save_session.add(assistant_msg)
+                    sess_result = await save_session.execute(select(ChatSession).where(ChatSession.id == session_id))
+                    sess_obj = sess_result.scalar_one_or_none()
+                    if sess_obj:
+                        sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                    await save_session.commit()
+                await trace.record("persist", "success",
+                                   duration_ms=int((time.time() - ps_start) * 1000),
+                                   metadata={"message_id": str(assistant_msg.id), "reason": "ds_exec_failed"})
+            except Exception as e:
+                await trace.record("persist", "failed", error_message=str(e))
+            chain_trace["generation"] = {"model": settings.LLM_MODEL, "duration_ms": int((time.time() - llm_start) * 1000), "status": "failed", "reason": "ds_exec_failed"}
+            trace.chain_trace = chain_trace
+            await trace.flush(message_id=assistant_msg.id)
+            asyncio.create_task(_write_qa_record_async(_build_qa_record_payload(
+                session_id=session_id, message_id=assistant_msg.id, tenant_id=tenant_id,
+                user_id=current_user.get("user_id"), question=query,
+                intent_route=intent_label, answer=full_response, sources=[],
+                chain_trace=chain_trace,
+            )))
+            yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': intent_label, 'chain_trace': chain_trace, 'data_result': None})}\n\n"
+            return
+
+        # ---- 组装结构化结果 ----
+        table = {"columns": exec_result.get("columns") or [], "rows": exec_result.get("rows") or []}
+        chart = text_to_sql.suggest_chart(table["columns"], table["rows"], query)
+        summary = await _build_data_summary(query, exec_result, ds, retrieved_docs if route == "mixed" else None)
+        sql_text = gen.get("sql") or ""
+        data_result = {
+            "table": table,
+            "chart": chart,
+            "summary": summary,
+            "sql": sql_text,
+            "table_name": _extract_sql_table(sql_text),  # P1-08 溯源：数据来源表名（供前端展示口径）
+            "data_source": ds.display_name or ds.name,
+            "row_count": exec_result.get("row_count", len(table["rows"])),
+            "elapsed_ms": exec_result.get("elapsed_ms"),
+            "route": route,
+        }
+
+        # 流式输出摘要文本（结构化结果随 done 事件透出）
+        full_response = summary
+        for i in range(0, len(summary), 8):
+            yield f"event: token\ndata: {json.dumps({'content': summary[i:i + 8], 'index': 0})}\n\n"
+
+        # 混合类：文档来源随 sources 透出（纯数据类 sources 为空）
+        sources_for_client: list = []
+        if route == "mixed" and retrieved_docs:
+            for d in retrieved_docs[:settings.RAG_FINAL_TOP_K]:
+                sources_for_client.append({
+                    "title": d.get("title") or "未知文档",
+                    "chunk_id": d.get("chunk_id"),
+                    "content": (d.get("content") or "")[:500],
+                    "chunk_index": d.get("chunk_index"),
+                    "relevance_score": d.get("relevance_score", d.get("score", 0.0)),
+                    "start_line": d.get("start_line"),
+                    "end_line": d.get("end_line"),
+                    "source": d.get("source", "document"),
+                })
+
+        llm_duration = int((time.time() - llm_start) * 1000)
+        await trace.record("llm_generate", "success",
+                           duration_ms=llm_duration,
+                           metadata={"tokens_used": len(full_response), "route": route,
+                                     "data_source": ds.name, "row_count": data_result["row_count"]})
+
+        # 持久化（data_result 落库，历史会话可复现）
+        ps_start = time.time()
+        try:
+            from app.core.database import async_session_factory
+            async with async_session_factory() as save_session:
+                assistant_msg = ChatMessage(
+                    session_id=session_id, role="assistant",
+                    content=full_response, sources=sources_for_client,
+                    intent=intent_label, tokens_used=len(full_response),
+                    data_result=data_result,
+                )
+                save_session.add(assistant_msg)
+                sess_result = await save_session.execute(select(ChatSession).where(ChatSession.id == session_id))
+                sess_obj = sess_result.scalar_one_or_none()
+                if sess_obj:
+                    sess_obj.message_count = (sess_obj.message_count or 0) + 1
+                await save_session.commit()
+            await trace.record("persist", "success",
+                               duration_ms=int((time.time() - ps_start) * 1000),
+                               metadata={"message_id": str(assistant_msg.id), "data_result": True})
+        except Exception as e:
+            logger.warning(f"保存数据查询助手消息失败: {e}")
+            await trace.record("persist", "failed",
+                               duration_ms=int((time.time() - ps_start) * 1000),
+                               error_message=str(e))
+
+        chain_trace["generation"] = {
+            "model": settings.LLM_MODEL, "duration_ms": llm_duration, "status": "success",
+        }
+        trace.chain_trace = chain_trace
+        await trace.flush(message_id=assistant_msg.id)
+
+        # P0-04: 问答级审计落库（data_result 摘要纳入 answer）
+        asyncio.create_task(_write_qa_record_async(_build_qa_record_payload(
+            session_id=session_id,
+            message_id=assistant_msg.id,
+            tenant_id=tenant_id,
+            user_id=current_user.get("user_id"),
+            question=query,
+            intent_route=intent_label,
+            answer=summary,
+            sources=sources_for_client,
+            chain_trace=chain_trace,
+        )))
+
+        yield f"event: done\ndata: {json.dumps({'message_id': str(assistant_msg.id), 'sources': sources_for_client, 'intent': intent_label, 'chain_trace': chain_trace, 'data_result': data_result})}\n\n"
+
+    return StreamingResponse(data_query_stream(), media_type="text/event-stream")
+
+
 # ==================== 消息发送 ====================
 
 @router.post("/sessions/{session_id}/messages")
@@ -1901,7 +2507,14 @@ async def send_message(
 
     intent_result = None
     # 提前 import，确保 except 分支也能使用
-    from app.rag.intent import INTENT_CHITCHAT, INTENT_KNOWLEDGE_QA, INTENT_OTHER, intent_classifier
+    from app.rag.intent import (
+        INTENT_CHITCHAT,
+        INTENT_DATA_QUERY,
+        INTENT_KNOWLEDGE_QA,
+        INTENT_OTHER,
+        detect_data_route,
+        intent_classifier,
+    )
     try:
         ir_start = time.time()
         intent_result = await intent_classifier.classify(query, history_dicts)
@@ -2006,16 +2619,51 @@ async def send_message(
                 await trace.record("persist", "success",
                                    duration_ms=int((time.time() - ps_start) * 1000),
                                    metadata={"message_id": str(assistant_msg.id)})
+                # P0-03/P0-04: 闲聊链路构造最小检索链并落库 ChatTrace + QARecord
+                chit_chain = _minimal_chain_trace(data.content, intent_label or "chitchat")
+                chit_chain["generation"] = {"model": settings.LLM_MODEL, "duration_ms": ttft_ms, "status": "skipped", "reason": "chitchat_fallback"}
+                trace.chain_trace = chit_chain
                 await trace.flush(message_id=assistant_msg.id)
+                asyncio.create_task(_write_qa_record_async(_build_qa_record_payload(
+                    session_id=session_id,
+                    message_id=assistant_msg.id,
+                    tenant_id=session.tenant_id,
+                    user_id=current_user.get("user_id"),
+                    question=data.content,
+                    intent_route=intent_label,
+                    answer=full_response,
+                    sources=[],
+                    chain_trace=chit_chain,
+                )))
             except Exception as e:
                 await trace.record("persist", "failed",
                                    duration_ms=int((time.time() - ps_start) * 1000) if 'ps_start' in locals() else 0,
                                    error_message=str(e))
                 await trace.flush()
 
-            yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': intent_label})}\n\n"
+            yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': intent_label, 'chain_trace': chit_chain if 'chit_chain' in locals() else None})}\n\n"
 
         return StreamingResponse(chitchat_stream(), media_type="text/event-stream")
+
+    # ===== P1-08: data_query 意图 → 活数据检索分支（Text-to-SQL）=====
+    # 规则：data_query 且非文档语境（route != doc）时走数据查询分支；
+    # route == 'doc'（如"工单处理流程"）属 data_query 误命中，降级走下方知识检索。
+    # 带附件/引用历史消息时不走数据分支（附件语境优先走 RAG 附件链路）。
+    if intent_label == INTENT_DATA_QUERY and not attachment_texts and not data.attachment_ids and not quoted_message_id:
+        data_route = detect_data_route(query)
+        if data_route in ("data", "mixed"):
+            logger.info(f"[data_query] 意图路由={data_route}，进入活数据检索分支: {query[:60]}")
+            return await _execute_data_query_branch(
+                query=query,
+                session_id=session_id,
+                session=session,
+                current_user=current_user,
+                trace=trace,
+                db=db,
+                route=data_route,
+                intent_label=intent_label,
+            )
+        logger.info(f"[data_query] 意图 data_query 但命中文档语境（route={data_route}），降级走知识检索: {query[:60]}")
 
     # 答案缓存：查询前先尝试命中
     # 检索/缓存作用域租户：切租户后按选中租户检索；非全局角色按自身租户；全局角色未切换保持会话租户
@@ -2201,7 +2849,22 @@ async def send_message(
                 await trace.record("persist", "failed",
                                    duration_ms=int((time.time() - ps_start) * 1000),
                                    error_message=str(e))
+            # P0-03/P0-04: 缓存命中无检索，构造最小检索链并落库 ChatTrace + QARecord
+            cached_chain = _minimal_chain_trace(data.content, "cache")
+            cached_chain["generation"] = {"model": settings.LLM_MODEL, "duration_ms": 0, "status": "skipped", "reason": "cache_hit"}
+            trace.chain_trace = cached_chain
             await trace.flush(message_id=uuid.UUID(assistant_msg_id_cached))
+            asyncio.create_task(_write_qa_record_async(_build_qa_record_payload(
+                session_id=session_id,
+                message_id=assistant_msg_id_cached,
+                tenant_id=tenant_id,
+                user_id=current_user.get("user_id"),
+                question=data.content,
+                intent_route=intent_label,
+                answer=cached_answer,
+                sources=cached_sources,
+                chain_trace=cached_chain,
+            )))
             done_payload = {
                 "message_id": assistant_msg_id_cached,
                 "sources": cached_sources,
@@ -2210,6 +2873,7 @@ async def send_message(
                 "ttft_ms": 0,
                 "rag_ms": 0,
                 "cache_hit": cache_hit_value,
+                "chain_trace": cached_chain,
             }
             if cached_similarity is not None:
                 done_payload["similarity"] = cached_similarity
@@ -2267,8 +2931,23 @@ async def send_message(
                 await trace.record("persist", "failed",
                                    duration_ms=int((time.time() - ps_start) * 1000),
                                    error_message=str(e))
+            # P0-03/P0-04: 负缓存无检索，构造最小检索链并落库 ChatTrace + QARecord
+            neg_chain = _minimal_chain_trace(data.content, "negative_cache")
+            neg_chain["generation"] = {"model": settings.LLM_MODEL, "duration_ms": 0, "status": "skipped", "reason": "negative_cache_hit"}
+            trace.chain_trace = neg_chain
             await trace.flush(message_id=uuid.UUID(assistant_msg_id_neg))
-            yield f"event: done\ndata: {json.dumps({'message_id': assistant_msg_id_neg, 'sources': [], 'tokens_used': len(negative_answer), 'latency_ms': 0, 'ttft_ms': 0, 'rag_ms': 0, 'cache_hit': False, 'negative_cache_hit': True})}\n\n"
+            asyncio.create_task(_write_qa_record_async(_build_qa_record_payload(
+                session_id=session_id,
+                message_id=assistant_msg_id_neg,
+                tenant_id=tenant_id,
+                user_id=current_user.get("user_id"),
+                question=data.content,
+                intent_route=intent_label,
+                answer=negative_answer,
+                sources=[],
+                chain_trace=neg_chain,
+            )))
+            yield f"event: done\ndata: {json.dumps({'message_id': assistant_msg_id_neg, 'sources': [], 'tokens_used': len(negative_answer), 'latency_ms': 0, 'ttft_ms': 0, 'rag_ms': 0, 'cache_hit': False, 'negative_cache_hit': True, 'chain_trace': neg_chain})}\n\n"
 
         return StreamingResponse(replay_negative_stream(), media_type="text/event-stream")
 
@@ -2380,6 +3059,14 @@ async def send_message(
                                error_message=str(e))
         rag_ms = int((time.time() - rag_start) * 1000)
 
+    # P0-03: 检索链（问题→路由→召回路径→融合→重排）；生成阶段由 LLM 输出后补 generation
+    if attachment_texts:
+        chain_trace = _minimal_chain_trace(data.content, "attachment")
+    else:
+        chain_trace = getattr(retriever_inst, "chain_trace", None) or _minimal_chain_trace(
+            data.content, "hybrid"
+        )
+
     # ===== 链路追踪：节点 4-8 从 retriever.last_trace 读取子步骤 =====
     # 附件场景下已在上方记录所有 RAG 节点为 skipped，此处跳过避免重复
     if not attachment_texts:
@@ -2478,6 +3165,10 @@ async def send_message(
                 # 历史数据缺失时看板侧会通过 chunk_id 反查补齐
                 "kb_id": d.get("knowledge_base_id") or d.get("kb_id"),
                 "kb_name": d.get("kb_name"),
+                # P0-03: 原文快照/段落高亮/版本追溯（新增字段，保持既有 SourceDrawer 兼容）
+                "item_id": d.get("item_id"),
+                "version": d.get("version"),
+                "classification": d.get("classification"),
             }
         )
     if dedup_removed > 0:
@@ -2543,13 +3234,34 @@ async def send_message(
                 await trace.record("persist", "success",
                                    duration_ms=int((time.time() - ps_start) * 1000),
                                    metadata={"message_id": str(assistant_msg.id)})
+                # P0-03: 检索链落库（rag_retrieval 节点）+ 补 generation 状态
+                chain_trace["generation"] = {
+                    "model": settings.LLM_MODEL,
+                    "duration_ms": ttft_ms,
+                    "status": "skipped",
+                    "reason": fallback_reason,
+                }
+                trace.chain_trace = chain_trace
                 await trace.flush(message_id=assistant_msg.id)
             except Exception as e:
                 await trace.record("persist", "failed",
                                    duration_ms=int((time.time() - ps_start) * 1000) if 'ps_start' in locals() else 0,
                                    error_message=str(e))
+                trace.chain_trace = chain_trace
                 await trace.flush()
-            yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': intent_label})}\n\n"
+            # P0-04: 问答级审计落库（fire-and-forget，完整链路：提问人→问题→路由→段落→答案→证据链）
+            asyncio.create_task(_write_qa_record_async(_build_qa_record_payload(
+                session_id=session_id,
+                message_id=assistant_msg.id,
+                tenant_id=tenant_id,
+                user_id=current_user.get("user_id"),
+                question=data.content,
+                intent_route=intent_label,
+                answer=full_response,
+                sources=[],
+                chain_trace=chain_trace,
+            )))
+            yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': intent_label, 'chain_trace': chain_trace})}\n\n"
             return
 
         # 真流式生成：逐 chunk 推送 LLM 输出，首 token 即返回
@@ -2689,8 +3401,30 @@ async def send_message(
                            metadata={"tokens_used": len(full_response),
                                      "cache_writeback": settings.CHAT_ANSWER_CACHE_ENABLED and bool(fingerprint)})
 
+        # P0-03: 检索链补生成阶段（model / duration_ms / status）后落库 ChatTrace（rag_retrieval 节点）
+        chain_trace["generation"] = {
+            "model": settings.LLM_MODEL,
+            "duration_ms": llm_duration,
+            "status": "failed" if llm_failed else "success",
+            "error": llm_error,
+        }
+        trace.chain_trace = chain_trace
+
         # flush 所有 trace 记录到 chat_traces 表
         await trace.flush(message_id=uuid.UUID(assistant_msg_id))
+
+        # P0-04: 问答级审计落库（fire-and-forget，完整链路：提问人→问题→路由→命中文档(版本)→段落→答案→证据链→chain_trace）
+        asyncio.create_task(_write_qa_record_async(_build_qa_record_payload(
+            session_id=session_id,
+            message_id=assistant_msg_id,
+            tenant_id=tenant_id,
+            user_id=current_user.get("user_id"),
+            question=data.content,
+            intent_route=intent_label,
+            answer=full_response,
+            sources=sources_for_client,
+            chain_trace=chain_trace,
+        )))
 
         # TTFT 埋点 + assistant 消息计数
         try:
@@ -2701,7 +3435,17 @@ async def send_message(
         except Exception as e:
             logger.warning(f"埋点上报失败: {e}")
 
-        yield f"event: done\ndata: {json.dumps({'message_id': assistant_msg_id, 'sources': sources_for_client, 'tokens_used': len(full_response), 'latency_ms': latency_ms, 'ttft_ms': ttft_ms, 'rag_ms': rag_ms})}\n\n"
+        done_payload = {
+            "message_id": assistant_msg_id,
+            "sources": sources_for_client,
+            "tokens_used": len(full_response),
+            "latency_ms": latency_ms,
+            "ttft_ms": ttft_ms,
+            "rag_ms": rag_ms,
+            # P0-03: 检索/推理链（前端"原文快照+推理链可视化"直接使用）
+            "chain_trace": chain_trace,
+        }
+        yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
 
     return StreamingResponse(generate_stream(), media_type="text/event-stream")
 

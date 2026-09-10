@@ -134,10 +134,13 @@ export const knowledgeApi = {
   getBase: (id: string) => api.get(`/knowledge/bases/${id}`),
   updateBase: (id: string, data: any) => api.put(`/knowledge/bases/${id}`, data),
   deleteBase: (id: string) => api.delete(`/knowledge/bases/${id}`),
-  uploadDocument: (kbId: string, file: File, classification?: string) => {
+  uploadDocument: (kbId: string, file: File, classification?: string, lifecycle?: { effective_at?: string | null; expire_at?: string | null }) => {
     const formData = new FormData();
     formData.append('file', file);
     if (classification) formData.append('classification', classification);
+    // P0-02: 知识有效期（UTC ISO 字符串，后端 Form 字段）
+    if (lifecycle?.effective_at) formData.append('effective_at', lifecycle.effective_at);
+    if (lifecycle?.expire_at) formData.append('expire_at', lifecycle.expire_at);
     return api.post(`/knowledge/bases/${kbId}/upload`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
     });
@@ -146,12 +149,15 @@ export const knowledgeApi = {
   uploadDocumentsBatch: (
     kbId: string,
     files: File[],
-    options?: { classification?: string; autoApprove?: boolean }
+    options?: { classification?: string; autoApprove?: boolean; effective_at?: string | null; expire_at?: string | null }
   ) => {
     const formData = new FormData();
     files.forEach((f) => formData.append('files', f));
     if (options?.classification) formData.append('classification', options.classification);
     formData.append('auto_approve', String(options?.autoApprove ?? false));
+    // P0-02: 知识有效期（作用于本批次全部文件，UTC ISO 字符串）
+    if (options?.effective_at) formData.append('effective_at', options.effective_at);
+    if (options?.expire_at) formData.append('expire_at', options.expire_at);
     return api.post(`/knowledge/bases/${kbId}/upload-batch`, formData, {
       headers: { 'Content-Type': 'multipart/form-data' },
       timeout: 120000, // 批量上传允许 2 分钟
@@ -206,6 +212,11 @@ export const knowledgeApi = {
   batchDeleteQAPairs: (ids: string[]) => api.post('/knowledge/qa-pairs/batch-delete', { ids }),
   searchQAPairs: (keyword: string, params?: any) =>
     api.get('/knowledge/qa-pairs/search', { params: { keyword, ...params } }),
+  // P1-06 知识加工确认工作台：确认（approved）后由后端触发向量化；驳回（rejected）
+  approveQAPair: (id: string) => api.put(`/knowledge/qa-pairs/${id}`, { status: 'approved' }),
+  rejectQAPair: (id: string) => api.put(`/knowledge/qa-pairs/${id}`, { status: 'rejected' }),
+  // P1-06 知识加工流水线进度
+  listPipelineRuns: (params?: any) => api.get('/knowledge/pipeline-runs', { params }),
   search: (keyword: string, params?: any) => api.post('/knowledge/search', null, { params: { keyword, ...params } }),
   // Task 6.2: 知识条目原文件下载 URL
   getItemFileUrl: (itemId: string) => `/api/v1/knowledge/items/${itemId}/file`,
@@ -321,6 +332,8 @@ export const analyticsApi = {
   getTtftTop: (params?: AnalyticsTimeParams & { limit?: number }) => api.get('/analytics/quality/ttft_top', { params }),
   // 点踩反馈意见列表（质量分析）
   getNegativeFeedback: (params?: AnalyticsTimeParams & { limit?: number }) => api.get('/analytics/feedback/negative', { params }),
+  // P2-10 (Task 16): 知识库健康度仪表盘
+  getKbHealth: (params?: { days?: number }) => api.get('/analytics/kb-health', { params }),
   // 数据导出（Excel）
   exportData: (params?: AnalyticsTimeParams & { tabs?: string }) =>
     api.get('/analytics/export', { params, responseType: 'blob' }),
@@ -343,6 +356,10 @@ export const analyticsApi = {
   listReports: (params?: any) => api.get('/analytics/reports', { params }),
   downloadReport: (reportId: string) =>
     api.get(`/analytics/reports/${reportId}/download`, { responseType: 'blob' }),
+  // P0-04: 问答级审计追溯（QA 记录列表 + 详情）
+  listQARecords: (params?: { user_id?: string; start_date?: string; end_date?: string; keyword?: string; page?: number; page_size?: number }) =>
+    api.get('/analytics/qa-records', { params }),
+  getQARecord: (recordId: string) => api.get(`/analytics/qa-records/${recordId}`),
 };
 
 // ========== 管理 ==========
@@ -448,6 +465,37 @@ export const adminApi = {
   // ========== 安全策略 ==========
   getSecurityPolicy: () => api.get('/admin/security-policy'),
   updateSecurityPolicy: (data: any) => api.put('/admin/security-policy', data),
+};
+
+// ========== 治理合规演示（P1-17 Task 13）==========
+export const governanceApi = {
+  // 权限沙盘：同一问题在管理员/受限用户视角下的检索隔离对比（仅 admin/super_admin 可调用）
+  previewSearch: (data: {
+    query: string;
+    as_role?: string;
+    tenant_id?: string | null;
+    kb_memberships?: string[];
+    kb_role?: string;
+    top_k?: number;
+  }) => api.post('/governance/preview-search', data),
+  // ========== 数据治理中台（P1-16 Task 12：治理链路可视化三视图） ==========
+  // PipelineRun 列表（含来源标题 + 步骤汇总 + 发布标记）
+  listPipelineRuns: (params?: { status?: string; source_id?: string; keyword?: string; page?: number; page_size?: number }) =>
+    api.get('/governance/pipelines', { params }),
+  // PipelineRun 详情（含 CleanTask 逐步骤明细）
+  getPipelineRun: (runId: string) => api.get(`/governance/pipelines/${runId}`),
+  // 低置信度项（人工确认队列）
+  getLowConfidence: (runId: string, params?: { qa_type?: string }) =>
+    api.get(`/governance/jobs/${runId}/low-confidence`, { params }),
+  // 资产血缘链（源→版本→段落→质量分）
+  getLineage: (assetId: string) => api.get('/governance/lineage', { params: { asset_id: assetId } }),
+  // 质量分聚合看板
+  getQuality: () => api.get('/governance/quality'),
+  // 图谱探查：实体邻域 / 多跳路径（graph_router 挂载在 /knowledge/graph 前缀）
+  graphExplore: (entity: string, depth: number = 1) =>
+    api.get('/knowledge/graph/explore', { params: { entity, depth } }),
+  graphPaths: (from: string, to: string, maxHops: number = 5) =>
+    api.get('/knowledge/graph/paths', { params: { from, to, max_hops: maxHops } }),
 };
 
 // ========== 运维管控（Ops Console）==========
@@ -805,6 +853,32 @@ export const agentApi = {
   // 生成报告下载（返回 blob）
   downloadReport: (sessionId: string) =>
     api.get(`/agent/sessions/${sessionId}/report`, { responseType: 'blob' }),
+};
+
+// ========== 开放 API / 开发者中心（Task 17 P2-11）==========
+export const openApi = {
+  // 凭证管理
+  createKey: (params?: { name?: string; quota_per_day?: number }) =>
+    api.post('/open/keys', null, { params }),
+  listKeys: () => api.get('/open/keys'),
+  revokeKey: (keyId: string) => api.delete(`/open/keys/${keyId}`),
+  getUsage: () => api.get('/open/usage'),
+  // 开放能力（Bearer sk- api-key，供文档示例/调试）
+  retrieve: (params: { query: string; top_k?: number }, apiKey: string) =>
+    api.get('/open/retrieve', {
+      params,
+      headers: { Authorization: `Bearer ${apiKey}` },
+    }),
+  graphExplore: (params: { entity: string; depth?: number }, apiKey: string) =>
+    api.get('/open/graph/explore', {
+      params,
+      headers: { Authorization: `Bearer ${apiKey}` },
+    }),
+  approvals: (params: { status?: string; page?: number; page_size?: number }, apiKey: string) =>
+    api.get('/open/approvals', {
+      params,
+      headers: { Authorization: `Bearer ${apiKey}` },
+    }),
 };
 
 export default api;

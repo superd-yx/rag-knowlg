@@ -1,6 +1,7 @@
 """向量化异步任务"""
 import asyncio
 import uuid
+from datetime import datetime
 
 from app.core.item_status_machine import InvalidTransitionError, transition_status
 from app.core.logging import logger
@@ -32,6 +33,21 @@ def _to_uuid(value) -> uuid.UUID:
     return uuid.UUID(str(value))
 
 
+def lifecycle_skip_reason(effective_at, expire_at, now=None) -> str | None:
+    """P0-02: 判断条目是否处于生效期外，返回跳过向量化的原因。
+
+    - "expired"：expire_at 已到（含恰好到期），不得写入索引
+    - "not_effective"：effective_at 未到，不得写入索引
+    - None：处于有效期内（或未设效期），可向量化
+    """
+    now = now or datetime.utcnow()
+    if expire_at is not None and expire_at <= now:
+        return "expired"
+    if effective_at is not None and effective_at > now:
+        return "not_effective"
+    return None
+
+
 @celery_app.task(name="embed_chunks")
 def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = False):
     """异步向量化文档切片：embed -> 写入 Milvus + ES -> 更新状态为 indexed
@@ -52,6 +68,19 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
             item = db.get(KnowledgeItem, item_id)
             if item is None:
                 raise ValueError(f"KnowledgeItem 不存在: {knowledge_id}")
+
+            # P0-02: 生命周期过滤——已过期/未生效的条目跳过向量化，
+            # 避免把不可用文档写入 Milvus/ES（标记原因供每小时生命周期任务恢复）
+            skip_reason = lifecycle_skip_reason(item.effective_at, item.expire_at)
+            if skip_reason:
+                _meta = dict(item.extra_meta or {})
+                _meta["lifecycle_skip_reason"] = skip_reason
+                item.extra_meta = _meta
+                logger.info(
+                    f"跳过向量化: {knowledge_id} (reason={skip_reason}, "
+                    f"effective_at={item.effective_at}, expire_at={item.expire_at})"
+                )
+                return {"status": "skipped", "reason": skip_reason, "knowledge_id": knowledge_id}
 
             query = db.query(DocumentChunk).filter(DocumentChunk.knowledge_id == item_id)
             if chunk_ids:
@@ -106,6 +135,8 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
                 "embedding": embeddings[i],
                 "classification": classification,
                 "tenant_id": tenant_id,
+                # P0-01: 写入 KB 归属，供密级 + KB 成员源头过滤
+                "kb_id": str(kb_id) if kb_id else "",
             }
             for i in range(len(chunk_payload))
         ]
@@ -138,6 +169,14 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
             # 下次触发时 content_hash == vector_hash 直接跳过，避免重复向量化
             if item is not None and item.content_hash:
                 item.vector_hash = item.content_hash
+            # P0-02: 向量化成功后清除生命周期跳过/过期标记（条目已重新可检索）
+            if item is not None:
+                _meta = dict(item.extra_meta or {})
+                if (
+                    _meta.pop("lifecycle_skip_reason", None) is not None
+                    or _meta.pop("lifecycle_expired", None) is not None
+                ):
+                    item.extra_meta = _meta
 
         logger.info(
             f"向量化完成: {knowledge_id}, 切片数: {len(chunk_payload)}, "
@@ -413,6 +452,8 @@ def embed_qa_pairs_task(knowledge_id: str, qa_ids: list = None):
                 "embedding": embeddings[i],
                 "classification": classification,
                 "tenant_id": tenant_id,
+                # P0-01: 写入 KB 归属，供密级 + KB 成员源头过滤
+                "kb_id": str(kb_id) if kb_id else "",
             }
             for i in range(len(chunk_payload))
         ]

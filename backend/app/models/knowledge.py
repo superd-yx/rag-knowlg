@@ -67,6 +67,11 @@ class KnowledgeItem(Base):
     extra_meta: Mapped[dict] = mapped_column("extra_meta", JSON, default=dict)
     # 模块 A：条目密级，取值 public(外部公开)/internal(内部公开)/confidential(机密)/secret(绝密)
     classification: Mapped[str] = mapped_column(String(20), default="internal", nullable=False, index=True)
+    # P0-02: 知识生命周期：生效时间/失效时间（UTC 可空）。
+    # 生效前不向量化不召回（reason=not_effective），失效后立即不再召回（reason=expired），
+    # 到期清理由 celery-beat 每小时触发 expire_knowledge_items 任务完成。
+    effective_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    expire_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="draft")
     version: Mapped[int] = mapped_column(Integer, default=1)
     # 三写一致性（哈希比对）：content_hash 为内容哈希（解析/编辑后写入），
@@ -80,8 +85,9 @@ class KnowledgeItem(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
     knowledge_base: Mapped["KnowledgeBase"] = relationship(back_populates="items")
-    chunks: Mapped[list["DocumentChunk"]] = relationship(back_populates="knowledge_item")
-    qa_pairs: Mapped[list["QAPair"]] = relationship(back_populates="knowledge_item")
+    # P0 修复：删除条目须级联删除切片（原无 cascade → ORM 尝试置 NULL 违反 NOT NULL）
+    chunks: Mapped[list["DocumentChunk"]] = relationship(back_populates="knowledge_item", cascade="all, delete-orphan")
+    qa_pairs: Mapped[list["QAPair"]] = relationship(back_populates="knowledge_item", cascade="all, delete-orphan")
     versions: Mapped[list["KnowledgeVersion"]] = relationship(back_populates="knowledge_item", cascade="all, delete-orphan")
 
 

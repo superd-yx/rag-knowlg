@@ -1,9 +1,12 @@
 'use client';
 import React, { useState, useEffect, useMemo } from 'react';
-import { Card, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer, Switch, Progress, Alert } from 'antd';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { Card, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer, Switch, Progress, Alert, DatePicker } from 'antd';
 import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined, SettingOutlined, InboxOutlined } from '@ant-design/icons';
+import dayjs from 'dayjs';
 import { knowledgeApi, analyticsApi, approvalApi, API_BASE } from '@/services/api';
-import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff, CLASSIFICATION_LABELS } from '@/types';
+import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff, CLASSIFICATION_LABELS, CLASSIFICATION_CARD_COLORS } from '@/types';
+import { toBeijingDayjs } from '@/lib/time';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import KnowledgeTable from '@/components/knowledge/KnowledgeTable';
 import VersionDrawer from '@/components/knowledge/VersionDrawer';
@@ -45,6 +48,9 @@ export default function KnowledgePage() {
   const [uploadAutoApprove, setUploadAutoApprove] = useState(false);
   const [uploadFileList, setUploadFileList] = useState<File[]>([]);
   const [uploading, setUploading] = useState(false);
+  // P0-02: 上传时统一指定知识有效期（生效/失效，UTC 提交）
+  const [uploadEffectiveAt, setUploadEffectiveAt] = useState<dayjs.Dayjs | null>(null);
+  const [uploadExpireAt, setUploadExpireAt] = useState<dayjs.Dayjs | null>(null);
   const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number; success: number; failed: number; errors: string[] }>({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
   const [kbManageOpen, setKbManageOpen] = useState(false);
   const [managingKb, setManagingKb] = useState<KnowledgeBase | null>(null);
@@ -57,6 +63,20 @@ export default function KnowledgePage() {
   const [totalItemCount, setTotalItemCount] = useState(0);
   const [baseItemCounts, setBaseItemCounts] = useState<Record<string, number>>({});
   const [reuploading, setReuploading] = useState(false);
+  const router = useRouter();
+  const searchParams = useSearchParams();
+
+  // P0-12 主导航「QA 加工确认」深链：/knowledge?tab=qa 直达「知识问答对」页签
+  const activeTab = (() => {
+    const t = searchParams.get('tab');
+    return t === 'qa' || t === 'bases' ? t : 'items';
+  })();
+  const handleTabChange = (key: string) => {
+    const params = new URLSearchParams(searchParams.toString());
+    if (key === 'items') params.delete('tab');
+    else params.set('tab', key);
+    router.push(`/knowledge${params.toString() ? '?' + params.toString() : ''}`);
+  };
 
   useEffect(() => {
     loadBases();
@@ -178,7 +198,15 @@ export default function KnowledgePage() {
     setUploadFileList([]);
     setUploadProgress({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
     setUploadClassification(selectedBase ? (bases.find((b) => b.id === selectedBase)?.default_classification || 'internal') : 'internal');
+    setUploadEffectiveAt(null);
+    setUploadExpireAt(null);
     setUploadModalOpen(true);
+  };
+
+  // P0-02: 将 antd DatePicker 的 dayjs 值转为后端可接受的 UTC ISO 字符串（null 表示清除限制）
+  const toUtcIso = (v: dayjs.Dayjs | null | undefined): string | null => {
+    if (!v) return null;
+    return v.toISOString();
   };
 
   // 统一上传处理：单文件走单文件接口（保留覆盖/版本提示），多文件走批量接口（自动按 50 个/批分片）
@@ -192,10 +220,11 @@ export default function KnowledgePage() {
       return;
     }
     setUploading(true);
+    const lifecycle = { effective_at: toUtcIso(uploadEffectiveAt), expire_at: toUtcIso(uploadExpireAt) };
     if (uploadFileList.length === 1) {
       const file = uploadFileList[0];
       try {
-        const res = await knowledgeApi.uploadDocument(selectedBase, file, uploadClassification);
+        const res = await knowledgeApi.uploadDocument(selectedBase, file, uploadClassification, lifecycle);
         const data = res.data?.data || {};
         if (data.is_overwrite) {
           message.success(`已覆盖同名文件并创建新版本 v${data.new_version}，正在异步解析`);
@@ -225,6 +254,8 @@ export default function KnowledgePage() {
           const res = await knowledgeApi.uploadDocumentsBatch(selectedBase, batch, {
             classification: uploadClassification,
             autoApprove: uploadAutoApprove,
+            effective_at: lifecycle.effective_at,
+            expire_at: lifecycle.expire_at,
           });
           const data = res.data?.data || {};
           success += data.success_count || batch.length;
@@ -324,14 +355,27 @@ export default function KnowledgePage() {
     editForm.setFieldsValue({
       title: record.title,
       content: record.content,
+      // P0-02: 回填效期（UTC 字符串 → 北京时间 dayjs，供 DatePicker 展示）
+      effective_at: record.effective_at ? toBeijingDayjs(record.effective_at) : null,
+      expire_at: record.expire_at ? toBeijingDayjs(record.expire_at) : null,
     });
     setEditModalOpen(true);
+  };
+
+  // P0-02: 编辑提交前把 DatePicker 的 dayjs 值转为 UTC ISO 字符串
+  const prepareEditValues = async () => {
+    const values = await editForm.validateFields();
+    return {
+      ...values,
+      effective_at: toUtcIso(values.effective_at),
+      expire_at: toUtcIso(values.expire_at),
+    };
   };
 
   const handleEditSubmit = async () => {
     if (!editingItem) return;
     try {
-      const values = await editForm.validateFields();
+      const values = await prepareEditValues();
       await knowledgeApi.updateItem(editingItem.id, values);
       message.success('更新成功');
       setEditModalOpen(false);
@@ -348,7 +392,7 @@ export default function KnowledgePage() {
   const handleEditAndResubmit = async () => {
     if (!editingItem) return;
     try {
-      const values = await editForm.validateFields();
+      const values = await prepareEditValues();
       await knowledgeApi.updateItem(editingItem.id, values);
       await approvalApi.submitForApproval(editingItem.id);
       message.success('已修改并重新提交审批');
@@ -505,7 +549,7 @@ export default function KnowledgePage() {
 
   return (
     <div>
-      <Tabs defaultActiveKey="items">
+      <Tabs activeKey={activeTab} onChange={handleTabChange}>
         <Tabs.TabPane tab="知识条目" key="items">
           {/* 对齐设计稿 kb-layout：左侧知识库树 + 右侧条目表格 */}
           <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
@@ -596,7 +640,7 @@ export default function KnowledgePage() {
                 {filteredBases.map((kb) => {
                   const cls = (kb.default_classification || 'internal') as keyof typeof CLASSIFICATION_LABELS;
                   const clsLabel = CLASSIFICATION_LABELS[cls] || '内部公开';
-                  const clsColor = cls === 'secret' ? '#B91C1C' : cls === 'confidential' ? '#B7791F' : cls === 'public' ? '#2D6A4F' : '#2D4A7E';
+                  const clsColor = CLASSIFICATION_CARD_COLORS[cls] || '#2D4A7E';
                   const stats = kbStats(kb);
                   return (
                     <div
@@ -758,6 +802,26 @@ export default function KnowledgePage() {
               onChange={setUploadAutoApprove}
             />
           </Form.Item>
+          {/* P0-02: 知识有效期（生效/失效，UTC 提交；不填表示不限制） */}
+          <Form.Item label="知识有效期" tooltip="设置生效时间与失效时间（可只填其一），到期的知识条目将不再参与检索">
+            <Space>
+              <DatePicker
+                showTime
+                placeholder="生效时间"
+                value={uploadEffectiveAt}
+                onChange={setUploadEffectiveAt}
+                style={{ width: 200 }}
+              />
+              <span style={{ color: '#999' }}>至</span>
+              <DatePicker
+                showTime
+                placeholder="失效时间"
+                value={uploadExpireAt}
+                onChange={setUploadExpireAt}
+                style={{ width: 200 }}
+              />
+            </Space>
+          </Form.Item>
           <Form.Item label="选择文件" required>
             <Upload.Dragger
               accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt"
@@ -842,6 +906,18 @@ export default function KnowledgePage() {
           </Form.Item>
           <Form.Item label="内容" name="content">
             <Input.TextArea rows={8} placeholder="知识条目内容" />
+          </Form.Item>
+          {/* P0-02: 知识有效期（生效/失效，UTC 提交；清空表示不限制） */}
+          <Form.Item label="知识有效期" tooltip="设置生效时间与失效时间（可只填其一），到期的知识条目将不再参与检索">
+            <Space>
+              <Form.Item name="effective_at" noStyle>
+                <DatePicker showTime placeholder="生效时间" style={{ width: 200 }} />
+              </Form.Item>
+              <span style={{ color: '#999' }}>至</span>
+              <Form.Item name="expire_at" noStyle>
+                <DatePicker showTime placeholder="失效时间" style={{ width: 200 }} />
+              </Form.Item>
+            </Space>
           </Form.Item>
         </Form>
       </Modal>

@@ -46,6 +46,9 @@ frontend/.next/
 frontend/tsconfig.tsbuildinfo
 *.tsbuildinfo
 
+# Vite cache
+.vite/
+
 # Logs
 logs/
 *.log

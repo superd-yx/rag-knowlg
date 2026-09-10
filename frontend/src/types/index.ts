@@ -49,6 +49,9 @@ export interface KnowledgeItem {
   version: number;
   // 模块 A：条目密级 public/internal/confidential/secret
   classification?: string;
+  // P0-02: 知识生命周期（生效/失效时间，UTC ISO 字符串，来自后端）
+  effective_at?: string | null;
+  expire_at?: string | null;
   created_by_name?: string;
   updated_by_name?: string;
   approved_by_name?: string;
@@ -71,6 +74,14 @@ export const CLASSIFICATION_COLORS: Record<KnowledgeClassification, string> = {
   internal: 'blue',
   confidential: 'orange',
   secret: 'red',
+};
+
+// 密级卡片色板（与知识库卡片/知识条目表格统一，hex 实色）
+export const CLASSIFICATION_CARD_COLORS: Record<KnowledgeClassification, string> = {
+  public: '#2D6A4F',
+  internal: '#2D4A7E',
+  confidential: '#B7791F',
+  secret: '#B91C1C',
 };
 
 // 模块 A：KB 成员
@@ -149,6 +160,126 @@ export interface ChatMessage {
     doc_name: string;
     status: string;  // "started" | "completed" | "all_done"
   } | null;
+  // P0-03: 检索/推理链（SSE done 事件携带，用于证据链抽屉可视化）
+  chain_trace?: ChainTrace | null;
+  // P1-08: 活数据检索结构化结果（SSE done 事件携带，数据类回答渲染表格/图表）
+  data_result?: DataResult | null;
+}
+
+// ========== P1-08: 活数据检索结果（Text-to-SQL 数据类回答） ==========
+
+/** 数据表格（对齐后端 data_source_engine 规范化输出） */
+export interface DataTable {
+  columns: string[];
+  rows: Array<Record<string, string | number | boolean | null>>;
+}
+
+/** 图表配置（type 为 null 时不渲染图表） */
+export interface DataChart {
+  type: 'bar' | 'line' | null;
+  x: string | null;
+  y: string | null;
+}
+
+/** 数据类回答的结构化结果 */
+export interface DataResult {
+  table: DataTable;
+  chart: DataChart;
+  summary: string;
+  sql?: string;
+  table_name?: string;  // P1-08 溯源：数据来源表名（schema.table）
+  data_source?: string;
+  row_count?: number;
+  elapsed_ms?: number;
+  route?: 'data' | 'mixed';
+}
+
+// ========== P0-03: 证据链 / 推理链（对齐后端 retriever.chain_trace / chat.py done 事件） ==========
+
+/** 单一召回源明细（vector/keyword/graph） */
+export interface ChainRecallItem {
+  source: string;          // vector | keyword | graph
+  count: number;
+  status: string;          // success | failed | skipped
+  duration_ms?: number | null;
+  error?: string | null;
+}
+
+/** 重排阶段 */
+export interface ChainRerank {
+  enabled?: boolean;
+  count?: number;
+  status?: string;         // success | failed | skipped
+}
+
+/** 生成阶段（由 chat.py 在 LLM 生成后补齐） */
+export interface ChainGeneration {
+  model?: string;
+  duration_ms?: number;
+  status?: string;         // success | failed | skipped
+  reason?: string;         // 兜底路径（如 empty_sources_fallback）
+  error?: string | null;
+}
+
+/** 推理链整体结构：问题→路由→召回→融合→重排→生成 */
+export interface ChainTrace {
+  question?: string | null;
+  route?: string | null;            // hybrid | multi_query | cache | negative_cache | chitchat | attachment ...
+  recall?: ChainRecallItem[];
+  fusion?: string | null;           // rrf
+  rerank?: ChainRerank | null;
+  generation?: ChainGeneration | null;
+}
+
+// ========== P0-04: 问答级审计追溯（对齐 /analytics/qa-records） ==========
+
+/** 命中文档（按 item_id+title 去重，含版本） */
+export interface QARecordHitDocument {
+  item_id?: string | null;
+  title?: string | null;
+  version?: number | null;
+}
+
+/** 命中段落（原文快照摘要 + 高亮行号） */
+export interface QARecordHitChunk {
+  chunk_id?: string | null;
+  paragraph?: string | null;
+  start_line?: number | null;
+  end_line?: number | null;
+  source?: string | null;
+  relevance_score?: number | null;
+}
+
+/** 证据链引用 */
+export interface QARecordCitation {
+  chunk_id?: string | null;
+  title?: string | null;
+  start_line?: number | null;
+  end_line?: number | null;
+  source?: string | null;
+  relevance_score?: number | null;
+  version?: number | null;
+}
+
+/** 问答审计记录（列表/详情共用） */
+export interface QARecord {
+  id: string;
+  tenant_id?: string | null;
+  user_id?: string | null;
+  user_name?: string | null;
+  session_id?: string | null;
+  message_id?: string | null;
+  question: string;
+  intent_route?: string | null;
+  hit_documents?: QARecordHitDocument[];
+  hit_chunks?: QARecordHitChunk[];
+  answer?: string | null;
+  citations?: QARecordCitation[];
+  chain_trace?: ChainTrace | Record<string, any> | null;
+  feedback?: string | null;
+  retention_hold?: boolean;
+  retention_until?: string | null;
+  created_at: string;
 }
 
 // ===== 研发质量与发布看板（CI/CD 整改引入） =====
@@ -303,6 +434,20 @@ export interface QAPair {
   ask_count: number;
   approval_request_id?: string;
   created_at: string;
+}
+
+// P1-06 知识加工流水线运行记录
+export interface PipelineRun {
+  id: string;
+  run_id: string;
+  source_id: string;
+  source_type: string;
+  status: 'pending' | 'running' | 'success' | 'failed' | string;
+  current_step: string | null;
+  error: string | null;
+  total_steps: number;
+  created_at: string | null;
+  finished_at: string | null;
 }
 
 export interface AnalyticsOverview {
@@ -738,3 +883,98 @@ export const AGENT_TOOL_TYPE_LABELS: Record<string, string> = {
   prompt_skill: '技能调用',
   function: '函数',
 };
+
+// ========== 数据治理中台（P1-16 Task 12：治理链路可视化三视图 + 图谱探查） ==========
+
+/** 加工流水线单步骤明细（CleanTask） */
+export interface GovernancePipelineStep {
+  task_type: string;       // parse / clean / extract / generate_qa / validate / build_graph
+  status: string;          // success / failed / skipped / pending
+  error?: string | null;
+  duration_ms?: number | null;
+  input_hash?: string | null;
+  output_hash?: string | null;
+  created_at?: string | null;
+  finished_at?: string | null;
+}
+
+/** PipelineRun 详情（governance /pipelines/{run_id}，三视图共用底层数据） */
+export interface GovernancePipelineRun extends PipelineRun {
+  source_title?: string | null;
+  steps?: GovernancePipelineStep[];
+  step_summary?: { success: number; failed: number; skipped: number; pending: number; total_ms: number };
+  /** 该 run 是否已发布（存在血缘记录） */
+  published?: boolean;
+}
+
+/** 低置信度项（jobs/{run_id}/low-confidence） */
+export interface LowConfidenceItem {
+  qa_id: string;
+  question: string;
+  answer: string;
+  qa_type: string;         // factual / graph_confirm ...
+  quality_score?: number | null;
+}
+
+/** 血缘链单条记录（lineage） */
+export interface LineageChainItem {
+  run_id: string;
+  source_id?: string | null;
+  source_type?: string | null;  // document / sync / api
+  version?: number | null;
+  paragraph_hash?: string | null;
+  quality_score?: number | null;
+  created_at?: string | null;
+}
+
+/** 资产血缘（GET /governance/lineage?asset_id=） */
+export interface LineageData {
+  asset_id: string;
+  title?: string;
+  version?: number;
+  status?: string;
+  chain: LineageChainItem[];
+}
+
+/** 质量分聚合看板（GET /governance/quality） */
+export interface QualityDashboard {
+  total_runs: number;
+  avg_quality_score: number | null;
+  buckets: { high_ge_0_9: number; medium_0_6_0_9: number; low_lt_0_6: number; none: number };
+  by_source_type: Array<{ source_type: string; count: number; avg_quality_score: number | null }>;
+}
+
+/** 图谱邻域节点（graph/explore） */
+export interface GraphNeighbor {
+  id: string;
+  name: string;
+  labels?: string[];
+  relation_type?: string | null;
+  kb_id?: string | null;
+}
+
+/** 图谱探查结果（GET /knowledge/graph/explore） */
+export interface GraphExploreData {
+  available: boolean;
+  entity: string;
+  neighbors?: GraphNeighbor[];
+  mentions?: Array<{ entity?: string; item_id?: string; title?: string; score?: number }>;
+  error?: string | null;
+}
+
+/** 多跳路径节点 */
+export interface GraphPathNode {
+  id?: string;
+  name?: string;
+  labels?: string[];
+}
+
+/** 多跳路径结果（GET /knowledge/graph/paths） */
+export interface GraphPathData {
+  available: boolean;
+  from: string;
+  to: string;
+  path_count?: number;
+  paths?: Array<{ nodes: GraphPathNode[]; relationships: string[] }>;
+  error?: string | null;
+}

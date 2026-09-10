@@ -114,32 +114,86 @@ class ESClientManager:
         """获取 ES 客户端句柄"""
         return self._client
 
+    def _build_filter_clauses(self, filters: dict | None) -> list[dict[str, Any]]:
+        """将 filters 字典转换为 ES bool.filter clauses
+
+        支持的键（P0-01 扩展）：
+        - classification: str|list -> term/terms
+        - tenant_id: str -> term
+        - knowledge_base_id: str|list -> term/terms（KB 成员过滤，复用现有字段）
+        - knowledge_base_id_not: list -> bool.must_not terms（源头拦截计数用）
+        - kb_access: {"classification": [...], "kb_ids": [...]} -> OR 分支：
+            classification in [public, internal]
+            OR (classification in restricted AND knowledge_base_id in kb_ids)
+        """
+        filter_clauses: list[dict[str, Any]] = []
+        if not filters:
+            return filter_clauses
+        if "classification" in filters:
+            classification = filters["classification"]
+            if isinstance(classification, list):
+                filter_clauses.append({"terms": {"classification": classification}})
+            else:
+                filter_clauses.append({"term": {"classification": classification}})
+        if "tenant_id" in filters and filters["tenant_id"] is not None:
+            filter_clauses.append({"term": {"tenant_id": str(filters["tenant_id"])}})
+        if "knowledge_base_id" in filters:
+            kb_ids = filters["knowledge_base_id"]
+            if isinstance(kb_ids, list):
+                filter_clauses.append({"terms": {"knowledge_base_id": kb_ids}})
+            else:
+                filter_clauses.append({"term": {"knowledge_base_id": kb_ids}})
+        if "knowledge_base_id_not" in filters and filters["knowledge_base_id_not"]:
+            filter_clauses.append({
+                "bool": {
+                    "must_not": [{"terms": {"knowledge_base_id": filters["knowledge_base_id_not"]}}]
+                }
+            })
+        if "kb_access" in filters:
+            access = filters["kb_access"]
+            # 兼容：单条目 dict 或阶段 A 的列表 [{classification, kb_ids}, ...]
+            access_list = access if isinstance(access, list) else [access]
+            should: list[dict[str, Any]] = [
+                {"terms": {"classification": ["public", "internal"]}}
+            ]
+            for entry in access_list:
+                restricted_class = entry.get("classification", ["confidential", "secret"])
+                # terms 查询值必须是数组（字符串会触发 [terms] query does not support ... 400）
+                if isinstance(restricted_class, str):
+                    restricted_class = [restricted_class]
+                kb_ids = entry.get("kb_ids") or []
+                if not kb_ids:
+                    continue
+                should.append({
+                    "bool": {
+                        "must": [
+                            {"terms": {"classification": restricted_class}},
+                            {"terms": {"knowledge_base_id": kb_ids}},
+                        ]
+                    }
+                })
+            filter_clauses.append({"bool": {"should": should, "minimum_should_match": 1}})
+        return filter_clauses
+
     def search(
         self, query: str, top_k: int = 10, filters: dict | None = None
     ) -> list[dict[str, Any]]:
         """关键词检索（match on content），返回 [{chunk_id, content, score, ...}]
 
         A2: 支持 filters 参数进行密级权限过滤。
-        filters 格式：{"classification": ["public", "internal"], "tenant_id": "xxx"}
-        转换为 ES bool.must 的 term/terms 过滤。
+        P0-01: filters 支持 kb_access（密级 + KB 成员源头预过滤，基于 knowledge_base_id）。
+        filters 格式：{"classification": ["public", "internal"], "tenant_id": "xxx",
+                      "kb_access": {"classification": [...], "kb_ids": [...]}}
+        转换为 ES bool.must + bool.filter 的 term/terms/bool.should 过滤。
         """
         if self._client is None:
             # 未连接属于降级失败，抛出让上层把 keyword_search 标记 failed
             # （业务降级由 retriever 的 _keyword_with_trace 的 return [] 完成）
             raise ConnectionError("Elasticsearch 未连接（关键词检索降级）")
         try:
-            # A2: 构建带过滤条件的查询
+            # A2/P0-01: 构建带过滤条件的查询
             must_clause = [{"match": {"content": query}}]
-            filter_clauses: list[dict[str, Any]] = []
-            if filters:
-                if "classification" in filters:
-                    classification = filters["classification"]
-                    if isinstance(classification, list):
-                        filter_clauses.append({"terms": {"classification": classification}})
-                    else:
-                        filter_clauses.append({"term": {"classification": classification}})
-                if "tenant_id" in filters and filters["tenant_id"] is not None:
-                    filter_clauses.append({"term": {"tenant_id": str(filters["tenant_id"])}})
+            filter_clauses = self._build_filter_clauses(filters)
 
             es_query = {
                 "bool": {
@@ -170,6 +224,24 @@ class ESClientManager:
         except Exception as e:
             logger.warning(f"ES 检索失败: {e}")
             raise
+
+    def count(self, filters: dict | None = None) -> int:
+        """按 filters 统计命中数量（P0-01: 权限源头拦截计数用）
+
+        失败时静默降级返回 0，不抛异常（不得影响检索主流程）。
+        """
+        if self._client is None:
+            return 0
+        try:
+            filter_clauses = self._build_filter_clauses(filters)
+            query: dict[str, Any] = {"match_all": {}}
+            if filter_clauses:
+                query = {"bool": {"filter": filter_clauses}}
+            resp = self._client.count(index=INDEX_NAME, query=query)
+            return int(resp.get("count", 0))
+        except Exception as e:
+            logger.debug(f"ES count 失败（静默降级为 0）: {e}")
+            return 0
 
 
 # 模块级单例

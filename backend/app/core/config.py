@@ -46,25 +46,55 @@ class Settings(BaseSettings):
     RATE_LIMIT_READ: int = 300
 
     # 数据库
+    # 默认 PostgreSQL（pgvector 扩展）；SQLite 仅作本地开发/单元测试。
+    # 注意：若切换为 SQLite，database.py 会回退 create_all（DEBUG 模式），
+    #       且 data_security.py / workers/db.py 会自动做驱动串转换，无需改代码。
+    # ===== 国产化替换点（信创）=====
+    # 达梦 DM8：安装 dmPython + sqlalchemy-dm 后切换驱动串，示例：
+    #   DATABASE_URL=dm+dmPython://SYSDBA:<pwd>@<host>:5236/rag_knowlg
+    # 人大金仓 KingbaseES V8（JDBC 风格 URL，兼容 PostgreSQL 协议）：
+    #   DATABASE_URL=postgresql+psycopg2://system:<pwd>@<host>:54321/rag_knowlg
+    # 麒麟 OS：代码无需改动，由容器镜像/运行环境承载（见 docs/xinchuang/）。
     DATABASE_URL: str = "postgresql+asyncpg://rag_user:rag_password@localhost:5432/rag_knowlg"
     # DB_PASSWORD 单独维护, 与 DATABASE_URL 中的密码须保持一致; 启动时由 secrets_check.py 校验
     DB_PASSWORD: str = ""
+    # v12 C-2: 信创/国产库连接参数集中配置（消除硬编码的驱动/端口/路径）。
+    # 达梦: DB_DRIVER=dm+dmPython · 金仓: DB_DRIVER=postgresql+psycopg2。
+    # 当这些字段被显式设置时，用于合成 DATABASE_URL；否则回退上面的 DATABASE_URL。
+    DB_DRIVER: str = "postgresql+asyncpg"
+    DB_HOST: str = "localhost"
+    DB_PORT: str = "5432"
+    DB_NAME: str = "rag_knowlg"
+    DB_USER: str = "rag_user"
+
+    def build_database_url(self) -> str:
+        """优先用分解字段合成 DATABASE_URL；只有组成字段全部显式非默认覆盖时才生效。
+        返回合成 URL（供 database.py 拼接 asyncpg 时用）。"""
+        explicit = {k: getattr(self, k) for k in ("DB_DRIVER", "DB_HOST", "DB_PORT", "DB_NAME", "DB_USER")}
+        # 是否显式覆盖 Postgres 默认：至少一项与 pydantic 默认不同
+        defaults = ("postgresql+asyncpg", "localhost", "5432", "rag_knowlg", "rag_user")
+        if any(v != d for v, d in zip(explicit.values(), defaults)):
+            return (
+                f"{self.DB_DRIVER}://{self.DB_USER}:{self.DB_PASSWORD or self.DATABASE_URL.split('@')[0].split(':')[-1]}"
+                f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}"
+            )
+        return self.DATABASE_URL
 
     # Redis
     REDIS_URL: str = "redis://localhost:6379/0"
 
-    # Milvus
+    # Milvus（向量库）
     MILVUS_HOST: str = "localhost"
     MILVUS_PORT: int = 19530
 
-    # MinIO
+    # MinIO（对象存储）
     MINIO_ENDPOINT: str = "localhost:9000"
     MINIO_ACCESS_KEY: str = "minioadmin"
     MINIO_SECRET_KEY: str = "minioadmin"
     MINIO_BUCKET: str = "rag-knowlg"
     MINIO_SECURE: bool = False
 
-    # Elasticsearch
+    # Elasticsearch（关键词检索；别名 ES_URL）
     ELASTICSEARCH_URL: str = "http://localhost:9200"
     ES_USER: str = "elastic"
     ELASTIC_PASSWORD: str = ""
@@ -104,6 +134,9 @@ class Settings(BaseSettings):
     LLM_API_KEY: str = ""
     LLM_MODEL: str = "gpt-4"
     LLM_BASE_URL: str | None = None
+    # 本地/国产模型默认端点（LLM_BASE_URL 为空时的兜底地址，默认 Ollama OpenAI 兼容端点；
+    # 切换 vLLM / 昇腾 MindIE 等 OpenAI 兼容服务时改此项即可）
+    LLM_DEFAULT_BASE_URL: str = "http://localhost:11434/v1"
     # 任务类型路由（可配置）：{"main": {"model":..., "base_url":..., "api_key":..., "temperature":..., "max_tokens":...}, ...}
     # 空配置 → 全部任务回退全局默认（LLM_MODEL/LLM_BASE_URL/LLM_API_KEY），兼容现有部署
     LLM_ROUTING: dict = {}
@@ -113,6 +146,12 @@ class Settings(BaseSettings):
     LLM_MAX_TOKENS: int = 1024            # 单次回答最大 token 数
     LLM_REQUEST_TIMEOUT: int = 60         # LLM 整体请求超时（秒）
     LLM_STREAM_CHUNK_TIMEOUT: int = 30    # 流式单 chunk 超时（秒）
+
+    # v12 B-2: 视觉理解（图纸/流程图）配置。复用 LLM_DEFAULT_BASE_URL 作为默认 OpenAI 兼容端点。
+    LLM_VISION_MODEL: str = "qwen2.5-vl:3b"  # 视觉模型（ollama 或 OpenAI 兼容端点）
+    RAG_ENABLE_VLM: bool = False            # 是否在文档解析后启用 VLM 视觉理解（False 时降级为纯 OCR/文本）
+    RAG_VLM_TIMEOUT: int = 30               # 单次视觉理解超时（秒）
+    RAG_VLM_FALLBACK: str = "ocr"           # VLM 不可用时的降级策略（ocr=纯OCR文本/文本层）
     SKILL_MULTI_DOC_CONCURRENCY: int = 3  # 多文档技能执行的并行度（受 GPU 显存限制，4GB GPU 建议≤3）
 
     # RAG 检索参数
@@ -148,6 +187,8 @@ class Settings(BaseSettings):
     NEO4J_URI: str = "bolt://neo4j:7687"
     NEO4J_USER: str = "neo4j"
     NEO4J_PASSWORD: str = "rag_knowlg_2026"
+    # 国产化替换点：图数据库切换为兼容 bolt/cypher 的服务时，仅替换 NEO4J_URI 即可；
+    # 仅关系型国产库（达梦/金仓）时可通过 RAG_ENABLE_GRAPH=false 降级两路检索。
 
     # 对话答案缓存（Redis）
     CHAT_ANSWER_CACHE_ENABLED: bool = True
@@ -215,8 +256,22 @@ class Settings(BaseSettings):
     DATA_SOURCE_MAX_ROWS: int = 500                       # 单次数据源查询最大行数
     DATA_SOURCE_TIMEOUT: int = 15                         # 数据源查询超时（秒）
     DATA_SOURCE_ALLOWED_API_HOSTS: list = []              # HTTP API 数据源 SSRF 白名单（空=放行+告警日志）
+    # P1-08: Text-to-SQL 生成超时（秒）；LLM 路由任务名 text2sql，未配置时回退全局默认模型
+    TEXT2SQL_LLM_TIMEOUT: int = 10
     DOCX_CHART_ENABLED: bool = True                       # 是否启用报告图表生成
     DOCX_CHART_DPI: int = 150                             # 图表 PNG 分辨率
+
+    # ===== 数据治理中台（P1-13）=====
+    # 上传/建库入口是否走治理中台链路（run_pipeline → publish）。
+    # true（默认）：新链路（版本/效期/密级/向量/图谱/审批联动 + 血缘）；
+    # false：回退旧路径（parse_document_task → embed_chunks_task），旧实现保留可回滚。
+    GOVERNANCE_ENABLE: bool = True
+    # 低置信度 QA/图谱确认项在确认通过后是否自动触发 QA 向量化
+    GOVERNANCE_CONFIRM_TRIGGER_QA_EMBED: bool = True
+    # 质量分低于该阈值视为低质量，publish 时自动进入审批复核
+    GOVERNANCE_LOW_QUALITY_THRESHOLD: float = 0.6
+    # 连接器定时同步扫描间隔（分钟，Celery beat 触发）
+    CONNECTOR_SCHEDULE_CHECK_MINUTES: int = 1
 
     class Config:
         env_file = ".env"

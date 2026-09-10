@@ -21,6 +21,9 @@ celery_app = Celery(
         "app.workers.agent_scheduler",
         "app.workers.approval_timeout",
         "app.workers.backup_task",
+        "app.workers.expiry_task",
+        "app.workers.pipeline_tasks",
+        "app.workers.governance_tasks",
     ],
 )
 
@@ -74,6 +77,16 @@ celery_app.conf.update(
         "refresh_hot_questions": {"queue": "analytics"},
         # Agent 定时调度扫描（每分钟）
         "agent_schedule_check": {"queue": "analytics"},
+        # P0-02: 知识生命周期检查（过期清理 + 生效补索引）
+        "expire_knowledge_items": {"queue": "analytics"},
+        # P2-10 (Task 16): 反馈自动归类（缺失/检索失败/生成错误/权限）
+        "classify_feedback": {"queue": "analytics"},
+        # P1-06: 知识加工流水线（parse→clean→extract→generate_qa→validate→build_graph）
+        "pipeline.run": {"queue": "document"},
+        # P1-13: 数据治理中台（pipeline.publish / connector.sync 走 document 队列）
+        "pipeline.publish": {"queue": "document"},
+        "connector.sync": {"queue": "document"},
+        "connector.schedule_check": {"queue": "analytics"},
     },
     # celery-beat 定时任务（Asia/Shanghai 时区）
     beat_schedule={
@@ -145,6 +158,24 @@ celery_app.conf.update(
         # === 数据库备份（每分钟检查，由 backup.scheduled 读取页面配置决定是否执行） ===
         "backup-schedule-check": {
             "task": "backup.scheduled",
+            "schedule": crontab(minute="*"),
+            "options": {"queue": "analytics"},
+        },
+        # === P0-02: 知识生命周期检查（每小时整点：过期清理 + 生效补索引） ===
+        "expire-knowledge-items": {
+            "task": "expire_knowledge_items",
+            "schedule": crontab(minute=0),  # 每小时整点
+            "options": {"queue": "analytics"},
+        },
+        # === P2-10 (Task 16): 反馈自动归类（每小时整点） ===
+        "classify-feedback": {
+            "task": "classify_feedback",
+            "schedule": crontab(minute=0),  # 每小时整点
+            "options": {"queue": "analytics"},
+        },
+        # === P1-13: 数据治理连接器定时同步扫描（每分钟，命中 connector.schedule 触发） ===
+        "connector-schedule-check": {
+            "task": "connector.schedule_check",
             "schedule": crontab(minute="*"),
             "options": {"queue": "analytics"},
         },

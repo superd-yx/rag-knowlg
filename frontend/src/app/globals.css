@@ -1691,6 +1691,9 @@ html.theme-transition *::after {
 .trace-node.slow .trace-node-icon { background: var(--status-warning-bg, #fef6e4); border-color: var(--status-warning, #b7791f); color: var(--status-warning, #b7791f); }
 .trace-node.failed .trace-node-icon { background: var(--status-error-bg, #fee2e2); border-color: var(--status-error, #b91c1c); color: var(--status-error, #b91c1c); cursor: pointer; }
 .trace-node.skipped .trace-node-icon { background: var(--bg-subtle, #f5f4f1); border-color: var(--border-strong, #d1cfc8); color: var(--text-tertiary, #8e8e9e); }
+/* P1-16 治理链路：人工确认（橙）状态 */
+.trace-node.confirm .trace-node-icon { background: var(--status-warning-bg, #fef6e4); border-color: var(--status-warning, #b7791f); color: var(--status-warning, #b7791f); cursor: pointer; }
+.trace-node.confirm .trace-node-duration { color: var(--status-warning, #b7791f); }
 .trace-node:hover .trace-node-icon { transform: scale(1.08); box-shadow: var(--shadow-sm, none); }
 .trace-node-name { font-size: var(--text-sm, 12px); font-weight: var(--font-medium, 500); color: var(--text-primary, #1a1a2e); text-align: center; white-space: nowrap; }
 .trace-node-duration { font-family: var(--font-mono, 'JetBrains Mono', Consolas, monospace); font-size: var(--text-xs, 11px); color: var(--text-tertiary, #8e8e9e); }

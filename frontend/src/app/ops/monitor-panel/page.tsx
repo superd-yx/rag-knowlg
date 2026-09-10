@@ -65,6 +65,9 @@ const getMockWidgetData = (type: string) => {
       case 'throughput':
         data.push({ time: t, value: Math.floor(100 + Math.random() * 500) });
         break;
+      case 'gpu':
+        data.push({ time: t, value: Math.round((20 + Math.random() * 60) * 10) / 10 });
+        break;
       default:
         data.push({ time: t, value: Math.floor(Math.random() * 100) });
     }

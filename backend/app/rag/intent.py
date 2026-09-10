@@ -45,11 +45,18 @@ INTENT_PATTERNS: list[tuple] = [
         r'(你吃饭了吗|你喜欢什么|无聊|陪我聊天|你会做什么菜)',
         r'(你喜欢我吗|你有女朋友吗|你多大了|你累不累|你困不困)',
     ]),
-    # data_query：统计/数量/汇总
+    # data_query：统计/数量/汇总 + 台账/订单/工单等业务实体类问题（P1-08）
     (INTENT_DATA_QUERY, [
         r'(统计|多少|数量|总数|计数|汇总|占比|比例)',
         r'(列出.*所有|查询.*记录|显示.*列表)',
         r'(排名|排序|TOP\s*\d|前\d+)',
+        # 业务台账/订单/工单实体类问题
+        r'(台账|订单|工单|报表|账本)',
+        r'(查|查询|看看|查一下|帮我查).{0,10}(台账|订单|工单|记录|数据|数量|金额|库存|名单|明细)',
+        r'(多少|几)(条|个|笔|单|台|张|份|件)',
+        r'(最近|本月|上月|本周|上周|全年|今年|近.{0,3}(天|周|月)).{0,8}(订单|工单|台账|记录)',
+        r'(按.{0,6}(统计|汇总|分组).{0,10}(数量|金额|占比|比例))',
+        r'(哪个|哪些|谁|什么类型).{0,8}(最多|最少|最高|最低|第一|数量最多)',
     ]),
     # calculation：计算/公式/求值
     (INTENT_CALCULATION, [
@@ -64,6 +71,35 @@ _COMPILED_PATTERNS: list[tuple] = [
     (intent, [re.compile(p, re.IGNORECASE) for p in patterns])
     for intent, patterns in INTENT_PATTERNS
 ]
+
+# ===== P1-08: 数据类问题路由细分（data / doc / mixed）=====
+# data_query 意图下进一步区分：
+# - data   : 纯数据需求（走 Text-to-SQL 只读查询）
+# - doc    : 文档语境（如"工单处理流程"，data_query 误命中，回退知识检索）
+# - mixed  : 同时含文档语境与数据需求（检索 + 数据查询融合生成）
+DATA_ENTITY_KEYWORDS = [
+    "台账", "订单", "工单", "账本", "报表", "库存", "明细", "记录",
+    "数量", "统计", "汇总", "总数", "计数", "占比", "比例", "排名", "排序",
+    "金额", "单价", "笔数", "列表", "分布", "笔数",
+    "count", "top",
+]
+DOC_CONTEXT_KEYWORDS = [
+    "规程", "流程", "步骤", "说明", "操作", "维护", "保养", "工艺", "标准",
+    "规范", "要求", "故障", "原因", "如何", "怎么", "为什么", "是什么",
+    "介绍", "定义", "手册", "指南", "安全", "注意", "禁止", "处理",
+]
+
+
+def detect_data_route(query: str) -> str:
+    """判断 data_query 类问题的具体路由：'data' | 'doc' | 'mixed'"""
+    q = (query or "").lower()
+    has_data = any(kw in q for kw in DATA_ENTITY_KEYWORDS)
+    has_doc = any(kw in q for kw in DOC_CONTEXT_KEYWORDS)
+    if has_data and has_doc:
+        return "mixed"
+    if has_data:
+        return "data"
+    return "doc"
 
 
 @dataclass

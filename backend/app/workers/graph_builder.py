@@ -1,11 +1,9 @@
 """
-知识图谱构建 Celery 任务
+知识图谱构建 Celery 任务（旧构建侧，DEPRECATED）
 
-设计要点：
-1. 审批通过后异步触发（复用现有 _trigger_qa_vectorization 模式）
-2. 从 KnowledgeItem.title + tags 抽取实体写入 Neo4j
-3. 增量更新：upsert_knowledge_item 幂等（先删旧关系再建新关系）
-4. 失败仅 warning，不阻塞主流程
+- P1-13 治理中台新链路：pipeline.graph_builder.build_graph_semi_auto（高置信直写 +
+  低置信人工确认队列），并在 publish 阶段触发本模块 trigger_graph_build 做幂等补充写入；
+- 本模块保留不删：审批通过后触发（approval.py 业务耦合）与全量重建仍复用。
 """
 import uuid
 

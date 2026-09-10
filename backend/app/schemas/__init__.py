@@ -163,6 +163,9 @@ class KnowledgeItemCreate(BaseModel):
     extra_meta: dict = {}
     # 模块 A：条目密级，默认 None 时由后端取 KB.default_classification
     classification: str | None = None
+    # P0-02: 知识生命周期（可选）：生效时间/失效时间，UTC；None 表示不限制
+    effective_at: datetime | None = None
+    expire_at: datetime | None = None
 
 
 class KnowledgeItemUpdate(BaseModel):
@@ -173,6 +176,9 @@ class KnowledgeItemUpdate(BaseModel):
     change_reason: str | None = Field(default=None, max_length=500)
     # 模块 A：允许更新密级
     classification: str | None = None
+    # P0-02: 允许更新效期；显式传 null 表示清除限制
+    effective_at: datetime | None = None
+    expire_at: datetime | None = None
 
 
 class KnowledgeItemResponse(UTCSchema):
@@ -187,6 +193,9 @@ class KnowledgeItemResponse(UTCSchema):
     status: str
     version: int
     classification: str = "internal"
+    # P0-02: 生命周期字段随列表/详情返回
+    effective_at: datetime | None = None
+    expire_at: datetime | None = None
     created_by_name: str | None = None
     updated_by_name: str | None = None
     approved_by_name: str | None = None
@@ -301,6 +310,9 @@ class ChatMessageResponse(UTCSchema):
     intent: str | None
     tokens_used: int | None
     latency_ms: int | None
+    # P0-03/P1-08: 推理链与活数据结果（历史会话加载时保留，供前端证据链/数据块展示）
+    chain_trace: Any = None
+    data_result: Any = None
     created_at: datetime
 
 

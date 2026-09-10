@@ -558,6 +558,29 @@ async def monitoring_resources(
     memory_trend = []
     disk_trend = []
     network_trend = []
+    gpu_trend = []
+
+    async def _try_query_range(queries: list[str]) -> list:
+        """依次尝试多个 Prometheus 指标（如 DCGM / nvidia exporter），返回首个非空结果"""
+        for q in queries:
+            try:
+                r = await _prometheus_query_range(q, start_ts, end_ts, step)
+                if r:
+                    return _parse_range_result(r)
+            except Exception:
+                continue
+        return []
+
+    async def _try_instant(queries: list[str]):
+        """依次尝试多个 instant 查询，返回首个非 None 值"""
+        for q in queries:
+            try:
+                v = await _prometheus_instant_float(q)
+                if v is not None:
+                    return v
+            except Exception:
+                continue
+        return None
 
     # 单机部署：统一走 node-exporter 主机级指标（本机即"整个集群"）
     # CPU：非 idle 累计速率（已用核秒）+ 总核数
@@ -627,6 +650,60 @@ async def monitoring_resources(
         'sum(rate(node_network_receive_bytes_total[5m]))'
     )
 
+    # ---- GPU（可选）：nvidia-smi 直采（容器挂载 NVIDIA GPU 时优先）→ Prometheus DCGM/nvidia exporter 回退 ----
+    def _nvidia_smi_gpu():
+        """通过 nvidia-smi 采集 GPU 使用率与显存（MiB→字节）；无 GPU/失败返回 None
+
+        利用率取短窗口多次采样的最大值：瞬时利用率突刺短（一次推理仅数秒），
+        单次采样易落在空闲间隙读出 0，多次采样取 max 更贴近真实负载。
+        """
+        try:
+            import subprocess
+            import time
+            best_pct = 0.0
+            used = 0.0
+            total = 0.0
+            for _ in range(3):
+                out = subprocess.run(
+                    ["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total", "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if out.returncode == 0 and out.stdout.strip():
+                    parts = [p.strip() for p in out.stdout.strip().splitlines()[0].split(",")]
+                    if len(parts) >= 3:
+                        pct = float(parts[0])
+                        used = float(parts[1]) * 1024 * 1024
+                        total = float(parts[2]) * 1024 * 1024
+                        if pct > best_pct:
+                            best_pct = pct
+                time.sleep(0.4)
+            if total <= 0:
+                return None
+            return {"pct": best_pct, "used": used, "total": total}
+        except Exception:
+            return None
+
+    gpu_smi = _nvidia_smi_gpu()
+    if gpu_smi:
+        gpu_pct = gpu_smi["pct"]
+        gpu_mem_used = gpu_smi["used"]
+        gpu_mem_total = gpu_smi["total"]
+        # 瞬时采集写入单点趋势，供数据看板取末值显示
+        gpu_trend = [{"timestamp": now_dt.isoformat(), "value": gpu_pct}]
+    else:
+        gpu_pct = await _try_instant([
+            'avg(DCGM_FI_DEV_GPU_UTIL)', 'avg(nvidia_gpu_utilization)',
+        ])
+        gpu_trend = await _try_query_range([
+            'avg(DCGM_FI_DEV_GPU_UTIL)', 'avg(nvidia_gpu_utilization)',
+        ])
+        gpu_mem_used = await _try_instant([
+            'sum(DCGM_FI_DEV_FB_USED)', 'sum(nvidia_gpu_memory_used_bytes)',
+        ])
+        gpu_mem_total = await _try_instant([
+            'sum(DCGM_FI_DEV_FB_TOTAL)', 'sum(nvidia_gpu_memory_total_bytes)',
+        ])
+
     current = {
         "cpu": {
             "pct": round(cpu_pct, 1) if cpu_pct is not None else None,
@@ -648,6 +725,11 @@ async def monitoring_resources(
             "used": f"{net_rate / 1024 / 1024:.2f} MB/s" if net_rate is not None else None,
             "total": None,
         },
+        "gpu": {
+            "pct": round(gpu_pct, 1) if gpu_pct is not None else None,
+            "used": _bytes_display(gpu_mem_used),
+            "total": _bytes_display(gpu_mem_total),
+        },
     }
 
     return ApiResponse(data={
@@ -655,6 +737,7 @@ async def monitoring_resources(
         "memory_trend": memory_trend,
         "disk_trend": disk_trend,
         "network_trend": network_trend,
+        "gpu_trend": gpu_trend,
         "current": current,
         "query_time_range_hours": hours,
     })

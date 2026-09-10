@@ -7,7 +7,7 @@ import hashlib
 import io
 import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 import aiofiles
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
@@ -30,6 +30,7 @@ from app.models.knowledge import (
     KnowledgeVersion,
     QAPair,
 )
+from app.models.pipeline import PipelineRun
 from app.models.user import User
 from app.schemas import (
     ApiResponse,
@@ -83,6 +84,28 @@ def _user_tenant_filter(current_user):
     if user_tenant is None:
         return None
     return uuid.UUID(user_tenant)
+
+
+def _normalize_utc_naive(v):
+    """P0-02: 效期输入归一化为 UTC naive datetime（与库内 datetime.utcnow() 风格一致）
+
+    兼容 ISO 字符串（含 Z/+08:00 后缀）与 datetime 对象；非法字符串抛 400。
+    """
+    if v is None:
+        return None
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            v = datetime.fromisoformat(s)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"无效的时间格式: {v}")
+    if v.tzinfo is not None:
+        v = v.astimezone(timezone.utc).replace(tzinfo=None)
+    return v
 
 
 # ==================== 模块 A：KB 权限校验辅助 ====================
@@ -452,6 +475,9 @@ async def list_knowledge_items(
             "status": item.status,
             "version": item.version,
             "classification": item.classification or "internal",
+            # P0-02: 生命周期字段随列表返回
+            "effective_at": to_utc_iso(item.effective_at),
+            "expire_at": to_utc_iso(item.expire_at),
             "created_by_name": created_by_name,
             "updated_by_name": updated_by_name,
             "approved_by_name": approved_by_name,
@@ -497,6 +523,9 @@ async def create_knowledge_item(
         tags=data.tags,
         extra_meta=data.extra_meta,
         classification=data.classification or kb.default_classification or "internal",
+        # P0-02: 创建时支持设置生效/失效时间（UTC）
+        effective_at=_normalize_utc_naive(data.effective_at),
+        expire_at=_normalize_utc_naive(data.expire_at),
         created_by=uuid.UUID(current_user["user_id"]),
     )
     db.add(item)
@@ -508,7 +537,28 @@ async def create_knowledge_item(
     # [P3] 清除负缓存：新知识条目可能包含之前"未找到"的查询答案
     await invalidate_negative_cache_for_tenant(data.kb_id, db)
 
-    return ApiResponse(message="知识条目创建成功", data={"id": str(item.id)})
+    # P1-13 治理中台：手工录入内容时异步走 run_pipeline → publish（版本/效期/密级/向量/图谱/审批联动）
+    # （GOVERNANCE_ENABLE=false 时跳过，保持旧语义：手工条目不自动加工）
+    from app.core.config import settings
+    run_id = None
+    if settings.GOVERNANCE_ENABLE and (data.content or "").strip():
+        try:
+            from app.services.governance import dispatch_pipeline_publish
+            run_id = await dispatch_pipeline_publish(
+                db, item.id, source_type="document",
+                config={"rules_source": "db"},
+                classification=item.classification,
+                effective_at=item.effective_at,
+                expire_at=item.expire_at,
+                actor_id=str(current_user["user_id"]),
+            )
+        except Exception as e:
+            logger.warning(f"触发手工条目加工失败（不阻塞创建）: {e}")
+
+    return ApiResponse(
+        message="知识条目创建成功",
+        data={"id": str(item.id), "run_id": run_id},
+    )
 
 
 @router.get("/items/{item_id}", response_model=ApiResponse)
@@ -571,6 +621,11 @@ async def update_knowledge_item(
 
     # 排除 change_reason，不写入 item 字段
     update_data = data.model_dump(exclude_unset=True, exclude={"change_reason"})
+    # P0-02: 效期输入归一化为 UTC naive（显式 null 表示清除限制）
+    if "effective_at" in update_data:
+        update_data["effective_at"] = _normalize_utc_naive(update_data["effective_at"])
+    if "expire_at" in update_data:
+        update_data["expire_at"] = _normalize_utc_naive(update_data["expire_at"])
     for key, value in update_data.items():
         setattr(item, key, value)
     # 三写一致性：content 变化时清空内容哈希，触发下次向量化重算
@@ -929,6 +984,55 @@ async def rollback_item_version(
     )
 
 
+@router.post("/items/{item_id}/vision-analyze", response_model=ApiResponse)
+async def vision_analyze_item(
+    item_id: uuid.UUID,
+    file: UploadFile = File(...),
+    doc_type: str = Form("drawing", description="drawing|flowchart|generic"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """v12 B-2：图纸/流程图视觉理解。
+
+    上传图纸/流程图图片，调用本地化 VLM（Qwen-VL，OpenAI 兼容端点）提取关键参数/流程节点，
+    返回结构化 JSON；VLM 未启用/失败时按 RAG_VLM_FALLBACK 降级并给出提示。全链路写审计。
+    """
+    await _get_item_with_tenant_check(item_id, current_user, db)
+
+    content_bytes = await file.read()
+    if not content_bytes:
+        raise HTTPException(status_code=400, detail="上传文件为空")
+
+    from app.core.config import settings
+    from app.rag.vision import extract_document_vision
+
+    if not settings.RAG_ENABLE_VLM:
+        return ApiResponse(
+            message="VLM 未启用（RAG_ENABLE_VLM=false），未进行视觉理解",
+            data={"enabled": False, "fallback": settings.RAG_VLM_FALLBACK, "result": {}},
+        )
+
+    result = await extract_document_vision(content_bytes, doc_type=doc_type)
+
+    from app.models.analytics import AuditLog
+
+    db.add(
+        AuditLog(
+            user_id=uuid.UUID(current_user["user_id"]),
+            tenant_id=uuid.UUID(current_user["tenant_id"]) if current_user.get("tenant_id") else None,
+            action="knowledge.vision_analyze",
+            resource_type="knowledge_item",
+            resource_id=item_id,
+            detail={"doc_type": doc_type, "bytes": len(content_bytes), "result_keys": list(result.keys())},
+        )
+    )
+    await db.commit()
+    return ApiResponse(
+        message="视觉理解完成" if result else "视觉理解无结果（可能 VLM 输出为空）",
+        data={"enabled": True, "fallback": settings.RAG_VLM_FALLBACK, "result": result},
+    )
+
+
 @router.get("/items/{item_id}/diff", response_model=ApiResponse)
 async def diff_item_versions(
     item_id: uuid.UUID,
@@ -993,6 +1097,41 @@ async def diff_item_versions(
 
 # ==================== 文档上传 ====================
 
+async def _dispatch_governance_or_legacy(
+    db: AsyncSession,
+    item_id: uuid.UUID,
+    file_path: str,
+    ext: str,
+    classification: str | None = None,
+    effective_at=None,
+    expire_at=None,
+    actor_id: str | None = None,
+) -> dict:
+    """上传/建库链路派发（P1-13 数据治理中台）
+
+    - GOVERNANCE_ENABLE=true（默认）：run_pipeline → publish（版本/效期/密级/向量/图谱/审批联动）
+    - GOVERNANCE_ENABLE=false：回退旧路径 parse_document_task → embed_chunks_task（可回滚）
+
+    Returns: {"mode": "governance"|"legacy", "run_id": str|None, "task_id": str|None}
+    """
+    from app.core.config import settings
+    if settings.GOVERNANCE_ENABLE:
+        from app.services.governance import dispatch_pipeline_publish
+        run_id = await dispatch_pipeline_publish(
+            db, item_id, source_type="document",
+            config={"rules_source": "db"},
+            classification=classification,
+            effective_at=effective_at,
+            expire_at=expire_at,
+            actor_id=actor_id,
+        )
+        return {"mode": "governance", "run_id": run_id, "task_id": run_id}
+    # deprecated 旧路径（Task 9 Step2 起标注 deprecated，仅 GOVERNANCE_ENABLE=false 回滚使用）
+    from app.workers.document_parser import parse_document_task
+    task = parse_document_task.delay(str(item_id), file_path, ext)
+    return {"mode": "legacy", "run_id": None, "task_id": task.id}
+
+
 def _build_upload_path(kb_id: uuid.UUID, item_id: uuid.UUID, ext: str) -> str:
     """构造分片上传路径：data/uploads/{kb_id}/{yyyymm}/{item_id}.{ext}
 
@@ -1009,6 +1148,8 @@ async def upload_document(
     kb_id: uuid.UUID,
     file: UploadFile = File(...),
     classification: str | None = Form(None, description="密级 public/internal/confidential/secret；为空时取 KB.default_classification"),
+    effective_at: str | None = Form(None, description="P0-02 生效时间（ISO 8601，UTC），可选"),
+    expire_at: str | None = Form(None, description="P0-02 失效时间（ISO 8601，UTC），可选"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1110,6 +1251,11 @@ async def upload_document(
         existing_item.classification = _classification
         existing_item.updated_by = uuid.UUID(current_user["user_id"])
         existing_item.updated_at = datetime.utcnow()
+        # P0-02: 同名覆盖（新版本）继承原效期；上传显式指定时以新值覆盖
+        if effective_at is not None:
+            existing_item.effective_at = _normalize_utc_naive(effective_at)
+        if expire_at is not None:
+            existing_item.expire_at = _normalize_utc_naive(expire_at)
         await db.flush()
 
         # 重置已有 pending 审批请求的 current_step；无则创建新的
@@ -1154,15 +1300,22 @@ async def upload_document(
         item_id = existing_item.id
         # 不增加 kb.doc_count（条目未新增）
 
-        # 触发 Celery 异步任务链
-        from app.workers.document_parser import parse_document_task
-        task = parse_document_task.delay(str(item_id), file_path, ext)
+        # 触发异步加工链路（P1-13 治理中台：run_pipeline → publish；GOVERNANCE_ENABLE=false 回退旧路径）
+        _dispatch = await _dispatch_governance_or_legacy(
+            db, item_id, file_path, ext,
+            classification=_classification,
+            effective_at=effective_at,
+            expire_at=expire_at,
+            actor_id=str(current_user["user_id"]),
+        )
 
         return ApiResponse(
-            message=f"检测到同名文件，已覆盖并创建新版本 v{existing_item.version}，正在异步解析",
+            message=f"检测到同名文件，已覆盖并创建新版本 v{existing_item.version}，正在异步加工",
             data={
                 "knowledge_item_id": str(item_id),
-                "task_id": task.id,
+                "task_id": _dispatch.get("task_id"),
+                "run_id": _dispatch.get("run_id"),
+                "mode": _dispatch.get("mode"),
                 "status": "pending",
                 "is_overwrite": True,
                 "new_version": existing_item.version,
@@ -1188,6 +1341,9 @@ async def upload_document(
         file_path=file_path,
         file_size=len(content_bytes),
         classification=_classification,
+        # P0-02: 上传时支持设置生效/失效时间（UTC）
+        effective_at=_normalize_utc_naive(effective_at),
+        expire_at=_normalize_utc_naive(expire_at),
         created_by=uuid.UUID(current_user["user_id"]),
         status="pending",
     )
@@ -1223,18 +1379,25 @@ async def upload_document(
     )
     await db.flush()
 
-    # 触发 Celery 异步任务链：parse_document_task -> (任务内部触发) embed_chunks_task
-    from app.workers.document_parser import parse_document_task
-    task = parse_document_task.delay(str(item.id), file_path, ext)
+    # 触发异步加工链路（P1-13 治理中台：run_pipeline → publish；GOVERNANCE_ENABLE=false 回退旧路径）
+    _dispatch = await _dispatch_governance_or_legacy(
+        db, item.id, file_path, ext,
+        classification=_classification,
+        effective_at=effective_at,
+        expire_at=expire_at,
+        actor_id=str(current_user["user_id"]),
+    )
 
     # [P3] 清除负缓存：新上传的文档可能包含之前"未找到"的查询答案
     await invalidate_negative_cache_for_tenant(kb_id, db)
 
     return ApiResponse(
-        message="文档已上传，正在异步解析",
+        message="文档已上传，正在异步加工",
         data={
             "knowledge_item_id": str(item.id),
-            "task_id": task.id,
+            "task_id": _dispatch.get("task_id"),
+            "run_id": _dispatch.get("run_id"),
+            "mode": _dispatch.get("mode"),
             "status": "pending",
         }
     )
@@ -1345,19 +1508,24 @@ async def reupload_document(
         )
         db.add(approval_req)
 
-    # 第六步：触发 Celery 异步解析任务
-    from app.workers.document_parser import parse_document_task
-    task = parse_document_task.delay(str(item.id), file_path, ext)
+    # 触发异步加工链路（P1-13 治理中台：run_pipeline → publish；GOVERNANCE_ENABLE=false 回退旧路径）
+    _dispatch = await _dispatch_governance_or_legacy(
+        db, item.id, file_path, ext,
+        classification=_classification,
+        actor_id=str(current_user["user_id"]),
+    )
 
     # [P3] 清除负缓存：新上传的文档可能包含之前"未找到"的查询答案
     await invalidate_negative_cache_for_tenant(item.kb_id, db)
 
     return ApiResponse(
-        message=f"文档已重新上传，创建新版本 v{item.version}，正在异步解析并重新进入审批流程",
+        message=f"文档已重新上传，创建新版本 v{item.version}，正在异步加工并重新进入审批流程",
         data={
             "knowledge_item_id": str(item.id),
             "new_version": item.version,
-            "task_id": task.id,
+            "task_id": _dispatch.get("task_id"),
+            "run_id": _dispatch.get("run_id"),
+            "mode": _dispatch.get("mode"),
             "status": "pending_review",
         }
     )
@@ -1369,6 +1537,8 @@ async def upload_documents_batch(
     files: list[UploadFile] = File(...),
     classification: str | None = Form(None, description="密级 public/internal/confidential/secret；为空时取 KB.default_classification"),
     auto_approve: bool = Form(False, description="批量上传跳过自动建审批，用户可后续统一提交审批"),
+    effective_at: str | None = Form(None, description="P0-02 生效时间（ISO 8601，UTC），可选，作用于本批次全部文件"),
+    expire_at: str | None = Form(None, description="P0-02 失效时间（ISO 8601，UTC），可选，作用于本批次全部文件"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1493,6 +1663,11 @@ async def upload_documents_batch(
             existing_item.classification = _classification
             existing_item.updated_by = uuid.UUID(current_user["user_id"])
             existing_item.updated_at = datetime.utcnow()
+            # P0-02: 同名覆盖（新版本）继承原效期；本批次显式指定时以新值覆盖
+            if effective_at is not None:
+                existing_item.effective_at = _normalize_utc_naive(effective_at)
+            if expire_at is not None:
+                existing_item.expire_at = _normalize_utc_naive(expire_at)
 
             # 覆盖已存在条目时同样进入审批流，并与本批次共享 batch_group
             if not auto_approve and workflow:
@@ -1537,6 +1712,9 @@ async def upload_documents_batch(
                 file_path=file_path,
                 file_size=len(content_bytes),
                 classification=_classification,
+                # P0-02: 批量上传同样支持设置生效/失效时间（UTC）
+                effective_at=_normalize_utc_naive(effective_at),
+                expire_at=_normalize_utc_naive(expire_at),
                 created_by=uuid.UUID(current_user["user_id"]),
                 status="pending",
             )
@@ -1569,14 +1747,22 @@ async def upload_documents_batch(
                 "status": "pending",
             })
 
-        # 批量触发 Celery 任务
+        # 批量触发加工链路（P1-13 治理中台：run_pipeline → publish；GOVERNANCE_ENABLE=false 回退旧路径）
         try:
-            from app.workers.document_parser import parse_document_task
-            task = parse_document_task.delay(str(item_id), file_path, ext)
-            # 回填最后一个 result 的 task_id
-            results[-1]["task_id"] = task.id
+            _dispatch = await _dispatch_governance_or_legacy(
+                db, item_id, file_path, ext,
+                classification=_classification,
+                effective_at=effective_at,
+                expire_at=expire_at,
+                actor_id=str(current_user["user_id"]),
+            )
+            # 回填最后一个 result 的 task_id / run_id
+            results[-1]["task_id"] = _dispatch.get("task_id")
+            results[-1]["run_id"] = _dispatch.get("run_id")
+            results[-1]["mode"] = _dispatch.get("mode")
         except Exception as e:
             results[-1]["task_id"] = None
+            results[-1]["run_id"] = None
             results[-1]["task_error"] = str(e)
 
     # 显式 flush：确保所有 KnowledgeItem 先写入数据库，避免 autoflush 触发时
@@ -1615,8 +1801,43 @@ async def upload_documents_batch(
 async def get_upload_status(
     task_id: str,
     current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ):
-    """查询文档异步处理 Celery 任务状态（PENDING/STARTED/SUCCESS/FAILURE）"""
+    """查询文档异步处理任务状态（PENDING/STARTED/SUCCESS/FAILURE）
+
+    P1-13 治理中台：GOVERNANCE_ENABLE=true 时上传返回的 task_id 实为 PipelineRun.run_id，
+    直接查库映射状态（success→SUCCESS / failed→FAILURE / 进行中→PENDING）。
+    legacy 模式回退为 Celery AsyncResult 查询。
+    """
+    # 治理模式：按 run_id 查 PipelineRun
+    try:
+        from sqlalchemy import select
+
+        from app.models.pipeline import PipelineRun
+
+        run = (
+            await db.execute(select(PipelineRun).where(PipelineRun.run_id == task_id))
+        ).scalars().first()
+        if run is not None:
+            if run.status == "success":
+                return ApiResponse(
+                    data={"task_id": task_id, "status": "SUCCESS",
+                          "result": {"run_id": task_id, "step": run.current_step},
+                          "error": None}
+                )
+            if run.status == "failed":
+                return ApiResponse(
+                    data={"task_id": task_id, "status": "FAILURE",
+                          "result": None, "error": run.error}
+                )
+            return ApiResponse(
+                data={"task_id": task_id, "status": "PENDING",
+                      "result": {"run_id": task_id, "step": run.current_step},
+                      "error": None}
+            )
+    except Exception as e:
+        logger.warning(f"[upload-status] PipelineRun 查询失败，回退 Celery: {e}")
+    # legacy 模式：Celery 任务
     from celery.result import AsyncResult
 
     from app.workers.celery_app import celery_app
@@ -1639,6 +1860,9 @@ async def list_qa_pairs(
     kb_id: uuid.UUID | None = None,
     status: str | None = Query(None, description="按状态筛选: pending_review/approved/rejected/pending_deletion"),
     qa_type: str | None = Query(None, description="按类型筛选: auto/manual/factual/reasoning/procedural"),
+    min_quality_score: float | None = Query(None, ge=0, le=1, description="最低质量分（低置信工作台用）"),
+    max_quality_score: float | None = Query(None, ge=0, le=1, description="最高质量分（低置信工作台用）"),
+    sort: str | None = Query(None, description="排序: created_desc/quality_score_asc/quality_score_desc/ask_count_desc"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
@@ -1647,7 +1871,8 @@ async def list_qa_pairs(
     """获取问答对列表"""
     logger.info(
         f"[QA列表] 收到请求: knowledge_id={knowledge_id}, kb_id={kb_id}, "
-        f"status={status}, qa_type={qa_type}, page={page}, page_size={page_size}, "
+        f"status={status}, qa_type={qa_type}, min_quality_score={min_quality_score}, "
+        f"max_quality_score={max_quality_score}, sort={sort}, page={page}, page_size={page_size}, "
         f"user={current_user.get('user_id')}, role={current_user.get('role')}"
     )
     query = select(QAPair).join(
@@ -1672,6 +1897,12 @@ async def list_qa_pairs(
     if qa_type:
         query = query.where(QAPair.qa_type == qa_type)
         count_base = count_base.where(QAPair.qa_type == qa_type)
+    if min_quality_score is not None:
+        query = query.where(QAPair.quality_score >= min_quality_score)
+        count_base = count_base.where(QAPair.quality_score >= min_quality_score)
+    if max_quality_score is not None:
+        query = query.where(QAPair.quality_score <= max_quality_score)
+        count_base = count_base.where(QAPair.quality_score <= max_quality_score)
 
     # S-5: 非超管仅查看本租户问答对
     user_tenant = _user_tenant_filter(current_user)
@@ -1683,12 +1914,19 @@ async def list_qa_pairs(
         count_base = count_base.where(False)
 
     total = (await db.execute(count_base)).scalar()
-    result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(QAPair.created_at.desc()))
+    order = QAPair.created_at.desc()
+    if sort == "quality_score_asc":
+        order = QAPair.quality_score.asc()
+    elif sort == "quality_score_desc":
+        order = QAPair.quality_score.desc()
+    elif sort == "ask_count_desc":
+        order = QAPair.ask_count.desc()
+    result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(order))
     pairs = result.scalars().all()
 
     logger.info(
         f"[QA列表] 查询完成: total={total}, 返回条数={len(pairs)}, "
-        f"page={page}, page_size={page_size}, "
+        f"page={page}, page_size={page_size}, sort={sort}, "
         f"状态分布={ {s: sum(1 for p in pairs if p.status == s) for s in set(p.status for p in pairs)} }"
     )
 
@@ -2244,7 +2482,22 @@ async def update_qa_pair(
         qa.status = data.status
 
     await db.commit()
+
+    # P1-06 知识加工确认工作台：工作台"确认"操作把 QA 对置为 approved，
+    # 此处触发该 QA 对向量化（复用审批通过链路 embed_qa_pairs_task，幂等）
+    if qa.status == "approved":
+        _trigger_qa_vectorization_on_approve(qa)
     return ApiResponse(message="问答对更新成功")
+
+
+def _trigger_qa_vectorization_on_approve(qa: QAPair) -> None:
+    """QA 对置为 approved 后触发向量化（失败不阻塞接口）"""
+    try:
+        from app.workers.embedding_task import embed_qa_pairs_task
+        embed_qa_pairs_task.delay(str(qa.knowledge_id), [str(qa.id)])
+        logger.info(f"QA 对确认通过，已触发向量化: qa_id={qa.id}")
+    except Exception as e:
+        logger.warning(f"触发 QA 对向量化失败（不阻塞）: {e}")
 
 
 @router.delete("/qa-pairs/{qa_id}", response_model=ApiResponse)
@@ -2348,6 +2601,9 @@ async def search_qa_pairs(
     keyword: str = Query(..., min_length=1),
     status: str | None = Query(None, description="按状态筛选: pending_review/approved/rejected/pending_deletion"),
     qa_type: str | None = Query(None, description="按类型筛选: auto/manual/factual/reasoning/procedural"),
+    min_quality_score: float | None = Query(None, ge=0, le=1, description="最低质量分（低置信工作台用）"),
+    max_quality_score: float | None = Query(None, ge=0, le=1, description="最高质量分（低置信工作台用）"),
+    sort: str | None = Query(None, description="排序: created_desc/quality_score_asc/quality_score_desc/ask_count_desc"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
@@ -2356,7 +2612,8 @@ async def search_qa_pairs(
     """搜索问答对"""
     logger.info(
         f"[QA搜索] 收到请求: keyword='{keyword}', status={status}, qa_type={qa_type}, "
-        f"page={page}, page_size={page_size}, user={current_user.get('user_id')}"
+        f"min_quality_score={min_quality_score}, max_quality_score={max_quality_score}, "
+        f"sort={sort}, page={page}, page_size={page_size}, user={current_user.get('user_id')}"
     )
     query = select(QAPair).where(
         (QAPair.question.ilike(f"%{keyword}%")) | (QAPair.answer.ilike(f"%{keyword}%"))
@@ -2378,6 +2635,12 @@ async def search_qa_pairs(
     if qa_type:
         query = query.where(QAPair.qa_type == qa_type)
         count_base = count_base.where(QAPair.qa_type == qa_type)
+    if min_quality_score is not None:
+        query = query.where(QAPair.quality_score >= min_quality_score)
+        count_base = count_base.where(QAPair.quality_score >= min_quality_score)
+    if max_quality_score is not None:
+        query = query.where(QAPair.quality_score <= max_quality_score)
+        count_base = count_base.where(QAPair.quality_score <= max_quality_score)
 
     # S-5: 非超管仅搜索本租户问答对
     user_tenant = _user_tenant_filter(current_user)
@@ -2389,11 +2652,18 @@ async def search_qa_pairs(
         count_base = count_base.where(False)
 
     total = (await db.execute(count_base)).scalar()
-    result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(QAPair.ask_count.desc()))
+    order = QAPair.ask_count.desc()
+    if sort == "quality_score_asc":
+        order = QAPair.quality_score.asc()
+    elif sort == "quality_score_desc":
+        order = QAPair.quality_score.desc()
+    elif sort == "created_desc":
+        order = QAPair.created_at.desc()
+    result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(order))
     pairs = result.scalars().all()
 
     logger.info(
-        f"[QA搜索] 查询完成: keyword='{keyword}', total={total}, 返回条数={len(pairs)}, "
+        f"[QA搜索] 查询完成: keyword='{keyword}', total={total}, 返回条数={len(pairs)}, sort={sort}, "
         f"状态分布={ {s: sum(1 for p in pairs if p.status == s) for s in set(p.status for p in pairs)} }"
     )
 
@@ -2403,6 +2673,77 @@ async def search_qa_pairs(
         "page": page,
         "page_size": page_size,
         "total_pages": max(1, (total + page_size - 1) // page_size),
+    })
+
+
+# ==================== 知识加工流水线（P1-06） ====================
+
+@router.get("/pipeline-runs", response_model=ApiResponse)
+async def list_pipeline_runs(
+    status: str | None = Query(None, description="按状态筛选: pending/running/success/failed"),
+    source_id: uuid.UUID | None = Query(None, description="按源知识条目过滤"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """流水线运行记录（前端「QA 加工确认」页展示加工进度）"""
+    logger.info(
+        f"[PipelineRuns] 收到请求: status={status}, source_id={source_id}, "
+        f"page={page}, page_size={page_size}, user={current_user.get('user_id')}"
+    )
+    query = select(PipelineRun).join(
+        KnowledgeItem, PipelineRun.source_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
+    count_base = select(func.count()).select_from(PipelineRun).join(
+        KnowledgeItem, PipelineRun.source_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    )
+    if status:
+        query = query.where(PipelineRun.status == status)
+        count_base = count_base.where(PipelineRun.status == status)
+    if source_id:
+        query = query.where(PipelineRun.source_id == source_id)
+        count_base = count_base.where(PipelineRun.source_id == source_id)
+
+    # S-5: 非超管仅查看本租户流水线记录
+    user_tenant = _user_tenant_filter(current_user)
+    if user_tenant is not None:
+        query = query.where(KnowledgeBase.tenant_id == user_tenant)
+        count_base = count_base.where(KnowledgeBase.tenant_id == user_tenant)
+    elif current_user.get("role") != "super_admin":
+        query = query.where(False)
+        count_base = count_base.where(False)
+
+    total = (await db.execute(count_base)).scalar()
+    result = await db.execute(
+        query.order_by(PipelineRun.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    runs = result.scalars().all()
+    return ApiResponse(data={
+        "items": [
+            {
+                "id": str(r.id),
+                "run_id": r.run_id,
+                "source_id": str(r.source_id),
+                "source_type": r.source_type,
+                "status": r.status,
+                "current_step": r.current_step,
+                "error": r.error,
+                "total_steps": r.total_steps,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+            }
+            for r in runs
+        ],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
     })
 
 
@@ -2780,11 +3121,19 @@ async def parse_document_content(content_bytes: bytes, ext: str, filename: str) 
                         texts.append("[/表格]\n")
                 except Exception:
                     pass  # 表格提取失败不影响文本提取
-                # 扫描件 OCR 检测（页面无文字时标记）
+                # 扫描件 OCR 检测（页面无文字时标记，Task 15 多模态：OCR 可用时补全）
                 if not page_text.strip():
                     texts.append("[扫描件页面，需 OCR 识别]")
             doc.close()
-            return "\n".join(texts)
+            text = "\n".join(texts)
+            # Task 15 (P2-09): 疑似扫描件时尝试 OCR 补全（PaddleOCR 懒加载，不可用则保留占位）
+            if len(text.strip()) < 40:
+                from app.rag.ocr import maybe_ocr_pdf
+
+                ocr_text = maybe_ocr_pdf(content_bytes, text)
+                if ocr_text:
+                    text = text + "\n\n[OCR 识别结果]\n" + ocr_text
+            return text
         elif ext in ("docx", "doc"):
             from docx import Document
             from docx.table import Table as DocxTable

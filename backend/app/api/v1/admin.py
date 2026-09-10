@@ -16,6 +16,7 @@ from sqlalchemy import true as sqlalchemy_true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.config import settings
 from app.core.security import (
     PERMISSION_LABELS,
     ROLE_LABELS,
@@ -102,7 +103,8 @@ DEFAULT_SYSTEM_CONFIG = {
     "timezone": "Asia/Shanghai",            # 时区
     # ---- 基础配置-存储配置 ----
     "document_storage_path": "/data/rag-knowlg/documents",   # 文档存储路径
-    "vector_db_address": "localhost:19530",                  # 向量库地址
+    # 向量库地址：收口自 settings（MILVUS_HOST/PORT），避免硬编码 localhost:19530
+    "vector_db_address": f"{settings.MILVUS_HOST}:{settings.MILVUS_PORT}",
     "allowed_file_types": ["pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "txt", "csv", "png", "jpg", "jpeg"],  # 允许的文件类型
     # ---- 基础配置-检索配置 ----
     "default_top_k": 5,                     # 默认 top_k

@@ -32,11 +32,12 @@ TASK_CHITCHAT = "chitchat"
 TASK_AGENT_PLAN = "agent_plan"
 TASK_AGENT_DIAGNOSE = "agent_diagnose"
 TASK_SKILL_GENERATE = "skill_generate"
+TASK_TEXT2SQL = "text2sql"  # P1-08: Text-to-SQL 生成（LLM 路由可选配置）
 
 ALL_TASKS = (
     TASK_MAIN, TASK_REWRITE, TASK_INTENT, TASK_QA_GENERATE,
     TASK_CHITCHAT, TASK_AGENT_PLAN, TASK_AGENT_DIAGNOSE,
-    TASK_SKILL_GENERATE,
+    TASK_SKILL_GENERATE, TASK_TEXT2SQL,
 )
 
 # per-task 单例缓存
@@ -59,7 +60,7 @@ def _build_llm(model: str, base_url: str | None, api_key: str,
         init_kwargs = {
             "model": model,
             "api_key": api_key,
-            "base_url": base_url or "http://localhost:11434/v1",
+            "base_url": base_url or settings.LLM_DEFAULT_BASE_URL,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "streaming": True,
@@ -109,7 +110,7 @@ def get_task_llm_config(task: str) -> dict:
     routing_cfg = (settings.LLM_ROUTING or {}).get(task) or {}
     return {
         "model": routing_cfg.get("model") or settings.LLM_MODEL,
-        "base_url": routing_cfg.get("base_url") or settings.LLM_BASE_URL or "http://localhost:11434/v1",
+        "base_url": routing_cfg.get("base_url") or settings.LLM_BASE_URL or settings.LLM_DEFAULT_BASE_URL,
         "api_key": routing_cfg.get("api_key") or settings.LLM_API_KEY or "ollama",
         "temperature": float(routing_cfg.get("temperature", settings.LLM_TEMPERATURE)),
         "max_tokens": int(routing_cfg.get("max_tokens", settings.LLM_MAX_TOKENS)),

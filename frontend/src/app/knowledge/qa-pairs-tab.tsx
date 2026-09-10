@@ -1,13 +1,27 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { Card, Button, Input, Modal, Form, Select, Tag, Space, message, Upload, Popconfirm, Spin } from 'antd';
-import { PlusOutlined, SearchOutlined, ThunderboltOutlined, UploadOutlined, EditOutlined, DeleteOutlined, DownloadOutlined } from '@ant-design/icons';
+import { Card, Button, Input, Modal, Form, Select, Tag, Space, message, Upload, Popconfirm, Spin, Tooltip } from 'antd';
+import { PlusOutlined, SearchOutlined, ThunderboltOutlined, UploadOutlined, EditOutlined, DeleteOutlined, DownloadOutlined, CheckOutlined, CloseOutlined, ReloadOutlined } from '@ant-design/icons';
 import { knowledgeApi } from '@/services/api';
-import type { QAPair, KnowledgeItem, KnowledgeBase } from '@/types';
+import type { QAPair, KnowledgeItem, KnowledgeBase, PipelineRun } from '@/types';
 
-const QA_TYPE_LABEL: Record<string, string> = { manual: '手动', auto: '自动', factual: '事实型', reasoning: '推理型', procedural: '流程型' };
+const QA_TYPE_LABEL: Record<string, string> = { manual: '手动', auto: '自动', factual: '事实型', reasoning: '推理型', procedural: '流程型', graph_confirm: '图谱确认' };
 const QA_STATUS_LABEL: Record<string, string> = { pending_review: '待审核', approved: '已审核', rejected: '已驳回', pending_deletion: '待删除' };
+const PIPELINE_STATUS_LABEL: Record<string, string> = { pending: '排队中', running: '执行中', success: '已完成', failed: '失败' };
+const PIPELINE_STEP_LABEL: Record<string, string> = { parse: '解析', clean: '清洗', extract: '抽取', generate_qa: 'QA生成', validate: '校验', build_graph: '图谱构建', done: '完成' };
+
+// 低置信判定阈值（quality_score < 阈值 → 需人工确认）
+const LOW_CONF_THRESHOLD = 0.7;
+
+const qualityColor = (score?: number | null) => {
+  if (score == null) return '#8C8C8C';
+  if (score >= 0.8) return '#2D6A4F';
+  if (score >= 0.6) return '#B7791F';
+  return '#B91C1C';
+};
+
+const scoreText = (score?: number | null) => (score == null ? '—' : Number(score).toFixed(2));
 
 export default function QAPairsTab() {
   const [qaPairs, setQaPairs] = useState<QAPair[]>([]);
@@ -27,6 +41,12 @@ export default function QAPairsTab() {
   const [selectedItemId, setSelectedItemId] = useState<string | undefined>(undefined);
   const [statusFilter, setStatusFilter] = useState<string | undefined>(undefined);
   const [qaTypeFilter, setQaTypeFilter] = useState<string | undefined>(undefined);
+  // P1-06 知识加工确认工作台：低置信度 QA 快捷过滤（pending_review + quality_score < 阈值）
+  const [lowConfidenceOnly, setLowConfidenceOnly] = useState(false);
+  // P1-06 流水线进度（PipelineRun，接口未就绪时占位）
+  const [pipelineRuns, setPipelineRuns] = useState<PipelineRun[]>([]);
+  const [pipelineLoading, setPipelineLoading] = useState(false);
+  const [pipelineApiReady, setPipelineApiReady] = useState<boolean | null>(null);
   const [form] = Form.useForm();
   const [editForm] = Form.useForm();
   const [newItemForm] = Form.useForm();
@@ -57,32 +77,35 @@ export default function QAPairsTab() {
   // 筛选条件变化时重新加载问答对
   useEffect(() => {
     loadQAPairs();
-  }, [selectedBaseId, selectedItemId, statusFilter, qaTypeFilter, currentPage, pageSize]);
+  }, [selectedBaseId, selectedItemId, statusFilter, qaTypeFilter, lowConfidenceOnly, currentPage, pageSize]);
 
   const loadQAPairs = async (searchKeyword?: string) => {
     setLoading(true);
     try {
+      const baseParams: any = { page: currentPage, page_size: pageSize };
+      // 低置信工作台：pending_review + 质量分 < 阈值，按置信度升序（最需人工确认的排前面）
+      if (lowConfidenceOnly) {
+        baseParams.status = 'pending_review';
+        baseParams.max_quality_score = LOW_CONF_THRESHOLD;
+        baseParams.sort = 'quality_score_asc';
+      }
+      if (statusFilter) baseParams.status = statusFilter;
+      if (qaTypeFilter) baseParams.qa_type = qaTypeFilter;
       let res;
       if (searchKeyword && searchKeyword.trim()) {
-        const params: any = { page: currentPage, page_size: pageSize };
-        if (statusFilter) params.status = statusFilter;
-        if (qaTypeFilter) params.qa_type = qaTypeFilter;
-        console.log('[QA列表-搜索] 发送请求:', { keyword: searchKeyword.trim(), params });
-        res = await knowledgeApi.searchQAPairs(searchKeyword.trim(), params);
+        console.log('[QA列表-搜索] 发送请求:', { keyword: searchKeyword.trim(), params: baseParams });
+        res = await knowledgeApi.searchQAPairs(searchKeyword.trim(), baseParams);
       } else {
-        const params: any = { page: currentPage, page_size: pageSize };
-        if (selectedBaseId) params.kb_id = selectedBaseId;
-        if (selectedItemId) params.knowledge_id = selectedItemId;
-        if (statusFilter) params.status = statusFilter;
-        if (qaTypeFilter) params.qa_type = qaTypeFilter;
-        console.log('[QA列表-列表] 发送请求:', { params, 筛选条件: { selectedBaseId, selectedItemId, statusFilter, qaTypeFilter, currentPage, pageSize } });
-        res = await knowledgeApi.listQAPairs(params);
+        if (selectedBaseId) baseParams.kb_id = selectedBaseId;
+        if (selectedItemId) baseParams.knowledge_id = selectedItemId;
+        console.log('[QA列表-列表] 发送请求:', { params: baseParams });
+        res = await knowledgeApi.listQAPairs(baseParams);
       }
       const items = res.data.data.items || [];
       const totalCount = res.data.data.total || 0;
       setQaPairs(items);
       setTotal(totalCount);
-      console.log('[QA列表] 响应数据:', { 返回条数: items.length, total: totalCount, 状态分布: items.reduce((acc: Record<string, number>, item: any) => { acc[item.status] = (acc[item.status] || 0) + 1; return acc; }, {}) });
+      console.log('[QA列表] 响应数据:', { 返回条数: items.length, total: totalCount, 低置信模式: lowConfidenceOnly, 状态分布: items.reduce((acc: Record<string, number>, item: any) => { acc[item.status] = (acc[item.status] || 0) + 1; return acc; }, {}) });
     } catch (err) {
       console.error('[QA列表] 加载失败:', err);
     } finally {
@@ -106,6 +129,51 @@ export default function QAPairsTab() {
       setBases(res.data.data.items || []);
     } catch (err) {
       console.error('Failed to load bases:', err);
+    }
+  };
+
+  // ==================== P1-06 流水线进度（PipelineRun） ====================
+  const loadPipelineRuns = async () => {
+    setPipelineLoading(true);
+    try {
+      const res = await knowledgeApi.listPipelineRuns({ page: 1, page_size: 10 });
+      setPipelineRuns(res.data.data.items || []);
+      setPipelineApiReady(true);
+    } catch (err) {
+      console.error('[流水线进度] 接口未就绪或加载失败:', err);
+      // 接口未就绪时占位显示（不阻断 QA 工作台主功能）
+      setPipelineApiReady(false);
+      setPipelineRuns([]);
+    } finally {
+      setPipelineLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadPipelineRuns();
+  }, []);
+
+  // ==================== P1-06 确认 / 驳回（调用现有 QAPair API，确认后后端触发向量化） ====================
+  const handleApproveQA = async (qa: QAPair) => {
+    try {
+      await knowledgeApi.approveQAPair(qa.id);
+      message.success('已确认通过，将触发该问答对向量化');
+      setSelectedRowKeys((prev) => prev.filter((k) => k !== qa.id));
+      loadQAPairs(keyword);
+      loadPipelineRuns();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '确认失败');
+    }
+  };
+
+  const handleRejectQA = async (qa: QAPair) => {
+    try {
+      await knowledgeApi.rejectQAPair(qa.id);
+      message.success('已驳回');
+      setSelectedRowKeys((prev) => prev.filter((k) => k !== qa.id));
+      loadQAPairs(keyword);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '驳回失败');
     }
   };
 
@@ -363,8 +431,65 @@ export default function QAPairsTab() {
 
   return (
     <div style={{ overscrollBehavior: 'contain' }}>
+      {/* P1-06 知识加工流水线进度（PipelineRun 状态） */}
+      <Card style={{ marginBottom: 16 }} size="small">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: pipelineRuns.length ? 8 : 0 }}>
+          <Space>
+            <span style={{ fontSize: 13, fontWeight: 600 }}>知识加工流水线进度</span>
+            <Tag color="#2D6A4F" style={{ marginInlineEnd: 0 }}>清洗 → 去重 → QA 生成 → 图谱构建</Tag>
+          </Space>
+          <Button size="small" icon={<ReloadOutlined />} loading={pipelineLoading} onClick={loadPipelineRuns}>刷新</Button>
+        </div>
+        {pipelineApiReady === false ? (
+          <div style={{ padding: '6px 0', color: 'var(--text-tertiary)', fontSize: 12 }}>
+            流水线接口暂未就绪（占位）。接入后可在此查看 PipelineRun 的解析/清洗/抽取/QA生成/校验/图谱构建进度。
+          </div>
+        ) : pipelineLoading && pipelineRuns.length === 0 ? (
+          <div style={{ padding: '6px 0' }}><Spin size="small" /> 加载中…</div>
+        ) : pipelineRuns.length === 0 ? (
+          <div style={{ padding: '6px 0', color: 'var(--text-tertiary)', fontSize: 12 }}>
+            暂无流水线运行记录。可在知识条目上传后触发 run_pipeline_task 生成加工记录。
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            {pipelineRuns.map((run) => (
+              <div key={run.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '4px 0', borderBottom: '1px solid var(--border-default)', fontSize: 12 }}>
+                <Tag style={{ marginInlineEnd: 0, minWidth: 46, textAlign: 'center' }}
+                  color={run.status === 'success' ? '#2D6A4F' : run.status === 'failed' ? '#B91C1C' : run.status === 'running' ? '#1D4ED8' : '#8C8C8C'}>
+                  {PIPELINE_STATUS_LABEL[run.status] || run.status}
+                </Tag>
+                <span style={{ color: 'var(--text-primary)', fontFamily: 'monospace' }}>{run.run_id}</span>
+                <span style={{ color: 'var(--text-secondary)' }}>
+                  步骤 {PIPELINE_STEP_LABEL[run.current_step || ''] || run.current_step || '-'} / {run.total_steps}
+                </span>
+                {run.status === 'running' && (
+                  <span style={{ color: '#1D4ED8' }}>
+                    {PIPELINE_STEP_LABEL[run.current_step || ''] || run.current_step || '排队中'}…
+                  </span>
+                )}
+                {run.status === 'failed' && run.error && (
+                  <Tooltip title={run.error}><span style={{ color: '#B91C1C', maxWidth: 300, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{run.error}</span></Tooltip>
+                )}
+                <span style={{ marginLeft: 'auto', color: 'var(--text-tertiary)' }}>
+                  {run.finished_at ? new Date(run.finished_at).toLocaleString('zh-CN', { hour12: false }) : (run.created_at ? new Date(run.created_at).toLocaleString('zh-CN', { hour12: false }) : '')}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </Card>
+
       <Card>
         <Space style={{ marginBottom: 12 }} wrap>
+          <Button
+            size="small"
+            type={lowConfidenceOnly ? 'primary' : 'default'}
+            icon={<CloseOutlined />}
+            onClick={() => { setLowConfidenceOnly(!lowConfidenceOnly); setCurrentPage(1); }}
+            title={`低置信度（quality_score < ${LOW_CONF_THRESHOLD}）且待审核`}
+          >
+            低置信度待确认
+          </Button>
           <Select
             placeholder="选择知识库"
             allowClear
@@ -455,6 +580,12 @@ export default function QAPairsTab() {
                   <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                     <Tag style={{ marginInlineEnd: 0 }}>{QA_TYPE_LABEL[qa.qa_type] || qa.qa_type || '-'}</Tag>
                     <Tag style={{ marginInlineEnd: 0 }} color={qa.status === 'approved' ? '#2D6A4F' : qa.status === 'rejected' ? '#B91C1C' : '#B7791F'}>{QA_STATUS_LABEL[qa.status] || qa.status || '-'}</Tag>
+                    <Tag style={{ marginInlineEnd: 0 }} color={qualityColor(qa.quality_score)} title="质量分/置信度">
+                      置信度 {scoreText(qa.quality_score)}
+                    </Tag>
+                    {(qa.qa_type === 'graph_confirm' || (qa.quality_score != null && qa.quality_score < LOW_CONF_THRESHOLD)) && (
+                      <Tag style={{ marginInlineEnd: 0, marginLeft: 'auto' }} color="#B91C1C">需确认</Tag>
+                    )}
                   </div>
                 </div>
               );
@@ -494,7 +625,32 @@ export default function QAPairsTab() {
                     </div>
                   </div>
                 </div>
-                <div style={{ marginTop: 'auto', display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                {/* P1-06 质量分/置信度 */}
+                <div style={{ marginBottom: 20 }}>
+                  <div style={{ fontSize: 11, color: 'var(--text-tertiary)', marginBottom: 8 }}>质量分 / 置信度</div>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <Tag style={{ marginInlineEnd: 0 }} color={qualityColor(selectedQA.quality_score)}>
+                      {scoreText(selectedQA.quality_score)} / 1.0
+                    </Tag>
+                    {selectedQA.quality_score != null && selectedQA.quality_score < LOW_CONF_THRESHOLD && (
+                      <Tag style={{ marginInlineEnd: 0 }} color="#B91C1C">低置信度，需人工确认</Tag>
+                    )}
+                    {selectedQA.qa_type === 'graph_confirm' && (
+                      <Tag style={{ marginInlineEnd: 0 }} color="#B7791F">图谱确认项（确认后写入知识图谱）</Tag>
+                    )}
+                  </div>
+                </div>
+                <div style={{ marginTop: 'auto', display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                  {selectedQA.status === 'pending_review' && (
+                    <>
+                      <Button type="primary" icon={<CheckOutlined />} onClick={() => handleApproveQA(selectedQA)}>
+                        确认通过
+                      </Button>
+                      <Button danger icon={<CloseOutlined />} onClick={() => handleRejectQA(selectedQA)}>
+                        驳回
+                      </Button>
+                    </>
+                  )}
                   <Button onClick={() => handleEdit(selectedQA)} icon={<EditOutlined />}>编辑</Button>
                   <Popconfirm title="确定删除此问答对？" onConfirm={() => handleDelete(selectedQA.id)}>
                     <Button danger icon={<DeleteOutlined />}>删除</Button>

@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
+from pydantic import BaseModel
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -2209,3 +2210,135 @@ async def download_report(
         filename=artifact.filename,
         media_type=artifact.mime_type or "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
+
+
+# ==================== Task 19 (P2-18): Agentic 行动闭环 ====================
+class AgentActionApplyRequest(BaseModel):
+    question: str
+    proposed_action: str
+    action_type: str = "knowledge_writeback"
+    session_id: str | None = None
+    message_id: str | None = None
+    # v12 A-1：关联的问答级审计记录（P0-04 QARecord.id），支撑全链路追溯
+    qa_record_id: str | None = None
+    context: dict | None = None
+
+
+@router.post("/action/apply", response_model=ApiResponse)
+async def apply_agent_action(
+    data: AgentActionApplyRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Agentic 闭环第一步：申请执行（写入 AgentAction pending + 审计）"""
+    from app.models.agent import AgentAction
+    from app.models.analytics import AuditLog
+
+    user_id = uuid.UUID(current_user["user_id"])
+    tenant_id = uuid.UUID(current_user["tenant_id"]) if current_user.get("tenant_id") else None
+    action = AgentAction(
+        user_id=user_id,
+        tenant_id=tenant_id,
+        session_id=uuid.UUID(data.session_id) if data.session_id else None,
+        message_id=uuid.UUID(data.message_id) if data.message_id else None,
+        qa_record_id=uuid.UUID(data.qa_record_id) if data.qa_record_id else None,
+        question=data.question,
+        proposed_action=data.proposed_action,
+        action_type=data.action_type,
+        context=data.context or {},
+        status="pending",
+    )
+    db.add(action)
+    db.add(
+        AuditLog(
+            user_id=user_id, tenant_id=tenant_id,
+            action="agent.action.apply", resource_type="agent_action", resource_id=action.id,
+            detail={"question": data.question[:200], "action_type": data.action_type},
+        )
+    )
+    await db.commit()
+    await db.refresh(action)
+    return ApiResponse(data={"action_id": str(action.id), "status": action.status})
+
+
+@router.post("/action/{action_id}/approve", response_model=ApiResponse)
+async def approve_agent_action(
+    action_id: uuid.UUID,
+    current_user: dict = Depends(PermissionChecker(["knowledge:approve"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """Agentic 闭环第二步：审批通过 → 执行动作 → 回写（状态机 pending→approved→executed）"""
+    from app.models.agent import AgentAction
+    from app.models.analytics import AuditLog
+
+    action = await db.get(AgentAction, action_id)
+    if action is None:
+        raise HTTPException(status_code=404, detail="行动记录不存在")
+    if action.status != "pending":
+        raise HTTPException(status_code=400, detail=f"当前状态不可审批: {action.status}")
+
+    action.status = "approved"
+    action.approver_id = uuid.UUID(current_user["user_id"])
+    action.approved_at = datetime.utcnow()
+
+    # 执行动作（当前版本：知识回写草案落 context，全链路审计；真实写库/向量在后续接入）
+    action.status = "executed"
+    action.executed_at = datetime.utcnow()
+    action.executed_result = {
+        "summary": f"已执行行动：{action.proposed_action[:200]}",
+        "writeback": "draft",  # draft=草案落库，后续接知识写入管线
+        "action_type": action.action_type,
+    }
+    db.add(
+        AuditLog(
+            user_id=action.user_id, tenant_id=action.tenant_id,
+            action="agent.action.execute", resource_type="agent_action", resource_id=action.id,
+            detail={
+                "approver_id": str(action.approver_id),
+                "status": "executed",
+                "action_type": action.action_type,
+            },
+        )
+    )
+    await db.commit()
+    await db.refresh(action)
+    return ApiResponse(data={
+        "action_id": str(action.id),
+        "status": action.status,
+        "executed_result": action.executed_result,
+    })
+
+
+@router.get("/actions", response_model=ApiResponse)
+async def list_agent_actions(
+    status_filter: str | None = Query(None, alias="status", pattern="^(pending|approved|executed|rejected|failed)$"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Agentic 行动记录列表（调用者租户范围）"""
+    from app.models.agent import AgentAction
+
+    query = select(AgentAction).order_by(AgentAction.created_at.desc())
+    if current_user.get("tenant_id"):
+        query = query.where(AgentAction.tenant_id == uuid.UUID(current_user["tenant_id"]))
+    if status_filter:
+        query = query.where(AgentAction.status == status_filter)
+    rows = (await db.execute(query.offset((page - 1) * page_size).limit(page_size))).scalars().all()
+    return ApiResponse(data={
+        "items": [
+            {
+                "id": str(r.id),
+                "question": r.question,
+                "proposed_action": r.proposed_action,
+                "action_type": r.action_type,
+                "status": r.status,
+                "created_at": r.created_at.isoformat(),
+                "executed_result": r.executed_result,
+                "qa_record_id": str(r.qa_record_id) if r.qa_record_id else None,
+            }
+            for r in rows
+        ],
+        "total": len(rows),
+    })

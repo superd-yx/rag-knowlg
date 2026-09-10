@@ -35,6 +35,8 @@ class ChatMessage(Base):
     role: Mapped[str] = mapped_column(String(20), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     sources: Mapped[list] = mapped_column(JSON, default=list)
+    # P1-08: 数据类回答的结构化结果（{table:{columns,rows}, chart:{type,x,y}, summary, ...}）
+    data_result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # 附件元信息列表：[{attachment_id, file_name, file_type}]
     attachments: Mapped[list] = mapped_column(JSON, default=list)
     intent: Mapped[str] = mapped_column(String(50), nullable=True)
@@ -87,6 +89,8 @@ class ChatFeedback(Base):
     is_helpful: Mapped[bool] = mapped_column(nullable=True)
     correction: Mapped[str] = mapped_column(Text, nullable=True)
     comment: Mapped[str] = mapped_column(Text, nullable=True)
+    # P2-10 (Task 16): 反馈自动归类 missing|retrieval_failed|generation_error|permission，null=未归类
+    category: Mapped[str | None] = mapped_column(String(30), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     message: Mapped["ChatMessage"] = relationship(back_populates="feedbacks")
@@ -116,6 +120,8 @@ class ChatTrace(Base):
     trace_id 串联同一次请求的所有节点；status ∈ {success, failed, skipped}。
     供运维管控平台可视化节点图与失败节点 AI 诊断。
     user_query/intent 冗余存储，避免列表页 JOIN chat_messages 取用户问题。
+    chain_trace（P0-03）：完整检索/推理链 JSON（question→route→recall→fusion→rerank→generation），
+    仅写在 rag_retrieval 节点上，供审计追溯"问题→路由→召回路径→融合→生成"。
     """
     __tablename__ = "chat_traces"
 
@@ -136,4 +142,6 @@ class ChatTrace(Base):
     node_metadata: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     user_query: Mapped[str | None] = mapped_column(Text, nullable=True)
     intent: Mapped[str | None] = mapped_column(String(30), nullable=True, index=True)
+    # P0-03: 检索/推理链全量 JSON（仅 rag_retrieval 节点携带）
+    chain_trace: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)

@@ -4,8 +4,11 @@ import { Layout, Menu, Button, Avatar, Dropdown, Typography, theme, Modal, Form,
 import {
   MessageOutlined, BookOutlined, AuditOutlined, DashboardOutlined,
   UserOutlined, SettingOutlined, LogoutOutlined, MenuFoldOutlined, MenuUnfoldOutlined,
-  KeyOutlined, UploadOutlined, SafetyCertificateOutlined, ControlOutlined,
+  KeyOutlined, UploadOutlined, SafetyCertificateOutlined,
   AppstoreOutlined, RobotOutlined, ApartmentOutlined,
+  AlertOutlined, CarryOutOutlined, CodeOutlined,
+  FileDoneOutlined, FileProtectOutlined, FileSearchOutlined,
+  FundOutlined,
 } from '@ant-design/icons';
 import { useRouter, usePathname } from 'next/navigation';
 import { useAuthStore, useChatStore, useUIStore } from '@/stores';
@@ -18,39 +21,61 @@ import TenantSwitcher from '@/components/common/TenantSwitcher';
 const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
 
-// v2 信息架构：侧边栏 4 组（按 design-remediation-plan：数据看板→运营治理、个人/安全→系统管控）
-// 工作台 / 知识资产 / 运营治理 / 系统管控
+// v3 信息架构（整改方案 4.12.1）：侧边栏 5 组
+// 工作台 / 知识中心 / 能力中心 / 治理合规 / 研发运维
+// 说明：
+// - 带 query 的 key（如 /knowledge?tab=qa）用于同页深链，避免与平级入口 key 重复；
+// - 「开发者中心」为 P2 占位，disabled 不产生跳转、无 404；
+// - /approval 同时挂「我的待办」（工作台高频入口）与「审批工作台」（治理合规）。
 const menuItems = [
   {
     type: 'group' as const,
     label: '工作台',
     children: [
       { key: '/chat', icon: <MessageOutlined />, label: '智能对话' },
+      { key: '/approval?view=todo', icon: <CarryOutOutlined />, label: '我的待办' },
+      { key: '/governance/evidence', icon: <FileSearchOutlined />, label: '证据链' },
     ],
   },
   {
     type: 'group' as const,
-    label: '知识资产',
+    label: '知识中心',
     children: [
       { key: '/knowledge', icon: <BookOutlined />, label: '知识管理' },
-      { key: '/skill-market', icon: <AppstoreOutlined />, label: '技能市场' },
-      { key: '/agent-market', icon: <RobotOutlined />, label: 'Agent 市场' },
+      { key: '/knowledge?tab=qa', icon: <FileDoneOutlined />, label: 'QA 加工确认' },
+      // P1-16 Task 12.5：图谱探查（实体邻域/多跳路径/聚类可视化）
+      { key: '/knowledge/graph-explore', icon: <ApartmentOutlined />, label: '图谱探查' },
     ],
   },
   {
     type: 'group' as const,
-    label: '运营治理',
+    label: '能力中心',
+    children: [
+      { key: '/skill-market', icon: <AppstoreOutlined />, label: '技能市场' },
+      { key: '/agent-market', icon: <RobotOutlined />, label: 'Agent 市场' },
+      { key: '/developer', icon: <CodeOutlined />, label: '开发者中心' },
+    ],
+  },
+  {
+    type: 'group' as const,
+    label: '数据与治理',
     children: [
       { key: '/analytics', icon: <DashboardOutlined />, label: '数据看板' },
       { key: '/approval', icon: <AuditOutlined />, label: '审批工作台' },
+      { key: '/governance/audit', icon: <FileProtectOutlined />, label: '审计追溯' },
+      { key: '/governance/effectiveness', icon: <FundOutlined />, label: '效果运营' },
+      // v12 方案 A：演示项收敛到 demo-center 页内 Tab，侧边栏仅保留单一「演示中心」入口
+      { key: '/governance/demo-center', icon: <FundOutlined />, label: '演示中心' },
+      // 系统管理入口（权限敏感，保留在治理/管理域）
+      { key: '/admin', icon: <SettingOutlined />, label: '系统管理' },
     ],
   },
   {
     type: 'group' as const,
-    label: '系统管控',
+    label: '运维管控',
     children: [
-      { key: '/admin', icon: <SettingOutlined />, label: '系统管理' },
-      { key: '/ops', icon: <ControlOutlined />, label: '运维管控' },
+      // v12 方案 A：研发运维多维收敛为单一根入口，具体 11 Tab 由 OpsLayout 页内导航承载
+      { key: '/ops/monitoring', icon: <AlertOutlined />, label: '运维管控' },
     ],
   },
 ];
@@ -74,21 +99,42 @@ export default function DashboardLayout({ children, themeWrapper }: {
   const router = useRouter();
   const pathname = usePathname();
 
-  // 模块 C：取 pathname 第一段作为 selectedKey，确保子路由（如 /ops/monitoring）也能高亮父菜单（/ops）
-  const selectedKey = '/' + (pathname.split('/')[1] || '');
+  // 模块 C：高亮匹配
+  // - 优先精确匹配（含 query 的入口 key，如 /knowledge?tab=qa、/approval?view=todo）；
+  // - 其次按最长路径前缀匹配（如 /ops/monitoring 高亮 /ops/monitoring 菜单项，/ops/trace/xxx 高亮 /ops/trace）
+  const allMenuKeys = menuItems.flatMap((g) => (g as any).children?.map((c: any) => c.key) ?? []);
+  const selectedKey = (() => {
+    const full = pathname + (typeof window !== 'undefined' ? window.location.search : '');
+    if (allMenuKeys.includes(full)) return full;
+    const plainKeys = allMenuKeys.filter((k: string) => !k.includes('?')).sort((a: string, b: string) => b.length - a.length);
+    const prefix = plainKeys.find((k: string) => full === k || full.startsWith(k + '/'));
+    if (prefix) return prefix;
+    return '/' + (pathname.split('/')[1] || '');
+  })();
 
-  // v2 面包屑：按当前分组显示
+  // v3 面包屑：按当前分组显示（含带 query 的入口 key，按最长 key 优先匹配）
   const groupLabelMap: Record<string, string> = {
     '/chat': '工作台',
-    '/analytics': '运营治理',
-    '/knowledge': '知识资产',
-    '/skill-market': '知识资产',
-    '/agent-market': '知识资产',
-    '/approval': '运营治理',
-    '/ops': '系统管控',
-    '/admin': '系统管控',
+    '/chat?panel=evidence': '工作台',
+    '/approval?view=todo': '工作台',
+    '/knowledge': '知识中心',
+    '/knowledge?tab=qa': '知识中心',
+    '/skill-market': '能力中心',
+    '/agent-market': '能力中心',
+    '/analytics': '数据与治理',
+    '/approval': '数据与治理',
+    '/governance': '数据与治理',
+    '/admin': '数据与治理',
+    '/ops': '运维管控',
   };
-  const menuLabel = groupLabelMap[selectedKey] || '工作台';
+  const menuLabel = (() => {
+    const entries = Object.entries(groupLabelMap).sort((a, b) => b[0].length - a[0].length);
+    for (const [k, label] of entries) {
+      if (selectedKey === k) return label;
+      if (!k.includes('?') && selectedKey.startsWith(k + '/')) return label;
+    }
+    return '工作台';
+  })();
 
   // 侧边栏各菜单项的自身名称（用于面包屑当前项）
   const currentNavLabel = (() => {
@@ -99,7 +145,7 @@ export default function DashboardLayout({ children, themeWrapper }: {
     return menuLabel;
   })();
 
-  // 为「运维管控 / 系统管理」注入点击跳转（平级叶子项直接走 Menu onClick，无需额外处理）
+  // 所有子项均为平级叶子项，点击直接走 Menu onClick 跳转（disabled 项不触发）
   const sidebarMenuItems = menuItems;
   const avatarText = (user?.display_name || user?.username || 'U').charAt(0).toUpperCase();
   // 头像同名文件会被浏览器缓存，用版本号做缓存击穿，上传后实时刷新

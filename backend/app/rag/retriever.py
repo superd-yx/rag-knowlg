@@ -12,6 +12,7 @@
 import asyncio
 import math
 import time
+from datetime import datetime
 from typing import Any
 
 from app.core.config import settings
@@ -32,6 +33,11 @@ class HybridRetriever:
         # 链路追踪：最近一次 retrieve 的 4 个子步骤耗时与状态
         # 由 chat.py _TraceCollector 读取后写入 ChatTrace 表
         self.last_trace: dict[str, dict[str, Any]] = {}
+        # P0-03: 推理链/检索链结构（question→route→recall→fusion→rerank→generation）
+        # 由 chat.py 读取后补 generation 并随响应透出 / 落库 ChatTrace 与 QARecord
+        self.chain_trace: dict[str, Any] = {}
+        # P0-02: 生命周期过滤计数（retrieve 内 _reset_trace 会重置）
+        self.lifecycle_filtered_count = 0
 
     def _reset_trace(self):
         """重置 last_trace，开始一次新的检索追踪"""
@@ -42,17 +48,82 @@ class HybridRetriever:
             "graph_search": {"status": "skipped", "duration_ms": None, "error": None, "count": 0},
             "rerank": {"status": "skipped", "duration_ms": None, "error": None},
         }
+        # P0-03: 初始化检索链结构（recall 明细在检索完成后由 _build_chain_trace 填充）
+        self.chain_trace = {
+            "question": None,
+            "route": "hybrid",
+            "recall": [],
+            "fusion": "rrf",
+            "rerank": {"enabled": bool(settings.RAG_ENABLE_RERANKER), "count": 0, "status": "skipped"},
+            "generation": None,
+        }
         # A5: 记录权限过滤掉的 chunk 数（chat.py 用于区分"无内容"vs"无权限"兜底话术）
         self.permission_filtered_count = 0
+        # P0-02: 记录生命周期（过期/未生效）过滤掉的 chunk 数（DB 级即时过滤兜底）
+        self.lifecycle_filtered_count = 0
 
-    # ==================== A4: 密级权限过滤辅助方法 ====================
+    # ==================== A4/P0-01: 密级权限过滤辅助方法 ====================
+
+    @staticmethod
+    def _extract_kb_ids(kb_memberships: Any) -> list[str]:
+        """提取用户拥有的 KB id 列表（兼容 dict/set/list 多种格式）
+
+        - dict（如 {"kb1": "member"}）：取值为真的 key
+        - set/list/tuple：元素即 kb_id
+        - "*"：super_admin 通配符（仅 super_admin 使用，其不进入受限分支）
+        """
+        if kb_memberships is None:
+            return []
+        if isinstance(kb_memberships, dict):
+            return [str(k) for k, v in kb_memberships.items() if v]
+        if isinstance(kb_memberships, str):
+            # "*" 仅 super_admin 使用；其余字符串按单个 kb_id 处理
+            return [] if kb_memberships == "*" else ([kb_memberships] if kb_memberships else [])
+        # set/list/tuple：排序保证过滤表达式确定性（set 迭代序依赖 hash seed）
+        return sorted(str(k) for k in kb_memberships)
+
+    def _split_kb_access(self, user_context: dict[str, Any] | None) -> tuple[list[str], list[str]]:
+        """阶段 A：按「成员角色 + KB 密级直访策略」拆分可访问的 KB 列表
+
+        返回 (conf_kbs, sec_kbs)：
+        - kb_admin：该库全部密级可见
+        - kb_editor/kb_viewer：仅当 KB 对应 allow_*_preview 开启（策略允许直访）时可见，
+          否则该库 confidential/secret 一律不可见（走文档访问审批/临时令牌提权）
+        """
+        if not user_context:
+            return [], []
+        members: dict[str, str] = user_context.get("kb_memberships") or {}
+        policies: dict[str, dict] = user_context.get("kb_policies") or {}
+        conf_kbs: list[str] = []
+        sec_kbs: list[str] = []
+        for kb_id, role in members.items():
+            pol = policies.get(kb_id) or {}
+            if role == "kb_admin" or pol.get("allow_confidential_preview"):
+                conf_kbs.append(kb_id)
+            if role == "kb_admin" or pol.get("allow_secret_preview"):
+                sec_kbs.append(kb_id)
+        return sorted(conf_kbs), sorted(sec_kbs)
+
+    @staticmethod
+    def _is_restricted_user(user_context: dict[str, Any] | None) -> bool:
+        """受限用户：普通 user 且归属某租户（super_admin/admin 全部可见）"""
+        if not user_context:
+            return False
+        role = user_context.get("role")
+        if role in ("super_admin", "admin"):
+            return False
+        return bool(user_context.get("tenant_id"))
 
     def _build_milvus_filter(self, user_context: dict[str, Any] | None) -> str | None:
-        """构造 Milvus filter_expr：默认按 tenant_id 隔离；显式切换租户时即使 super_admin 也按其过滤。
+        """构造 Milvus filter_expr：tenant 隔离 + 密级/KB 成员源头预过滤。
 
-        源头过滤策略：仅按 tenant_id 隔离租户（cross-tenant 不可见）。
-        confidential/secret 的 KB 成员资格检查在 _post_filter_by_permission 中完成
-       （因 Milvus 无 kb_id 字段，无法在源头按 KB 成员过滤）。
+        P0-01 源头过滤策略（与 _post_filter_by_permission / knowledge.py 权限语义对齐）：
+        - super_admin（无归属租户）：全局可见，不加过滤
+        - admin（归属租户）：全部可见，仅 tenant 隔离，不加密级过滤
+        - 普通 user：`(classification in [public, internal]) OR
+          (classification in [confidential, secret] AND kb_id in [用户拥有的 KB])`，
+          与 tenant 条件取 and
+        _post_filter_by_permission 仍保留为兜底，拦截 legacy 无 kb_id 数据。
         """
         if not user_context:
             return None
@@ -69,10 +140,30 @@ class HybridRetriever:
         if not tenant_id:
             # 无租户的普通用户不返回任何向量结果（安全默认）
             return 'tenant_id == "__none__"'
-        return f'tenant_id == "{tenant_id}"'
+        tenant_expr = f'tenant_id == "{tenant_id}"'
+        # admin 全部可见：仅按租户隔离，不加密级过滤
+        if role in ("super_admin", "admin"):
+            return tenant_expr
+        # 普通 user：密级 + KB 成员/策略源头预过滤（阶段 A）
+        kb_ids = self._extract_kb_ids(user_context.get("kb_memberships"))
+        conf_kbs, sec_kbs = self._split_kb_access(user_context)
+        if not kb_ids:
+            return f'{tenant_expr} and classification in ["public", "internal"]'
+        clauses = ['classification in ["public", "internal"]']
+        if conf_kbs:
+            kb_list = ", ".join(f'"{k}"' for k in conf_kbs)
+            clauses.append(f'(classification == "confidential" and kb_id in [{kb_list}])')
+        if sec_kbs:
+            kb_list = ", ".join(f'"{k}"' for k in sec_kbs)
+            clauses.append(f'(classification == "secret" and kb_id in [{kb_list}])')
+        return f'{tenant_expr} and ({" or ".join(clauses)})'
 
     def _build_es_filter(self, user_context: dict[str, Any] | None) -> dict | None:
-        """构造 ES filters：默认按 tenant_id 隔离；显式切租户时 super_admin 同样按其过滤"""
+        """构造 ES filters：tenant 隔离 + 密级/KB 成员源头预过滤。
+
+        与 Milvus 同口径：KB 成员过滤基于 ES 现有 knowledge_base_id 字段，
+        普通 user 输出 kb_access 结构（由 es_client 转 bool.should）。
+        """
         if not user_context:
             return None
         switched = user_context.get("switched_tenant_id")
@@ -85,42 +176,219 @@ class HybridRetriever:
             return None
         if not tenant_id:
             return {"tenant_id": "__none__"}
-        return {"tenant_id": tenant_id}
+        base: dict[str, Any] = {"tenant_id": tenant_id}
+        # admin 全部可见：仅按租户隔离，不加密级过滤
+        if role in ("super_admin", "admin"):
+            return base
+        kb_ids = self._extract_kb_ids(user_context.get("kb_memberships"))
+        conf_kbs, sec_kbs = self._split_kb_access(user_context)
+        if not kb_ids:
+            base["classification"] = ["public", "internal"]
+            return base
+        # 阶段 A：按密级拆分 kb_access（kb_editor/kb_viewer 仅在 KB 策略允许直访时可见）
+        access_list: list[dict[str, Any]] = []
+        if conf_kbs:
+            access_list.append({"classification": "confidential", "kb_ids": conf_kbs})
+        if sec_kbs:
+            access_list.append({"classification": "secret", "kb_ids": sec_kbs})
+        if access_list:
+            base["kb_access"] = access_list
+        else:
+            base["classification"] = ["public", "internal"]
+        return base
+
+    def _build_blocked_milvus_count_expr(self, user_context: dict[str, Any]) -> str | None:
+        """受限用户源头拦截计数的 Milvus 表达式（仅统计，不用于检索）"""
+        tenant_id = user_context.get("tenant_id")
+        if not tenant_id:
+            return None
+        expr = f'tenant_id == "{tenant_id}" and classification in ["confidential", "secret"]'
+        kb_ids = self._extract_kb_ids(user_context.get("kb_memberships"))
+        if kb_ids:
+            kb_list = ", ".join(f'"{k}"' for k in kb_ids)
+            expr += f" and kb_id not in [{kb_list}]"
+        return expr
+
+    def _build_blocked_es_count_filters(self, user_context: dict[str, Any]) -> dict | None:
+        """受限用户源头拦截计数的 ES filters（仅统计，不用于检索）"""
+        tenant_id = user_context.get("tenant_id")
+        if not tenant_id:
+            return None
+        filters: dict[str, Any] = {
+            "tenant_id": tenant_id,
+            "classification": ["confidential", "secret"],
+        }
+        kb_ids = self._extract_kb_ids(user_context.get("kb_memberships"))
+        if kb_ids:
+            filters["knowledge_base_id_not"] = kb_ids
+        return filters
+
+    def _count_permission_blocked(self, user_context: dict[str, Any]) -> int:
+        """源头拦截计数：受限用户在其租户内因密级/KB 成员被源头拦截的 chunk 数
+
+        best-effort：Milvus query count + ES count 之和，任一侧失败静默降级为 0，
+        不影响检索主流程（由上层 _count_blocked_with_timeout 的短超时保证）。
+        """
+        total = 0
+        try:
+            from app.rag.milvus_client import milvus_client
+            expr = self._build_blocked_milvus_count_expr(user_context)
+            if expr:
+                total += milvus_client.count(expr)
+        except Exception as e:
+            logger.debug(f"源头拦截计数（Milvus）失败，静默降级为 0: {e}")
+        try:
+            from app.rag.es_client import es_client
+            filters = self._build_blocked_es_count_filters(user_context)
+            if filters:
+                total += es_client.count(filters)
+        except Exception as e:
+            logger.debug(f"源头拦截计数（ES）失败，静默降级为 0: {e}")
+        return total
+
+    async def _count_blocked_with_timeout(self, user_context: dict[str, Any]) -> int:
+        """受限用户源头拦截计数：后台执行 + 2s 短超时，失败返回 0（不影响检索 p99）"""
+        try:
+            count = await asyncio.wait_for(
+                asyncio.to_thread(self._count_permission_blocked, user_context),
+                timeout=2.0,
+            )
+            return int(count or 0)
+        except Exception as e:
+            logger.debug(f"源头拦截计数超时/失败，静默降级为 0: {e}")
+            return 0
+
+    def _consume_permission_count(self, count_task: asyncio.Task | None) -> None:
+        """非阻塞读取源头拦截计数结果：已完成则写入 permission_filtered_count，
+        未完成则取消并保留后置过滤的兜底计数（绝不阻塞检索主流程）。"""
+        if count_task is None:
+            return
+        if count_task.done():
+            try:
+                self.permission_filtered_count = int(count_task.result() or 0)
+            except BaseException:
+                # 计数失败/任务被取消：保留后置过滤的兜底计数，不抛给检索主流程
+                pass
+        else:
+            count_task.cancel()
 
     def _post_filter_by_permission(
         self, results: list[dict[str, Any]], user_context: dict[str, Any]
     ) -> list[dict[str, Any]]:
-        """enrichment 后按 KB 成员资格过滤 confidential/secret 结果
+        """enrichment 后按 KB 成员资格过滤 confidential/secret 结果（P0-01 起为兜底）
 
-        权限规则（与 knowledge.py _check_document_access_permission 对齐）：
+        权限规则（与 knowledge.py _check_document_access_permission 对齐，阶段 A 强化）：
         - public/internal：同租户可见（源头已过滤 tenant_id，此处直接放行）
-        - confidential/secret：仅当用户是该 KB 成员时可见
+        - confidential/secret：仅当用户是该 KB 成员 **且** 满足密级直访条件时可见
+          （kb_admin 全可见；kb_editor/kb_viewer 需 KB allow_*_preview 开启，否则走审批提权）
         - super_admin/admin：全部可见（源头未过滤，此处也放行）
+
+        P0-01 起源头已按密级 + KB 成员预过滤，此处兜底拦截 legacy 无 kb_id 数据
+        （如历史向量/图谱检索结果）。
         """
         role = user_context.get("role")
         if role in ("super_admin", "admin"):
             return results
 
         kb_memberships: dict[str, str] = user_context.get("kb_memberships") or {}
+        kb_policies: dict[str, dict] = user_context.get("kb_policies") or {}
+        conf_kbs, sec_kbs = self._split_kb_access(user_context)
         filtered: list[dict[str, Any]] = []
         for r in results:
             classification = r.get("classification") or "internal"
             if classification in ("public", "internal"):
                 filtered.append(r)
                 continue
-            # confidential/secret：检查 KB 成员资格
+            # confidential/secret：检查 KB 成员资格 + 密级直访条件（阶段 A）
             kb_id = r.get("knowledge_base_id") or r.get("kb_id")
-            if kb_id and str(kb_id) in kb_memberships:
+            if not kb_id:
+                continue
+            kb_id = str(kb_id)
+            if kb_id not in kb_memberships:
+                continue
+            if classification == "confidential":
+                allowed = kb_id in conf_kbs
+            elif classification == "secret":
+                allowed = kb_id in sec_kbs
+            else:
+                allowed = False
+            if allowed:
                 filtered.append(r)
             # else: 无权限，丢弃（不报错，静默过滤）
         filtered_count = len(results) - len(filtered)
         if filtered_count > 0:
             self.permission_filtered_count = filtered_count
             logger.info(
-                f"A4 权限过滤：{filtered_count} 条 confidential/secret 结果"
-                f"因用户无 KB 成员资格被丢弃"
+                f"A4 权限过滤（后置兜底）：{filtered_count} 条 confidential/secret 结果"
+                f"因用户无密级访问权限被丢弃"
             )
         return filtered
+
+    def _filter_by_lifecycle(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """P0-02: 生命周期过滤（DB 级即时兜底，保证 100% 不召回）
+
+        源头索引（Milvus/ES）可能滞后于 DB 效期变更，此处基于 enrichment/标题回查
+        时从 PostgreSQL 取回的 effective_at/expire_at 即时过滤：
+        - expire_at 已到（expire_at <= now）→ 丢弃（已过期）
+        - effective_at 未到（effective_at > now）→ 丢弃（未生效）
+        命中过滤会累计到 lifecycle_filtered_count 并输出日志。
+        """
+        now = datetime.utcnow()
+        kept: list[dict[str, Any]] = []
+        for r in results:
+            expire_at = r.get("expire_at")
+            if expire_at is not None and expire_at <= now:
+                continue
+            effective_at = r.get("effective_at")
+            if effective_at is not None and effective_at > now:
+                continue
+            kept.append(r)
+        dropped = len(results) - len(kept)
+        if dropped > 0:
+            self.lifecycle_filtered_count += dropped
+            logger.info(
+                f"P0-02 生命周期过滤（DB 级兜底）：{dropped}/{len(results)} 条结果"
+                f"因过期/未生效被丢弃"
+            )
+        return kept
+
+    def _build_chain_trace(self, query: str, rerank_count: int | None = None) -> dict[str, Any]:
+        """P0-03: 从 last_trace 汇总构建推理链/检索链结构
+
+        结构：{question, route, recall: [{source, count, status, duration_ms, error}], fusion, rerank, generation}
+        - recall 仅含三类召回源（vector/keyword/graph），对应 last_trace 各子步骤
+        - fusion 固定 rrf；rerank.enabled 反映配置，count 为重排后保留数（未执行则为 0）
+        - generation 由 chat.py 在 LLM 生成阶段补齐
+        """
+        recall = []
+        for src, key in (
+            ("vector", "vector_search"),
+            ("keyword", "keyword_search"),
+            ("graph", "graph_search"),
+        ):
+            sub = self.last_trace.get(key, {})
+            recall.append({
+                "source": src,
+                "count": sub.get("count", 0),
+                "status": sub.get("status", "skipped"),
+                "duration_ms": sub.get("duration_ms"),
+                "error": sub.get("error"),
+            })
+        rr_trace = self.last_trace.get("rerank", {})
+        if rerank_count is None:
+            rerank_count = 0
+        return {
+            "question": query,
+            "route": "hybrid",
+            "recall": recall,
+            "fusion": "rrf",
+            "rerank": {
+                "enabled": bool(settings.RAG_ENABLE_RERANKER),
+                "count": rerank_count,
+                "status": rr_trace.get("status", "skipped"),
+            },
+            "generation": None,
+        }
 
     async def retrieve(
         self,
@@ -141,15 +409,24 @@ class HybridRetriever:
 
         A4: user_context 含 user_id/tenant_id/role/kb_memberships，用于密级权限过滤。
         - super_admin：无过滤
-        - 普通 user：源头按 tenant_id 过滤，enrichment 后按 KB 成员资格过滤 confidential/secret
+        - admin：全部可见，仅 tenant 隔离
+        - 普通 user：源头按 tenant 隔离 + 密级/KB 成员预过滤（P0-01），
+          enrichment 后 _post_filter_by_permission 兜底拦截 legacy 无 kb_id 数据
         """
         from app.metrics import inc_service
         inc_service("检索引擎")
         self._reset_trace()
 
-        # A4: 构造权限过滤条件
+        # A4/P0-01: 构造权限过滤条件（tenant 隔离 + 密级/KB 成员源头预过滤）
         milvus_filter_expr = self._build_milvus_filter(user_context)
         es_filters = self._build_es_filter(user_context)
+
+        # P0-01: 受限用户后台统计源头拦截数（best-effort，短超时，不影响检索主流程与 p99）
+        permission_count_task: asyncio.Task | None = None
+        if self._is_restricted_user(user_context):
+            permission_count_task = asyncio.create_task(
+                self._count_blocked_with_timeout(user_context)
+            )
 
         # ===== 子步骤 1: embedding（仅在需要向量检索且无传入 embedding 时测量）=====
         emb_start = time.time()
@@ -281,6 +558,10 @@ class HybridRetriever:
                         logger.warning(f"  {key}: {ts.get('error', 'unknown')}")
 
         if not results:
+            # P0-01: 无召回时也尽量带出源头拦截计数（非阻塞读取后台任务结果）
+            self._consume_permission_count(permission_count_task)
+            # P0-03: 无召回也要构建检索链（recall 明细保留，便于前端/审计展示"检索了但没命中"）
+            self.chain_trace = self._build_chain_trace(query)
             return []
 
         # 向量检索结果无 content，统一回查 PostgreSQL 补充 content
@@ -292,9 +573,16 @@ class HybridRetriever:
         if title_hits:
             results.extend(title_hits)
 
-        # A4: enrichment 后按 KB 成员资格过滤 confidential/secret（源头已按 tenant_id 过滤）
+        # P0-02: 生命周期过滤（DB 级即时兜底）：源头索引可能滞后，
+        # 基于回查的 effective_at/expire_at 过滤已过期/未生效条目，保证 100% 不召回
+        results = self._filter_by_lifecycle(results)
+
+        # A4: enrichment 后按 KB 成员资格过滤 confidential/secret（P0-01 起源头已预过滤，此处兜底）
         if user_context:
             results = self._post_filter_by_permission(results, user_context)
+
+        # P0-01: 源头拦截计数：非阻塞读取后台计数结果（已完成则覆盖后置兜底计数）
+        self._consume_permission_count(permission_count_task)
 
         # RRF 融合排序
         merged = self._rrf_fusion(results)
@@ -310,6 +598,7 @@ class HybridRetriever:
                     entity_matched_ids.add(str(r.get("chunk_id") or r.get("id") or ""))
 
         # ===== 子步骤 4: Reranker 重排 =====
+        rerank_count = 0  # P0-03: 重排后保留数（未执行/失败为 0），供检索链 rerank.count 使用
         if settings.RAG_ENABLE_RERANKER and len(merged) > 0:
             rr_start = time.time()
             try:
@@ -333,6 +622,7 @@ class HybridRetriever:
                     "duration_ms": int((time.time() - rr_start) * 1000),
                     "error": None,
                 }
+                rerank_count = len(merged)
             except Exception as e:
                 self.last_trace["rerank"] = {
                     "status": "failed",
@@ -365,6 +655,22 @@ class HybridRetriever:
         filtered_count = before_count - len(merged)
         if filtered_count > 0:
             logger.info(f"相关度阈值过滤：丢弃 {filtered_count} 条低于 {min_score} 的结果")
+
+        # P0-03: 构建推理链/检索链（recall 明细 + rerank 结果）
+        self.chain_trace = self._build_chain_trace(query, rerank_count=rerank_count)
+
+        # P0-03: 兜底确保每条结果携带完整字段（原文快照/高亮行号/知识版本等），
+        # 供前端"原文快照+段落高亮"与审计"命中文档(版本)→段落"直接使用
+        for r in merged:
+            r.setdefault("chunk_id", r.get("id"))
+            r.setdefault("content", r.get("content") or "")
+            r.setdefault("title", r.get("title") or "")
+            r.setdefault("version", None)
+            r.setdefault("item_id", None)
+            r.setdefault("source", r.get("source") or "document")
+            r.setdefault("relevance_score", 0.0)
+            r.setdefault("start_line", None)
+            r.setdefault("end_line", None)
 
         return merged[:settings.RAG_RERANK_TOP_K]
 
@@ -567,6 +873,9 @@ class HybridRetriever:
                         "chunk_meta": chunk.chunk_meta,
                         "classification": item.classification,
                         "knowledge_base_id": str(item.kb_id),
+                        # P0-02: 标题回查结果同样带生命周期字段，供 _filter_by_lifecycle 即时过滤
+                        "effective_at": item.effective_at,
+                        "expire_at": item.expire_at,
                         "relevance_score": 0.75,  # 标题精确匹配实体，给予较高初始分数（高于0.65阈值）
                         "source": "title_match",
                     })
@@ -638,7 +947,10 @@ class HybridRetriever:
         logger.info(f"Multi-query 检索: 原始 + {len(variants)} 变体 = {len(all_queries)} 路")
 
         # 多路并行检索
+        # P0-03: 各子检索会覆盖 self.chain_trace，此处快照 recall 明细与 rerank 状态用于聚合
         all_results = []
+        recall_accum: list[dict[str, Any]] = []
+        rerank_status = "skipped"
         for q in all_queries:
             results = await self.retrieve(
                 q, use_vector=use_vector, use_keyword=use_keyword,
@@ -646,12 +958,63 @@ class HybridRetriever:
                 user_context=user_context,
             )
             all_results.extend(results)
+            sub_chain = self.chain_trace or {}
+            recall_accum.extend(sub_chain.get("recall", []))
+            rr = sub_chain.get("rerank") or {}
+            if rr.get("status") == "success":
+                rerank_status = "success"
+
+        # P0-03: 按召回源聚合各子检索链（count 累加，duration_ms 累加，status 取 worst）
+        agg_recall: dict[str, dict[str, Any]] = {}
+        for r in recall_accum:
+            src = r.get("source", "unknown")
+            if src not in agg_recall:
+                agg_recall[src] = {
+                    "source": src,
+                    "count": 0,
+                    "status": r.get("status", "skipped"),
+                    "duration_ms": None,
+                }
+            agg_recall[src]["count"] += r.get("count", 0)
+            d = r.get("duration_ms")
+            if d:
+                agg_recall[src]["duration_ms"] = (agg_recall[src]["duration_ms"] or 0) + d
+            if r.get("status") == "failed":
+                agg_recall[src]["status"] = "failed"
+            elif r.get("status") == "success" and agg_recall[src]["status"] != "failed":
+                agg_recall[src]["status"] = "success"
+        merged_recall = list(agg_recall.values())
 
         if not all_results:
+            self.chain_trace = {
+                "question": query,
+                "route": "multi_query",
+                "recall": merged_recall,
+                "fusion": "rrf",
+                "rerank": {
+                    "enabled": bool(settings.RAG_ENABLE_RERANKER),
+                    "count": 0,
+                    "status": rerank_status,
+                },
+                "generation": None,
+            }
             return []
 
         # RRF 融合去重
-        return self._rrf_fusion(all_results)
+        merged = self._rrf_fusion(all_results)
+        self.chain_trace = {
+            "question": query,
+            "route": "multi_query",
+            "recall": merged_recall,
+            "fusion": "rrf",
+            "rerank": {
+                "enabled": bool(settings.RAG_ENABLE_RERANKER),
+                "count": len(merged),
+                "status": rerank_status,
+            },
+            "generation": None,
+        }
+        return merged
 
     async def vector_search(
         self, query: str, top_k: int = 10,
@@ -769,10 +1132,11 @@ class HybridRetriever:
                 r["id"] = str(r["chunk_id"])
 
         # 分离两类：chunk_id（向量/关键词）和 knowledge_id（图谱）
+        # P0-03: 结果缺少 version（知识项版本，前端/审计需要）也纳入回查
         chunk_ids_missing = []
         knowledge_ids_missing = []
         for r in results:
-            if r.get("content") is None or r.get("title") is None:
+            if r.get("content") is None or r.get("title") is None or r.get("version") is None:
                 if r.get("source") == "graph" and r.get("chunk_id") is not None:
                     knowledge_ids_missing.append(r["chunk_id"])
                 elif r.get("chunk_id") is not None:
@@ -812,9 +1176,15 @@ class HybridRetriever:
                                 "chunk_index": chunk.chunk_index,
                                 "token_count": chunk.token_count,
                                 "chunk_meta": chunk.chunk_meta,
+                                # P0-03: 知识项当前版本 + 条目 id（命中文档(版本)审计）
+                                "version": item.version,
+                                "item_id": str(item.id),
                                 # A4: 补充密级权限过滤所需字段
                                 "classification": item.classification,
                                 "knowledge_base_id": str(item.kb_id),
+                                # P0-02: 补充生命周期字段用于 DB 级即时过滤
+                                "effective_at": item.effective_at,
+                                "expire_at": item.expire_at,
                             }
                     for r in results:
                         if r.get("source") == "graph":
@@ -837,6 +1207,16 @@ class HybridRetriever:
                                 r["classification"] = info.get("classification")
                             if not r.get("knowledge_base_id"):
                                 r["knowledge_base_id"] = info.get("knowledge_base_id")
+                            # P0-02: 补充生命周期字段（DB 级即时过滤）
+                            if r.get("effective_at") is None:
+                                r["effective_at"] = info.get("effective_at")
+                            if r.get("expire_at") is None:
+                                r["expire_at"] = info.get("expire_at")
+                            # P0-03: 补充知识项版本与条目 id（供前端高亮/审计追溯）
+                            if r.get("version") is None:
+                                r["version"] = info.get("version")
+                            if r.get("item_id") is None:
+                                r["item_id"] = info.get("item_id")
 
             # 2. 回查 knowledge_id（图谱检索），取每个知识项的第一个 chunk
             if knowledge_ids_missing:
@@ -867,9 +1247,15 @@ class HybridRetriever:
                                     "token_count": chunk.token_count,
                                     "chunk_meta": chunk.chunk_meta,
                                     "chunk_id": str(chunk.id),
+                                    # P0-03: 知识项当前版本 + 条目 id（命中文档(版本)审计）
+                                    "version": item.version,
+                                    "item_id": str(item.id),
                                     # A4: 补充密级权限过滤字段
                                     "classification": item.classification,
                                     "knowledge_base_id": str(item.kb_id),
+                                    # P0-02: 补充生命周期字段（DB 级即时过滤）
+                                    "effective_at": item.effective_at,
+                                    "expire_at": item.expire_at,
                                 }
                     for r in results:
                         if r.get("source") != "graph":
@@ -894,6 +1280,16 @@ class HybridRetriever:
                                 r["classification"] = info.get("classification")
                             if not r.get("knowledge_base_id"):
                                 r["knowledge_base_id"] = info.get("knowledge_base_id")
+                            # P0-02: 补充生命周期字段（DB 级即时过滤）
+                            if r.get("effective_at") is None:
+                                r["effective_at"] = info.get("effective_at")
+                            if r.get("expire_at") is None:
+                                r["expire_at"] = info.get("expire_at")
+                            # P0-03: 补充知识项版本与条目 id（供前端高亮/审计追溯）
+                            if r.get("version") is None:
+                                r["version"] = info.get("version")
+                            if r.get("item_id") is None:
+                                r["item_id"] = info.get("item_id")
                             r["id"] = info["chunk_id"]
         except Exception as e:
             logger.warning(f"回查 content/title 失败: {e}")

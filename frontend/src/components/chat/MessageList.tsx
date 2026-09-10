@@ -1,12 +1,13 @@
 'use client';
 import React, { Fragment, useState } from 'react';
 import { Button, Space, Tag, Modal, Input, message } from 'antd';
-import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined, PaperClipOutlined, CloudUploadOutlined, MessageOutlined, RobotOutlined } from '@ant-design/icons';
+import { LikeOutlined, LikeFilled, DislikeOutlined, DislikeFilled, CopyOutlined, PaperClipOutlined, CloudUploadOutlined, MessageOutlined, RobotOutlined, ApartmentOutlined } from '@ant-design/icons';
 import { ChatMessage } from '@/types';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import PromoteModal, { PromoteAttachmentMeta } from './PromoteModal';
 import ProgressCard from './ProgressCard';
+import DataResultBlock from './DataResultBlock';
 import { CHAT_THEME } from './theme';
 import { fmtTime, toBeijingDayjs, nowBeijing } from '@/lib/time';
 
@@ -14,8 +15,10 @@ export interface MessageListProps {
   messages: ChatMessage[];
   loading: boolean;
   onFeedback: (messageId: string, isHelpful: boolean, comment?: string) => void;
-  onSourceClick: (source: any) => void;
+  onSourceClick: (source: any, question?: string) => void;
   onQuote: (message: ChatMessage) => void;
+  /** P0-03: 查看证据链（消息含 chain_trace 时展示入口） */
+  onEvidenceClick?: (message: ChatMessage) => void;
   quotedMessageId?: string | null;
   messagesEndRef: React.RefObject<HTMLDivElement>;
 }
@@ -43,7 +46,7 @@ function getDateDividerLabel(createdAt: string): string {
  * - ProgressCard 移出气泡（放气泡上方，语义=处理过程）
  * - 流式加载改为三段跳动点动画
  */
-export default function MessageList({ messages, loading, onFeedback, onSourceClick, onQuote, quotedMessageId, messagesEndRef }: MessageListProps) {
+export default function MessageList({ messages, loading, onFeedback, onSourceClick, onEvidenceClick, onQuote, quotedMessageId, messagesEndRef }: MessageListProps) {
   // 点踩反馈 Modal 状态
   const [dislikeModalOpen, setDislikeModalOpen] = useState(false);
   const [dislikeMessageId, setDislikeMessageId] = useState<string | null>(null);
@@ -176,6 +179,10 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                   <div className="msg-markdown" style={{ overflowX: 'hidden', maxWidth: '100%' }}>
                     <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
                   </div>
+                  {/* P1-08: 数据类回答结构化结果（表格 + 图表） */}
+                  {msg.role === 'assistant' && msg.data_result && (
+                    <DataResultBlock data={msg.data_result} />
+                  )}
                   {msg.role === 'user' && msg.attachments && msg.attachments.length > 0 && (
                     <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                       {msg.attachments.map((att, i) => (
@@ -192,10 +199,18 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                       const relevancePct = s.relevance_score != null
                         ? Math.round((s.relevance_score || 0) * 100)
                         : null;
+                      // P0-03: 向上回溯最近一条用户消息作为提问原文（供来源抽屉关键词高亮）
+                      let question = '';
+                      for (let j = idx - 1; j >= 0; j--) {
+                        if (messages[j].role === 'user') {
+                          question = messages[j].content;
+                          break;
+                        }
+                      }
                       return (
                         <span
                           key={i}
-                          onClick={() => onSourceClick(s)}
+                          onClick={() => onSourceClick(s, question)}
                           title={s.title}
                           style={{
                             display: 'inline-flex',
@@ -220,6 +235,9 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {s.title}{s.chunk_index != null ? ` (片段${s.chunk_index + 1})` : ''}
                           </span>
+                          {s.version != null && (
+                            <span style={{ flexShrink: 0, fontSize: 10, fontWeight: 600, color: CHAT_THEME.textSecondary }}>v{s.version}</span>
+                          )}
                           {relevancePct != null && (
                             <span style={{ flexShrink: 0, fontWeight: 600, color: relevancePct >= 70 ? CHAT_THEME.primary : CHAT_THEME.textSecondary }}>
                               {relevancePct}%
@@ -246,6 +264,20 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                         查看全部 ({msg.sources.length})
                       </span>
                     )}
+                  </div>
+                )}
+                {/* P0-03: 证据链入口（回答携带 chain_trace 时展示） */}
+                {msg.role === 'assistant' && msg.chain_trace && onEvidenceClick && (
+                  <div style={{ marginTop: 8 }}>
+                    <Button
+                      size="small"
+                      type="text"
+                      icon={<ApartmentOutlined style={{ fontSize: 13 }} />}
+                      onClick={() => onEvidenceClick(msg)}
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 4, padding: '2px 8px', height: 24, color: CHAT_THEME.primary, fontSize: 12, fontWeight: 500 }}
+                    >
+                      查看证据链
+                    </Button>
                   </div>
                 )}
                 {msg.role === 'assistant' && (

@@ -101,7 +101,7 @@ function trendOf(series?: { value: number }[]): { dir: 'up' | 'down' | 'flat'; t
 
 /** 资源使用率单项（对齐 ops.html .resource-item / .progress-bar），pct 为空时显示"等待数据"占位 */
 function ResourceItem({ icon, name, pct, used, total, trend }: {
-  icon: 'cpu' | 'mem' | 'disk' | 'net';
+  icon: 'cpu' | 'mem' | 'disk' | 'net' | 'gpu';
   name: string;
   pct: number | null;
   used?: string;
@@ -113,6 +113,7 @@ function ResourceItem({ icon, name, pct, used, total, trend }: {
     mem: <><ellipse cx="12" cy="5" rx="9" ry="3" /><path d="M3 5v14a9 3 0 0 0 18 0V5" /><path d="M3 12a9 3 0 0 0 18 0" /></>,
     disk: <><line x1="22" x2="2" y1="12" y2="12" /><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" /></>,
     net: <path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" />,
+    gpu: <><rect width="14" height="10" x="5" y="7" rx="2" /><path d="M9 10v4M12 10v4M15 10v4" /><path d="M3 9v6M21 9v6" /></>,
   };
   const ok = pct != null;
   const hasUsed = used != null;
@@ -268,13 +269,15 @@ export default function MonitoringPage() {
     fetchServices();
     fetchTopology();
     fetchResources();
+    // 概览/服务/拓扑 15s 刷新；资源使用率（含 GPU 利用率/显存）10s 单独刷新，
+    // 与内存利用率保持同步、更快捕获推理负载变化
     const id = setInterval(() => {
       fetchData();
       fetchServices();
       fetchTopology();
-      fetchResources();
     }, 15000);
-    return () => clearInterval(id);
+    const rid = setInterval(fetchResources, 10000);
+    return () => { clearInterval(id); clearInterval(rid); };
   }, []);
 
   const handleDiagnose = (record: ServiceInstance) => {
@@ -534,6 +537,7 @@ export default function MonitoringPage() {
             <ResourceItem icon="mem" name="内存" pct={resources?.current?.memory?.pct ?? null} used={resources?.current?.memory?.used} total={resources?.current?.memory?.total} trend={trendOf(resources?.memory_trend)} />
             <ResourceItem icon="disk" name="磁盘" pct={resources?.current?.disk?.pct ?? null} used={resources?.current?.disk?.used} total={resources?.current?.disk?.total} trend={trendOf(resources?.disk_trend)} />
             <ResourceItem icon="net" name="网络" pct={resources?.current?.network?.pct ?? null} used={resources?.current?.network?.used} total={resources?.current?.network?.total} trend={trendOf(resources?.network_trend)} />
+            <ResourceItem icon="gpu" name="GPU" pct={resources?.current?.gpu?.pct ?? null} used={resources?.current?.gpu?.used} total={resources?.current?.gpu?.total} trend={trendOf(resources?.gpu_trend)} />
           </div>
         </div>
       </div>

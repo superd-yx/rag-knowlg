@@ -2,8 +2,9 @@
 import React, { useState } from 'react';
 import { Card, Table, Button, Input, Select, Tag, Space, Modal, Typography, Spin, message, Dropdown } from 'antd';
 import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined, CheckCircleOutlined, RedoOutlined, EyeOutlined } from '@ant-design/icons';
-import { KnowledgeBase, KnowledgeItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
+import { KnowledgeBase, KnowledgeItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, CLASSIFICATION_CARD_COLORS, KnowledgeClassification } from '@/types';
 import { knowledgeApi } from '@/services/api';
+import QualityLineageCard from '@/components/knowledge/QualityLineageCard';
 import dynamic from 'next/dynamic';
 // FilePreview 按需引入（ssr:false，避免 SSG 阶段加载 react-pdf/canvas 依赖）
 const FilePreview = dynamic(() => import('./FilePreview'), {
@@ -85,6 +86,16 @@ export default function KnowledgeTable({
   const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
   const [previewItem, setPreviewItem] = useState<KnowledgeItem | null>(null);
 
+  // P0-02: 到期状态判定（未过期 / 临期(≤7天) / 已过期；无 expire_at 视为长期有效）
+  const getExpiryStatus = (record: KnowledgeItem): { label: string; color: string; hint?: string } => {
+    if (!record.expire_at) return { label: '长期', color: 'default' };
+    const expireTs = new Date(record.expire_at).getTime();
+    const now = Date.now();
+    if (expireTs < now) return { label: '已过期', color: 'red' };
+    if (expireTs - now <= 7 * 24 * 60 * 60 * 1000) return { label: '临期', color: 'orange' };
+    return { label: '未过期', color: 'green' };
+  };
+
   const visibleItems = React.useMemo(() => {
     let result = items;
     if (typeFilter) result = result.filter((i) => i.file_type === typeFilter);
@@ -142,7 +153,8 @@ export default function KnowledgeTable({
       render: (c: string) => {
         const cls = (c || 'internal') as KnowledgeClassification;
         const label = CLASSIFICATION_LABELS[cls] || c || '内部公开';
-        const color = CLASSIFICATION_COLORS[cls] || 'blue';
+        // 与知识库卡片密级样式统一（CLASSIFICATION_CARD_COLORS hex 色板）
+        const color = CLASSIFICATION_CARD_COLORS[cls] || 'blue';
         return <Tag color={color}>{label}</Tag>;
       },
     },
@@ -150,6 +162,21 @@ export default function KnowledgeTable({
       render: (_: string, record: KnowledgeItem) => {
         const t = record.updated_at || record.created_at;
         return t ? new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(t)) : '-';
+      },
+    },
+    // P0-02: 到期状态列（未过期/临期/已过期，按 expire_at 判断）
+    { title: '到期', key: 'expire_at', width: 110,
+      render: (_: string, record: KnowledgeItem) => {
+        const st = getExpiryStatus(record);
+        const expireText = record.expire_at
+          ? new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(record.expire_at))
+          : null;
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <Tag color={st.color} style={{ margin: 0, width: 'fit-content' }}>{st.label}</Tag>
+            {expireText && <span style={{ fontSize: 11, color: 'var(--text-tertiary, #8E8E9E)' }}>{expireText}</span>}
+          </div>
+        );
       },
     },
     { title: '操作', key: 'actions', width: 240,
@@ -278,6 +305,8 @@ export default function KnowledgeTable({
               content={previewItem.content}
               itemId={previewItem.id}
             />
+            {/* P1-16 信任视图：资产质量与血缘卡片（回链证据链） */}
+            <QualityLineageCard itemId={previewItem.id} title={previewItem.title} />
           </>
         )}
       </Modal>

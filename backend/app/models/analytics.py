@@ -4,7 +4,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, String, Text, Uuid, func
+from sqlalchemy import JSON, Boolean, DateTime, String, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -66,3 +66,42 @@ class WeeklyReport(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now()
     )
+
+
+class QARecord(Base):
+    """P0-04 问答级推理链审计记录
+
+    一次对话回答落一条记录，完整链路：
+    提问人 → 问题 → 意图路由 → 命中文档(版本) → 命中段落 → 生成答案 → 证据链引用 → chain_trace
+
+    字段说明：
+    - intent_route: 意图路由/分发结果（knowledge_qa / chitchat / other / skill / agent 等）
+    - hit_documents: 命中文档 [{item_id, title, version}]（按条目去重）
+    - hit_chunks:    命中段落   [{chunk_id, paragraph(内容摘要), start_line, end_line, source, relevance_score}]
+    - citations:     证据链引用 [{chunk_id, title, start_line, end_line, source, relevance_score, version}]
+    - chain_trace:   P0-03 全量检索/推理链（question→route→recall→fusion→rerank→generation）
+    - feedback:      点赞/点踩与文字反馈（JSON，留作 P2-10 打通，当前为 null）
+    - retention_hold / retention_until: 保留策略标记（复用现有 Legal Hold 语义；
+      retention_until 为 null 表示按默认保留策略，非 null 表示保留至该时间，
+      与 models/audit.AuditRetentionHold 的 expires_at 语义一致）
+    """
+    __tablename__ = "qa_records"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    user_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    session_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    message_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    intent_route: Mapped[str | None] = mapped_column(String(30), nullable=True, index=True)
+    hit_documents: Mapped[list] = mapped_column(JSON, default=list)
+    hit_chunks: Mapped[list] = mapped_column(JSON, default=list)
+    answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    citations: Mapped[list] = mapped_column(JSON, default=list)
+    chain_trace: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    feedback: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # 保留策略标记（对接现有 Legal Hold/审计保留机制，见类注释）
+    retention_hold: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    retention_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)

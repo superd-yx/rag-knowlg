@@ -1,4 +1,13 @@
-"""文档解析异步任务"""
+"""文档解析异步任务（DEPRECATED，Task 9 / P1-13 数据治理中台已收口）
+
+旧实现：parse_document_task（解析）→ embed_chunks_task（向量化）的 parse→embed 直连链路。
+
+- 自 P1-13 起，上传/建库入口默认切换为治理中台链路
+  run_pipeline → publish（版本/效期/密级/向量/图谱/审批联动 + 血缘）；
+- 本模块保留不删（Step2 双跑比对基线 + Step3 回滚兼容），仅当
+  GOVERNANCE_ENABLE=false 时由旧路径调用；
+- generate_qa_pairs_task（旧 QA 生成）由 pipeline.qa_gen（Task 8）收口替代。
+"""
 import asyncio
 import hashlib
 import uuid
@@ -20,11 +29,13 @@ def _to_uuid(value) -> uuid.UUID:
 
 @celery_app.task(name="parse_document")
 def parse_document_task(document_id: str, file_path: str, file_type: str):
-    """异步解析文档：读取文件 -> 解析文本 -> 切片 -> 写入 document_chunks -> 更新状态
+    """异步解析文档（DEPRECATED：仅 GOVERNANCE_ENABLE=false 回滚路径调用）
+
+    读取文件 -> 解析文本 -> 切片 -> 写入 document_chunks -> 更新状态
 
     复用 app.api.v1.knowledge 中的 parse_document_content / chunk_document 逻辑。
     """
-    logger.info(f"开始解析文档: {document_id}, 类型: {file_type}")
+    logger.info(f"[deprecated] parse_document_task 被调用（旧路径），document_id={document_id}")
     item_id = _to_uuid(document_id)
     try:
         # 1. 读取文件二进制内容
@@ -62,6 +73,13 @@ def parse_document_task(document_id: str, file_path: str, file_type: str):
                 # 合并来源信息
                 chunk_meta["source"] = "parse_document_task"
                 chunk_meta["file_type"] = ext
+                # v12 B-1: 来源标记（parse_source）随 chunk_meta 透出，供检索/前端标注解析来源
+                if "[OCR 识别结果]" in ct:
+                    chunk_meta["parse_source"] = "ocr"
+                elif "[表格]" in ct:
+                    chunk_meta["parse_source"] = "table"
+                else:
+                    chunk_meta["parse_source"] = "text"
                 db.add(DocumentChunk(
                     knowledge_id=item_id,
                     chunk_index=idx,
@@ -99,8 +117,11 @@ def parse_document_task(document_id: str, file_path: str, file_type: str):
 
 @celery_app.task(name="generate_qa_pairs")
 def generate_qa_pairs_task(knowledge_id: str):
-    """异步生成问答对：遍历 document_chunks -> QAGenerator 生成 -> 写入 qa_pairs"""
-    logger.info(f"开始生成问答对: {knowledge_id}")
+    """异步生成问答对（DEPRECATED：旧 QA 生成，由 pipeline.qa_gen（Task 8）收口替代）
+
+    保留兼容既有接口调用；新链路使用 app.rag.pipeline.qa_gen.generate_qa/persist_qa_pairs。
+    """
+    logger.info(f"[deprecated] generate_qa_pairs_task 被调用（旧 QA 生成路径），knowledge_id={knowledge_id}")
     item_id = _to_uuid(knowledge_id)
     try:
         # 1. 拉取所有 chunks

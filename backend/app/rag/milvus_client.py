@@ -48,7 +48,8 @@ class MilvusClientManager:
         """幂等创建 document_chunks collection
 
         A1: 新增 classification + tenant_id 字段用于密级权限过滤。
-        检测旧 schema（3 字段：id/chunk_id/embedding）时自动 drop + 重建，
+        P0-01: 新增 kb_id 字段用于密级 + KB 成员源头过滤。
+        检测旧 schema（缺 classification / kb_id 字段）时自动 drop + 重建，
         重建后需调用 rebuild_all_embeddings_task 重新写入向量数据。
         """
         if not self._connected:
@@ -64,13 +65,15 @@ class MilvusClientManager:
 
             if utility.has_collection(COLLECTION_NAME):
                 self._collection = Collection(COLLECTION_NAME)
-                # A1: 检测旧 schema（无 classification 字段）→ drop + 重建
+                # A1/P0-01: 检测旧 schema（无 classification/kb_id 字段）→ drop + 重建
                 try:
                     existing_fields = {f.name for f in self._collection.schema.fields}
-                    if "classification" not in existing_fields:
+                    missing = [f for f in ("classification", "kb_id") if f not in existing_fields]
+                    if missing:
                         logger.warning(
-                            f"检测到旧 schema（缺 classification 字段），"
-                            f"drop collection {COLLECTION_NAME} 并重建（需后续全量重向量）"
+                            f"检测到旧 schema（缺 {', '.join(missing)} 字段），"
+                            f"drop collection {COLLECTION_NAME} 并重建"
+                            f"（需手动触发 rebuild_all_embeddings_task 全量重向量）"
                         )
                         utility.drop_collection(COLLECTION_NAME)
                         self._collection = None
@@ -83,7 +86,7 @@ class MilvusClientManager:
                     logger.warning(f"检测 collection schema 失败，按现有逻辑继续: {e_check}")
                     return
 
-            # A1: 新 schema 含 classification + tenant_id 字段
+            # A1/P0-01: 新 schema 含 classification + tenant_id + kb_id 字段
             fields = [
                 FieldSchema(name="id", dtype=DataType.INT64, is_primary=True, auto_id=True),
                 FieldSchema(name="chunk_id", dtype=DataType.VARCHAR, max_length=64),
@@ -91,6 +94,8 @@ class MilvusClientManager:
                 # A1: 密级权限过滤字段
                 FieldSchema(name="classification", dtype=DataType.VARCHAR, max_length=20),
                 FieldSchema(name="tenant_id", dtype=DataType.VARCHAR, max_length=64),
+                # P0-01: KB 成员源头过滤字段
+                FieldSchema(name="kb_id", dtype=DataType.VARCHAR, max_length=64),
             ]
             schema = CollectionSchema(fields, description="文档切片向量索引（含密级权限字段）")
             self._collection = Collection(COLLECTION_NAME, schema)
@@ -125,9 +130,10 @@ class MilvusClientManager:
         self, query_vector: list[float], top_k: int = 10,
         filter_expr: str | None = None,
     ) -> list[dict[str, Any]]:
-        """向量近邻检索，返回 [{chunk_id, score, source, classification?, tenant_id?}]
+        """向量近邻检索，返回 [{chunk_id, score, source, classification?, tenant_id?, kb_id?}]
 
         A1: 支持 filter_expr 参数进行密级权限过滤。
+        P0-01: 返回结果带 kb_id，供密级 + KB 成员源头过滤/后置兜底使用。
         filter_expr 是 Milvus 布尔表达式，如：
           'classification in ["public", "internal"]'
           'tenant_id == "xxx"'
@@ -148,7 +154,7 @@ class MilvusClientManager:
                 "anns_field": "embedding",
                 "param": {"metric_type": "L2", "params": {"nprobe": 16}},
                 "limit": top_k,
-                "output_fields": ["chunk_id", "classification", "tenant_id"],
+                "output_fields": ["chunk_id", "classification", "tenant_id", "kb_id"],
             }
             # A1: 传入过滤表达式
             if filter_expr:
@@ -159,10 +165,12 @@ class MilvusClientManager:
                 chunk_id = None
                 classification = None
                 tenant_id = None
+                kb_id = None
                 try:
                     chunk_id = hit.entity.get("chunk_id")
                     classification = hit.entity.get("classification")
                     tenant_id = hit.entity.get("tenant_id")
+                    kb_id = hit.entity.get("kb_id")
                 except Exception:
                     pass
                 hits.append({
@@ -170,12 +178,33 @@ class MilvusClientManager:
                     "score": float(hit.score),
                     "classification": classification,
                     "tenant_id": tenant_id,
+                    "kb_id": kb_id,
                     "source": "vector",
                 })
             return hits
         except Exception as e:
             logger.warning(f"Milvus 检索失败: {e}")
             raise
+
+    def count(self, expr: str | None = None) -> int:
+        """按布尔表达式统计命中数量（P0-01: 权限源头拦截计数用）
+
+        失败时静默降级返回 0，不抛异常（不得影响检索主流程）。
+        """
+        collection = self.get_collection()
+        if collection is None:
+            return 0
+        try:
+            if not self._loaded:
+                collection.load()
+                self._loaded = True
+            res = collection.query(expr=expr or "", output_fields=["count(*)"])
+            if not res:
+                return 0
+            return int(res[0].get("count(*)", 0))
+        except Exception as e:
+            logger.debug(f"Milvus count 失败（静默降级为 0）: {e}")
+            return 0
 
 
 # 模块级单例
@@ -186,8 +215,9 @@ def upsert_chunks_to_milvus(chunks: list[dict]) -> int:
     """批量写入 chunks 到 Milvus
 
     A1: chunks 现含 classification/tenant_id 元数据字段，写入 collection 用于权限过滤。
-    chunks: [{chunk_id: str, embedding: List[float], classification: str, tenant_id: str}]
-    向后兼容：classification/tenant_id 缺失时用默认值。
+    P0-01: chunks 含 kb_id 字段，写入 collection 用于密级 + KB 成员源头过滤。
+    chunks: [{chunk_id: str, embedding: List[float], classification: str, tenant_id: str, kb_id: str}]
+    向后兼容：classification/tenant_id/kb_id 缺失时用默认值。
     返回写入数量
     """
     if not chunks:
@@ -204,6 +234,8 @@ def upsert_chunks_to_milvus(chunks: list[dict]) -> int:
                 # A1: 写入权限过滤元数据，缺失时用默认值（向后兼容）
                 "classification": c.get("classification", "internal"),
                 "tenant_id": c.get("tenant_id", ""),
+                # P0-01: 写入 KB 归属（缺失时用空串，legacy 数据由后置过滤兜底）
+                "kb_id": c.get("kb_id", ""),
             }
             for c in chunks
         ]

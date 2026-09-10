@@ -914,6 +914,77 @@ async def unpublish_skill(
 
 # ==================== 技能执行 ====================
 
+# ==================== Task 18 (P2-15): 外部技能（Dify 等编排引擎） ====================
+# 注意：必须注册在 /{skill_id} 动态路由之前，否则 /external/execute 会被 /{skill_id}/execute 吞掉（422）
+class ExternalSkillExecuteRequest(BaseModel):
+    skill_name: str = "dify-external"
+    provider: str = "dify"
+    base_url: str = ""
+    api_key: str = ""
+    endpoint_type: str = "chat-messages"  # chat-messages | workflow-run
+    input_text: str = ""
+    input_params: dict | None = None
+    mock: bool = False
+
+
+@router.post("/external/execute", response_model=ApiResponse)
+async def execute_external_skill(
+    data: ExternalSkillExecuteRequest,
+    current_user: dict = Depends(PermissionChecker(["chat:use"])),
+    db: AsyncSession = Depends(get_db),
+):
+    """触发外部技能（Dify App / Workflow），出站调用全量审计
+
+    - 鉴权：统一网关 JWT（本系统侧）
+    - 审计：AuditLog action=skill.external_call，记录提供方/端点/输入摘要
+    - mock=True 或 base_url 含 "mock" 时走 mock 模式（无真实 Dify 也可演示/测试）
+    """
+    from app.models.analytics import AuditLog
+    from app.rag.external_adapter import ExternalSkillError, external_skill_adapter
+
+    config = {
+        "provider": data.provider,
+        "base_url": data.base_url,
+        "api_key": data.api_key,
+        "endpoint_type": data.endpoint_type,
+        "user": current_user.get("user_id", "system"),
+        "mock": data.mock,
+    }
+    try:
+        result = await external_skill_adapter.execute(config, data.input_text, data.input_params)
+    except ExternalSkillError as e:
+        db.add(
+            AuditLog(
+                user_id=uuid.UUID(current_user["user_id"]),
+                tenant_id=uuid.UUID(current_user["tenant_id"]) if current_user.get("tenant_id") else None,
+                action="skill.external_call",
+                resource_type="external_skill",
+                detail={"provider": data.provider, "endpoint": data.endpoint_type, "ok": False, "error": str(e)},
+            )
+        )
+        await db.commit()
+        raise HTTPException(status_code=502, detail=f"外部技能调用失败: {e}") from e
+
+    db.add(
+        AuditLog(
+            user_id=uuid.UUID(current_user["user_id"]),
+            tenant_id=uuid.UUID(current_user["tenant_id"]) if current_user.get("tenant_id") else None,
+            action="skill.external_call",
+            resource_type="external_skill",
+            detail={
+                "provider": data.provider,
+                "endpoint": data.endpoint_type,
+                "skill_name": data.skill_name,
+                "ok": True,
+                "duration_ms": result.get("duration_ms"),
+                "mock": result.get("mock", False),
+            },
+        )
+    )
+    await db.commit()
+    return ApiResponse(data=result)
+
+
 @router.post("/{skill_id}/execute", response_model=ApiResponse)
 async def execute_skill(
     skill_id: uuid.UUID,

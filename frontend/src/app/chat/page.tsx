@@ -1,16 +1,17 @@
 'use client';
 import React, { useState, useEffect, useRef } from 'react';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { Button, message, Typography } from 'antd';
 import { CloseOutlined, MessageOutlined, RobotOutlined } from '@ant-design/icons';
 import { chatApi, analyticsApi, skillApi } from '@/services/api';
-import { ChatSession, ChatMessage, HotQuestion } from '@/types';
+import { ChatSession, ChatMessage, HotQuestion, ChainTrace } from '@/types';
 import { useChatStore, useAuthStore } from '@/stores';
 import { showErrorMessage } from '@/utils/errorMessage';
 import SessionList from '@/components/chat/SessionList';
 import MessageList from '@/components/chat/MessageList';
 import HotQuestions from '@/components/chat/HotQuestions';
 import SourceDrawer, { SourceItem } from '@/components/chat/SourceDrawer';
+import EvidenceChainDrawer from '@/components/chat/EvidenceChainDrawer';
 import ChatInputBar from '@/components/chat/ChatInputBar';
 import { CHAT_THEME } from '@/components/chat/theme';
 
@@ -21,6 +22,7 @@ const CHAT_CONTENT_HEIGHT = 'calc(100vh - 160px)';
 
 export default function ChatPage() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   // 输入区状态（inputValue/attachments/selectedSkill/selectedKnowledgeItems/quotedMessage）放入全局 store，
   // 切换菜单时组件卸载也不会丢失，返回时仍可恢复输入上下文与附件预览
   const {
@@ -46,6 +48,12 @@ export default function ChatPage() {
   const [hotQuestions, setHotQuestions] = useState<HotQuestion[]>([]);
   const [sourceDrawerOpen, setSourceDrawerOpen] = useState(false);
   const [activeSource, setActiveSource] = useState<SourceItem | null>(null);
+  // P0-03: 引用来源关键词高亮（记录打开 SourceDrawer 时对应的提问）
+  const [activeSourceQuestion, setActiveSourceQuestion] = useState<string>('');
+  // P0-03: 证据链抽屉（数据来自 SSE done 事件的 chain_trace）
+  const [evidenceDrawerOpen, setEvidenceDrawerOpen] = useState(false);
+  const [activeEvidenceChain, setActiveEvidenceChain] = useState<ChainTrace | Record<string, any> | null>(null);
+  const [activeEvidenceQuestion, setActiveEvidenceQuestion] = useState<string>('');
   // 置顶会话（localStorage 持久化，前端功能，无需后端字段）
   const [pinnedSessionIds, setPinnedSessionIds] = useState<string[]>(() => {
     if (typeof window === 'undefined') return [];
@@ -61,15 +69,29 @@ export default function ChatPage() {
   const abortRef = useRef<AbortController | null>(null);
   const tokenBufferRef = useRef<string>('');
   const rafIdRef = useRef<number | null>(null);
+  // UX: 流式标记 — 流式输出中滚动跟随到底部；新建/切换历史会话（非流式）定位到顶部
+  const streamingRef = useRef(false);
 
   useEffect(() => {
     loadSessions();
     loadHotQuestions();
   }, []);
 
-  // B2: 滚动改为 instant（smooth 在高频 token 更新时卡顿）
+  // UX: 滚动策略 — 流式输出中跟随到底部；新建/切换历史会话（非流式）定位到顶部，便于查看对话内容
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    const end = messagesEndRef.current;
+    if (!end) return;
+    // 找到 messagesEndRef 所在的滚动容器（MessageList 的 overflow:auto 容器）
+    let node: HTMLElement | null = end;
+    while (node && !/auto|scroll/.test(getComputedStyle(node).overflowY)) {
+      node = node.parentElement;
+    }
+    if (!node) return;
+    if (streamingRef.current) {
+      node.scrollTop = node.scrollHeight; // 流式：跟随输出到底部
+    } else {
+      node.scrollTop = 0; // 非流式（新建/切换历史/删除）：定位到顶部
+    }
   }, [messages]);
 
   // B2: 组件卸载时取消未完成的流 + RAF
@@ -79,6 +101,17 @@ export default function ChatPage() {
       if (rafIdRef.current) cancelAnimationFrame(rafIdRef.current);
     };
   }, []);
+
+  // 治理/演示视图跳转入口（/chat?panel=evidence）：进入后自动打开最近一条可溯源回答的证据链
+  const panelParam = searchParams?.get('panel');
+  const autoEvidenceRef = useRef(false);
+  useEffect(() => {
+    if (panelParam !== 'evidence' || autoEvidenceRef.current) return;
+    const lastTraceable = [...messages].reverse().find((m) => m.role === 'assistant' && m.chain_trace);
+    if (!lastTraceable) return;
+    autoEvidenceRef.current = true;
+    handleEvidenceClick(lastTraceable);
+  }, [panelParam, messages]);
 
   const loadSessions = async () => {
     try {
@@ -273,6 +306,7 @@ export default function ChatPage() {
       // Phase B.5: SSE 缓冲解析，按 \n\n 分割完整事件，避免跨 chunk 的 data 行漏解析
       let sseBuffer = '';
 
+      streamingRef.current = true;
       addMessage({ id: 'temp-assistant-' + Date.now(), session_id: sessionId, role: 'assistant', content: '', sources: [], intent: '', tokens_used: 0, created_at: new Date().toISOString() });
 
       while (reader) {
@@ -326,6 +360,10 @@ export default function ChatPage() {
                   sources: data.sources ?? (last.sources || []),
                   tokens_used: data.tokens_used ?? last.tokens_used,
                   progress: null,  // 清除进度条
+                  // P0-03: 证据链/推理链（SSE done 事件携带）
+                  chain_trace: data.chain_trace ?? last.chain_trace ?? null,
+                  // P1-08: 活数据检索结构化结果（SSE done 事件携带）
+                  data_result: data.data_result ?? last.data_result ?? null,
                 };
               }
               setMessages(updated);
@@ -450,10 +488,35 @@ export default function ChatPage() {
     abortRef.current?.abort();
   };
 
-  const handleSourceClick = (source: any) => {
+  const handleSourceClick = (source: any, question?: string) => {
     setActiveSource(source);
+    setActiveSourceQuestion(question || '');
     setSourceDrawerOpen(true);
   };
+
+  // P0-03: 打开证据链抽屉（数据来自该条回答 SSE done 事件的 chain_trace）
+  function handleEvidenceClick(msg: ChatMessage) {
+    if (!msg.chain_trace) {
+      message.info('该回答暂无证据链数据');
+      return;
+    }
+    // 向上回溯最近一条用户消息作为提问原文
+    let question = '';
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].id === msg.id) {
+        for (let j = i - 1; j >= 0; j--) {
+          if (messages[j].role === 'user') {
+            question = messages[j].content;
+            break;
+          }
+        }
+        break;
+      }
+    }
+    setActiveEvidenceChain(msg.chain_trace);
+    setActiveEvidenceQuestion(question);
+    setEvidenceDrawerOpen(true);
+  }
 
   // P2 聊天头「溯源」：打开最近一条含溯源来源的助手回答
   const handleTraceOpen = () => {
@@ -903,6 +966,7 @@ export default function ChatPage() {
               loading={loading}
               onFeedback={handleFeedback}
               onSourceClick={handleSourceClick}
+              onEvidenceClick={handleEvidenceClick}
               onQuote={handleQuote}
               quotedMessageId={quotedMessage?.id}
               messagesEndRef={messagesEndRef}
@@ -947,7 +1011,15 @@ export default function ChatPage() {
       </div>
 
       {/* 溯源 Drawer */}
-      <SourceDrawer open={sourceDrawerOpen} source={activeSource} onClose={() => setSourceDrawerOpen(false)} />
+      <SourceDrawer open={sourceDrawerOpen} source={activeSource} question={activeSourceQuestion} onClose={() => setSourceDrawerOpen(false)} />
+
+      {/* P0-03: 证据链 / 推理链 Drawer */}
+      <EvidenceChainDrawer
+        open={evidenceDrawerOpen}
+        chainTrace={activeEvidenceChain}
+        question={activeEvidenceQuestion}
+        onClose={() => setEvidenceDrawerOpen(false)}
+      />
 
     </div>
   );

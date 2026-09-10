@@ -242,6 +242,14 @@ services:
     group_add:
       - "0"
     mem_limit: 2g
+    # GPU 直采：挂载 NVIDIA GPU 供 nvidia-smi 采集使用率/显存（监控指标用，无 GPU 时注释 deploy 段）
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
     restart: unless-stopped
 
   # ============================================================
