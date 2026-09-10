@@ -1,6 +1,6 @@
 'use client';
 import React, { useState } from 'react';
-import { Card, Table, Button, Input, Select, Tag, Space, Modal, Typography, Spin, message, Dropdown } from 'antd';
+import { Card, Table, Button, Input, Select, Tag, Space, Modal, Typography, Spin, message, Dropdown, Alert } from 'antd';
 import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined, CheckCircleOutlined, RedoOutlined, EyeOutlined } from '@ant-design/icons';
 import { KnowledgeBase, KnowledgeItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, CLASSIFICATION_CARD_COLORS, KnowledgeClassification } from '@/types';
 import { knowledgeApi } from '@/services/api';
@@ -33,6 +33,8 @@ export interface KnowledgeTableProps {
   onDownload: (record: KnowledgeItem) => void;
   onResubmit: (record: KnowledgeItem) => void;
   onReupload: (record: KnowledgeItem) => void;
+  /** M8: 申请编辑授权（edit 访问审批入口） */
+  onRequestEdit?: (record: KnowledgeItem) => void;
   /** 已有左侧知识库树面板时隐藏顶部"知识库"下拉，避免重复 */
   hideBaseFilter?: boolean;
 }
@@ -58,6 +60,7 @@ export default function KnowledgeTable({
   onDownload,
   onResubmit,
   onReupload,
+  onRequestEdit,
   hideBaseFilter = false,
 }: KnowledgeTableProps) {
 
@@ -179,13 +182,40 @@ export default function KnowledgeTable({
         );
       },
     },
-    { title: '操作', key: 'actions', width: 240,
+    // M8: 复核状态列（密级条目需定期复核；needs_review 由 celery 任务扫描 next_review_at 标记）
+    { title: '复核', key: 'review', width: 100,
+      render: (_: any, record: KnowledgeItem) => {
+        const cls = record.classification || 'internal';
+        if (record.needs_review) {
+          return <Tag color="volcano">待复核</Tag>;
+        }
+        if (cls === 'confidential' || cls === 'secret') {
+          const due = record.next_review_at
+            ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit' }).format(new Date(record.next_review_at))
+            : null;
+          return (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+              <Tag color="blue" style={{ margin: 0, width: 'fit-content' }}>正常</Tag>
+              {due && <span style={{ fontSize: 11, color: 'var(--text-tertiary, #8E8E9E)' }}>下次 {due}</span>}
+            </div>
+          );
+        }
+        return <span style={{ color: 'var(--text-tertiary, #8E8E9E)', fontSize: 12 }}>-</span>;
+      },
+    },
+    { title: '操作', key: 'actions', width: 280,
       render: (_: any, record: KnowledgeItem) => (
         <Space>
           <Button type="text" size="small" icon={<EyeOutlined />} aria-label="预览" onClick={() => setPreviewItem(record)} />
           <Button type="text" size="small" icon={<DownloadOutlined />} aria-label="下载" title={record.file_type ? '下载' : '无原文件可下载'} disabled={!record.file_type} onClick={() => onDownload(record)} />
           <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => onEdit(record)} />
           <Button type="text" size="small" icon={<HistoryOutlined />} aria-label="版本历史" onClick={() => onViewVersions(record)} />
+          {/* M8: 编辑授权申请入口（机密/绝密条目） */}
+          {(record.classification === 'confidential' || record.classification === 'secret') && onRequestEdit && (
+            <Button type="text" size="small" icon={<EditOutlined />} aria-label="申请编辑权限" title="申请编辑权限（需审批）" style={{ color: '#722ed1' }} onClick={() => onRequestEdit(record)}>
+              申请编辑
+            </Button>
+          )}
           {record.status === 'rejected' && (
             <Dropdown
               trigger={['click']}
@@ -288,27 +318,37 @@ export default function KnowledgeTable({
         styles={{ body: { maxHeight: '70vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
       >
         {previewItem && (
-          <>
-            <div style={{ marginBottom: 12, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-              {(() => {
-              const cls = (previewItem.classification || 'internal') as KnowledgeClassification;
-              return <Tag color={CLASSIFICATION_COLORS[cls]}>{CLASSIFICATION_LABELS[cls]}</Tag>;
-            })()}
-              <Tag>{previewItem.file_type || 'text'}</Tag>
-              <Tag color="blue">v{previewItem.version}</Tag>
-              {previewItem.kb_name && <Tag color="geekblue">{previewItem.kb_name}</Tag>}
-            </div>
-            <FilePreview
-              fileUrl={knowledgeApi.getItemFileUrl(previewItem.id)}
-              fileType={previewItem.file_type}
-              fileName={previewItem.title || previewItem.id}
-              content={previewItem.content}
-              itemId={previewItem.id}
-            />
-            {/* P1-16 信任视图：资产质量与血缘卡片（回链证据链） */}
-            <QualityLineageCard itemId={previewItem.id} title={previewItem.title} />
-          </>
-        )}
+              <>
+                <div style={{ marginBottom: 12, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                  {(() => {
+                  const cls = (previewItem.classification || 'internal') as KnowledgeClassification;
+                  return <Tag color={CLASSIFICATION_COLORS[cls]}>{CLASSIFICATION_LABELS[cls]}</Tag>;
+                })()}
+                  <Tag>{previewItem.file_type || 'text'}</Tag>
+                  <Tag color="blue">v{previewItem.version}</Tag>
+                  {previewItem.kb_name && <Tag color="geekblue">{previewItem.kb_name}</Tag>}
+                </div>
+                {previewItem.permission_denied ? (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    message="无权限查看该文档内容"
+                    description="该文档为机密/绝密级别，当前账号无查看权限。如需访问，请联系知识库管理员或在下方发起访问审批。"
+                  />
+                ) : (
+                  <FilePreview
+                    fileUrl={knowledgeApi.getItemFileUrl(previewItem.id)}
+                    fileType={previewItem.file_type}
+                    fileName={previewItem.title || previewItem.id}
+                    content={previewItem.content}
+                    itemId={previewItem.id}
+                    classification={previewItem.classification}
+                  />
+                )}
+                {/* P1-16 信任视图：资产质量与血缘卡片（回链证据链） */}
+                <QualityLineageCard itemId={previewItem.id} title={previewItem.title} />
+              </>
+            )}
       </Modal>
     </Card>
   );

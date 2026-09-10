@@ -34,6 +34,61 @@ from app.workers.db import sync_session_scope
 
 # ==================== 异常检测 ====================
 
+# M7: 密级维度高危规则种子（rule_type 新取值）。沿现有规则注册方式
+# （ops API create_audit_rule / 表直插），在 anomaly_check 轮询入口幂等注册。
+DEFAULT_SECRET_RULES: list[dict] = [
+    {
+        "name": "单用户 secret 检索频率突增",
+        "rule_type": "secret_retrieve_spike",
+        "enabled": True,
+        "config": {"window_minutes": 30, "threshold": 20},
+    },
+    {
+        "name": "单 IP 密集 403（机密/绝密访问）",
+        "rule_type": "secret_403_storm",
+        "enabled": True,
+        "config": {"window_minutes": 10, "threshold": 10},
+    },
+    {
+        "name": "组合攻击（secret 检索 + 密集 403）",
+        "rule_type": "combination_attack",
+        "enabled": True,
+        "config": {"window_minutes": 10, "threshold": 10},
+    },
+    {
+        "name": "非工作时间 secret 访问",
+        "rule_type": "off_hours_secret",
+        "enabled": True,
+        "config": {"window_minutes": 30, "severity": "warning"},
+    },
+]
+
+
+def _ensure_default_secret_rules(db) -> int:
+    """幂等注册 M7 高危规则种子：按 rule_type 查重，缺失则插入，返回新增条数"""
+    created = 0
+    try:
+        for seed in DEFAULT_SECRET_RULES:
+            exists_row = db.execute(
+                select(AuditRule.id).where(
+                    AuditRule.rule_type == seed["rule_type"]
+                ).limit(1)
+            ).scalar_one_or_none()
+            if exists_row is None:
+                db.add(AuditRule(
+                    name=seed["name"],
+                    rule_type=seed["rule_type"],
+                    enabled=seed["enabled"],
+                    config=seed["config"],
+                ))
+                created += 1
+        if created:
+            db.flush()
+            logger.info(f"[audit.anomaly_check] M7 种子规则注册 {created} 条")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[audit.anomaly_check] M7 种子规则注册失败（不阻塞）: {e}")
+    return created
+
 
 @celery_app.task(name="audit.anomaly_check")
 def anomaly_check_task():
@@ -54,6 +109,9 @@ def anomaly_check_task():
         if not anomaly_enabled:
             logger.info("[audit.anomaly_check] 异常检测已禁用，跳过")
             return
+
+        # M7: 幂等注册密级高危规则种子（沿用启动钩子式初始化，天然幂等）
+        _ensure_default_secret_rules(db)
 
         # 加载所有启用的规则
         rules = db.execute(
@@ -105,6 +163,11 @@ def _check_rule(db, rule: AuditRule) -> list:
         "ip_concentration": _check_ip_concentration,
         "user_frequency_spike": _check_user_frequency_spike,
         "off_hours_sensitive": _check_off_hours_sensitive,
+        # M7: 密级维度高危规则
+        "secret_retrieve_spike": _check_secret_retrieve_spike,
+        "secret_403_storm": _check_secret_403_storm,
+        "combination_attack": _check_combination_attack,
+        "off_hours_secret": _check_off_hours_secret,
     }
     handler = dispatch.get(rule.rule_type)
     if not handler:
@@ -326,6 +389,305 @@ def _check_off_hours_sensitive(db, rule: AuditRule) -> list:
             ),
             "context": {
                 "rule_type": "off_hours_sensitive",
+                "user_id": str(r.user_id) if r.user_id else None,
+                "action": r.action,
+                "op_count": int(r.op_count),
+                "off_hours_start": off_hours_start,
+                "off_hours_end": off_hours_end,
+                "current_time": current_time_str,
+            },
+        })
+    return alerts
+
+
+# ==================== M7: 密级维度高危规则 ====================
+
+# detail.classification 在 retrieve 中为 list（["secret", ...]），在
+# document_access_attempt 中为字符串；统一用子串匹配（JSON→TEXT）命中。
+_M7_SENSITIVE_ACTIONS = ("retrieve", "document_access_attempt", "token_used")
+
+
+def _sensitive_classified_logs(created_at_expr, detail_cls_expr, *extra_conds):
+    """构造"密级为 secret/confidential"的 AuditLog 条件（兼容 PostgreSQL / SQLite）"""
+    from sqlalchemy import and_, or_
+    cls_text = detail_cls_expr.as_string()
+    conds = [
+        or_(
+            cls_text.like("%secret%"),
+            cls_text.like("%confidential%"),
+        ),
+        created_at_expr,
+    ]
+    if extra_conds:
+        conds.extend(extra_conds)
+    return and_(*conds)
+
+
+def _check_secret_retrieve_spike(db, rule: AuditRule) -> list:
+    """单用户 secret 检索频率突增检测（M7）
+
+    config: {window_minutes=30, threshold=20}
+    - window_minutes: 统计窗口（默认 30 分钟）
+    - threshold: 单用户 secret 检索次数阈值（默认 20）
+    """
+    cfg = rule.config or {}
+    window_minutes = cfg.get("window_minutes", 30)
+    threshold = cfg.get("threshold", 20)
+
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
+    window_start = now_naive - timedelta(minutes=window_minutes)
+
+    rows = db.execute(
+        select(
+            AuditLog.user_id,
+            func.count().label("op_count"),
+        ).where(
+            _sensitive_classified_logs(
+                AuditLog.created_at >= window_start,
+                AuditLog.detail["classification"],
+                AuditLog.action == "retrieve",
+                AuditLog.user_id.isnot(None),
+            )
+        ).group_by(AuditLog.user_id)
+    ).all()
+
+    alerts = []
+    for r in rows:
+        if r.op_count >= threshold:
+            alerts.append({
+                "severity": "critical" if r.op_count >= threshold * 2 else "warning",
+                "title": f"secret 检索频率突增: {r.user_id}（{r.op_count} 次 / {window_minutes} 分钟）",
+                "description": (
+                    f"规则 '{rule.name}' 触发：用户 {r.user_id} 在 {window_minutes} 分钟内"
+                    f"执行 {r.op_count} 次 secret 检索（阈值 {threshold}），疑似批量拉取绝密内容"
+                ),
+                "context": {
+                    "rule_type": "secret_retrieve_spike",
+                    "user_id": str(r.user_id),
+                    "op_count": int(r.op_count),
+                    "window_minutes": window_minutes,
+                    "threshold": threshold,
+                },
+            })
+    return alerts
+
+
+def _check_secret_403_storm(db, rule: AuditRule) -> list:
+    """单 IP 密集 403 检测（M7）
+
+    config: {window_minutes=10, threshold=10}
+    - window_minutes: 统计窗口（默认 10 分钟）
+    - threshold: 单 IP 被拦截（document_access_attempt allowed=false）次数阈值（默认 10）
+    """
+    cfg = rule.config or {}
+    window_minutes = cfg.get("window_minutes", 10)
+    threshold = cfg.get("threshold", 10)
+
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
+    window_start = now_naive - timedelta(minutes=window_minutes)
+
+    rows = db.execute(
+        select(
+            AuditLog.ip_address,
+            func.count().label("op_count"),
+            func.count(func.distinct(AuditLog.user_id)).label("user_count"),
+        ).where(
+            and_(
+                AuditLog.created_at >= window_start,
+                AuditLog.action == "document_access_attempt",
+                # allowed=false：SQLite json_extract 布尔返回 '0'，PostgreSQL 返回 'false'，
+                # 统一用 "非 true" 判定（NULL 在三值逻辑下不匹配，天然排除无 allowed 字段的记录）
+                AuditLog.detail["allowed"].as_string() != "true",
+                AuditLog.ip_address.isnot(None),
+            )
+        ).group_by(AuditLog.ip_address)
+    ).all()
+
+    alerts = []
+    for r in rows:
+        if r.op_count >= threshold:
+            alerts.append({
+                "severity": "critical",
+                "title": f"secret 访问密集 403: {r.ip_address}（{r.op_count} 次 / {window_minutes} 分钟）",
+                "description": (
+                    f"规则 '{rule.name}' 触发：IP {r.ip_address} 在 {window_minutes} 分钟内"
+                    f"被拦截 {r.op_count} 次机密/绝密访问（阈值 {threshold}），疑似暴力尝试"
+                ),
+                "context": {
+                    "rule_type": "secret_403_storm",
+                    "ip_address": r.ip_address,
+                    "op_count": int(r.op_count),
+                    "user_count": int(r.user_count),
+                    "window_minutes": window_minutes,
+                    "threshold": threshold,
+                },
+            })
+    return alerts
+
+
+def _check_combination_attack(db, rule: AuditRule) -> list:
+    """组合攻击检测（M7 注册规则类型与告警处理函数）
+
+    config: {window_minutes=10, threshold=10}
+    组合特征：同 IP 窗口内同时出现「secret 检索命中」与「密集 403 拦截」，
+    即先探测可访问路径、再暴力尝试越权，是典型横向探测+纵向提权组合。
+
+    M5 联动：额外扫描窗口内 action="combination_attack" 的审计日志
+    （M5 实时降级时由 chat.py 通过 audit_classification_event 写入，detail 含
+    session_id / user_id 信息）——命中即触发告警（即使 403 计数不足阈值），
+    打通"实时降级检测 → 规则侧告警"。
+    """
+    cfg = rule.config or {}
+    window_minutes = cfg.get("window_minutes", 10)
+    threshold = cfg.get("threshold", 10)
+
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
+    window_start = now_naive - timedelta(minutes=window_minutes)
+
+    alerts = []
+
+    # ===== M5 联动分支：窗口内存在 combination_attack 审计日志即触发告警 =====
+    combo_rows = db.execute(
+        select(AuditLog).where(
+            and_(
+                AuditLog.created_at >= window_start,
+                AuditLog.action == "combination_attack",
+            )
+        )
+    ).scalars().all()
+    _seen: set = set()
+    for log in combo_rows:
+        detail = log.detail or {}
+        session_id = detail.get("session_id")
+        user_id = str(log.user_id) if log.user_id else None
+        _dedup_key = (str(session_id) if session_id else None, user_id)
+        if _dedup_key in _seen:
+            continue  # 同一会话/用户窗口内只告警一次
+        _seen.add(_dedup_key)
+        ip = (
+            log.ip_address
+            or detail.get("ip_address")
+            or user_id
+            or f"session:{session_id}"
+        )
+        alerts.append({
+            "severity": "critical",
+            "title": f"组合攻击（实时降级）: {ip}（secret 命中超阈值）",
+            "description": (
+                f"规则 '{rule.name}' 触发：检测到 combination_attack 审计事件"
+                f"（会话 {session_id or '-'} secret 命中 {detail.get('total_hits', '?')} 次，"
+                f"超过阈值 {detail.get('limit', settings.COMBINATION_ATTACK_LIMIT)}），"
+                f"M5 已实时降级，联动规则侧告警"
+            ),
+            "context": {
+                "rule_type": "combination_attack",
+                "source": "realtime_combination_attack",
+                "ip_address": log.ip_address,
+                "user_id": user_id,
+                "session_id": str(session_id) if session_id else None,
+                "total_hits": detail.get("total_hits"),
+                "window_minutes": window_minutes,
+            },
+        })
+
+    # ===== 现有基础聚合：同 IP 的 retrieve(secret) + document_access_attempt(403) 关联 =====
+    storm_ips = {
+        r.ip_address
+        for r in db.execute(
+            select(AuditLog.ip_address, func.count().label("cnt")).where(
+                and_(
+                    AuditLog.created_at >= window_start,
+                    AuditLog.action == "document_access_attempt",
+                    AuditLog.detail["allowed"].as_string() != "true",
+                    AuditLog.ip_address.isnot(None),
+                )
+            ).group_by(AuditLog.ip_address)
+        ).all()
+        if r.cnt >= threshold
+    }
+    if not storm_ips:
+        return alerts  # 无 403 风暴 IP，但保留 M5 联动告警
+
+    probe_ips = {
+        r.ip_address
+        for r in db.execute(
+            select(AuditLog.ip_address).where(
+                and_(
+                    AuditLog.created_at >= window_start,
+                    AuditLog.action == "retrieve",
+                    AuditLog.detail["classification"].as_string().like("%secret%"),
+                    AuditLog.ip_address.in_(list(storm_ips)),
+                )
+            )
+        ).all()
+    }
+
+    for ip in sorted(probe_ips):
+        alerts.append({
+            "severity": "critical",
+            "title": f"组合攻击: {ip}（secret 检索 + 密集 403）",
+            "description": (
+                f"规则 '{rule.name}' 触发：IP {ip} 在 {window_minutes} 分钟内同时出现"
+                f"secret 检索与 {threshold}+ 次机密/绝密访问拦截，疑似组合攻击"
+            ),
+            "context": {
+                "rule_type": "combination_attack",
+                "ip_address": ip,
+                "window_minutes": window_minutes,
+                "threshold": threshold,
+            },
+        })
+    return alerts
+
+
+def _check_off_hours_secret(db, rule: AuditRule) -> list:
+    """非工作时间 secret/confidential 访问检测（M7，复用 off_hours 引擎）
+
+    config: {window_minutes=30, severity=warning, actions=[retrieve, document_access_attempt, token_used]}
+    - 复用 _is_in_time_range 与 ops_config 的 off_hours_start/off_hours_end 配置
+    - 敏感密级命中：detail.classification 含 secret/confidential
+    """
+    cfg = rule.config or {}
+    window_minutes = cfg.get("window_minutes", 30)
+    severity = cfg.get("severity", "warning")
+    actions = cfg.get("actions", list(_M7_SENSITIVE_ACTIONS))
+
+    off_hours_start = _get_audit_config_value(db, "off_hours_start", "22:00")
+    off_hours_end = _get_audit_config_value(db, "off_hours_end", "06:00")
+
+    now_local = datetime.now()  # Celery beat 时区为 Asia/Shanghai
+    current_time_str = now_local.strftime("%H:%M")
+    if not _is_in_time_range(current_time_str, off_hours_start, off_hours_end):
+        return []
+
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
+    window_start = now_naive - timedelta(minutes=window_minutes)
+
+    rows = db.execute(
+        select(
+            AuditLog.action,
+            AuditLog.user_id,
+            func.count().label("op_count"),
+        ).where(
+            _sensitive_classified_logs(
+                AuditLog.created_at >= window_start,
+                AuditLog.detail["classification"],
+                AuditLog.action.in_(actions),
+            )
+        ).group_by(AuditLog.action, AuditLog.user_id)
+    ).all()
+
+    alerts = []
+    for r in rows:
+        alerts.append({
+            "severity": severity,
+            "title": f"非工作时间 secret 访问: {r.action} by {r.user_id}",
+            "description": (
+                f"规则 '{rule.name}' 触发：用户 {r.user_id} 在非工作时间"
+                f"（{off_hours_start}~{off_hours_end}）执行 {r.op_count} 次 {r.action}"
+            ),
+            "context": {
+                "rule_type": "off_hours_secret",
                 "user_id": str(r.user_id) if r.user_id else None,
                 "action": r.action,
                 "op_count": int(r.op_count),
@@ -626,6 +988,12 @@ def report_monthly_task():
     _generate_period_report("monthly")
 
 
+@celery_app.task(name="audit.report_secret_access_weekly")
+def report_secret_access_weekly_task():
+    """M7: 每周一 08:00：生成上周密级维度周报（secret_access_weekly）"""
+    _generate_period_report("secret_access_weekly")
+
+
 def _generate_period_report(period_type: str):
     """生成合规报表并推送通知"""
     logger.info(f"[audit.report] 开始生成 {period_type} 报表")
@@ -642,7 +1010,7 @@ def _generate_period_report(period_type: str):
         # 昨日北京自然日 00:00 ~ 24:00
         period_end_beijing = today_zero_beijing
         period_start_beijing = period_end_beijing - timedelta(days=1)
-    elif period_type == "weekly":
+    elif period_type in ("weekly", "secret_access_weekly"):
         # 过去 7 天北京自然日 00:00 ~ 今日 00:00
         period_end_beijing = today_zero_beijing
         period_start_beijing = period_end_beijing - timedelta(days=7)
@@ -662,7 +1030,10 @@ def _generate_period_report(period_type: str):
     period_start = period_start_beijing.astimezone(UTC).replace(tzinfo=None)
 
     with sync_session_scope() as db:
-        summary = _build_report_summary(db, period_start, period_end)
+        if period_type == "secret_access_weekly":
+            summary = _build_secret_access_weekly_summary(db, period_start, period_end)
+        else:
+            summary = _build_report_summary(db, period_start, period_end)
 
         # 写入 audit_reports 表
         report = AuditReport(
@@ -837,6 +1208,87 @@ def _build_report_summary(db, period_start, period_end) -> dict:
         "by_business_entity": by_business_entity,
         "top_users": top_users,
         "by_day": by_day,
+    }
+
+
+def _build_secret_access_weekly_summary(db, period_start, period_end) -> dict:
+    """M7: 密级维度周报（period_type=secret_access_weekly）
+
+    按用户汇总 secret/confidential 访问次数、被拦截次数、令牌使用，写 summary JSON：
+    - sensitive_access: retrieve / document_access_attempt 中密级为 secret|confidential 的事件数
+    - blocked: document_access_attempt allowed=false 的事件数
+    - token_issued / token_used: 令牌签发 / 使用计数（token_revoked 不重复计入访问量）
+    """
+    _m7_actions = ("retrieve", "document_access_attempt", "token_used", "token_issued")
+    rows = db.execute(
+        select(AuditLog).where(
+            and_(
+                AuditLog.created_at >= period_start,
+                AuditLog.created_at < period_end,
+                AuditLog.action.in_(_m7_actions),
+            )
+        )
+    ).scalars().all()
+
+    total_sensitive = 0
+    blocked_count = 0
+    token_issued = 0
+    token_used = 0
+    by_user: dict[str, dict] = {}
+
+    def _is_sensitive(cls) -> tuple[bool, set]:
+        if isinstance(cls, str):
+            return cls in ("secret", "confidential"), {cls} if cls in ("secret", "confidential") else set()
+        if isinstance(cls, list):
+            sens = {c for c in cls if c in ("secret", "confidential")}
+            return bool(sens), sens
+        return False, set()
+
+    for log in rows:
+        d = log.detail or {}
+        if log.action == "token_issued":
+            token_issued += 1
+            continue
+        uid = str(log.user_id) if log.user_id else "anonymous"
+        user_agg = by_user.setdefault(uid, {
+            "user_id": uid,
+            "sensitive_access": 0,
+            "blocked": 0,
+            "token_used": 0,
+            "classifications": [],
+        })
+        if log.action == "token_used":
+            user_agg["token_used"] += 1
+            token_used += 1
+            sens, sens_set = _is_sensitive(d.get("classification"))
+            if sens:
+                user_agg["sensitive_access"] += 1
+                total_sensitive += 1
+            if sens_set:
+                user_agg["classifications"] = sorted(set(user_agg["classifications"]) | sens_set)
+            continue
+        # retrieve / document_access_attempt
+        sens, sens_set = _is_sensitive(d.get("classification"))
+        if sens:
+            user_agg["sensitive_access"] += 1
+            total_sensitive += 1
+            user_agg["classifications"] = sorted(set(user_agg["classifications"]) | sens_set)
+        if log.action == "document_access_attempt" and d.get("allowed") is False:
+            user_agg["blocked"] += 1
+            blocked_count += 1
+
+    by_user_list = sorted(
+        by_user.values(),
+        key=lambda u: (u["sensitive_access"] + u["blocked"]),
+        reverse=True,
+    )
+    return {
+        "period_type": "secret_access_weekly",
+        "total_sensitive_access": int(total_sensitive),
+        "blocked_count": int(blocked_count),
+        "token_issued": int(token_issued),
+        "token_used": int(token_used),
+        "by_user": by_user_list,
     }
 
 

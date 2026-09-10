@@ -1,11 +1,11 @@
 'use client';
 import React, { useState, useEffect, useMemo } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { Card, Button, Modal, Form, Input, Upload, Select, Tag, Space, message, Tabs, Drawer, Switch, Progress, Alert, DatePicker } from 'antd';
+import { Card, Button, Modal, Form, Input, InputNumber, Upload, Select, Tag, Space, message, Tabs, Drawer, Switch, Progress, Alert, DatePicker, Table } from 'antd';
 import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined, SettingOutlined, InboxOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { knowledgeApi, analyticsApi, approvalApi, API_BASE } from '@/services/api';
-import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff, CLASSIFICATION_LABELS, CLASSIFICATION_CARD_COLORS } from '@/types';
+import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff, KnowledgeGroup, CLASSIFICATION_LABELS, CLASSIFICATION_CARD_COLORS } from '@/types';
 import { toBeijingDayjs } from '@/lib/time';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import KnowledgeTable from '@/components/knowledge/KnowledgeTable';
@@ -18,6 +18,14 @@ const CATEGORY_LABELS: Record<string, string> = {
   technical_spec: '技术规格书',
   regulation: '法规标准',
   general: '通用知识',
+};
+
+// M1: 密级级别映射（public=0 < internal=1 < confidential=2 < secret=3）
+const CLASSIFICATION_LEVELS: Record<string, number> = {
+  public: 0,
+  internal: 1,
+  confidential: 2,
+  secret: 3,
 };
 
 export default function KnowledgePage() {
@@ -45,6 +53,7 @@ export default function KnowledgePage() {
   const [diffTitle, setDiffTitle] = useState('');
   // 模块 A/A+B: 上传文档（含批量，收敛到同一入口）密级选择 + KB 管理抽屉
   const [uploadClassification, setUploadClassification] = useState<string>('internal');
+  const [uploadOwnerGroup, setUploadOwnerGroup] = useState<string | null>(null);
   const [uploadAutoApprove, setUploadAutoApprove] = useState(false);
   const [uploadFileList, setUploadFileList] = useState<File[]>([]);
   const [uploading, setUploading] = useState(false);
@@ -59,6 +68,19 @@ export default function KnowledgePage() {
   const [reuploadItem, setReuploadItem] = useState<KnowledgeItem | null>(null);
   const [reuploadFile, setReuploadFile] = useState<File | null>(null);
   const [reuploadClassification, setReuploadClassification] = useState<string>('internal');
+  // M8: 编辑授权申请弹窗（时长/原因）
+  const [editRequestModalOpen, setEditRequestModalOpen] = useState(false);
+  const [editRequestItem, setEditRequestItem] = useState<KnowledgeItem | null>(null);
+  const [editRequestSubmitting, setEditRequestSubmitting] = useState(false);
+  const [editRequestForm] = Form.useForm();
+  // M8: 责任岗配置弹窗（维护责任人组）
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [groups, setGroups] = useState<KnowledgeGroup[]>([]);
+  const [groupLoading, setGroupLoading] = useState(false);
+  const [groupName, setGroupName] = useState('');
+  const [groupDesc, setGroupDesc] = useState('');
+  const [groupMemberIds, setGroupMemberIds] = useState<string[]>([]);
+  const [groupSubmitting, setGroupSubmitting] = useState(false);
   // 左侧知识库树实时统计：条目总数 + 每个知识库条目数（依据 list_items 的 total）
   const [totalItemCount, setTotalItemCount] = useState(0);
   const [baseItemCounts, setBaseItemCounts] = useState<Record<string, number>>({});
@@ -122,8 +144,20 @@ export default function KnowledgePage() {
       description: record.description,
       category: record.category,
       chunk_strategy: record.chunk_strategy,
+      // M1: 密级上限
+      max_classification: record.max_classification || record.default_classification || 'internal',
     });
     setEditBaseModalOpen(true);
+  };
+
+  // M1: 密级选项按 KB 密级上限过滤（超过上限的选项禁用）
+  const classificationOptionsWithin = (maxCls?: string) => {
+    const maxLevel = CLASSIFICATION_LEVELS[maxCls || 'internal'] ?? 1;
+    return Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({
+      value: v,
+      label,
+      disabled: (CLASSIFICATION_LEVELS[v] ?? 1) > maxLevel,
+    }));
   };
 
   const handleEditBaseSubmit = async () => {
@@ -198,9 +232,12 @@ export default function KnowledgePage() {
     setUploadFileList([]);
     setUploadProgress({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
     setUploadClassification(selectedBase ? (bases.find((b) => b.id === selectedBase)?.default_classification || 'internal') : 'internal');
+    setUploadOwnerGroup(null);
     setUploadEffectiveAt(null);
     setUploadExpireAt(null);
     setUploadModalOpen(true);
+    // M8: 预载责任岗列表（供密级条目选择维护责任人组）
+    knowledgeApi.listGroups().then((resp) => setGroups(resp.data?.data?.items ?? [])).catch(() => {});
   };
 
   // P0-02: 将 antd DatePicker 的 dayjs 值转为后端可接受的 UTC ISO 字符串（null 表示清除限制）
@@ -210,6 +247,20 @@ export default function KnowledgePage() {
   };
 
   // 统一上传处理：单文件走单文件接口（保留覆盖/版本提示），多文件走批量接口（自动按 50 个/批分片）
+  // M9: 智能分级建议展示（AUTO_CLASSIFY_ENABLED 时后端返回 classification_suggestion：
+  //     含建议密级/置信度/原因；低置信度提示人工确认密级）
+  const showClassificationSuggestion = (suggestion?: any) => {
+    if (!suggestion || typeof suggestion !== 'object') return;
+    const label = CLASSIFICATION_LABELS[suggestion.classification as keyof typeof CLASSIFICATION_LABELS] || suggestion.classification;
+    const pct = Math.round((suggestion.confidence || 0) * 100);
+    const reasons = (suggestion.reasons || []).join('；');
+    if (suggestion.low_confidence) {
+      message.warning(`建议密级置信度低（${pct}%），请人工确认密级（系统建议：${label}）。原因：${reasons}`);
+    } else {
+      message.info(`系统建议密级：${label}（置信度 ${pct}%）。原因：${reasons}`);
+    }
+  };
+
   const startUpload = async () => {
     if (!selectedBase) {
       message.warning('请先选择知识库');
@@ -221,16 +272,24 @@ export default function KnowledgePage() {
     }
     setUploading(true);
     const lifecycle = { effective_at: toUtcIso(uploadEffectiveAt), expire_at: toUtcIso(uploadExpireAt) };
+    // M8: 机密/绝密上传必须指定维护责任人组
+    if ((uploadClassification === 'confidential' || uploadClassification === 'secret') && !uploadOwnerGroup) {
+      message.warning('机密/绝密文档必须指定维护责任人组');
+      setUploading(false);
+      return;
+    }
     if (uploadFileList.length === 1) {
       const file = uploadFileList[0];
       try {
-        const res = await knowledgeApi.uploadDocument(selectedBase, file, uploadClassification, lifecycle);
+        const res = await knowledgeApi.uploadDocument(selectedBase, file, uploadClassification, lifecycle, uploadOwnerGroup || undefined);
         const data = res.data?.data || {};
         if (data.is_overwrite) {
           message.success(`已覆盖同名文件并创建新版本 v${data.new_version}，正在异步解析`);
         } else {
           message.success('文档已上传，正在异步解析');
         }
+        // M9: 智能分级建议展示（含置信度/原因；低置信度提示人工确认）
+        showClassificationSuggestion(data.classification_suggestion);
         // 埋点：上传文档
         try {
           analyticsApi.trackEvent({ event_type: 'knowledge_upload', event_data: { base_id: selectedBase } });
@@ -256,6 +315,7 @@ export default function KnowledgePage() {
             autoApprove: uploadAutoApprove,
             effective_at: lifecycle.effective_at,
             expire_at: lifecycle.expire_at,
+            owner_group_id: uploadOwnerGroup || undefined,
           });
           const data = res.data?.data || {};
           success += data.success_count || batch.length;
@@ -348,6 +408,90 @@ export default function KnowledgePage() {
     } catch (err) {
       message.error('下载失败');
     }
+  };
+
+  // M8: 申请编辑授权（edit 访问审批，需填写原因与时长）
+  const handleRequestEdit = (record: KnowledgeItem) => {
+    setEditRequestItem(record);
+    setEditRequestModalOpen(true);
+  };
+
+  const handleEditRequestSubmit = async () => {
+    if (!editRequestItem) return;
+    const values = await editRequestForm.validateFields();
+    setEditRequestSubmitting(true);
+    try {
+      await knowledgeApi.requestDocumentAccess(editRequestItem.id, 'edit', {
+        reason: values.reason,
+        duration_days: values.duration_days,
+      });
+      message.success('编辑授权申请已发起，请等待审批通过');
+      setEditRequestModalOpen(false);
+      setEditRequestItem(null);
+      editRequestForm.resetFields();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '发起编辑授权申请失败');
+    } finally {
+      setEditRequestSubmitting(false);
+    }
+  };
+
+  // M8: 责任岗配置（列表加载 / 创建 / 删除）
+  const loadGroups = async () => {
+    setGroupLoading(true);
+    try {
+      const resp = await knowledgeApi.listGroups();
+      setGroups(resp.data?.data?.items ?? []);
+    } catch {
+      message.error('加载责任岗失败');
+    } finally {
+      setGroupLoading(false);
+    }
+  };
+  const openGroupModal = () => {
+    setGroupModalOpen(true);
+    loadGroups();
+  };
+  const handleCreateGroup = async () => {
+    if (!groupName.trim()) {
+      message.warning('请填写责任岗名称');
+      return;
+    }
+    setGroupSubmitting(true);
+    try {
+      await knowledgeApi.createGroup({
+        name: groupName.trim(),
+        description: groupDesc || undefined,
+        member_ids: groupMemberIds,
+      });
+      message.success('责任岗创建成功');
+      setGroupName('');
+      setGroupDesc('');
+      setGroupMemberIds([]);
+      loadGroups();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '创建责任岗失败');
+    } finally {
+      setGroupSubmitting(false);
+    }
+  };
+  const handleDeleteGroup = (groupId: string) => {
+    Modal.confirm({
+      title: '确认删除该责任岗？',
+      content: '被知识条目引用的责任岗无法删除。',
+      okText: '删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await knowledgeApi.deleteGroup(groupId);
+          message.success('责任岗已删除');
+          loadGroups();
+        } catch (err: any) {
+          message.error(err.response?.data?.detail || '删除责任岗失败');
+        }
+      },
+    });
   };
 
   const handleEdit = (record: KnowledgeItem) => {
@@ -616,13 +760,14 @@ export default function KnowledgePage() {
                 onDownload={handleDownload}
                 onResubmit={handleResubmit}
                 onReupload={openReuploadModal}
+                onRequestEdit={handleRequestEdit}
               />
             </div>
           </div>
         </Tabs.TabPane>
         <Tabs.TabPane tab="知识库管理" key="bases">
           <Card>
-            <div style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <div style={{ marginBottom: 16, display: 'flex', alignItems: 'center', gap: 12 }}>
               <Input
                 allowClear
                 placeholder="搜索知识库…"
@@ -631,7 +776,12 @@ export default function KnowledgePage() {
                 prefix={<SearchOutlined />}
                 style={{ width: 300 }}
               />
-              <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalOpen(true)}>新建知识库</Button>
+              {/* 右侧工具区：新建知识库紧邻责任岗配置，整体右侧靠齐 */}
+              <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalOpen(true)}>新建知识库</Button>
+                {/* M8: 责任岗（维护责任人组）配置入口 */}
+                <Button icon={<SettingOutlined />} onClick={openGroupModal}>责任岗配置</Button>
+              </div>
             </div>
             {filteredBases.length === 0 ? (
               <div style={{ padding: 40, textAlign: 'center', color: 'var(--text-tertiary)', fontSize: 13 }}>暂无知识库</div>
@@ -729,6 +879,10 @@ export default function KnowledgePage() {
           <Form.Item name="default_classification" label="默认密级" initialValue="internal" tooltip="新建条目未指定密级时取此默认值；可在管理抽屉中修改">
             <Select options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))} />
           </Form.Item>
+          {/* M1: 密级上限——库内条目密级不得超过该值 */}
+          <Form.Item name="max_classification" label="密级上限" initialValue="internal" tooltip="库内条目密级不得超过该值；未指定时默认等于默认密级，仅管理员可修改">
+            <Select options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))} />
+          </Form.Item>
         </Form>
       </Modal>
 
@@ -755,6 +909,10 @@ export default function KnowledgePage() {
               { label: '技术规格', value: 'technical_spec' },
               { label: '法规标准', value: 'regulation' },
             ]} />
+          </Form.Item>
+          {/* M1: 密级上限——下调时后端会校验库内最高密级条目 */}
+          <Form.Item name="max_classification" label="密级上限" tooltip="库内条目密级不得超过该值；下调前须先处理更高密级条目">
+            <Select options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))} />
           </Form.Item>
         </Form>
       </Modal>
@@ -789,13 +947,25 @@ export default function KnowledgePage() {
               options={bases.map((b) => ({ label: b.name, value: b.id }))}
             />
           </Form.Item>
-          <Form.Item label="密级" required tooltip="机密/绝密文档需走访问审批或 stricter 审批流程">
+          <Form.Item label="密级" required tooltip="机密/绝密文档需走访问审批或 stricter 审批流程；超过知识库密级上限的选项不可选">
             <Select
               value={uploadClassification}
               onChange={setUploadClassification}
-              options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))}
+              options={classificationOptionsWithin(bases.find((b) => b.id === selectedBase)?.max_classification)}
             />
           </Form.Item>
+          {/* M8: 维护责任人组（机密/绝密上传必填） */}
+          {(uploadClassification === 'confidential' || uploadClassification === 'secret') && (
+            <Form.Item label="维护责任人组" required tooltip="机密/绝密条目必须指定维护责任人组（责任岗），组内成员负责定期复核">
+              <Select
+                placeholder="选择责任岗"
+                value={uploadOwnerGroup ?? undefined}
+                onChange={setUploadOwnerGroup}
+                options={groups.map((g) => ({ label: g.name, value: g.id }))}
+                style={{ width: '100%' }}
+              />
+            </Form.Item>
+          )}
           <Form.Item label="跳过自动审批" tooltip="勾选后不自动创建审批工单，后续可在审批工作台统一提交">
             <Switch
               checked={uploadAutoApprove}
@@ -954,11 +1124,13 @@ export default function KnowledgePage() {
           <Form.Item label="当前版本" required>
             <Input value={`v${reuploadItem?.version || 0}`} disabled />
           </Form.Item>
-          <Form.Item label="密级" required tooltip="机密/绝密文档需走访问审批或 stricter 审批流程">
+          <Form.Item label="密级" required tooltip="机密/绝密文档需走访问审批或 stricter 审批流程；超过知识库密级上限的选项不可选">
             <Select
               value={reuploadClassification}
               onChange={setReuploadClassification}
-              options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))}
+              options={classificationOptionsWithin(
+                reuploadItem ? bases.find((b) => b.id === reuploadItem.kb_id)?.max_classification : undefined
+              )}
             />
           </Form.Item>
           <Form.Item label="选择新文件" required>
@@ -976,6 +1148,96 @@ export default function KnowledgePage() {
             </Upload.Dragger>
           </Form.Item>
         </Form>
+      </Modal>
+
+      {/* M8: 编辑授权申请 Modal（时长/原因） */}
+      <Modal
+        title="申请编辑权限"
+        open={editRequestModalOpen}
+        onCancel={() => { setEditRequestModalOpen(false); setEditRequestItem(null); editRequestForm.resetFields(); }}
+        footer={
+          <Space>
+            <Button onClick={() => { setEditRequestModalOpen(false); setEditRequestItem(null); editRequestForm.resetFields(); }} disabled={editRequestSubmitting}>取消</Button>
+            <Button type="primary" onClick={handleEditRequestSubmit} loading={editRequestSubmitting}>
+              发起申请
+            </Button>
+          </Space>
+        }
+        width={480}
+      >
+        <Alert
+          type="info"
+          showIcon
+          message={`正在为「${editRequestItem?.title || ''}」申请编辑授权`}
+          description="审批通过后将授予编辑权限（自动到期），审批人将排除该条目的维护责任人。"
+          style={{ marginBottom: 16 }}
+        />
+        <Form form={editRequestForm} layout="vertical" initialValues={{ duration_days: 30 }}>
+          <Form.Item
+            name="reason"
+            label="申请原因"
+            required
+            rules={[{ required: true, message: '请填写申请原因' }]}
+          >
+            <Input.TextArea rows={3} maxLength={500} placeholder="请说明需要编辑该文档的原因" />
+          </Form.Item>
+          <Form.Item
+            name="duration_days"
+            label="授权时长（天）"
+            tooltip="到期后自动回收编辑权限"
+            rules={[{ required: true, message: '请选择授权时长' }]}
+          >
+            <InputNumber min={1} max={365} style={{ width: '100%' }} />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* M8: 责任岗配置 Modal（维护责任人组） */}
+      <Modal
+        title="责任岗配置（维护责任人组）"
+        open={groupModalOpen}
+        onCancel={() => setGroupModalOpen(false)}
+        footer={null}
+        width={640}
+      >
+        <Alert
+          type="info"
+          showIcon
+          message="机密/绝密条目必须指定维护责任人组；组内成员默认具备该条目编辑权并负责定期复核。"
+          style={{ marginBottom: 16 }}
+        />
+        <Card size="small" title="新建责任岗" style={{ marginBottom: 16 }}>
+          <Space direction="vertical" style={{ width: '100%' }}>
+            <Input placeholder="责任岗名称（必填）" value={groupName} onChange={(e) => setGroupName(e.target.value)} />
+            <Input placeholder="描述（可选）" value={groupDesc} onChange={(e) => setGroupDesc(e.target.value)} />
+            <Input
+              placeholder="成员 user_id（逗号分隔，可选）"
+              value={groupMemberIds.join(',')}
+              onChange={(e) => setGroupMemberIds(e.target.value.split(',').map((s) => s.trim()).filter(Boolean))}
+            />
+            <Button type="primary" icon={<PlusOutlined />} loading={groupSubmitting} onClick={handleCreateGroup}>
+              创建责任岗
+            </Button>
+          </Space>
+        </Card>
+        <Table
+          size="small"
+          rowKey="id"
+          loading={groupLoading}
+          dataSource={groups}
+          pagination={false}
+          columns={[
+            { title: '名称', dataIndex: 'name', key: 'name' },
+            { title: '描述', dataIndex: 'description', key: 'description', ellipsis: true, render: (t: string) => t || '-' },
+            { title: '成员数', dataIndex: 'member_count', key: 'member_count', width: 80 },
+            {
+              title: '操作', key: 'actions', width: 90,
+              render: (_: any, g: KnowledgeGroup) => (
+                <Button type="text" danger size="small" onClick={() => handleDeleteGroup(g.id)}>删除</Button>
+              ),
+            },
+          ]}
+        />
       </Modal>
 
       {/* Task 13.6: 版本历史抽屉 */}

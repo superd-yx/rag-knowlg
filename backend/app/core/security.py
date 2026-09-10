@@ -77,10 +77,12 @@ def decode_token(token: str) -> dict:
 
 
 # ========== Part A: 文件访问短期 token ==========
-def create_file_access_token(user_id: str) -> str:
+def create_file_access_token(user_id: str, item_id: str | None = None) -> str:
     """
     Part A: 签发 5 分钟有效文件访问 token。
     - claim type="file_access", 复用 JWT_SECRET_KEY 与 JWT_ALGORITHM
+    - item_id 可选绑定：传入时写入 item_id claim，防止"拿一个 token 下载任意文件"
+      （文件下载端点会校验 token 的 item_id 与请求条目一致）
     - 仅供 GET /api/v1/knowledge/items/{id}/file 通过 ?token= 鉴权使用
     """
     to_encode = {
@@ -88,15 +90,20 @@ def create_file_access_token(user_id: str) -> str:
         "type": "file_access",
         "jti": str(uuid.uuid4()),
     }
+    if item_id is not None:
+        to_encode["item_id"] = str(item_id)
     expire = datetime.now(UTC) + timedelta(minutes=5)
     to_encode["exp"] = expire
     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 
-def verify_file_access_token(token: str) -> str:
+def verify_file_access_token(token: str, expected_item_id: str | None = None) -> str:
     """
     Part A: 校验文件访问 token。
     - 校验签名 + 过期 + type == "file_access"
+    - expected_item_id 非空时校验 token 携带的 item_id：
+      - token 携带 item_id 且与期望值不一致 → 401（防 token 复用下载其他条目文件）
+      - 未携带 item_id 的旧/通用 token 仅校验签名（文件下载端点仍会做条目级权限校验兜底）
     - 成功返回 user_id (sub claim); 失败抛 HTTPException(401, "文件访问 token 已过期")
     """
     try:
@@ -108,6 +115,10 @@ def verify_file_access_token(token: str) -> str:
     user_id = payload.get("sub")
     if not user_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="文件访问 token 已过期")
+    if expected_item_id is not None:
+        token_item_id = payload.get("item_id")
+        if token_item_id is not None and str(token_item_id) != str(expected_item_id):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="文件访问 token 已过期")
     return str(user_id)
 
 

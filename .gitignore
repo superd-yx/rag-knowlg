@@ -29,6 +29,7 @@ build/
 *.egg
 .venv/
 venv/
+.venv-test/
 env/
 .coverage
 htmlcov/
@@ -45,6 +46,9 @@ out/
 frontend/.next/
 frontend/tsconfig.tsbuildinfo
 *.tsbuildinfo
+
+# Test artifacts
+frontend/test-results/
 
 # Vite cache
 .vite/

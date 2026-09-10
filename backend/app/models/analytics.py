@@ -100,6 +100,10 @@ class QARecord(Base):
     answer: Mapped[str | None] = mapped_column(Text, nullable=True)
     citations: Mapped[list] = mapped_column(JSON, default=list)
     chain_trace: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # M10: 端到端血缘（用户→会话→片段→条目回溯，JSON 可空）
+    # 结构：{question, session_id, hits: [{chunk_id, item_id, kb_id, classification, version,
+    #       source, relevance_score}], generated: {model, duration_ms, status}}
+    source_chain: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     feedback: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # 保留策略标记（对接现有 Legal Hold/审计保留机制，见类注释）
     retention_hold: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

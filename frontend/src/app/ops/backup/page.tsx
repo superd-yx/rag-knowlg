@@ -10,6 +10,7 @@ import {
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import { opsApi } from '@/services/api';
+import { useAuthStore } from '@/stores';
 import { fmtDateTime } from '@/lib/time';
 
 const { Text } = Typography;
@@ -61,6 +62,9 @@ function splitSize(bytes: number): { value: string; unit: string } {
 }
 
 export default function BackupPage() {
+  // 配置保存仅 admin / super_admin 可用（与后端写端点权限一致）
+  const authUser = useAuthStore((s) => s.user);
+  const isAdmin = authUser?.role === 'super_admin' || authUser?.role === 'admin';
   const [backups, setBackups] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
   const [loading, setLoading] = useState(false);
@@ -450,7 +454,7 @@ export default function BackupPage() {
               checkedChildren="已启用"
               unCheckedChildren="已停用"
             />
-            <Button type="primary" size="small" icon={<SaveOutlined />} loading={saving} onClick={handleSaveConfig}>
+            <Button type="primary" size="small" icon={<SaveOutlined />} loading={saving} onClick={handleSaveConfig} disabled={!isAdmin}>
               保存配置
             </Button>
           </Space>

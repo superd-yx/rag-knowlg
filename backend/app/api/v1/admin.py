@@ -487,6 +487,9 @@ async def update_user(
         user.hashed_password = hash_password(data["password"])
 
     await db.flush()
+    # M6: 用户全局角色/状态/租户变更后失效其 KB 访问缓存（角色参与检索权限指纹）
+    from app.services.permission_cache import invalidate_user_kb_access
+    await invalidate_user_kb_access(user_id)
     return ApiResponse(message="用户已更新")
 
 

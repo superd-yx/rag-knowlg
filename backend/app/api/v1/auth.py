@@ -5,7 +5,7 @@ import os
 import uuid
 
 import aiofiles
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -608,9 +608,15 @@ async def revoke_session(
 
 
 @router.post("/file-token", response_model=ApiResponse)
-async def get_file_access_token(current_user: dict = Depends(get_current_user)):
-    """Part A: 签发 5 分钟有效文件访问 token，供 GET /knowledge/items/{id}/file 通过 ?token= 鉴权"""
-    token = create_file_access_token(current_user["user_id"])
+async def get_file_access_token(
+    item_id: uuid.UUID | None = Query(None, description="可选：绑定目标知识条目，防止 token 复用下载任意文件"),
+    current_user: dict = Depends(get_current_user),
+):
+    """Part A: 签发 5 分钟有效文件访问 token，供 GET /knowledge/items/{id}/file 通过 ?token= 鉴权
+    - 传入 item_id 时 token 绑定该条目（下载端点校验 item_id 一致）
+    - 不传 item_id 的通用 token 仍会受下载端点条目级密级/KB 成员权限校验约束
+    """
+    token = create_file_access_token(current_user["user_id"], str(item_id) if item_id else None)
     return ApiResponse(data={"token": token, "expires_in": 300})
 
 

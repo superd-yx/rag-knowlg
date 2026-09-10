@@ -3,6 +3,7 @@ import asyncio
 import uuid
 from datetime import datetime
 
+from app.core.config import settings
 from app.core.item_status_machine import InvalidTransitionError, transition_status
 from app.core.logging import logger
 from app.models.knowledge import DocumentChunk, KnowledgeBase, KnowledgeItem, QAPair
@@ -31,6 +32,17 @@ def _to_uuid(value) -> uuid.UUID:
     if isinstance(value, uuid.UUID):
         return value
     return uuid.UUID(str(value))
+
+
+def _secret_index_route(classification: str) -> tuple[str | None, str | None]:
+    """M3: 按条目密级计算写入/删除目标索引
+
+    物理隔离开启且 classification == "secret" → (secret collection, secret index)；
+    其余 → (None, None) 表示走公开索引（客户端默认，总开关关闭时 secret 目标也被忽略）。
+    """
+    if settings.SECRET_PHYSICAL_ISOLATION and classification == "secret":
+        return settings.MILVUS_COLLECTION_SECRET, settings.ES_INDEX_SECRET
+    return None, None
 
 
 def lifecycle_skip_reason(effective_at, expire_at, now=None) -> str | None:
@@ -125,10 +137,13 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
 
         # 3. 写入 Milvus 前先按 chunk_id 删除旧向量（幂等：审批通过后再次触发不会产生重复向量）
         chunk_id_strs = [str(c[0]) for c in chunk_payload]
-        delete_chunks_from_milvus(chunk_id_strs)
+        # M3: 按条目当前密级路由删除（物理隔离开启时 secret 条目清理 secret 索引）
+        secret_collection, secret_index = _secret_index_route(classification)
+        delete_chunks_from_milvus(chunk_id_strs, collection=secret_collection)
         # ES 用 chunk_id 作 _id，index 是 upsert 天然幂等，无需先删除
 
-        # 4. 写入 Milvus（A3: 含 classification/tenant_id 元数据用于权限过滤）
+        # 4. 写入 Milvus（A3: 含 classification/tenant_id 元数据用于权限过滤；
+        #    M3: secret 条目在物理隔离开启时写入 secret collection）
         milvus_rows = [
             {
                 "chunk_id": str(chunk_payload[i][0]),
@@ -140,9 +155,9 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
             }
             for i in range(len(chunk_payload))
         ]
-        milvus_n = upsert_chunks_to_milvus(milvus_rows)
+        milvus_n = upsert_chunks_to_milvus(milvus_rows, collection=secret_collection)
 
-        # 5. 写入 ES（A3: 含 classification/tenant_id 元数据）
+        # 5. 写入 ES（A3: 含 classification/tenant_id 元数据；M3: secret 条目写入 secret index）
         es_rows = [
             {
                 "chunk_id": str(chunk_payload[i][0]),
@@ -154,7 +169,7 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
             }
             for i in range(len(chunk_payload))
         ]
-        es_n = index_chunks_to_es(es_rows)
+        es_n = index_chunks_to_es(es_rows, index=secret_index)
 
         # 6. 更新 KnowledgeItem 状态：仅在 parsed/failed 时置为 indexed，
         # 避免覆盖审批通过的 approved 状态（审批通过后再次触发向量化时应保持 approved）
@@ -407,9 +422,10 @@ def embed_qa_pairs_task(knowledge_id: str, qa_ids: list = None):
                     if (c.chunk_meta or {}).get('qa_id') in qa_id_strs:
                         db.delete(c)
                 db.flush()
-                # 从 Milvus + ES 删除
-                delete_chunks_from_milvus(old_chunk_ids_to_delete)
-                delete_chunks_from_es(old_chunk_ids_to_delete)
+                # M3: 从 Milvus + ES 删除（按条目当前密级路由到对应索引）
+                secret_collection_del, secret_index_del = _secret_index_route(classification)
+                delete_chunks_from_milvus(old_chunk_ids_to_delete, collection=secret_collection_del)
+                delete_chunks_from_es(old_chunk_ids_to_delete, index=secret_index_del)
                 logger.info(f"清理旧 QA chunks: {len(old_chunk_ids_to_delete)} 条")
 
             # 2. 创建新 chunk + 记录 question/answer 以便构造 embedding 文本
@@ -445,7 +461,9 @@ def embed_qa_pairs_task(knowledge_id: str, qa_ids: list = None):
 
         embeddings = asyncio.run(_embed())
 
-        # 4. 写入 Milvus（A3: 含 classification/tenant_id 元数据）
+        # 4. 写入 Milvus（A3: 含 classification/tenant_id 元数据；
+        #    M3: secret 条目在物理隔离开启时写入 secret collection）
+        secret_collection, secret_index = _secret_index_route(classification)
         milvus_rows = [
             {
                 "chunk_id": chunk_payload[i][0],
@@ -457,9 +475,9 @@ def embed_qa_pairs_task(knowledge_id: str, qa_ids: list = None):
             }
             for i in range(len(chunk_payload))
         ]
-        milvus_n = upsert_chunks_to_milvus(milvus_rows)
+        milvus_n = upsert_chunks_to_milvus(milvus_rows, collection=secret_collection)
 
-        # 5. 写入 ES（A3: 含 classification/tenant_id 元数据）
+        # 5. 写入 ES（A3: 含 classification/tenant_id 元数据；M3: secret 条目写入 secret index）
         es_rows = [
             {
                 "chunk_id": chunk_payload[i][0],
@@ -471,7 +489,7 @@ def embed_qa_pairs_task(knowledge_id: str, qa_ids: list = None):
             }
             for i in range(len(chunk_payload))
         ]
-        es_n = index_chunks_to_es(es_rows)
+        es_n = index_chunks_to_es(es_rows, index=secret_index)
 
         logger.info(
             f"QA 向量化完成: knowledge_id={knowledge_id}, QA 数: {len(chunk_payload)}, "

@@ -1,4 +1,4 @@
-"""知识条目生命周期检查任务（P0-02）
+"""知识条目生命周期检查任务（P0-02）+ M8 责任岗/编辑授权到期回收
 
 每小时由 celery-beat 触发（task=expire_knowledge_items）：
 
@@ -14,12 +14,26 @@
 
 恢复路径：用户通过 PUT/上传把 effective_at/expire_at 改回有效期内后，
 本任务在下一次触发时重新向量化并清除标记。
+
+===== M8 每日任务（task=m8_owner_review_sweep，celery-beat 每日触发）=====
+3. 成员授权到期回收：扫描 knowledge_base_members.expires_at < now 的记录
+   → 删除成员关系 + invalidate_user_kb_access + 审计 member_change(expired)
+4. 复核到期标记：扫描 next_review_at < now 的密级条目 → extra_meta.needs_review=True
+   + 审计 item_review_overdue（通知通道留 TODO）
 """
+import asyncio
 from datetime import datetime
 
+from app.core.config import settings
 from app.core.logging import logger
 from app.models.analytics import AuditLog
-from app.models.knowledge import DocumentChunk, KnowledgeBase, KnowledgeItem
+from app.models.knowledge import (
+    DocumentChunk,
+    KnowledgeBase,
+    KnowledgeBaseMember,
+    KnowledgeGroupMember,
+    KnowledgeItem,
+)
 from app.rag.es_client import delete_chunks_from_es
 from app.rag.milvus_client import delete_chunks_from_milvus
 from app.workers.celery_app import celery_app
@@ -36,6 +50,17 @@ def _item_snapshot(item: KnowledgeItem) -> dict:
         "effective_at": item.effective_at.isoformat() if item.effective_at else None,
         "expire_at": item.expire_at.isoformat() if item.expire_at else None,
     }
+
+
+def _secret_index_route(classification: str) -> tuple[str | None, str | None]:
+    """M3: 按条目密级计算删除目标索引（与 embedding_task 一致）
+
+    物理隔离开启且 classification == "secret" → (secret collection, secret index)；
+    其余 → (None, None) 表示走公开索引（客户端默认）。
+    """
+    if settings.SECRET_PHYSICAL_ISOLATION and classification == "secret":
+        return settings.MILVUS_COLLECTION_SECRET, settings.ES_INDEX_SECRET
+    return None, None
 
 
 @celery_app.task(name="expire_knowledge_items")
@@ -66,8 +91,12 @@ def expire_knowledge_items():
                     ).all()
                 ]
                 if chunk_ids:
-                    delete_chunks_from_milvus(chunk_ids)
-                    delete_chunks_from_es(chunk_ids)
+                    # M3: 按条目密级路由删除（secret + 物理隔离开启 → secret collection/index）
+                    secret_collection, secret_index = _secret_index_route(
+                        item.classification or "internal"
+                    )
+                    delete_chunks_from_milvus(chunk_ids, collection=secret_collection)
+                    delete_chunks_from_es(chunk_ids, index=secret_index)
                 # 审计：action=expire，含 before/after 快照
                 db.add(AuditLog(
                     user_id=None,
@@ -130,3 +159,169 @@ def expire_knowledge_items():
         f"[P0-02] 生命周期检查完成: 过期清理 {expired_count} 条, 生效补索引 {reembed_count} 条"
     )
     return {"expired_count": expired_count, "reembedded_count": reembed_count}
+
+
+# ==================== M8：编辑授权到期回收 + 复核到期标记 ====================
+
+async def reap_expired_kb_members(db, now: datetime | None = None) -> int:
+    """M8: 回收过期的成员授权（knowledge_base_members.expires_at < now）
+
+    - 删除过期成员关系（edit 授权到期）
+    - invalidate_user_kb_access 失效其 KB 访问缓存
+    - 审计 member_change(expired)
+
+    Args:
+        db: AsyncSession（测试直接传 test_db；celery 任务内部用 async_session_factory 创建）
+    """
+    from sqlalchemy import select as sa_select
+
+    now = now or datetime.utcnow()
+    result = await db.execute(
+        sa_select(KnowledgeBaseMember).where(
+            KnowledgeBaseMember.expires_at.isnot(None),
+            KnowledgeBaseMember.expires_at < now,
+        )
+    )
+    expired_members = result.scalars().all()
+    if not expired_members:
+        return 0
+
+    from app.services.audit_classification import audit_classification_event
+    from app.services.permission_cache import invalidate_user_kb_access
+
+    for m in expired_members:
+        try:
+            await audit_classification_event(
+                action="member_change",
+                user_id=m.user_id,
+                tenant_id=None,
+                resource_type="knowledge_base_member",
+                resource_id=m.id,
+                detail={
+                    "kb_id": str(m.kb_id),
+                    "user_id": str(m.user_id),
+                    "role": m.role,
+                    "expires_at": m.expires_at.isoformat() if m.expires_at else None,
+                    "reason": "expired",
+                },
+            )
+            await invalidate_user_kb_access(m.user_id)
+            await db.delete(m)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[M8] 成员授权回收失败 member={m.id}: {e}")
+    await db.flush()
+    logger.info(f"[M8] 已回收 {len(expired_members)} 条过期成员授权")
+    return len(expired_members)
+
+
+async def mark_overdue_item_reviews(db, now: datetime | None = None) -> int:
+    """M8: 标记复核到期（next_review_at < now 的密级条目）
+
+    - extra_meta.needs_review=True（前端复核状态列展示；freeze 策略下检索/访问冻结）
+    - 审计 item_review_overdue（detail 含 notified_member_count）
+    - 通知通道：向该条目 owner_group_id（knowledge_groups → knowledge_group_members）
+      的成员推送复核提醒（push_audit_alert），失败静默不阻断主流程
+    """
+    from sqlalchemy import select as sa_select
+
+    now = now or datetime.utcnow()
+    result = await db.execute(
+        sa_select(KnowledgeItem).where(
+            KnowledgeItem.next_review_at.isnot(None),
+            KnowledgeItem.next_review_at < now,
+            KnowledgeItem.classification.in_(["confidential", "secret"]),
+        )
+    )
+    overdue_items = result.scalars().all()
+
+    from app.core.notify import push_audit_alert
+    from app.services.audit_classification import audit_classification_event
+
+    marked = 0
+    for item in overdue_items:
+        try:
+            meta = dict(item.extra_meta or {})
+            if meta.get("needs_review"):
+                continue  # 已标记，避免重复审计
+            kb = await db.get(KnowledgeBase, item.kb_id)
+            meta["needs_review"] = True
+            meta["needs_review_at"] = now.isoformat()
+            item.extra_meta = meta
+
+            # 通知通道：向 owner_group 成员发送复核提醒（失败静默，不阻断标记/审计）
+            notified_member_count = 0
+            try:
+                if item.owner_group_id:
+                    member_rows = await db.execute(
+                        sa_select(KnowledgeGroupMember.user_id).where(
+                            KnowledgeGroupMember.group_id == item.owner_group_id
+                        )
+                    )
+                    member_ids = [r[0] for r in member_rows.all()]
+                    _due_at = (
+                        item.next_review_at.isoformat() if item.next_review_at else str(now)
+                    )
+                    for uid in member_ids:
+                        await push_audit_alert(
+                            rule_name="item_review_overdue",
+                            severity="warning",
+                            title=f"知识条目复核到期: {item.title}",
+                            description=(
+                                f"条目「{item.title}」（密级 {item.classification}）的复核时间"
+                                f"（{_due_at}）已到期，请责任岗成员及时复核。"
+                                f"条目 ID: {item.id}"
+                            ),
+                            context={
+                                "item_id": str(item.id),
+                                "kb_id": str(item.kb_id),
+                                "classification": item.classification,
+                                "next_review_at": _due_at,
+                                "overdue_at": now.isoformat(),
+                                "user_id": str(uid),
+                            },
+                        )
+                        notified_member_count += 1
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[M8] 复核到期通知失败（静默）item={item.id}: {e}")
+
+            await audit_classification_event(
+                action="item_review_overdue",
+                user_id=None,
+                tenant_id=kb.tenant_id if kb else None,
+                resource_type="knowledge_item",
+                resource_id=item.id,
+                detail={
+                    "kb_id": str(item.kb_id),
+                    "item_id": str(item.id),
+                    "classification": item.classification,
+                    "next_review_at": item.next_review_at.isoformat() if item.next_review_at else None,
+                    "overdue_at": now.isoformat(),
+                    "owner_group_id": str(item.owner_group_id) if item.owner_group_id else None,
+                    "notified_member_count": notified_member_count,
+                },
+            )
+            marked += 1
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[M8] 复核到期标记失败 item={item.id}: {e}")
+    await db.flush()
+    if marked:
+        logger.info(f"[M8] 已标记 {marked} 条复核到期条目（needs_review）")
+    return marked
+
+
+@celery_app.task(name="m8_owner_review_sweep")
+def m8_owner_review_sweep():
+    """M8 每日扫描：编辑授权到期回收 + 复核到期标记（celery-beat 每日触发）"""
+    async def _run():
+        from app.core.database import async_session_factory
+        async with async_session_factory() as db:
+            reaped = await reap_expired_kb_members(db)
+            overdue = await mark_overdue_item_reviews(db)
+            await db.commit()
+        return {"reaped_members": reaped, "overdue_reviews": overdue}
+
+    try:
+        return asyncio.run(_run())
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"[M8] m8_owner_review_sweep 任务失败: {e}")
+        return {"error": str(e)}

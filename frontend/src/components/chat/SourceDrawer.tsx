@@ -19,6 +19,9 @@ export interface SourceItem {
   classification?: string;
   item_id?: string;
   kb_name?: string;
+  // M9: 脱敏披露标记（无权限敏感片段：content 为脱敏摘要，需申请访问）
+  masked?: boolean;
+  need_approval?: boolean;
 }
 
 export interface SourceDrawerProps {
@@ -201,6 +204,12 @@ export default function SourceDrawer({ open, source, onClose, question }: Source
                   {CLASSIFICATION_LABELS[source.classification] || source.classification}
                 </Tag>
               )}
+              {/* M9: 脱敏披露标记——无权限敏感片段需申请访问 */}
+              {source.masked && (
+                <Tag color="red" style={{ fontSize: 11, margin: 0, borderRadius: 'var(--radius-sm, 4px)', fontWeight: 600 }}>
+                  需申请访问
+                </Tag>
+              )}
               {source.kb_name && (
                 <Tag style={{ fontSize: 11, margin: 0, background: 'var(--bg-subtle, #F0EFEB)', border: 'none', color: 'var(--text-secondary, #5A5A6E)', borderRadius: 'var(--radius-sm, 4px)' }}>
                   {source.kb_name}
@@ -218,8 +227,20 @@ export default function SourceDrawer({ open, source, onClose, question }: Source
               padding: 'var(--space-3, 12px)',
               marginBottom: 12,
             }}>
+              {/* M9: 脱敏披露提示——无权限敏感片段仅展示脱敏摘要 */}
+              {source.masked && (
+                <div style={{
+                  marginBottom: 10, padding: '8px 10px',
+                  background: 'rgba(255,77,79,0.08)', border: '1px solid rgba(255,77,79,0.25)',
+                  borderRadius: 'var(--radius-sm, 4px)',
+                  fontSize: 12, color: '#cf1322', lineHeight: 1.5,
+                }}>
+                  该片段为{CLASSIFICATION_LABELS[source.classification] || source.classification}密级内容，
+                  您暂无访问权限。以下为脱敏摘要，如需查看原文请申请访问审批。
+                </div>
+              )}
               <HighlightedContent
-                content={source.content || '暂无内容'}
+                content={source.content || (source.masked ? '存在相关密级内容，需申请访问' : '暂无内容')}
                 question={question}
                 startLine={source.start_line}
                 endLine={source.end_line}

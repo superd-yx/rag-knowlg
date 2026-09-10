@@ -134,10 +134,14 @@ export const knowledgeApi = {
   getBase: (id: string) => api.get(`/knowledge/bases/${id}`),
   updateBase: (id: string, data: any) => api.put(`/knowledge/bases/${id}`, data),
   deleteBase: (id: string) => api.delete(`/knowledge/bases/${id}`),
-  uploadDocument: (kbId: string, file: File, classification?: string, lifecycle?: { effective_at?: string | null; expire_at?: string | null }) => {
+  uploadDocument: (kbId: string, file: File, classification?: string, lifecycle?: { effective_at?: string | null; expire_at?: string | null }, ownerGroupId?: string, changeReason?: string) => {
     const formData = new FormData();
     formData.append('file', file);
     if (classification) formData.append('classification', classification);
+    // M8: 维护责任人组（机密/绝密必填）
+    if (ownerGroupId) formData.append('owner_group_id', ownerGroupId);
+    // 审批工作台「新建审批单」：说明/变更原因（后端 Form 字段预留，未消费时忽略）
+    if (changeReason) formData.append('change_reason', changeReason);
     // P0-02: 知识有效期（UTC ISO 字符串，后端 Form 字段）
     if (lifecycle?.effective_at) formData.append('effective_at', lifecycle.effective_at);
     if (lifecycle?.expire_at) formData.append('expire_at', lifecycle.expire_at);
@@ -149,12 +153,14 @@ export const knowledgeApi = {
   uploadDocumentsBatch: (
     kbId: string,
     files: File[],
-    options?: { classification?: string; autoApprove?: boolean; effective_at?: string | null; expire_at?: string | null }
+    options?: { classification?: string; autoApprove?: boolean; effective_at?: string | null; expire_at?: string | null; owner_group_id?: string }
   ) => {
     const formData = new FormData();
     files.forEach((f) => formData.append('files', f));
     if (options?.classification) formData.append('classification', options.classification);
     formData.append('auto_approve', String(options?.autoApprove ?? false));
+    // M8: 维护责任人组（机密/绝密必填）
+    if (options?.owner_group_id) formData.append('owner_group_id', options.owner_group_id);
     // P0-02: 知识有效期（作用于本批次全部文件，UTC ISO 字符串）
     if (options?.effective_at) formData.append('effective_at', options.effective_at);
     if (options?.expire_at) formData.append('expire_at', options.expire_at);
@@ -229,10 +235,22 @@ export const knowledgeApi = {
   deleteKbMember: (kbId: string, userId: string) =>
     api.delete(`/knowledge/bases/${kbId}/members/${userId}`),
   getMyKbPermission: (kbId: string) => api.get(`/knowledge/bases/${kbId}/my-permission`),
-  // 模块 A：文档访问审批
-  requestDocumentAccess: (itemId: string, accessType: 'preview' | 'download') =>
-    api.post(`/knowledge/items/${itemId}/request-access`, { access_type: accessType }),
+  // 模块 A：文档访问/编辑授权审批（M8: access_type 支持 edit，携带 reason/duration_days）
+  requestDocumentAccess: (itemId: string, accessType: 'preview' | 'download' | 'edit', opts?: { reason?: string; duration_days?: number }) =>
+    api.post(`/knowledge/items/${itemId}/request-access`, {
+      access_type: accessType,
+      reason: opts?.reason,
+      duration_days: opts?.duration_days,
+    }),
   getDocumentAccessStatus: (itemId: string) => api.get(`/knowledge/items/${itemId}/access-status`),
+  // M8: 责任岗（维护责任人组）
+  listGroups: () => api.get('/knowledge/groups'),
+  createGroup: (data: any) => api.post('/knowledge/groups', data),
+  updateGroup: (groupId: string, data: any) => api.put(`/knowledge/groups/${groupId}`, data),
+  deleteGroup: (groupId: string) => api.delete(`/knowledge/groups/${groupId}`),
+  // M8: 条目复核（valid / needs_update / classification_change）
+  reviewItem: (itemId: string, data: { action: string; target_classification?: string; comment?: string }) =>
+    api.post(`/knowledge/items/${itemId}/review`, data),
 };
 
 // ========== 对话 ==========

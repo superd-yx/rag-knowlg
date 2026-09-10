@@ -58,6 +58,10 @@ class ApprovalRequest(Base):
     current_assignee_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("users.id"), nullable=True
     )
+    # M2: 双人复核——该审批所需复核人数（secret 文档访问审批默认 2，其余 1）
+    required_approvals: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    # M2: 已复核通过的用户 uuid 列表（JSON；双人复核时记录已通过的第一人，防同一人重复审批）
+    approved_by_ids: Mapped[list] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
     # 流程完成时间（approved/rejected 终态时间，用于统计平均耗时/今日/本周已审）

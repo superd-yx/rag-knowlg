@@ -235,6 +235,17 @@ export default function MessageList({ messages, loading, onFeedback, onSourceCli
                           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                             {s.title}{s.chunk_index != null ? ` (片段${s.chunk_index + 1})` : ''}
                           </span>
+                          {/* M9: 脱敏披露——无权限敏感片段标注"需审批"，禁止展示原文 */}
+                          {s.masked && (
+                            <span style={{
+                              flexShrink: 0, fontSize: 10, fontWeight: 600,
+                              color: '#cf1322', marginLeft: 2,
+                              border: '1px solid rgba(255,77,79,0.4)',
+                              borderRadius: 3, padding: '0 4px',
+                            }}>
+                              需审批
+                            </span>
+                          )}
                           {s.version != null && (
                             <span style={{ flexShrink: 0, fontSize: 10, fontWeight: 600, color: CHAT_THEME.textSecondary }}>v{s.version}</span>
                           )}

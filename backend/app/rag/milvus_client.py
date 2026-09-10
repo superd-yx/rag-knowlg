@@ -25,6 +25,9 @@ class MilvusClientManager:
         self._connected = False
         self._collection = None
         self._loaded = False  # 标记 collection 是否已 load 到内存
+        # M3: secret collection 独立句柄/加载标记（物理隔离时使用，schema 与公开一致）
+        self._collection_secret = None
+        self._loaded_secret = False
         self._connect()
 
     def _connect(self):
@@ -40,68 +43,111 @@ class MilvusClientManager:
             self._connected = True
             logger.info(f"Milvus 已连接: {settings.MILVUS_HOST}:{settings.MILVUS_PORT}")
             self.ensure_collection()
+            # M3: 物理隔离开启时预建 secret collection（schema 与公开一致）
+            if settings.SECRET_PHYSICAL_ISOLATION:
+                self.ensure_collection(settings.MILVUS_COLLECTION_SECRET)
         except Exception as e:
             self._connected = False
             logger.warning(f"Milvus 连接失败: {e}，向量检索将降级")
 
-    def ensure_collection(self):
-        """幂等创建 document_chunks collection
+    def _build_collection_schema(self):
+        """构建 collection schema（公开/secret 复用同一结构）
+
+        A1: 含 classification + tenant_id 字段用于密级权限过滤。
+        P0-01: 含 kb_id 字段用于密级 + KB 成员源头过滤。
+        """
+        from pymilvus import CollectionSchema, DataType, FieldSchema
+
+        fields = [
+            FieldSchema(name="id", dtype=DataType.INT64, is_primary=True, auto_id=True),
+            FieldSchema(name="chunk_id", dtype=DataType.VARCHAR, max_length=64),
+            FieldSchema(name="embedding", dtype=DataType.FLOAT_VECTOR, dim=EMBEDDING_DIM),
+            # A1: 密级权限过滤字段
+            FieldSchema(name="classification", dtype=DataType.VARCHAR, max_length=20),
+            FieldSchema(name="tenant_id", dtype=DataType.VARCHAR, max_length=64),
+            # P0-01: KB 成员源头过滤字段
+            FieldSchema(name="kb_id", dtype=DataType.VARCHAR, max_length=64),
+        ]
+        return CollectionSchema(fields, description="文档切片向量索引（含密级权限字段）")
+
+    def _set_collection(self, name: str, collection):
+        """缓存 collection 句柄（公开/secret 分流，公开沿用旧属性保持向后兼容）"""
+        if name == COLLECTION_NAME:
+            self._collection = collection
+        else:
+            self._collection_secret = collection
+
+    def _get_collection_handle(self, name: str):
+        if name == COLLECTION_NAME:
+            return self._collection
+        return self._collection_secret
+
+    def _set_loaded(self, name: str, loaded: bool):
+        if name == COLLECTION_NAME:
+            self._loaded = loaded
+        else:
+            self._loaded_secret = loaded
+
+    def _is_loaded(self, name: str) -> bool:
+        if name == COLLECTION_NAME:
+            return self._loaded
+        return self._loaded_secret
+
+    def _resolve_collection(self, collection: str | None) -> str:
+        """M3: 解析目标 collection；总开关关闭时一律走公开 collection"""
+        if not settings.SECRET_PHYSICAL_ISOLATION:
+            return COLLECTION_NAME
+        return collection or COLLECTION_NAME
+
+    def ensure_collection(self, collection_name: str | None = None):
+        """幂等创建 collection（公开 + M3 secret）
 
         A1: 新增 classification + tenant_id 字段用于密级权限过滤。
         P0-01: 新增 kb_id 字段用于密级 + KB 成员源头过滤。
         检测旧 schema（缺 classification / kb_id 字段）时自动 drop + 重建，
         重建后需调用 rebuild_all_embeddings_task 重新写入向量数据。
+        M3: collection_name 传 secret collection 名时创建独立 collection（schema 与公开一致）；
+        总开关关闭时忽略（所有操作走公开 collection）。
         """
         if not self._connected:
             return
+        name = collection_name or COLLECTION_NAME
+        # M3: 总开关关闭时，secret collection 相关操作一律走公开 collection
+        if name != COLLECTION_NAME and not settings.SECRET_PHYSICAL_ISOLATION:
+            return
         try:
-            from pymilvus import (
-                Collection,
-                CollectionSchema,
-                DataType,
-                FieldSchema,
-                utility,
-            )
+            from pymilvus import Collection, utility
 
-            if utility.has_collection(COLLECTION_NAME):
-                self._collection = Collection(COLLECTION_NAME)
+            if utility.has_collection(name):
+                collection = Collection(name)
                 # A1/P0-01: 检测旧 schema（无 classification/kb_id 字段）→ drop + 重建
                 try:
-                    existing_fields = {f.name for f in self._collection.schema.fields}
+                    existing_fields = {f.name for f in collection.schema.fields}
                     missing = [f for f in ("classification", "kb_id") if f not in existing_fields]
                     if missing:
                         logger.warning(
                             f"检测到旧 schema（缺 {', '.join(missing)} 字段），"
-                            f"drop collection {COLLECTION_NAME} 并重建"
+                            f"drop collection {name} 并重建"
                             f"（需手动触发 rebuild_all_embeddings_task 全量重向量）"
                         )
-                        utility.drop_collection(COLLECTION_NAME)
-                        self._collection = None
-                        self._loaded = False
+                        utility.drop_collection(name)
+                        self._set_collection(name, None)
+                        self._set_loaded(name, False)
+                        collection = None
                         # 继续执行下方的创建逻辑
                     else:
-                        logger.info(f"Milvus collection 已存在: {COLLECTION_NAME} (含权限字段)")
+                        self._set_collection(name, collection)
+                        logger.info(f"Milvus collection 已存在: {name} (含权限字段)")
                         return
                 except Exception as e_check:
                     logger.warning(f"检测 collection schema 失败，按现有逻辑继续: {e_check}")
                     return
 
             # A1/P0-01: 新 schema 含 classification + tenant_id + kb_id 字段
-            fields = [
-                FieldSchema(name="id", dtype=DataType.INT64, is_primary=True, auto_id=True),
-                FieldSchema(name="chunk_id", dtype=DataType.VARCHAR, max_length=64),
-                FieldSchema(name="embedding", dtype=DataType.FLOAT_VECTOR, dim=EMBEDDING_DIM),
-                # A1: 密级权限过滤字段
-                FieldSchema(name="classification", dtype=DataType.VARCHAR, max_length=20),
-                FieldSchema(name="tenant_id", dtype=DataType.VARCHAR, max_length=64),
-                # P0-01: KB 成员源头过滤字段
-                FieldSchema(name="kb_id", dtype=DataType.VARCHAR, max_length=64),
-            ]
-            schema = CollectionSchema(fields, description="文档切片向量索引（含密级权限字段）")
-            self._collection = Collection(COLLECTION_NAME, schema)
+            new_collection = Collection(name, self._build_collection_schema())
 
             # IVF_FLAT 索引，L2 距离
-            self._collection.create_index(
+            new_collection.create_index(
                 field_name="embedding",
                 index_params={
                     "index_type": "IVF_FLAT",
@@ -109,46 +155,54 @@ class MilvusClientManager:
                     "params": {"nlist": 128},
                 },
             )
-            logger.info(f"Milvus collection 创建成功: {COLLECTION_NAME} (含 classification/tenant_id)")
+            self._set_collection(name, new_collection)
+            logger.info(f"Milvus collection 创建成功: {name} (含 classification/tenant_id)")
         except Exception as e:
             logger.warning(f"Milvus collection 创建失败: {e}")
-            self._collection = None
+            self._set_collection(name, None)
 
-    def get_collection(self):
-        """获取 collection 句柄"""
-        if self._collection is None and self._connected:
+    def get_collection(self, collection_name: str | None = None):
+        """获取 collection 句柄（M3: 可指定 secret collection，默认公开）"""
+        name = collection_name or COLLECTION_NAME
+        handle = self._get_collection_handle(name)
+        if handle is None and self._connected:
             try:
                 from pymilvus import Collection
 
-                self._collection = Collection(COLLECTION_NAME)
+                handle = Collection(name)
+                self._set_collection(name, handle)
             except Exception as e:
                 logger.warning(f"获取 Milvus collection 失败: {e}")
-                self._collection = None
-        return self._collection
+                self._set_collection(name, None)
+                handle = None
+        return handle
 
     def search(
         self, query_vector: list[float], top_k: int = 10,
         filter_expr: str | None = None,
+        collection: str | None = None,
     ) -> list[dict[str, Any]]:
         """向量近邻检索，返回 [{chunk_id, score, source, classification?, tenant_id?, kb_id?}]
 
         A1: 支持 filter_expr 参数进行密级权限过滤。
         P0-01: 返回结果带 kb_id，供密级 + KB 成员源头过滤/后置兜底使用。
+        M3: collection 参数指定检索的 collection（默认公开；总开关关闭时忽略）。
         filter_expr 是 Milvus 布尔表达式，如：
           'classification in ["public", "internal"]'
           'tenant_id == "xxx"'
           'classification in ["public", "internal"] and tenant_id == "xxx"'
         """
-        collection = self.get_collection()
-        if collection is None:
+        name = self._resolve_collection(collection)
+        collection_handle = self.get_collection(name)
+        if collection_handle is None:
             # 未连接/collection 不可用属于降级失败，抛出让上层把 vector_search 标记 failed
             # （业务降级由 retriever 的 _vector_with_trace 的 return [] 完成）
             raise ConnectionError("Milvus 未连接或 collection 不可用（向量检索降级）")
         try:
             # 仅首次搜索时 load，避免重复加载卡住
-            if not self._loaded:
-                collection.load()
-                self._loaded = True
+            if not self._is_loaded(name):
+                collection_handle.load()
+                self._set_loaded(name, True)
             search_kwargs = {
                 "data": [query_vector],
                 "anns_field": "embedding",
@@ -159,7 +213,7 @@ class MilvusClientManager:
             # A1: 传入过滤表达式
             if filter_expr:
                 search_kwargs["expr"] = filter_expr
-            results = collection.search(**search_kwargs)
+            results = collection_handle.search(**search_kwargs)
             hits: list[dict[str, Any]] = []
             for hit in results[0]:
                 chunk_id = None
@@ -186,19 +240,21 @@ class MilvusClientManager:
             logger.warning(f"Milvus 检索失败: {e}")
             raise
 
-    def count(self, expr: str | None = None) -> int:
+    def count(self, expr: str | None = None, collection: str | None = None) -> int:
         """按布尔表达式统计命中数量（P0-01: 权限源头拦截计数用）
 
+        M3: collection 参数指定统计的 collection（默认公开；总开关关闭时忽略）。
         失败时静默降级返回 0，不抛异常（不得影响检索主流程）。
         """
-        collection = self.get_collection()
-        if collection is None:
+        name = self._resolve_collection(collection)
+        collection_handle = self.get_collection(name)
+        if collection_handle is None:
             return 0
         try:
-            if not self._loaded:
-                collection.load()
-                self._loaded = True
-            res = collection.query(expr=expr or "", output_fields=["count(*)"])
+            if not self._is_loaded(name):
+                collection_handle.load()
+                self._set_loaded(name, True)
+            res = collection_handle.query(expr=expr or "", output_fields=["count(*)"])
             if not res:
                 return 0
             return int(res[0].get("count(*)", 0))
@@ -211,19 +267,22 @@ class MilvusClientManager:
 milvus_client = MilvusClientManager()
 
 
-def upsert_chunks_to_milvus(chunks: list[dict]) -> int:
+def upsert_chunks_to_milvus(chunks: list[dict], collection: str | None = None) -> int:
     """批量写入 chunks 到 Milvus
 
     A1: chunks 现含 classification/tenant_id 元数据字段，写入 collection 用于权限过滤。
     P0-01: chunks 含 kb_id 字段，写入 collection 用于密级 + KB 成员源头过滤。
+    M3: collection 参数指定写入的 collection（默认公开；总开关关闭时忽略），
+    secret 条目在物理隔离开启时由调用方传入 secret collection 名。
     chunks: [{chunk_id: str, embedding: List[float], classification: str, tenant_id: str, kb_id: str}]
     向后兼容：classification/tenant_id/kb_id 缺失时用默认值。
     返回写入数量
     """
     if not chunks:
         return 0
-    collection = milvus_client.get_collection()
-    if collection is None:
+    name = milvus_client._resolve_collection(collection)
+    collection_handle = milvus_client.get_collection(name)
+    if collection_handle is None:
         logger.warning("Milvus collection 不可用，跳过写入")
         return 0
     try:
@@ -239,8 +298,8 @@ def upsert_chunks_to_milvus(chunks: list[dict]) -> int:
             }
             for c in chunks
         ]
-        collection.insert(rows)
-        collection.flush()
+        collection_handle.insert(rows)
+        collection_handle.flush()
         logger.info(f"Milvus 写入 {len(rows)} 条向量")
         return len(rows)
     except Exception as e:
@@ -248,15 +307,17 @@ def upsert_chunks_to_milvus(chunks: list[dict]) -> int:
         return 0
 
 
-def delete_chunks_from_milvus(chunk_ids: list[str]) -> int:
+def delete_chunks_from_milvus(chunk_ids: list[str], collection: str | None = None) -> int:
     """按 chunk_id 删除 Milvus 中的向量
 
     用于 QA 对/文档删除时清理索引，避免被检索器召回。
+    M3: collection 参数指定删除的 collection（默认公开；总开关关闭时忽略）。
     """
     if not chunk_ids:
         return 0
-    collection = milvus_client.get_collection()
-    if collection is None:
+    name = milvus_client._resolve_collection(collection)
+    collection_handle = milvus_client.get_collection(name)
+    if collection_handle is None:
         logger.warning("Milvus collection 不可用，跳过删除")
         return 0
     try:
@@ -264,8 +325,8 @@ def delete_chunks_from_milvus(chunk_ids: list[str]) -> int:
         # 注意：pymilvus 的 collection.delete() 直接接受字符串表达式，无需 Expr 类
         ids_str = [str(c) for c in chunk_ids]
         expr = f'chunk_id in {ids_str}'
-        collection.delete(expr)
-        collection.flush()
+        collection_handle.delete(expr)
+        collection_handle.flush()
         logger.info(f"Milvus 删除 {len(ids_str)} 条向量")
         return len(ids_str)
     except Exception as e:

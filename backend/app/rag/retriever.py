@@ -11,10 +11,12 @@
 """
 import asyncio
 import math
+import re
 import time
 from datetime import datetime
 from typing import Any
 
+from app.core.classification import cls_ge
 from app.core.config import settings
 from app.core.logging import logger
 from app.rag.reranker import reranker
@@ -22,6 +24,18 @@ from app.rag.reranker import reranker
 # 每个 chunk 估算每行字符数（用于动态计算文档位置行号）
 # 语义边界对齐后 chunk 长度不均，改为按 token_count / 32 动态估算
 _CHARS_PER_LINE = 32
+
+# M9: 脱敏披露正则（_build_masked_summary 用，纯函数无状态）
+# 身份证（17 数字 + 校验位）/ 手机号 / 邮箱 → 优先整体打码
+_MASK_ID_CARD_RE = re.compile(r"\b\d{17}[\dXx]\b")
+_MASK_MOBILE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_MASK_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+# 长字母数字串（设备型号/编号/IP 等，>=6 位）→ 打码
+_MASK_LONG_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9\-_.]{5,}")
+# 数字（含金额/百分比/范围后缀）→ 打码
+_MASK_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?(?:%|％|万|元|美元|欧元)?")
+# 连续打码片段（含中间标点/空白）压缩为单个 ***
+_MASK_CONSECUTIVE_RE = re.compile(r"(?:\*{3}[\s，,、；;:：.。、（）()]*)+")
 
 
 class HybridRetriever:
@@ -38,6 +52,9 @@ class HybridRetriever:
         self.chain_trace: dict[str, Any] = {}
         # P0-02: 生命周期过滤计数（retrieve 内 _reset_trace 会重置）
         self.lifecycle_filtered_count = 0
+        # A5/M9: 权限过滤/脱敏披露计数（retrieve 内 _reset_trace 会重置）
+        self.permission_filtered_count = 0
+        self.masked_count = 0
 
     def _reset_trace(self):
         """重置 last_trace，开始一次新的检索追踪"""
@@ -61,6 +78,8 @@ class HybridRetriever:
         self.permission_filtered_count = 0
         # P0-02: 记录生命周期（过期/未生效）过滤掉的 chunk 数（DB 级即时过滤兜底）
         self.lifecycle_filtered_count = 0
+        # M9: 记录脱敏披露（masked）的 chunk 数（无权限敏感片段脱敏后保留而非丢弃）
+        self.masked_count = 0
 
     # ==================== A4/P0-01: 密级权限过滤辅助方法 ====================
 
@@ -105,6 +124,30 @@ class HybridRetriever:
         return sorted(conf_kbs), sorted(sec_kbs)
 
     @staticmethod
+    def _build_masked_summary(content: str, level: str | None = None) -> str:
+        """M9: 生成脱敏摘要（纯函数，便于单测）
+
+        实体/数字/长串打码为 ***，保留摘要性内容（句子骨架）：
+        - 身份证（17 数字 + 校验位）/ 手机号 / 邮箱 → ***
+        - 长字母数字串（设备型号/编号/IP 等，>=6 位）→ ***
+        - 数字（含金额/百分比/范围后缀）→ ***
+        - 连续打码片段压缩为单个 ***
+
+        level 为脱敏密级起点（MASK_LEVEL，默认 secret）：当前按统一强度打码，
+        由调用方（_mask_unpermitted_result）按密级决定是否启用脱敏披露。
+        """
+        if not content:
+            return ""
+        text = content
+        text = _MASK_ID_CARD_RE.sub("***", text)
+        text = _MASK_MOBILE_RE.sub("***", text)
+        text = _MASK_EMAIL_RE.sub("***", text)
+        text = _MASK_LONG_TOKEN_RE.sub("***", text)
+        text = _MASK_NUMBER_RE.sub("***", text)
+        text = _MASK_CONSECUTIVE_RE.sub("***", text)
+        return text.strip()
+
+    @staticmethod
     def _is_restricted_user(user_context: dict[str, Any] | None) -> bool:
         """受限用户：普通 user 且归属某租户（super_admin/admin 全部可见）"""
         if not user_context:
@@ -113,6 +156,95 @@ class HybridRetriever:
         if role in ("super_admin", "admin"):
             return False
         return bool(user_context.get("tenant_id"))
+
+    @staticmethod
+    def has_secret_results(results: list[dict[str, Any]]) -> bool:
+        """M5: 判定检索结果集是否含 secret 密级片段（输出侧防护用）
+
+        结果集任一片段 classification == "secret" 即返回 True，
+        用于上层跳过语义缓存写回 / 触发组合攻击计数等。
+        """
+        return any((r.get("classification") or "") == "secret" for r in results)
+
+    @staticmethod
+    def has_secret_access(user_context: dict[str, Any] | None) -> bool:
+        """M3: 判定用户是否具备 secret 密级访问资格（secret 索引检索开关条件）
+
+        - kb_policies 中任一 KB allow_secret_preview=True
+        - 或 kb_memberships 中任一 role == "kb_admin"（KB 管理员默认全密级可见）
+        - super_admin/admin 沿用「全部可见」既有语义，视为具备 secret 访问资格，
+          否则物理隔离会错误地把管理员排除在 secret 检索之外
+
+        用于 SECRET_PHYSICAL_ISOLATION=True 时决定是否并行查询 secret collection/index。
+        """
+        if not user_context:
+            return False
+        role = user_context.get("role")
+        if role in ("super_admin", "admin"):
+            return True
+        policies = user_context.get("kb_policies") or {}
+        if any((p or {}).get("allow_secret_preview") for p in policies.values()):
+            return True
+        members = user_context.get("kb_memberships") or {}
+        if isinstance(members, dict):
+            return any(role_name == "kb_admin" for role_name in members.values())
+        return False
+
+    def _build_milvus_secret_filter(self, user_context: dict[str, Any] | None) -> str | None:
+        """M3: 构造 secret collection 的 Milvus filter_expr（纵深防御）
+
+        固定带 classification == "secret"，并按用户密级资格追加 kb_id 约束：
+        - super_admin（无归属租户）：仅 classification == "secret"
+        - admin / 切租户用户：tenant 隔离 + classification == "secret"
+        - 普通 user：tenant + classification == "secret" and kb_id in [sec_kbs]
+        """
+        if not user_context:
+            return None
+        switched = user_context.get("switched_tenant_id")
+        if switched:
+            return f'tenant_id == "{switched}" and classification == "secret"'
+        role = user_context.get("role")
+        tenant_id = user_context.get("tenant_id")
+        if role == "super_admin" and not tenant_id:
+            return 'classification == "secret"'
+        if not tenant_id:
+            return 'tenant_id == "__none__" and classification == "secret"'
+        base = f'tenant_id == "{tenant_id}" and classification == "secret"'
+        # 管理员全可见，不追加 kb_id 约束
+        if role in ("super_admin", "admin"):
+            return base
+        _, sec_kbs = self._split_kb_access(user_context)
+        if not sec_kbs:
+            # 理论不可达（has_secret_access=True 时 sec_kbs 必非空），安全默认不命中任何 KB
+            return f'{base} and kb_id in []'
+        kb_list = ", ".join(f'"{k}"' for k in sec_kbs)
+        return f'{base} and kb_id in [{kb_list}]'
+
+    def _build_es_secret_filter(self, user_context: dict[str, Any] | None) -> dict | None:
+        """M3: 构造 secret index 的 ES filters（纵深防御，固定 classification == ["secret"]）
+
+        - super_admin（无归属租户）：仅 classification == ["secret"]
+        - admin / 切租户用户：tenant 隔离 + classification == ["secret"]
+        - 普通 user：tenant + classification == ["secret"] + knowledge_base_id in [sec_kbs]
+        """
+        if not user_context:
+            return None
+        switched = user_context.get("switched_tenant_id")
+        if switched:
+            return {"tenant_id": switched, "classification": ["secret"]}
+        role = user_context.get("role")
+        tenant_id = user_context.get("tenant_id")
+        if role == "super_admin" and not tenant_id:
+            return {"classification": ["secret"]}
+        if not tenant_id:
+            return {"tenant_id": "__none__", "classification": ["secret"]}
+        filters: dict[str, Any] = {"tenant_id": tenant_id, "classification": ["secret"]}
+        if role in ("super_admin", "admin"):
+            return filters
+        _, sec_kbs = self._split_kb_access(user_context)
+        if sec_kbs:
+            filters["knowledge_base_id"] = sec_kbs
+        return filters
 
     def _build_milvus_filter(self, user_context: dict[str, Any] | None) -> str | None:
         """构造 Milvus filter_expr：tenant 隔离 + 密级/KB 成员源头预过滤。
@@ -272,6 +404,53 @@ class HybridRetriever:
         else:
             count_task.cancel()
 
+    def _mask_unpermitted_result(self, r: dict[str, Any], classification: str) -> dict[str, Any] | None:
+        """M9: 无权限的敏感片段 → 脱敏披露结果；低于脱敏起点返回 None（维持丢弃）
+
+        - 密级 >= settings.MASK_LEVEL（默认 secret）：生成脱敏摘要并标记
+          masked=True / masked_summary / need_approval=True，保留原 classification
+          （M5 输出侧防护仍按原密级对 secret 计数，不缩小防护面）
+        - 低于脱敏起点（默认 confidential）：返回 None，由调用方按无权限丢弃
+        """
+        if not cls_ge(classification, settings.MASK_LEVEL):
+            return None
+        summary = self._build_masked_summary(r.get("content") or "", settings.MASK_LEVEL)
+        if not summary.strip():
+            summary = f"[密级:{classification}] 存在相关密级内容，需申请访问后查看"
+        masked = dict(r)
+        masked["content"] = summary  # LLM/前端仅可见脱敏摘要，杜绝原文泄漏
+        masked["masked"] = True
+        masked["masked_summary"] = summary
+        masked["need_approval"] = True
+        self.masked_count = self.masked_count + 1
+        return masked
+
+    def _append_masked_or_drop(self, out: list[dict[str, Any]], r: dict[str, Any], classification: str) -> None:
+        """M9: 无权限片段 → 达 MASK_LEVEL 脱敏披露保留，否则计数丢弃（低于起点）"""
+        masked = self._mask_unpermitted_result(r, classification)
+        if masked is not None:
+            out.append(masked)
+        else:
+            self.permission_filtered_count = self.permission_filtered_count + 1
+
+    async def _audit_masked(self, user_context: dict[str, Any]) -> None:
+        """M9: 检索时记录脱敏披露动作（best-effort，失败静默，不阻断检索主流程）"""
+        try:
+            from app.services.audit_classification import audit_classification_event
+            await audit_classification_event(
+                action="retrieve",
+                user_id=user_context.get("user_id"),
+                tenant_id=user_context.get("tenant_id"),
+                resource_type="rag_retrieval",
+                detail={
+                    "masked_count": self.masked_count,
+                    "permission_filtered_count": self.permission_filtered_count,
+                    "mask_level": settings.MASK_LEVEL,
+                },
+            )
+        except Exception as e:
+            logger.debug(f"M9 脱敏披露审计失败（静默跳过）: {e}")
+
     def _post_filter_by_permission(
         self, results: list[dict[str, Any]], user_context: dict[str, Any]
     ) -> list[dict[str, Any]]:
@@ -282,6 +461,11 @@ class HybridRetriever:
         - confidential/secret：仅当用户是该 KB 成员 **且** 满足密级直访条件时可见
           （kb_admin 全可见；kb_editor/kb_viewer 需 KB allow_*_preview 开启，否则走审批提权）
         - super_admin/admin：全部可见（源头未过滤，此处也放行）
+
+        M9 脱敏披露：无权限的 confidential/secret 片段不再一律丢弃——
+        密级达到 settings.MASK_LEVEL（默认 secret）的片段脱敏后保留
+        （masked/masked_summary/need_approval 标记，content 替换为脱敏摘要，
+        LLM/前端仅可见摘要，杜绝原文泄漏），低于起点的密级维持丢弃语义。
 
         P0-01 起源头已按密级 + KB 成员预过滤，此处兜底拦截 legacy 无 kb_id 数据
         （如历史向量/图谱检索结果）。
@@ -299,12 +483,21 @@ class HybridRetriever:
             if classification in ("public", "internal"):
                 filtered.append(r)
                 continue
+            # M8: 复核到期冻结——REVIEW_OVERDUE_ACTION=freeze 时，被标记 needs_review 的
+            #     密级条目按无权限处理（检索侧与 _check_document_access_permission 对齐）
+            from app.core.config import settings as _s
+            if _s.REVIEW_OVERDUE_ACTION == "freeze" and r.get("needs_review"):
+                self._append_masked_or_drop(filtered, r, classification)
+                continue
             # confidential/secret：检查 KB 成员资格 + 密级直访条件（阶段 A）
             kb_id = r.get("knowledge_base_id") or r.get("kb_id")
             if not kb_id:
+                # M9: legacy 无 kb_id 数据 → 达脱敏起点则脱敏披露，否则丢弃
+                self._append_masked_or_drop(filtered, r, classification)
                 continue
             kb_id = str(kb_id)
             if kb_id not in kb_memberships:
+                self._append_masked_or_drop(filtered, r, classification)
                 continue
             if classification == "confidential":
                 allowed = kb_id in conf_kbs
@@ -314,7 +507,9 @@ class HybridRetriever:
                 allowed = False
             if allowed:
                 filtered.append(r)
-            # else: 无权限，丢弃（不报错，静默过滤）
+            else:
+                # M9: 无密级直访条件 → 达脱敏起点则脱敏披露，否则丢弃
+                self._append_masked_or_drop(filtered, r, classification)
         filtered_count = len(results) - len(filtered)
         if filtered_count > 0:
             self.permission_filtered_count = filtered_count
@@ -420,6 +615,13 @@ class HybridRetriever:
         # A4/P0-01: 构造权限过滤条件（tenant 隔离 + 密级/KB 成员源头预过滤）
         milvus_filter_expr = self._build_milvus_filter(user_context)
         es_filters = self._build_es_filter(user_context)
+        # M3: secret 物理隔离——仅具备 secret 直访资格的用户并行查询公开 + secret 两套索引；
+        # 无资格用户 secret 索引物理上不参与检索（纵深防御：secret filter 固定带 classification=="secret"）
+        use_secret_index = (
+            settings.SECRET_PHYSICAL_ISOLATION and self.has_secret_access(user_context)
+        )
+        milvus_secret_filter_expr = self._build_milvus_secret_filter(user_context) if use_secret_index else None
+        es_secret_filters = self._build_es_secret_filter(user_context) if use_secret_index else None
 
         # P0-01: 受限用户后台统计源头拦截数（best-effort，短超时，不影响检索主流程与 p99）
         permission_count_task: asyncio.Task | None = None
@@ -458,10 +660,13 @@ class HybridRetriever:
             }
 
         # ===== 子步骤 2 & 3: 向量检索 + 关键词检索（并行）=====
-        async def _vector_with_trace():
+        async def _vector_with_trace(filter_expr: str | None = None, collection: str | None = None):
             vs_start = time.time()
             try:
-                result = await self.vector_search(query, settings.RAG_RETRIEVAL_TOP_K, local_embedding, filter_expr=milvus_filter_expr)
+                result = await self.vector_search(
+                    query, settings.RAG_RETRIEVAL_TOP_K, local_embedding,
+                    filter_expr=filter_expr, collection=collection,
+                )
                 self.last_trace["vector_search"] = {
                     "status": "success",
                     "duration_ms": int((time.time() - vs_start) * 1000),
@@ -478,10 +683,12 @@ class HybridRetriever:
                 }
                 return []
 
-        async def _keyword_with_trace():
+        async def _keyword_with_trace(filters: dict | None = None, index: str | None = None):
             ks_start = time.time()
             try:
-                result = await self.keyword_search(query, settings.RAG_RETRIEVAL_TOP_K, filters=es_filters)
+                result = await self.keyword_search(
+                    query, settings.RAG_RETRIEVAL_TOP_K, filters=filters, index=index,
+                )
                 self.last_trace["keyword_search"] = {
                     "status": "success",
                     "duration_ms": int((time.time() - ks_start) * 1000),
@@ -529,9 +736,17 @@ class HybridRetriever:
 
         tasks = []
         if use_keyword:
-            tasks.append(_keyword_with_trace())
+            tasks.append(_keyword_with_trace(filters=es_filters))
+            # M3: 有 secret 资格时并行检索 secret index（纵深防御 filter）
+            if use_secret_index:
+                tasks.append(_keyword_with_trace(filters=es_secret_filters, index=settings.ES_INDEX_SECRET))
         if use_vector:
-            tasks.append(_vector_with_trace())
+            tasks.append(_vector_with_trace(filter_expr=milvus_filter_expr))
+            # M3: 有 secret 资格时并行检索 secret collection（纵深防御 filter）
+            if use_secret_index:
+                tasks.append(_vector_with_trace(
+                    filter_expr=milvus_secret_filter_expr, collection=settings.MILVUS_COLLECTION_SECRET
+                ))
         # 知识图谱检索（默认启用，可通过 RAG_ENABLE_GRAPH=false 关闭）
         if settings.RAG_ENABLE_GRAPH:
             tasks.append(_graph_with_trace())
@@ -580,6 +795,9 @@ class HybridRetriever:
         # A4: enrichment 后按 KB 成员资格过滤 confidential/secret（P0-01 起源头已预过滤，此处兜底）
         if user_context:
             results = self._post_filter_by_permission(results, user_context)
+            # M9: 脱敏披露审计（best-effort，失败静默，不阻断检索主流程）
+            if self.masked_count > 0:
+                await self._audit_masked(user_context)
 
         # P0-01: 源头拦截计数：非阻塞读取后台计数结果（已完成则覆盖后置兜底计数）
         self._consume_permission_count(permission_count_task)
@@ -876,6 +1094,8 @@ class HybridRetriever:
                         # P0-02: 标题回查结果同样带生命周期字段，供 _filter_by_lifecycle 即时过滤
                         "effective_at": item.effective_at,
                         "expire_at": item.expire_at,
+                        # M8: 复核到期标记（freeze 策略下按无权限过滤）
+                        "needs_review": bool((item.extra_meta or {}).get("needs_review")),
                         "relevance_score": 0.75,  # 标题精确匹配实体，给予较高初始分数（高于0.65阈值）
                         "source": "title_match",
                     })
@@ -1020,10 +1240,12 @@ class HybridRetriever:
         self, query: str, top_k: int = 10,
         query_embedding: list[float] | None = None,
         filter_expr: str | None = None,
+        collection: str | None = None,
     ) -> list[dict[str, Any]]:
         """向量检索：返回 chunk_id + score（无 content，由 retrieve 统一回查 DB）
 
         A4: 支持 filter_expr 参数进行密级权限过滤（传入 Milvus expr）。
+        M3: collection 参数指定检索的 Milvus collection（默认公开；总开关关闭时忽略）。
         注：embedding 已由 retrieve() 上层测量，本方法不再重复测量。
         """
         from app.metrics import inc_service
@@ -1040,8 +1262,12 @@ class HybridRetriever:
                 return []
             from app.rag.milvus_client import milvus_client
             # 同步网络 I/O 放到线程池 + 10s 超时保护，避免 Milvus load 卡住
+            # M3: collection 仅在非空时透传，保持既有调用签名完全向后兼容
+            kwargs: dict[str, Any] = {"top_k": top_k, "filter_expr": filter_expr}
+            if collection:
+                kwargs["collection"] = collection
             return await asyncio.wait_for(
-                asyncio.to_thread(milvus_client.search, query_embedding, top_k=top_k, filter_expr=filter_expr),
+                asyncio.to_thread(milvus_client.search, query_embedding, **kwargs),
                 timeout=10.0,
             )
         except TimeoutError:
@@ -1055,16 +1281,21 @@ class HybridRetriever:
     async def keyword_search(
         self, query: str, top_k: int = 10,
         filters: dict | None = None,
+        index: str | None = None,
     ) -> list[dict[str, Any]]:
         """关键词检索
 
         A4: 支持 filters 参数进行密级权限过滤（传入 ES bool.filter）。
+        M3: index 参数指定检索的 ES index（默认公开；总开关关闭时忽略）。
         """
         try:
             from app.rag.es_client import es_client
             # 同步网络 I/O 放到线程池 + 10s 超时保护
+            kwargs: dict[str, Any] = {"top_k": top_k, "filters": filters}
+            if index:
+                kwargs["index"] = index
             return await asyncio.wait_for(
-                asyncio.to_thread(es_client.search, query, top_k=top_k, filters=filters),
+                asyncio.to_thread(es_client.search, query, **kwargs),
                 timeout=10.0,
             )
         except TimeoutError:
@@ -1171,21 +1402,23 @@ class HybridRetriever:
                         content_map: dict[str, dict[str, Any]] = {}
                         for chunk, item in rows.all():
                             content_map[str(chunk.id)] = {
-                                "content": chunk.content,
-                                "title": item.title,
-                                "chunk_index": chunk.chunk_index,
-                                "token_count": chunk.token_count,
-                                "chunk_meta": chunk.chunk_meta,
-                                # P0-03: 知识项当前版本 + 条目 id（命中文档(版本)审计）
-                                "version": item.version,
-                                "item_id": str(item.id),
-                                # A4: 补充密级权限过滤所需字段
-                                "classification": item.classification,
-                                "knowledge_base_id": str(item.kb_id),
-                                # P0-02: 补充生命周期字段用于 DB 级即时过滤
-                                "effective_at": item.effective_at,
-                                "expire_at": item.expire_at,
-                            }
+                            "content": chunk.content,
+                            "title": item.title,
+                            "chunk_index": chunk.chunk_index,
+                            "token_count": chunk.token_count,
+                            "chunk_meta": chunk.chunk_meta,
+                            # P0-03: 知识项当前版本 + 条目 id（命中文档(版本)审计）
+                            "version": item.version,
+                            "item_id": str(item.id),
+                            # A4: 补充密级权限过滤所需字段
+                            "classification": item.classification,
+                            "knowledge_base_id": str(item.kb_id),
+                            # P0-02: 补充生命周期字段用于 DB 级即时过滤
+                            "effective_at": item.effective_at,
+                            "expire_at": item.expire_at,
+                            # M8: 复核到期标记（freeze 策略下按无权限过滤）
+                            "needs_review": bool((item.extra_meta or {}).get("needs_review")),
+                        }
                     for r in results:
                         if r.get("source") == "graph":
                             continue
@@ -1212,6 +1445,9 @@ class HybridRetriever:
                                 r["effective_at"] = info.get("effective_at")
                             if r.get("expire_at") is None:
                                 r["expire_at"] = info.get("expire_at")
+                            # M8: 补充复核到期标记（freeze 策略下按无权限过滤）
+                            if r.get("needs_review") is None:
+                                r["needs_review"] = info.get("needs_review")
                             # P0-03: 补充知识项版本与条目 id（供前端高亮/审计追溯）
                             if r.get("version") is None:
                                 r["version"] = info.get("version")
@@ -1256,6 +1492,8 @@ class HybridRetriever:
                                     # P0-02: 补充生命周期字段（DB 级即时过滤）
                                     "effective_at": item.effective_at,
                                     "expire_at": item.expire_at,
+                                    # M8: 复核到期标记（freeze 策略下按无权限过滤）
+                                    "needs_review": bool((item.extra_meta or {}).get("needs_review")),
                                 }
                     for r in results:
                         if r.get("source") != "graph":
@@ -1285,6 +1523,9 @@ class HybridRetriever:
                                 r["effective_at"] = info.get("effective_at")
                             if r.get("expire_at") is None:
                                 r["expire_at"] = info.get("expire_at")
+                            # M8: 补充复核到期标记（freeze 策略下按无权限过滤）
+                            if r.get("needs_review") is None:
+                                r["needs_review"] = info.get("needs_review")
                             # P0-03: 补充知识项版本与条目 id（供前端高亮/审计追溯）
                             if r.get("version") is None:
                                 r["version"] = info.get("version")

@@ -7,25 +7,28 @@ import hashlib
 import io
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import aiofiles
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from app.core.classification import cls_gt, cls_level
 from app.core.database import get_db
 from app.core.item_status_machine import transition_status
 from app.core.logging import logger
 from app.core.security import get_current_user, verify_file_access_token
-from app.models.approval import ApprovalRequest, ApprovalWorkflow
+from app.models.approval import ApprovalAssignee, ApprovalRequest, ApprovalWorkflow
 from app.models.knowledge import (
     DocumentAccessToken,
     DocumentChunk,
     KnowledgeBase,
     KnowledgeBaseMember,
+    KnowledgeGroup,
+    KnowledgeGroupMember,
     KnowledgeItem,
     KnowledgeVersion,
     QAPair,
@@ -35,11 +38,15 @@ from app.models.user import User
 from app.schemas import (
     ApiResponse,
     DocumentAccessRequest,
+    ItemReviewRequest,
     KnowledgeBaseCreate,
     KnowledgeBaseMemberCreate,
     KnowledgeBaseMemberUpdate,
     KnowledgeBaseResponse,
     KnowledgeBaseUpdate,
+    KnowledgeGroupCreate,
+    KnowledgeGroupResponse,
+    KnowledgeGroupUpdate,
     KnowledgeItemCreate,
     KnowledgeItemResponse,
     KnowledgeItemUpdate,
@@ -174,18 +181,155 @@ async def _get_active_access_token(
     return result.scalar_one_or_none()
 
 
+async def _consume_download_token(db: AsyncSession, token_id: uuid.UUID) -> int:
+    """M4: 原子消费 download 令牌——单次使用防扩散
+
+    使用单条 UPDATE（WHERE id=:id AND status='active'）而非 ORM 读改写，
+    避免并发双击/多端同时下载时重复消费。返回受影响行数：
+    - 1：本次成功消费（active → used）
+    - 0：令牌已被并发消费 / 不存在 → 调用方应 403 提示重新申请
+    """
+    result = await db.execute(
+        update(DocumentAccessToken)
+        .where(
+            DocumentAccessToken.id == token_id,
+            DocumentAccessToken.status == "active",
+        )
+        .values(status="used", used_at=datetime.utcnow())
+    )
+    return result.rowcount or 0
+
+
+async def _resolve_document_approvers(
+    db: AsyncSession,
+    kb: KnowledgeBase,
+    submitter_id: uuid.UUID,
+    exclude_user_ids: set[uuid.UUID] | None = None,
+) -> list[User]:
+    """M2: 按 KB 审批策略解析文档访问审批人列表（排除申请人）
+
+    审批人来源路由（kb.approver_source）：
+    - kb_admins（默认）：该 KB 全部 kb_admin 成员（按授权时间升序，稳定取第一个为主审批人）
+    - global_approvers：全局 approver 角色用户
+    - custom_group：approver_group_id 指向的责任岗组（knowledge_group_members）内用户；
+      未配置组 id 时回退 kb_admins。
+
+    M8: edit 权限申请时调用方传入 exclude_user_ids（该条目 owner_group 成员），
+    保证「Owner ≠ 审批人」——维护责任人不能审批对自有条目的编辑授权申请。
+    """
+    source = kb.approver_source or "kb_admins"
+    if source == "custom_group":
+        if kb.approver_group_id:
+            result = await db.execute(
+                select(User)
+                .join(KnowledgeGroupMember, KnowledgeGroupMember.user_id == User.id)
+                .where(
+                    KnowledgeGroupMember.group_id == kb.approver_group_id,
+                    User.status == "active",
+                )
+            )
+            users = list(result.scalars().all())
+        else:
+            # 配置了 custom_group 但未指定组 → 回退 kb_admins（兼容历史配置）
+            result = await db.execute(
+                select(User)
+                .join(KnowledgeBaseMember, KnowledgeBaseMember.user_id == User.id)
+                .where(
+                    KnowledgeBaseMember.kb_id == kb.id,
+                    KnowledgeBaseMember.role == "kb_admin",
+                    User.status == "active",
+                )
+                .order_by(KnowledgeBaseMember.granted_at.asc())
+            )
+            users = list(result.scalars().all())
+    elif source == "global_approvers":
+        result = await db.execute(
+            select(User).where(User.role == "approver", User.status == "active")
+        )
+        users = list(result.scalars().all())
+    else:
+        # kb_admins（默认）
+        result = await db.execute(
+            select(User)
+            .join(KnowledgeBaseMember, KnowledgeBaseMember.user_id == User.id)
+            .where(
+                KnowledgeBaseMember.kb_id == kb.id,
+                KnowledgeBaseMember.role == "kb_admin",
+                User.status == "active",
+            )
+            .order_by(KnowledgeBaseMember.granted_at.asc())
+        )
+        users = list(result.scalars().all())
+    excluded = set(exclude_user_ids or set())
+    return [u for u in users if u.id != submitter_id and u.id not in excluded]
+
+
 async def _check_document_access_permission(
     db: AsyncSession,
     item: KnowledgeItem,
     kb: KnowledgeBase,
     current_user: dict,
     access_type: str,
-) -> None:
-    """模块 A：根据密级 + KB 策略 + 成员权限校验；不通过抛 403（带 need_approval 标识）"""
+    request: Request | None = None,
+) -> DocumentAccessToken | None:
+    """模块 A：根据密级 + KB 策略 + 成员权限校验；不通过抛 403（带 need_approval 标识）
+
+    - 返回命中的临时令牌（DocumentAccessToken），非令牌放行路径返回 None；
+      M4: download 场景由调用方（download_item_file）对返回令牌做原子单次消费。
+    - M7: 每次校验（放行与 403 拦截）均落 document_access_attempt 审计；
+      403 拦截使用独立 session 提交，保证不被请求事务回滚。
+    """
     classification = item.classification or "internal"
+    _ip = request.client.host if request and request.client else None
+
+    async def _attempt_log(allowed: bool, reason: str | None = None):
+        from app.services.audit_classification import (
+            audit_classification_event,
+            build_document_access_detail,
+        )
+        await audit_classification_event(
+            action="document_access_attempt",
+            user_id=current_user.get("user_id"),
+            tenant_id=kb.tenant_id,
+            resource_type="knowledge_item",
+            resource_id=item.id,
+            detail=build_document_access_detail(
+                classification=classification,
+                kb_id=kb.id,
+                item_id=item.id,
+                access_type=access_type,
+                allowed=allowed,
+                reason=reason,
+            ),
+            ip_address=_ip,
+        )
+
     # public/internal：租户内可见，直接通过
     if classification in ("public", "internal"):
-        return
+        await _attempt_log(allowed=True)
+        return None
+
+    # M8: 复核到期冻结——REVIEW_OVERDUE_ACTION=freeze 时，密级条目被标记 needs_review 按无权限处理
+    # （到期标记由 celery 任务 m8_owner_review_sweep 扫描 next_review_at 写入 extra_meta）
+    from app.core.config import settings as _settings
+    if _settings.REVIEW_OVERDUE_ACTION == "freeze" and (item.extra_meta or {}).get("needs_review"):
+        await _attempt_log(allowed=False, reason="overdue_review")
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "message": "该文档复核已超期被冻结，请联系维护责任人完成复核",
+                "need_approval": False,
+                "overdue_review": True,
+                "knowledge_id": str(item.id),
+                "classification": classification,
+                "access_type": access_type,
+            },
+        )
+
+    # M4: 绝密防扩散——默认禁止 secret 条目下载（即使 KB 策略 allow_secret_download 已开启）
+    if access_type == "download" and classification == "secret" and not _settings.SECRET_ALLOW_DOWNLOAD:
+        await _attempt_log(allowed=False, reason="secret_download_blocked")
+        raise HTTPException(status_code=403, detail="绝密文件仅允许预览")
 
     # 机密/绝密：先看 KB 策略是否允许直接访问
     if classification == "confidential":
@@ -203,7 +347,10 @@ async def _check_document_access_permission(
         # 策略允许直接访问，但仍需是 KB 成员或全局 admin
         member = await _check_kb_member(db, kb.id, current_user)
         if member is not None:
-            return
+            await _attempt_log(allowed=True)
+            return None
+        # M7: 拦截（策略放行但无成员资格）——403 必落审计
+        await _attempt_log(allowed=False, reason="no_membership")
         raise HTTPException(403, "非该知识库成员，无法访问机密/绝密文档")
 
     # 策略不允许直接访问：检查是否有有效临时令牌
@@ -211,9 +358,54 @@ async def _check_document_access_permission(
         db, item.id, uuid.UUID(current_user["user_id"]), access_type
     )
     if token is not None:
-        return  # 有临时令牌，允许访问
+        # M7: 命中 document_access 令牌 → 记录 token_used（放行）
+        from app.services.audit_classification import (
+            audit_classification_event,
+            build_token_detail,
+        )
+        await audit_classification_event(
+            action="token_used",
+            user_id=current_user.get("user_id"),
+            tenant_id=kb.tenant_id,
+            resource_type="document_access_token",
+            resource_id=token.id,
+            detail=build_token_detail(
+                token_behavior="document_access",
+                classification=classification,
+                kb_id=kb.id,
+                item_id=item.id,
+                access_type=access_type,
+            ),
+            ip_address=_ip,
+        )
+        await _attempt_log(allowed=True)
+        return token  # 有临时令牌，允许访问（M4: download 令牌由调用方原子消费）
 
-    # 都没有：返回 403 + 提示发起访问审批
+    # M4: 已有 used 令牌（单次消费后）再次访问 download → 提示重新申请
+    if access_type == "download":
+        used_result = await db.execute(
+            select(DocumentAccessToken.id).where(
+                DocumentAccessToken.knowledge_id == item.id,
+                DocumentAccessToken.user_id == uuid.UUID(current_user["user_id"]),
+                DocumentAccessToken.access_type == "download",
+                DocumentAccessToken.status == "used",
+            ).limit(1)
+        )
+        if used_result.scalar_one_or_none() is not None:
+            await _attempt_log(allowed=False, reason="token_used")
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "message": "下载令牌已使用，如需再次下载请重新申请",
+                    "need_approval": True,
+                    "knowledge_id": str(item.id),
+                    "classification": classification,
+                    "access_type": access_type,
+                },
+            )
+
+    # 都没有：返回 403 + 提示发起访问审批（M7: 403 必落审计）
+    await _attempt_log(allowed=False, reason="need_approval")
     raise HTTPException(
         status_code=403,
         detail={
@@ -224,6 +416,185 @@ async def _check_document_access_permission(
             "access_type": access_type,
         },
     )
+
+
+# ==================== M1：密级上限校验辅助 ====================
+
+def _assert_classification_within_limit(kb: KnowledgeBase, classification: str) -> None:
+    """M1: 条目密级不得超过所属 KB 的密级上限，违反抛 400（提示先升级上限）"""
+    if cls_gt(classification, kb.max_classification or "internal"):
+        raise HTTPException(
+            status_code=400,
+            detail="条目密级超过知识库密级上限，请先升级知识库密级上限",
+        )
+
+
+# ==================== M8：维护责任人辅助 ====================
+
+def _assert_owner_group_required(classification: str, owner_group_id) -> None:
+    """M8: 密级条目（confidential/secret）必须配置维护责任人组，否则 400 拒绝入库。
+
+    责任人来源可配置（settings.OWNER_SOURCE，预留 department 复用）；
+    本任务落地 knowledge_groups，department 来源后续接入。
+    """
+    from app.core.config import settings as _s
+    if _s.OWNER_SOURCE != "knowledge_groups":
+        return  # 未启用责任岗表来源（预留切换），不强制
+    if classification in ("confidential", "secret") and owner_group_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="机密/绝密条目必须指定维护责任人组（owner_group_id）",
+        )
+
+
+# ==================== M9：AI 辅助定级审计 ====================
+
+async def _audit_classification_suggested(
+    *,
+    current_user: dict,
+    tenant_id,
+    resource_id,
+    suggestion: dict,
+) -> None:
+    """M9: classification_suggested 审计（AI 辅助定级落审计）
+
+    detail 含 suggested/confidence/reasons/confirmed（高置信度自动采用 confirmed=True）。
+    失败静默，不阻断业务。
+    """
+    from app.services.audit_classification import audit_classification_event
+    await audit_classification_event(
+        action="classification_suggested",
+        user_id=current_user["user_id"],
+        tenant_id=tenant_id,
+        resource_type="knowledge_item",
+        resource_id=resource_id,
+        detail={
+            "suggested": suggestion["classification"],
+            "confidence": suggestion["confidence"],
+            "reasons": suggestion["reasons"],
+            "confirmed": True,
+            "source": "auto_classify",
+        },
+    )
+
+
+async def _is_owner_group_member(
+    db: AsyncSession, owner_group_id, user_id: uuid.UUID
+) -> bool:
+    """M8: 用户是否为该条目维护责任人组成员（含父组：向上递归一层）"""
+    if owner_group_id is None:
+        return False
+    result = await db.execute(
+        select(KnowledgeGroupMember.id).where(
+            KnowledgeGroupMember.group_id == owner_group_id,
+            KnowledgeGroupMember.user_id == user_id,
+        ).limit(1)
+    )
+    if result.scalar_one_or_none() is not None:
+        return True
+    # 父组（parent_group_id）成员同样视为责任人
+    grp_result = await db.execute(
+        select(KnowledgeGroup.parent_group_id).where(KnowledgeGroup.id == owner_group_id)
+    )
+    parent_id = grp_result.scalar_one_or_none()
+    if parent_id is None:
+        return False
+    result = await db.execute(
+        select(KnowledgeGroupMember.id).where(
+            KnowledgeGroupMember.group_id == parent_id,
+            KnowledgeGroupMember.user_id == user_id,
+        ).limit(1)
+    )
+    return result.scalar_one_or_none() is not None
+
+
+def _effective_review_interval_days(
+    item_review_days, kb_review_days
+) -> int:
+    """M8: 复核周期解析——条目配置 > 库配置 > 全局 REVIEW_INTERVAL_DAYS"""
+    from app.core.config import settings as _s
+    if item_review_days:
+        return int(item_review_days)
+    if kb_review_days:
+        return int(kb_review_days)
+    return int(getattr(_s, "REVIEW_INTERVAL_DAYS", 90))
+
+
+async def _max_item_classification(db: AsyncSession, kb_id: uuid.UUID) -> str | None:
+    """查询 KB 内密级最高的条目的密级（无条目返回 None）。
+
+    用于 KB 下调 default_classification / max_classification 前的前置校验。
+    """
+    _cls_order = case(
+        {"public": 0, "internal": 1, "confidential": 2, "secret": 3},
+        value=KnowledgeItem.classification,
+        else_=1,
+    )
+    result = await db.execute(
+        select(KnowledgeItem.classification)
+        .where(KnowledgeItem.kb_id == kb_id)
+        .order_by(_cls_order.desc())
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
+
+
+async def _get_or_create_classification_downgrade_request(
+    item_id: uuid.UUID,
+    current_user: dict,
+    db: AsyncSession,
+    old_cls: str,
+    target_cls: str,
+) -> ApprovalRequest:
+    """获取或创建密级降级审批请求（M1）
+
+    复用同知识条目下当前用户发起的 pending 的 knowledge_item 审批请求，
+    在其 auto_check_result 中标记 classification_downgrade；无则新建。
+    审批通过分支（approval.py approve_request）据此更新条目密级并触发重新向量化。
+    """
+    existing = await db.execute(
+        select(ApprovalRequest).where(
+            ApprovalRequest.knowledge_id == item_id,
+            ApprovalRequest.request_type == "knowledge_item",
+            ApprovalRequest.status == "pending",
+            ApprovalRequest.submitter_id == uuid.UUID(current_user["user_id"]),
+        ).limit(1)
+    )
+    approval_req = existing.scalar_one_or_none()
+    if approval_req is not None:
+        _acr = dict(approval_req.auto_check_result or {})
+        _acr.update({
+            "classification_downgrade": True,
+            "classification_from": old_cls,
+            "target_classification": target_cls,
+        })
+        approval_req.auto_check_result = _acr
+        approval_req.updated_at = datetime.utcnow()
+        await db.flush()
+        return approval_req
+
+    wf_result = await db.execute(
+        select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
+    )
+    workflow = wf_result.scalar_one_or_none()
+    approval_req = ApprovalRequest(
+        workflow_id=workflow.id if workflow else None,
+        knowledge_id=item_id,
+        submitter_id=uuid.UUID(current_user["user_id"]),
+        status="pending",
+        current_step=0,
+        request_type="knowledge_item",
+        auto_check_result={
+            "passed": True,
+            "issues": [],
+            "classification_downgrade": True,
+            "classification_from": old_cls,
+            "target_classification": target_cls,
+        },
+    )
+    db.add(approval_req)
+    await db.flush()
+    return approval_req
 
 
 # ==================== 知识库 CRUD ====================
@@ -313,6 +684,8 @@ async def create_knowledge_base(
         chunk_strategy=data.chunk_strategy,
         embedding_model=data.embedding_model,
         default_classification=data.default_classification or "internal",
+        # M1: 密级上限，未显式指定时取默认密级
+        max_classification=data.max_classification or data.default_classification or "internal",
         created_by=uuid.UUID(current_user["user_id"]),
     )
     db.add(kb)
@@ -361,19 +734,77 @@ async def update_knowledge_base(
 
     update_data = data.model_dump(exclude_unset=True)
     # 模块 A：密级策略字段仅 kb_admin / super_admin / admin 可修改
+    # M2: 审批策略字段（approver_source / approver_group_id / secret_required_approvals）同样仅管理员可改
     _POLICY_FIELDS = {
         "default_classification",
+        "max_classification",
         "allow_confidential_preview",
         "allow_confidential_download",
         "allow_secret_preview",
         "allow_secret_download",
+        "approver_source",
+        "approver_group_id",
+        "secret_required_approvals",
+        # M8: 库级复核周期覆盖（仅管理员可改）
+        "review_interval_days",
     }
     if update_data.keys() & _POLICY_FIELDS:
         # 需 KB 管理员权限
         await _check_kb_admin(db, kb_id, current_user)
 
+    # M2: 审批策略取值校验
+    if "approver_source" in update_data and update_data["approver_source"] not in (
+        "kb_admins", "global_approvers", "custom_group",
+    ):
+        raise HTTPException(status_code=400, detail="无效的审批人来源")
+    if "secret_required_approvals" in update_data:
+        _req = update_data["secret_required_approvals"]
+        if _req is not None and (_req < 1 or _req > 5):
+            raise HTTPException(status_code=400, detail="绝密复核人数须在 1-5 之间")
+
+    # M1: 下调 default_classification / max_classification 前，须确认库内不存在更高密级条目
+    for _field in ("default_classification", "max_classification"):
+        if _field in update_data and update_data[_field] is not None:
+            _new_cls = update_data[_field]
+            if _new_cls not in ("public", "internal", "confidential", "secret"):
+                raise HTTPException(status_code=400, detail="无效的密级取值")
+            _old_cls = getattr(kb, _field) or "internal"
+            if cls_level(_new_cls) < cls_level(_old_cls):
+                _max_item_cls = await _max_item_classification(db, kb_id)
+                if _max_item_cls and cls_level(_max_item_cls) > cls_level(_new_cls):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"知识库内存在密级为 {_max_item_cls} 的条目，无法下调密级上限，请先处理更高密级条目",
+                    )
+
     for key, value in update_data.items():
         setattr(kb, key, value)
+    # M6: KB 密级策略/上限变更后，批量失效该 KB 全部成员的访问缓存
+    if update_data.keys() & _POLICY_FIELDS:
+        from app.services.permission_cache import invalidate_kb_members_access
+        await invalidate_kb_members_access(db, kb_id)
+    # M2: 审批策略（双人复核）配置变更落审计（失败静默，不阻断业务）
+    _m2_fields = {"approver_source", "approver_group_id", "secret_required_approvals"}
+    if update_data.keys() & _m2_fields:
+        try:
+            from app.services.audit_classification import audit_classification_event
+            await audit_classification_event(
+                action="approval_policy_change",
+                user_id=current_user.get("user_id"),
+                tenant_id=kb.tenant_id,
+                resource_type="knowledge_base",
+                resource_id=kb.id,
+                detail={
+                    "kb_id": str(kb.id),
+                    "changed": {
+                        k: (str(update_data[k]) if update_data[k] is not None else None)
+                        for k in sorted(update_data.keys() & _m2_fields)
+                    },
+                },
+                session=db,
+            )
+        except Exception:
+            pass  # 审计失败静默
     await db.flush()
     return ApiResponse(message="知识库更新成功")
 
@@ -421,6 +852,9 @@ async def list_knowledge_items(
         approver.username.label("approved_by_username"),
         approver.display_name.label("approved_by_display"),
         KnowledgeBase.name.label("kb_name"),
+        # 权限隔离强化：随查询带出 KB 密级直访策略，用于列表 content 按用户权限脱敏
+        KnowledgeBase.allow_confidential_preview.label("kb_allow_confidential_preview"),
+        KnowledgeBase.allow_secret_preview.label("kb_allow_secret_preview"),
     ).outerjoin(creator, KnowledgeItem.created_by == creator.id
     ).outerjoin(updater, KnowledgeItem.updated_by == updater.id
     ).outerjoin(approver, KnowledgeItem.approved_by == approver.id
@@ -462,12 +896,28 @@ async def list_knowledge_items(
         updated_by_name = f"{row.updated_by_display} {row.updated_by_username}" if row.updated_by_display else (row.updated_by_username or None)
         approved_by_name = f"{row.approved_by_display} {row.approved_by_username}" if row.approved_by_display else (row.approved_by_username or None)
 
+        # 权限隔离强化：confidential/secret 条目全文 content 仅对具备权限的用户返回；
+        # 无权限用户 content 置空 + permission_denied=True（admin/super_admin 全量可见）
+        item_classification = item.classification or "internal"
+        item_content = item.content
+        content_denied = False
+        if current_user.get("role") not in _GLOBAL_ADMIN_ROLES and item_classification in ("confidential", "secret"):
+            member = await _check_kb_member(db, item.kb_id, current_user)
+            policy_allows = (
+                row.kb_allow_confidential_preview if item_classification == "confidential"
+                else row.kb_allow_secret_preview
+            )
+            if member is None or (member.role != "kb_admin" and not policy_allows):
+                item_content = ""
+                content_denied = True
+
         items.append({
             "id": str(item.id),
             "kb_id": str(item.kb_id),
             "kb_name": row.kb_name,
             "title": item.title,
-            "content": item.content,
+            "content": item_content,
+            "permission_denied": content_denied,
             "content_type": item.content_type,
             "file_type": item.file_type,
             "file_size": item.file_size,
@@ -478,6 +928,11 @@ async def list_knowledge_items(
             # P0-02: 生命周期字段随列表返回
             "effective_at": to_utc_iso(item.effective_at),
             "expire_at": to_utc_iso(item.expire_at),
+            # M8: 责任岗与复核状态（needs_review 供前端复核状态列展示）
+            "owner_group_id": str(item.owner_group_id) if item.owner_group_id else None,
+            "review_interval_days": item.review_interval_days,
+            "next_review_at": to_utc_iso(item.next_review_at),
+            "needs_review": bool((item.extra_meta or {}).get("needs_review")),
             "created_by_name": created_by_name,
             "updated_by_name": updated_by_name,
             "approved_by_name": approved_by_name,
@@ -515,6 +970,43 @@ async def create_knowledge_item(
     if member.role not in ("kb_admin", "kb_editor"):
         raise HTTPException(status_code=403, detail="需要知识库编辑者或管理员权限才能创建知识条目")
 
+    # M1: 条目密级不得超过 KB 密级上限
+    from app.core.config import settings as _m9_settings
+    _item_cls = data.classification or kb.default_classification or "internal"
+    # M9: 未显式指定密级 + AUTO_CLASSIFY_ENABLED → AI 辅助定级
+    # （高置信度自动采用并落审计 classification_suggested；低置信度强制人工确认密级）
+    _classify_suggestion = None
+    if not data.classification and _m9_settings.AUTO_CLASSIFY_ENABLED:
+        from app.services.classifier import classify_with_enhancement
+        _classify_suggestion = await classify_with_enhancement(data.content or "", title=data.title)
+        if _classify_suggestion["low_confidence"]:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"建议密级置信度低（{_classify_suggestion['confidence']:.0%}），"
+                    "请人工确认密级后重试"
+                ),
+            )
+        _item_cls = _classify_suggestion["classification"]
+    if _item_cls not in ("public", "internal", "confidential", "secret"):
+        raise HTTPException(status_code=400, detail="无效的密级取值")
+    _assert_classification_within_limit(kb, _item_cls)
+    # M8: 密级条目必须指定维护责任人组（owner_group_id）
+    _assert_owner_group_required(_item_cls, data.owner_group_id)
+    # M8: owner_group_id 存在性校验
+    if data.owner_group_id is not None:
+        _grp = await db.execute(
+            select(KnowledgeGroup.id).where(KnowledgeGroup.id == data.owner_group_id)
+        )
+        if _grp.scalar_one_or_none() is None:
+            raise HTTPException(status_code=400, detail="维护责任人组不存在")
+
+    # M8: 复核周期解析——条目配置 > 库配置 > 全局 REVIEW_INTERVAL_DAYS
+    _review_days = _effective_review_interval_days(data.review_interval_days, kb.review_interval_days)
+    _next_review_at = None
+    if _item_cls in ("confidential", "secret"):
+        _next_review_at = datetime.utcnow() + timedelta(days=_review_days)
+
     item = KnowledgeItem(
         kb_id=data.kb_id,
         title=data.title,
@@ -522,10 +1014,14 @@ async def create_knowledge_item(
         content_type=data.content_type or "manual",
         tags=data.tags,
         extra_meta=data.extra_meta,
-        classification=data.classification or kb.default_classification or "internal",
+        classification=_item_cls,
         # P0-02: 创建时支持设置生效/失效时间（UTC）
         effective_at=_normalize_utc_naive(data.effective_at),
         expire_at=_normalize_utc_naive(data.expire_at),
+        # M8: 维护责任人组 + 复核周期
+        owner_group_id=data.owner_group_id,
+        review_interval_days=data.review_interval_days,
+        next_review_at=_next_review_at,
         created_by=uuid.UUID(current_user["user_id"]),
     )
     db.add(item)
@@ -555,9 +1051,22 @@ async def create_knowledge_item(
         except Exception as e:
             logger.warning(f"触发手工条目加工失败（不阻塞创建）: {e}")
 
+    # M9: AI 辅助定级落审计（action=classification_suggested，detail 含建议/置信度/原因/确认标记）
+    if _classify_suggestion is not None:
+        await _audit_classification_suggested(
+            current_user=current_user,
+            tenant_id=kb.tenant_id,
+            resource_id=item.id,
+            suggestion=_classify_suggestion,
+        )
+
+    _resp_data: dict = {"id": str(item.id), "run_id": run_id}
+    if _classify_suggestion is not None:
+        # 建议密级透出给前端展示（含置信度/原因）
+        _resp_data["classification_suggestion"] = _classify_suggestion
     return ApiResponse(
         message="知识条目创建成功",
-        data={"id": str(item.id), "run_id": run_id},
+        data=_resp_data,
     )
 
 
@@ -578,7 +1087,10 @@ async def get_knowledge_item(
     if not kb:
         raise HTTPException(status_code=404, detail="知识条目不存在")
     _check_tenant_access(kb.tenant_id, current_user)
-    return ApiResponse(data=KnowledgeItemResponse.model_validate(item).model_dump(mode="json"))
+    item_dict = KnowledgeItemResponse.model_validate(item).model_dump(mode="json")
+    # M8: 复核状态从 extra_meta 读取（model_validate 无法自动提取 JSON 内标记）
+    item_dict["needs_review"] = bool((item.extra_meta or {}).get("needs_review"))
+    return ApiResponse(data=item_dict)
 
 
 @router.put("/items/{item_id}", response_model=ApiResponse)
@@ -601,10 +1113,16 @@ async def update_knowledge_item(
     _check_tenant_access(kb.tenant_id, current_user)
 
     # 模块 A：KB 权限隔离 — 仅 KB 成员（kb_admin/kb_editor）可更新条目
+    # M8: 维护责任人组成员默认具备该条目编辑权（OWNER_EDIT_BY_DEFAULT=True），
+    #     成员资格与 KB 成员关系解耦（责任人无需是 KB 成员）
+    from app.core.config import settings as _m8_settings
+    _owner_ok = False
+    if _m8_settings.OWNER_EDIT_BY_DEFAULT:
+        _owner_ok = await _is_owner_group_member(
+            db, item.owner_group_id, uuid.UUID(current_user["user_id"])
+        )
     member = await _check_kb_member(db, item.kb_id, current_user)
-    if member is None:
-        raise HTTPException(status_code=403, detail="您不是该知识库的成员，无权操作")
-    if member.role not in ("kb_admin", "kb_editor"):
+    if (member is None or member.role not in ("kb_admin", "kb_editor")) and not _owner_ok:
         raise HTTPException(status_code=403, detail="需要知识库编辑者或管理员权限才能更新知识条目")
 
     # Task 13.3: 先把当前内容作为旧版本快照写入 KnowledgeVersion
@@ -626,16 +1144,183 @@ async def update_knowledge_item(
         update_data["effective_at"] = _normalize_utc_naive(update_data["effective_at"])
     if "expire_at" in update_data:
         update_data["expire_at"] = _normalize_utc_naive(update_data["expire_at"])
+
+    # M1: 密级变更校验——提升不得超过 KB 密级上限（AUTO_ESCALATE_KB 可自动升级）；
+    #     降级须走审批流（不直接修改条目密级，审批通过后生效）
+    _old_cls = item.classification or "internal"
+    if "classification" in update_data and update_data["classification"] is not None:
+        _new_cls = update_data["classification"]
+        if _new_cls not in ("public", "internal", "confidential", "secret"):
+            raise HTTPException(status_code=400, detail="无效的密级取值")
+        if _new_cls != _old_cls:
+            if cls_gt(_new_cls, _old_cls):
+                # M8: 升级到机密/绝密必须已有维护责任人组（新值优先，回退现有）
+                _assert_owner_group_required(
+                    _new_cls, data.owner_group_id if "owner_group_id" in update_data else item.owner_group_id
+                )
+                # 密级提升：不得超过 KB 密级上限
+                if cls_gt(_new_cls, kb.max_classification or "internal"):
+                    from app.core.config import settings
+                    if settings.AUTO_ESCALATE_KB:
+                        # 自动升级 KB 密级上限并落审计
+                        _old_max = kb.max_classification or "internal"
+                        kb.max_classification = _new_cls
+                        try:
+                            from app.core.data_security import data_security
+                            await data_security.audit_log_async(
+                                operator_id=current_user.get("user_id"),
+                                action="kb.max_classification.auto_escalate",
+                                resource_type="knowledge_base",
+                                resource_id=str(kb.id),
+                                detail={
+                                    "from": _old_max,
+                                    "to": _new_cls,
+                                    "item_id": str(item.id),
+                                    "trigger": "item_classification_escalate",
+                                },
+                                session=db,
+                            )
+                        except Exception as e:  # noqa: BLE001
+                            logger.warning(f"自动升级 KB 密级上限审计失败: {e}")
+                    else:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="条目密级超过知识库密级上限，请先升级知识库密级上限",
+                        )
+            else:
+                # 密级降级：走审批流（复用/新建审批请求，标记 classification_downgrade）
+                approval_req = await _get_or_create_classification_downgrade_request(
+                    item.id, current_user, db, _old_cls, _new_cls
+                )
+                update_data.pop("classification")
+                await db.flush()
+                return ApiResponse(
+                    message="密级降级需走审批流程，已提交审批，审批通过后生效",
+                    data={
+                        "id": str(item.id),
+                        "approval_request_id": str(approval_req.id),
+                        "classification_downgrade": True,
+                    },
+                )
+
+    # M8: owner_group_id 更新校验（存在性）；复核周期变更时同步刷新 next_review_at
+    if "owner_group_id" in update_data:
+        if update_data["owner_group_id"] is not None:
+            _grp = await db.execute(
+                select(KnowledgeGroup.id).where(KnowledgeGroup.id == update_data["owner_group_id"])
+            )
+            if _grp.scalar_one_or_none() is None:
+                raise HTTPException(status_code=400, detail="维护责任人组不存在")
+        # 责任岗变更需 KB 管理员权限（避免成员自行改挂责任岗）
+        if update_data["owner_group_id"] != item.owner_group_id and (
+            member is None or member.role != "kb_admin"
+        ):
+            raise HTTPException(status_code=403, detail="修改维护责任人组需要知识库管理员权限")
+    _cls_after = update_data.get("classification") if "classification" in update_data and update_data["classification"] else _old_cls
+    if (
+        "review_interval_days" in update_data
+        and update_data["review_interval_days"] is not None
+        and _cls_after in ("confidential", "secret")
+    ):
+        item.next_review_at = datetime.utcnow() + timedelta(
+            days=_effective_review_interval_days(update_data["review_interval_days"], kb.review_interval_days)
+        )
+    elif (
+        "owner_group_id" in update_data
+        and update_data["owner_group_id"] != item.owner_group_id
+        and _cls_after in ("confidential", "secret")
+    ):
+        # 更换责任人后重新计时复核周期
+        item.next_review_at = datetime.utcnow() + timedelta(
+            days=_effective_review_interval_days(item.review_interval_days, kb.review_interval_days)
+        )
+
     for key, value in update_data.items():
         setattr(item, key, value)
+    # M7: 密级变更生效路径埋点（M1 校验已过，此处为生效后；仅实际变化时记录）
+    if (
+        "classification" in update_data
+        and update_data["classification"] is not None
+        and update_data["classification"] != _old_cls
+    ):
+        from app.services.audit_classification import audit_classification_event
+        await audit_classification_event(
+            action="classification_change",
+            user_id=current_user.get("user_id"),
+            tenant_id=kb.tenant_id,
+            resource_type="knowledge_item",
+            resource_id=item.id,
+            detail={
+                "old_classification": _old_cls,
+                "new_classification": update_data["classification"],
+                "kb_id": str(item.kb_id),
+                "item_id": str(item.id),
+                "via": "direct_update",
+                "approved": False,
+            },
+        )
+    # M6: 条目密级变更生效后，失效该 KB 全部成员访问缓存，并吊销该条目旧 active 访问令牌
+    if "classification" in update_data and update_data["classification"] is not None:
+        from app.services.permission_cache import (
+            invalidate_kb_members_access,
+            revoke_item_access_tokens,
+        )
+        await invalidate_kb_members_access(db, item.kb_id)
+        await revoke_item_access_tokens(db, item.id)
     # 三写一致性：content 变化时清空内容哈希，触发下次向量化重算
     # （content_hash=None → embed 时 vector_hash != content_hash 必然执行）
-    if "content" in update_data and update_data["content"] != old_version.content:
+    _content_changed = "content" in update_data and update_data["content"] != old_version.content
+    if _content_changed:
         item.content_hash = None
+        # M8: 内容变更 → 触发重向量化（异步，哈希比对幂等）+ 失效该 KB 成员访问缓存 + 审计 item_edit
+        try:
+            from app.workers.embedding_task import embed_chunks_task
+            embed_chunks_task.delay(str(item.id))
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"M8: 触发重向量化失败（不阻塞编辑）: {e}")
+        from app.services.permission_cache import invalidate_kb_members_access
+        await invalidate_kb_members_access(db, item.kb_id)
+        from app.services.audit_classification import audit_classification_event
+        await audit_classification_event(
+            action="item_edit",
+            user_id=current_user.get("user_id"),
+            tenant_id=kb.tenant_id,
+            resource_type="knowledge_item",
+            resource_id=item.id,
+            detail={
+                "kb_id": str(item.kb_id),
+                "item_id": str(item.id),
+                "version": item.version + 1,
+                "content_changed": True,
+                "via": "direct_update",
+            },
+            session=db,
+        )
+    # M8: 密级变更生效后提示重新定级（返回提示字段；并刷新复核时间，标记解除）
+    _cls_changed = (
+        "classification" in update_data
+        and update_data["classification"] is not None
+        and update_data["classification"] != _old_cls
+    )
+    _reclassify_hint = None
+    if _cls_changed:
+        _meta = dict(item.extra_meta or {})
+        _meta.pop("needs_review", None)
+        item.extra_meta = _meta
+        _reclassify_hint = "密级已变更，请维护责任人复核条目密级并完成复核"
     item.version += 1
     item.updated_by = uuid.UUID(current_user["user_id"])
     await db.flush()
-    return ApiResponse(message="知识条目更新成功", data={"id": str(item.id), "version": item.version})
+    return ApiResponse(
+        message="知识条目更新成功",
+        data={
+            "id": str(item.id),
+            "version": item.version,
+            # M8: 密级变更提示字段（前端可据此引导重新定级）
+            "reclassification_hint": _reclassify_hint,
+            "needs_review": bool((item.extra_meta or {}).get("needs_review")),
+        },
+    )
 
 
 @router.delete("/items/{item_id}", response_model=ApiResponse)
@@ -720,10 +1405,16 @@ async def delete_knowledge_item(
         await db.execute(delete(DocumentChunk).where(DocumentChunk.knowledge_id == item_id_uuid))
         # 异步清理 Milvus/ES 向量（失败不阻塞）
         try:
+            from app.core.config import settings as _del_settings
             from app.rag.es_client import delete_chunks_from_es
             from app.rag.milvus_client import delete_chunks_from_milvus
-            delete_chunks_from_milvus(chunk_ids)
-            delete_chunks_from_es(chunk_ids)
+            # M3: 按条目密级路由删除（secret + 物理隔离开启 → secret collection/index）
+            if _del_settings.SECRET_PHYSICAL_ISOLATION and (item.classification or "") == "secret":
+                delete_chunks_from_milvus(chunk_ids, collection=_del_settings.MILVUS_COLLECTION_SECRET)
+                delete_chunks_from_es(chunk_ids, index=_del_settings.ES_INDEX_SECRET)
+            else:
+                delete_chunks_from_milvus(chunk_ids)
+                delete_chunks_from_es(chunk_ids)
         except Exception as e:
             logger.warning(f"清理 Milvus/ES 向量失败（不阻塞）: {e}")
 
@@ -815,42 +1506,108 @@ async def _get_user_from_header_or_token(
     raise HTTPException(status_code=401, detail="未提供认证信息")
 
 
+async def _is_approval_flow_participant(
+    db: AsyncSession, item_id: uuid.UUID, current_user: dict
+) -> bool:
+    """审批流预览豁免判定：该用户是该条目的审批提交人 或 当前步骤审批处理人/审批人池
+
+    - submitter：该条目任一审批请求的提交人（任意状态——自己上传的文档，审批电子流内可预览）
+    - 审批处理人：pending/partially_approved 请求的 current_assignee_id 或 approval_assignees 中
+    （与 approval.py _check_approval_preview_permission 的 ②③ 分支语义一致，供文件端点复用）
+    """
+    user_id = uuid.UUID(current_user["user_id"])
+    result = await db.execute(
+        select(func.count()).select_from(ApprovalRequest).where(
+            ApprovalRequest.knowledge_id == item_id,
+            or_(
+                ApprovalRequest.submitter_id == user_id,
+                and_(
+                    ApprovalRequest.status.in_(["pending", "partially_approved"]),
+                    or_(
+                        ApprovalRequest.current_assignee_id == user_id,
+                        select(ApprovalAssignee.id).where(
+                            ApprovalAssignee.request_id == ApprovalRequest.id,
+                            ApprovalAssignee.user_id == user_id,
+                        ).exists(),
+                    ),
+                ),
+            ),
+        )
+    )
+    return (result.scalar() or 0) > 0
+
+
 @router.get("/items/{item_id}/file")
 async def download_item_file(
     item_id: uuid.UUID,
     current_user: dict = Depends(_get_user_from_header_or_token),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,
+    token: str | None = Query(None),
 ):
     """Part A Task 2: 下载知识条目原文件
     - 鉴权双模式：Bearer header 优先，否则 ?token= 短期文件访问 token
     - 租户校验复用 _get_item_with_tenant_check（不存在/跨租户统一 404 不泄露）
     - 模块 A：机密/绝密文档需通过 _check_document_access_permission 校验
+    - M4：命中 download 令牌后原子单次消费（防扩散）；secret 默认禁止下载
     - 返回 FileResponse，media_type 按 file_type 推断
     """
     # 复用 _get_item_with_tenant_check 完成加载 + 租户校验
     item = await _get_item_with_tenant_check(item_id, current_user, db)
 
-    # 审批人预览权限豁免：如果当前用户是该条目的审批人，跳过密级权限校验
-    from app.models.approval import ApprovalRequest
-    is_approver = await db.execute(
-        select(func.count()).select_from(ApprovalRequest).where(
-            ApprovalRequest.knowledge_id == item_id,
-            ApprovalRequest.status == "pending",
-            or_(
-                ApprovalRequest.current_assignee_id == uuid.UUID(current_user["user_id"]),
-                ApprovalRequest.submitter_id == uuid.UUID(current_user["user_id"]),
-            ),
+    # 权限隔离强化：?token= 短期文件访问令牌须绑定目标条目（防"拿一个 token 下载任意文件"）。
+    # token 携带 item_id 且不匹配 → 401；未携带 item_id 的旧/通用 token 仅签名校验，
+    # 下方仍会执行条目级密级/KB 成员权限校验（含 submitter/审批人例外），不构成越权通道。
+    if token:
+        verify_file_access_token(token, expected_item_id=str(item_id))
+
+    # M4: 绝密防扩散——secret 条目下载一律拒绝（审批人豁免路径同样拦截，仅允许预览）
+    from app.core.config import settings as _settings
+    if (item.classification or "internal") == "secret" and not _settings.SECRET_ALLOW_DOWNLOAD:
+        raise HTTPException(status_code=403, detail="绝密文件仅允许预览")
+
+    # M7: 通过 ?token= 短期文件访问令牌鉴权成功 → 记录 token_used（file_access）
+    if token:
+        from app.services.audit_classification import (
+            audit_classification_event,
+            build_token_detail,
         )
-    )
-    if (is_approver.scalar() or 0) > 0:
+        await audit_classification_event(
+            action="token_used",
+            user_id=current_user.get("user_id"),
+            tenant_id=current_user.get("tenant_id"),
+            resource_type="knowledge_item",
+            resource_id=item.id,
+            detail=build_token_detail(
+                token_behavior="file_access",
+                classification=item.classification or "internal",
+                kb_id=item.kb_id,
+                item_id=item.id,
+                access_type="file",
+            ),
+            ip_address=request.client.host if request and request.client else None,
+        )
+
+    # 审批流预览权限豁免：提交人/审批处理人（pending/partially_approved）预览该条目文件时跳过密级校验；
+    # 其余用户必须通过 _check_document_access_permission（密级 + KB 成员 + 直访策略或有效临时令牌）
+    is_flow_participant = await _is_approval_flow_participant(db, item_id, current_user)
+    hit_token = None
+    if is_flow_participant:
         # 审批人/提交人预览，跳过密级校验
         pass
     else:
-        # 正常密级校验
+        # 正常密级校验；命中临时令牌时返回令牌（M4: 由下方原子消费）
         kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
         kb = kb_result.scalar_one_or_none()
         if kb:
-            await _check_document_access_permission(db, item, kb, current_user, "download")
+            hit_token = await _check_document_access_permission(db, item, kb, current_user, "download", request)
+
+    # M4: 命中有效 download 令牌 → 原子单次消费（active → used）
+    # 受影响行数为 0 说明已被并发消费（重复点击/多端同时下载），拒绝本次访问
+    if hit_token is not None:
+        consumed = await _consume_download_token(db, hit_token.id)
+        if consumed == 0:
+            raise HTTPException(status_code=403, detail="下载令牌已被使用，请重新申请")
 
     # 文件路径为空：无原文件
     if not item.file_path:
@@ -1148,6 +1905,7 @@ async def upload_document(
     kb_id: uuid.UUID,
     file: UploadFile = File(...),
     classification: str | None = Form(None, description="密级 public/internal/confidential/secret；为空时取 KB.default_classification"),
+    owner_group_id: str | None = Form(None, description="M8 维护责任人组 id（机密/绝密必填）"),
     effective_at: str | None = Form(None, description="P0-02 生效时间（ISO 8601，UTC），可选"),
     expire_at: str | None = Form(None, description="P0-02 失效时间（ISO 8601，UTC），可选"),
     current_user: dict = Depends(get_current_user),
@@ -1174,9 +1932,39 @@ async def upload_document(
         raise HTTPException(status_code=403, detail="需要知识库编辑者或管理员权限才能上传文档")
 
     # 模块 A：归一化 classification
+    from app.core.config import settings as _m9_settings
     _classification = classification or kb.default_classification or "internal"
+    # M9: 未显式指定密级 + AUTO_CLASSIFY_ENABLED → AI 辅助定级（基于文件名/标题；
+    #     高置信度自动采用并落审计 classification_suggested；低置信度强制人工确认密级）
+    _classify_suggestion = None
+    if not classification and _m9_settings.AUTO_CLASSIFY_ENABLED:
+        from app.services.classifier import classify_with_enhancement
+        _title_for_cls = os.path.splitext(file.filename)[0] if file.filename else ""
+        _classify_suggestion = await classify_with_enhancement("", title=_title_for_cls)
+        if _classify_suggestion["low_confidence"]:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"建议密级置信度低（{_classify_suggestion['confidence']:.0%}），"
+                    "请人工确认密级后重新上传"
+                ),
+            )
+        _classification = _classify_suggestion["classification"]
     if _classification not in ("public", "internal", "confidential", "secret"):
         raise HTTPException(status_code=400, detail="无效的密级取值")
+    # M1: 条目密级不得超过 KB 密级上限
+    _assert_classification_within_limit(kb, _classification)
+    # M8: 密级条目必须指定维护责任人组
+    _owner_group_uuid = None
+    if owner_group_id:
+        try:
+            _owner_group_uuid = uuid.UUID(owner_group_id)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="owner_group_id 格式无效")
+    if _owner_group_uuid is not None:
+        _grp = await db.execute(select(KnowledgeGroup.id).where(KnowledgeGroup.id == _owner_group_uuid))
+        if _grp.scalar_one_or_none() is None:
+            raise HTTPException(status_code=400, detail="维护责任人组不存在")
 
     # 验证文件扩展名
     from app.core.config import settings
@@ -1251,6 +2039,16 @@ async def upload_document(
         existing_item.classification = _classification
         existing_item.updated_by = uuid.UUID(current_user["user_id"])
         existing_item.updated_at = datetime.utcnow()
+        # M8: 覆盖上传——密级条目必须已有/新指定维护责任人组；传了新组则更新
+        _eff_owner = _owner_group_uuid or existing_item.owner_group_id
+        if _classification in ("confidential", "secret") and _eff_owner is None:
+            raise HTTPException(status_code=400, detail="机密/绝密条目必须指定维护责任人组（owner_group_id）")
+        if _owner_group_uuid is not None:
+            existing_item.owner_group_id = _owner_group_uuid
+        if _classification in ("confidential", "secret"):
+            existing_item.next_review_at = datetime.utcnow() + timedelta(
+                days=_effective_review_interval_days(existing_item.review_interval_days, kb.review_interval_days)
+            )
         # P0-02: 同名覆盖（新版本）继承原效期；上传显式指定时以新值覆盖
         if effective_at is not None:
             existing_item.effective_at = _normalize_utc_naive(effective_at)
@@ -1309,17 +2107,29 @@ async def upload_document(
             actor_id=str(current_user["user_id"]),
         )
 
+        # M9: AI 辅助定级落审计（覆盖上传，confirmed=True 自动采用）
+        if _classify_suggestion is not None:
+            await _audit_classification_suggested(
+                current_user=current_user,
+                tenant_id=kb.tenant_id,
+                resource_id=item_id,
+                suggestion=_classify_suggestion,
+            )
+
+        _resp_data: dict = {
+            "knowledge_item_id": str(item_id),
+            "task_id": _dispatch.get("task_id"),
+            "run_id": _dispatch.get("run_id"),
+            "mode": _dispatch.get("mode"),
+            "status": "pending",
+            "is_overwrite": True,
+            "new_version": existing_item.version,
+        }
+        if _classify_suggestion is not None:
+            _resp_data["classification_suggestion"] = _classify_suggestion
         return ApiResponse(
             message=f"检测到同名文件，已覆盖并创建新版本 v{existing_item.version}，正在异步加工",
-            data={
-                "knowledge_item_id": str(item_id),
-                "task_id": _dispatch.get("task_id"),
-                "run_id": _dispatch.get("run_id"),
-                "mode": _dispatch.get("mode"),
-                "status": "pending",
-                "is_overwrite": True,
-                "new_version": existing_item.version,
-            }
+            data=_resp_data,
         )
 
     # 无同名条目：创建新条目
@@ -1327,6 +2137,14 @@ async def upload_document(
     file_path = _build_upload_path(kb_id, item_id, ext)
     async with aiofiles.open(file_path, "wb") as f:
         await f.write(content_bytes)
+
+    # M8: 密级条目必须指定维护责任人组（新建）
+    _assert_owner_group_required(_classification, _owner_group_uuid)
+    _next_review_at = None
+    if _classification in ("confidential", "secret"):
+        _next_review_at = datetime.utcnow() + timedelta(
+            days=_effective_review_interval_days(None, kb.review_interval_days)
+        )
 
     # 创建知识条目（status='pending' 等待异步解析）
     # 标题去除文件后缀，仅保留文件名（避免展示层出现 "xxx.pdf"）
@@ -1344,6 +2162,9 @@ async def upload_document(
         # P0-02: 上传时支持设置生效/失效时间（UTC）
         effective_at=_normalize_utc_naive(effective_at),
         expire_at=_normalize_utc_naive(expire_at),
+        # M8: 维护责任人组 + 首次复核时间
+        owner_group_id=_owner_group_uuid,
+        next_review_at=_next_review_at,
         created_by=uuid.UUID(current_user["user_id"]),
         status="pending",
     )
@@ -1391,15 +2212,27 @@ async def upload_document(
     # [P3] 清除负缓存：新上传的文档可能包含之前"未找到"的查询答案
     await invalidate_negative_cache_for_tenant(kb_id, db)
 
+    # M9: AI 辅助定级落审计（新建上传，confirmed=True 自动采用）
+    if _classify_suggestion is not None:
+        await _audit_classification_suggested(
+            current_user=current_user,
+            tenant_id=kb.tenant_id,
+            resource_id=item.id,
+            suggestion=_classify_suggestion,
+        )
+
+    _resp_data: dict = {
+        "knowledge_item_id": str(item.id),
+        "task_id": _dispatch.get("task_id"),
+        "run_id": _dispatch.get("run_id"),
+        "mode": _dispatch.get("mode"),
+        "status": "pending",
+    }
+    if _classify_suggestion is not None:
+        _resp_data["classification_suggestion"] = _classify_suggestion
     return ApiResponse(
         message="文档已上传，正在异步加工",
-        data={
-            "knowledge_item_id": str(item.id),
-            "task_id": _dispatch.get("task_id"),
-            "run_id": _dispatch.get("run_id"),
-            "mode": _dispatch.get("mode"),
-            "status": "pending",
-        }
+        data=_resp_data,
     )
 
 
@@ -1408,6 +2241,7 @@ async def reupload_document(
     item_id: uuid.UUID,
     file: UploadFile = File(...),
     classification: str | None = Form(None, description="密级，为空时保持原有密级"),
+    owner_group_id: str | None = Form(None, description="M8 维护责任人组 id（机密/绝密必填，为空时沿用原有责任岗）"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1471,6 +2305,21 @@ async def reupload_document(
     _classification = classification or item.classification or kb.default_classification or "internal"
     if _classification not in ("public", "internal", "confidential", "secret"):
         raise HTTPException(status_code=400, detail="无效的密级取值")
+    # M1: 条目密级不得超过 KB 密级上限
+    _assert_classification_within_limit(kb, _classification)
+    # M8: 密级条目必须已有/新指定维护责任人组（重新上传允许沿用原责任岗）
+    _owner_group_uuid = None
+    if owner_group_id:
+        try:
+            _owner_group_uuid = uuid.UUID(owner_group_id)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="owner_group_id 格式无效")
+    if _owner_group_uuid is not None:
+        _grp = await db.execute(select(KnowledgeGroup.id).where(KnowledgeGroup.id == _owner_group_uuid))
+        if _grp.scalar_one_or_none() is None:
+            raise HTTPException(status_code=400, detail="维护责任人组不存在")
+    if _classification in ("confidential", "secret") and (_owner_group_uuid or item.owner_group_id) is None:
+        raise HTTPException(status_code=400, detail="机密/绝密条目必须指定维护责任人组（owner_group_id）")
 
     # 第四步：计算内容哈希并更新知识条目字段
     content_hash = hashlib.sha256(content_bytes).hexdigest()
@@ -1483,6 +2332,12 @@ async def reupload_document(
     item.version += 1
     item.status = "pending_review"  # 重新进入审批流程
     item.classification = _classification
+    if _owner_group_uuid is not None:
+        item.owner_group_id = _owner_group_uuid
+    if _classification in ("confidential", "secret"):
+        item.next_review_at = datetime.utcnow() + timedelta(
+            days=_effective_review_interval_days(item.review_interval_days, kb.review_interval_days)
+        )
     item.updated_by = uuid.UUID(current_user["user_id"])
     item.updated_at = datetime.utcnow()
     await db.flush()
@@ -1536,6 +2391,7 @@ async def upload_documents_batch(
     kb_id: uuid.UUID,
     files: list[UploadFile] = File(...),
     classification: str | None = Form(None, description="密级 public/internal/confidential/secret；为空时取 KB.default_classification"),
+    owner_group_id: str | None = Form(None, description="M8 维护责任人组 id（机密/绝密必填，作用于本批次全部文件）"),
     auto_approve: bool = Form(False, description="批量上传跳过自动建审批，用户可后续统一提交审批"),
     effective_at: str | None = Form(None, description="P0-02 生效时间（ISO 8601，UTC），可选，作用于本批次全部文件"),
     expire_at: str | None = Form(None, description="P0-02 失效时间（ISO 8601，UTC），可选，作用于本批次全部文件"),
@@ -1575,6 +2431,20 @@ async def upload_documents_batch(
     _classification = classification or kb.default_classification or "internal"
     if _classification not in ("public", "internal", "confidential", "secret"):
         raise HTTPException(status_code=400, detail="无效的密级取值")
+    # M1: 条目密级不得超过 KB 密级上限
+    _assert_classification_within_limit(kb, _classification)
+    # M8: 密级条目必须指定维护责任人组（本批次全部文件共用）
+    _owner_group_uuid = None
+    if owner_group_id:
+        try:
+            _owner_group_uuid = uuid.UUID(owner_group_id)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="owner_group_id 格式无效")
+    if _owner_group_uuid is not None:
+        _grp = await db.execute(select(KnowledgeGroup.id).where(KnowledgeGroup.id == _owner_group_uuid))
+        if _grp.scalar_one_or_none() is None:
+            raise HTTPException(status_code=400, detail="维护责任人组不存在")
+    _assert_owner_group_required(_classification, _owner_group_uuid)
 
     # 批量预查 ApprovalWorkflow（auto_approve=False 时才需要）
     workflow = None
@@ -1663,6 +2533,20 @@ async def upload_documents_batch(
             existing_item.classification = _classification
             existing_item.updated_by = uuid.UUID(current_user["user_id"])
             existing_item.updated_at = datetime.utcnow()
+            # M8: 覆盖上传——密级条目必须已有/新指定维护责任人组
+            if _classification in ("confidential", "secret") and (_owner_group_uuid or existing_item.owner_group_id) is None:
+                results.append({
+                    "filename": file.filename,
+                    "status": "error",
+                    "error": "机密/绝密条目必须指定维护责任人组（owner_group_id）",
+                })
+                continue
+            if _owner_group_uuid is not None:
+                existing_item.owner_group_id = _owner_group_uuid
+            if _classification in ("confidential", "secret"):
+                existing_item.next_review_at = datetime.utcnow() + timedelta(
+                    days=_effective_review_interval_days(existing_item.review_interval_days, kb.review_interval_days)
+                )
             # P0-02: 同名覆盖（新版本）继承原效期；本批次显式指定时以新值覆盖
             if effective_at is not None:
                 existing_item.effective_at = _normalize_utc_naive(effective_at)
@@ -1702,6 +2586,11 @@ async def upload_documents_batch(
                 await f.write(content_bytes)
 
             _filename_no_ext = os.path.splitext(file.filename)[0] if file.filename else file.filename
+            _next_review_at = None
+            if _classification in ("confidential", "secret"):
+                _next_review_at = datetime.utcnow() + timedelta(
+                    days=_effective_review_interval_days(None, kb.review_interval_days)
+                )
             item = KnowledgeItem(
                 id=item_id,
                 kb_id=kb_id,
@@ -1715,6 +2604,9 @@ async def upload_documents_batch(
                 # P0-02: 批量上传同样支持设置生效/失效时间（UTC）
                 effective_at=_normalize_utc_naive(effective_at),
                 expire_at=_normalize_utc_naive(expire_at),
+                # M8: 维护责任人组 + 首次复核时间
+                owner_group_id=_owner_group_uuid,
+                next_review_at=_next_review_at,
                 created_by=uuid.UUID(current_user["user_id"]),
                 status="pending",
             )
@@ -1854,6 +2746,71 @@ async def get_upload_status(
 
 # ==================== 问答对 ====================
 
+# ==================== 权限隔离强化：QA 对权限辅助 ====================
+
+async def _can_view_item_content(
+    db: AsyncSession,
+    kb_id: uuid.UUID,
+    classification: str,
+    current_user: dict,
+    kb_allow_confidential_preview: bool | None = None,
+    kb_allow_secret_preview: bool | None = None,
+) -> bool:
+    """条目全文 / QA 对内容可见性（与列表 content 脱敏语义一致）
+
+    - 全局 admin / super_admin 全量可见
+    - public / internal 同租户可见（调用方已做租户过滤）
+    - confidential / secret：kb_admin 直访；其他成员需 KB 密级直访策略（allow_*_preview）
+    - 可传入已 JOIN 出的策略值避免重复查 KB
+    """
+    if current_user.get("role") in _GLOBAL_ADMIN_ROLES:
+        return True
+    if classification in ("public", "internal"):
+        return True
+    member = await _check_kb_member(db, kb_id, current_user)
+    if member is None:
+        return False
+    if member.role == "kb_admin":
+        return True
+    if kb_allow_confidential_preview is None or kb_allow_secret_preview is None:
+        kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
+        kb = kb_result.scalar_one_or_none()
+        if kb is None:
+            return False
+        kb_allow_confidential_preview = kb.allow_confidential_preview
+        kb_allow_secret_preview = kb.allow_secret_preview
+    if classification == "confidential":
+        return bool(kb_allow_confidential_preview)
+    return bool(kb_allow_secret_preview)
+
+
+async def _can_modify_qa_pair(
+    db: AsyncSession, qa: QAPair, item: KnowledgeItem, current_user: dict
+) -> bool:
+    """QA 对编辑/删除权限（权限隔离强化）
+
+    - 全局 admin / super_admin 放行
+    - KB 成员 kb_editor / kb_admin 放行
+    - submitter 对 pending 审批流中的自有 QA（pending_review 状态）放行
+    """
+    if current_user.get("role") in _GLOBAL_ADMIN_ROLES:
+        return True
+    member = await _check_kb_member(db, item.kb_id, current_user)
+    if member is not None and member.role in ("kb_admin", "kb_editor"):
+        return True
+    # submitter 对 pending 状态自有 QA：审批流未结束前可自行修正/撤回
+    if qa.status == "pending_review" and qa.approval_request_id is not None:
+        req_result = await db.execute(
+            select(ApprovalRequest.id).where(
+                ApprovalRequest.id == qa.approval_request_id,
+                ApprovalRequest.status == "pending",
+                ApprovalRequest.submitter_id == uuid.UUID(current_user["user_id"]),
+            ).limit(1)
+        )
+        return req_result.scalar_one_or_none() is not None
+    return False
+
+
 @router.get("/qa-pairs", response_model=ApiResponse)
 async def list_qa_pairs(
     knowledge_id: uuid.UUID | None = None,
@@ -1875,7 +2832,13 @@ async def list_qa_pairs(
         f"max_quality_score={max_quality_score}, sort={sort}, page={page}, page_size={page_size}, "
         f"user={current_user.get('user_id')}, role={current_user.get('role')}"
     )
-    query = select(QAPair).join(
+    query = select(
+        QAPair,
+        KnowledgeItem.kb_id.label("item_kb_id"),
+        KnowledgeItem.classification.label("item_classification"),
+        KnowledgeBase.allow_confidential_preview.label("kb_allow_confidential_preview"),
+        KnowledgeBase.allow_secret_preview.label("kb_allow_secret_preview"),
+    ).join(
         KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
     ).join(
         KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
@@ -1922,16 +2885,34 @@ async def list_qa_pairs(
     elif sort == "ask_count_desc":
         order = QAPair.ask_count.desc()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(order))
-    pairs = result.scalars().all()
+    rows = result.all()
+
+    # 权限隔离强化：confidential/secret 条目的 QA 对内容仅对具备权限的用户可见，
+    # 无权限用户 question/answer 置空 + permission_denied=True（admin/super_admin 全量可见）
+    items = []
+    for qa, item_kb_id, item_cls, kb_allow_conf, kb_allow_sec in rows:
+        d = QAPairResponse.model_validate(qa).model_dump(mode="json")
+        if not await _can_view_item_content(
+            db,
+            item_kb_id,
+            item_cls or "internal",
+            current_user,
+            kb_allow_confidential_preview=kb_allow_conf,
+            kb_allow_secret_preview=kb_allow_sec,
+        ):
+            d["question"] = ""
+            d["answer"] = ""
+            d["permission_denied"] = True
+        items.append(d)
 
     logger.info(
-        f"[QA列表] 查询完成: total={total}, 返回条数={len(pairs)}, "
-        f"page={page}, page_size={page_size}, sort={sort}, "
-        f"状态分布={ {s: sum(1 for p in pairs if p.status == s) for s in set(p.status for p in pairs)} }"
+        f"[QA列表] 查询完成: total={total}, 返回条数={len(rows)}, "
+        f"page={page}, page_size={page_size}, "
+        f"状态分布={ {s: sum(1 for r in rows if r[0].status == s) for s in set(r[0].status for r in rows)} }"
     )
 
     return ApiResponse(data={
-        "items": [QAPairResponse.model_validate(p).model_dump(mode="json") for p in pairs],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -1956,6 +2937,8 @@ async def generate_qa_pairs(
     if not kb:
         raise HTTPException(status_code=404, detail="知识条目不存在")
     _check_tenant_access(kb.tenant_id, current_user)
+    # M1: 条目密级不得超过 KB 密级上限（QA 对密级继承自条目）
+    _assert_classification_within_limit(kb, item.classification or "internal")
 
     if not item.content:
         raise HTTPException(status_code=400, detail="知识条目内容为空")
@@ -2034,6 +3017,8 @@ async def create_qa_pair(
     if not kb:
         raise HTTPException(status_code=404, detail="知识条目不存在")
     _check_tenant_access(kb.tenant_id, current_user)
+    # M1: 条目密级不得超过 KB 密级上限（QA 对密级继承自条目）
+    _assert_classification_within_limit(kb, item.classification or "internal")
 
     # Phase D: 获取或创建 qa_pairs 类型的 ApprovalRequest
     approval_req = await _get_or_create_qa_approval_request(
@@ -2081,6 +3066,8 @@ async def batch_import_qa_pairs(
     if not kb:
         raise HTTPException(status_code=404, detail="知识条目不存在")
     _check_tenant_access(kb.tenant_id, current_user)
+    # M1: 条目密级不得超过 KB 密级上限（QA 对密级继承自条目）
+    _assert_classification_within_limit(kb, item.classification or "internal")
 
     # Phase D: 获取或创建 qa_pairs 类型的 ApprovalRequest
     approval_req = await _get_or_create_qa_approval_request(
@@ -2230,6 +3217,8 @@ async def batch_upload_qa_pairs(
         logger.warning(f"[QA Excel导入] 知识库不存在: kb_id={item.kb_id}")
         raise HTTPException(status_code=404, detail="知识条目不存在")
     _check_tenant_access(kb.tenant_id, current_user)
+    # M1: 条目密级不得超过 KB 密级上限（QA 对密级继承自条目）
+    _assert_classification_within_limit(kb, item.classification or "internal")
     logger.info(f"[QA Excel导入] 知识条目校验通过: item_title='{item.title}', kb_name='{kb.name}', knowledge_id={kid}")
 
     # 解析 Excel
@@ -2472,6 +3461,10 @@ async def update_qa_pair(
         raise HTTPException(status_code=404, detail="问答对不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
+    # 权限隔离强化：编辑问答对需 KB kb_editor/kb_admin，或 submitter 对 pending 审批流中的自有 QA
+    if not await _can_modify_qa_pair(db, qa, item, current_user):
+        raise HTTPException(status_code=403, detail="无权限编辑该问答对")
+
     if data.question is not None:
         qa.question = data.question
     if data.answer is not None:
@@ -2522,6 +3515,10 @@ async def delete_qa_pair(
         raise HTTPException(status_code=404, detail="问答对不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
+    # 权限隔离强化：删除问答对需 KB kb_editor/kb_admin，或 submitter 对 pending 审批流中的自有 QA
+    if not await _can_modify_qa_pair(db, qa, item, current_user):
+        raise HTTPException(status_code=403, detail="无权限删除该问答对")
+
     # 已审批通过的 QA 对删除需走审批流程（仅删除 QA 对本身，不删除关联知识条目）
     if qa.status == "approved":
         # 同一知识条目下若已有 pending 的 qa_deletion 审批请求则复用，否则创建新的
@@ -2566,6 +3563,15 @@ async def batch_delete_qa_pairs(
     pairs = result.scalars().all()
     deleted_count = 0
     pending_deletion_count = 0
+    # 权限隔离强化：批量删除仅对具备编辑/删除权限的 QA 对生效（KB kb_editor/kb_admin 或 pending 自有）
+    authorized_pairs = []
+    for p in pairs:
+        p_item = (await db.execute(
+            select(KnowledgeItem).where(KnowledgeItem.id == p.knowledge_id)
+        )).scalar_one_or_none()
+        if p_item is not None and await _can_modify_qa_pair(db, p, p_item, current_user):
+            authorized_pairs.append(p)
+    pairs = authorized_pairs
     # 已审批通过的 QA 对删除需走审批流程；非已审批的直接删除
     # 仅删除 QA 对本身，不删除关联的知识条目
     approved_pairs = [p for p in pairs if p.status == "approved"]
@@ -2660,15 +3666,32 @@ async def search_qa_pairs(
     elif sort == "created_desc":
         order = QAPair.created_at.desc()
     result = await db.execute(query.offset((page - 1) * page_size).limit(page_size).order_by(order))
-    pairs = result.scalars().all()
+    rows = result.all()
+
+    # 权限隔离强化：confidential/secret 条目的 QA 对内容仅对具备权限的用户可见（与列表语义一致）
+    items = []
+    for qa, item_kb_id, item_cls, kb_allow_conf, kb_allow_sec in rows:
+        d = QAPairResponse.model_validate(qa).model_dump(mode="json")
+        if not await _can_view_item_content(
+            db,
+            item_kb_id,
+            item_cls or "internal",
+            current_user,
+            kb_allow_confidential_preview=kb_allow_conf,
+            kb_allow_secret_preview=kb_allow_sec,
+        ):
+            d["question"] = ""
+            d["answer"] = ""
+            d["permission_denied"] = True
+        items.append(d)
 
     logger.info(
-        f"[QA搜索] 查询完成: keyword='{keyword}', total={total}, 返回条数={len(pairs)}, sort={sort}, "
-        f"状态分布={ {s: sum(1 for p in pairs if p.status == s) for s in set(p.status for p in pairs)} }"
+        f"[QA搜索] 查询完成: keyword='{keyword}', total={total}, 返回条数={len(rows)}, sort={sort}, "
+        f"状态分布={ {s: sum(1 for r in rows if r[0].status == s) for s in set(r[0].status for r in rows)} }"
     )
 
     return ApiResponse(data={
-        "items": [QAPairResponse.model_validate(p).model_dump(mode="json") for p in pairs],
+        "items": items,
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -2804,6 +3827,8 @@ async def search_knowledge(
         item = row[0]
         kb_name = row.kb_name
         item_dict = KnowledgeItemResponse.model_validate(item).model_dump(mode="json")
+        # M8: 复核状态从 extra_meta 读取
+        item_dict["needs_review"] = bool((item.extra_meta or {}).get("needs_review"))
         item_dict["kb_name"] = kb_name
         items.append(item_dict)
 
@@ -2881,6 +3906,25 @@ async def add_kb_member(
     )
     db.add(member)
     await db.flush()
+    # M7: 成员新增埋点（role 变更 / granted_by）
+    from app.services.audit_classification import audit_classification_event
+    await audit_classification_event(
+        action="member_change",
+        user_id=current_user.get("user_id"),
+        tenant_id=kb.tenant_id,
+        resource_type="knowledge_base_member",
+        resource_id=member.id,
+        detail={
+            "kb_id": str(kb_id),
+            "member_user_id": str(data.user_id),
+            "change": "add",
+            "role": data.role,
+            "granted_by": current_user.get("user_id"),
+        },
+    )
+    # M6: 新成员入库后失效其 KB 访问缓存，使其立即获得检索权限
+    from app.services.permission_cache import invalidate_user_kb_access
+    await invalidate_user_kb_access(data.user_id)
     return ApiResponse(message="成员添加成功", data={"id": str(member.id)})
 
 
@@ -2905,6 +3949,9 @@ async def update_kb_member(
         raise HTTPException(status_code=404, detail="成员不存在")
     member.role = data.role
     await db.flush()
+    # M6: 成员角色变更后失效其 KB 访问缓存（角色参与检索权限指纹）
+    from app.services.permission_cache import invalidate_user_kb_access
+    await invalidate_user_kb_access(user_id)
     return ApiResponse(message="成员角色更新成功")
 
 
@@ -2916,7 +3963,7 @@ async def delete_kb_member(
     db: AsyncSession = Depends(get_db),
 ):
     """移除 KB 成员（kb_admin / super_admin / admin）"""
-    await _check_kb_admin(db, kb_id, current_user)
+    kb = await _check_kb_admin(db, kb_id, current_user)
     # 防止自删：若 KB 创建者是该 user，禁止移除
     kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
     kb = kb_result.scalar_one_or_none()
@@ -2931,8 +3978,29 @@ async def delete_kb_member(
     member = result.scalar_one_or_none()
     if not member:
         raise HTTPException(status_code=404, detail="成员不存在")
+    member_role = member.role
     await db.delete(member)
     await db.flush()
+    # M7: 成员移除埋点（role 变更 / granted_by）
+    from app.services.audit_classification import audit_classification_event
+    await audit_classification_event(
+        action="member_change",
+        user_id=current_user.get("user_id"),
+        tenant_id=kb.tenant_id,
+        resource_type="knowledge_base_member",
+        resource_id=member.id,
+        detail={
+            "kb_id": str(kb_id),
+            "member_user_id": str(user_id),
+            "change": "remove",
+            "old_role": member_role,
+            "granted_by": current_user.get("user_id"),
+        },
+    )
+    # M6: 成员移除后失效其 KB 访问缓存，并吊销该成员在本 KB 下全部 active 访问令牌
+    from app.services.permission_cache import invalidate_user_kb_access, revoke_kb_member_tokens
+    await revoke_kb_member_tokens(db, kb_id, user_id)
+    await invalidate_user_kb_access(user_id)
     return ApiResponse(message="成员已移除")
 
 
@@ -2966,9 +4034,11 @@ async def request_document_access(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """发起文档访问审批
-    - body: {access_type: 'preview'|'download'}
-    - 若已有有效令牌：直接返回 token 信息
+    """发起文档访问/编辑授权审批
+    - body: {access_type: 'preview'|'download'|'edit', reason?, duration_days?}
+    - edit：审批通过后写成员授权（kb_editor + expires_at=now+duration_days，见 approval.py），
+      非令牌；reason 必填，duration_days 默认取全局 EDIT_GRANT_DAYS。
+    - 若已有有效令牌（preview/download）：直接返回 token 信息
     - 若已有 pending 审批：返回已有 request_id
     - 否则创建 ApprovalRequest(request_type='document_access')
     """
@@ -2984,7 +4054,16 @@ async def request_document_access(
 
     user_uuid = uuid.UUID(current_user["user_id"])
 
-    # 1) 已有有效令牌
+    # M8: edit 授权参数归一化——原因必填，时长默认取全局 EDIT_GRANT_DAYS
+    from app.core.config import settings as _m8_s
+    _duration_days = data.duration_days
+    if data.access_type == "edit":
+        if not (data.reason or "").strip():
+            raise HTTPException(status_code=400, detail="申请编辑授权必须填写申请原因")
+        if _duration_days is None:
+            _duration_days = int(getattr(_m8_s, "EDIT_GRANT_DAYS", 30))
+
+    # 1) 已有有效令牌（仅 preview/download 存在令牌路径）
     existing_token = await _get_active_access_token(db, item.id, user_uuid, data.access_type)
     if existing_token:
         return ApiResponse(
@@ -2996,20 +4075,20 @@ async def request_document_access(
             },
         )
 
-    # 2) 已有 pending 审批
+    # 2) 已有 pending / partially_approved（双人复核中间态）审批
     existing_req_result = await db.execute(
         select(ApprovalRequest).where(
             ApprovalRequest.knowledge_id == item.id,
             ApprovalRequest.submitter_id == user_uuid,
             ApprovalRequest.request_type == "document_access",
-            ApprovalRequest.status == "pending",
+            ApprovalRequest.status.in_(["pending", "partially_approved"]),
         ).limit(1)
     )
     existing_req = existing_req_result.scalar_one_or_none()
     if existing_req:
         return ApiResponse(
             message="已有待审批的访问申请",
-            data={"has_token": False, "request_id": str(existing_req.id), "status": "pending"},
+            data={"has_token": False, "request_id": str(existing_req.id), "status": existing_req.status},
         )
 
     # 3) 创建新的 document_access 审批
@@ -3020,14 +4099,23 @@ async def request_document_access(
     if not workflow:
         raise HTTPException(status_code=500, detail="未配置审批工作流")
 
-    # 当前处理人 = KB 的第一个 kb_admin
-    admin_member_result = await db.execute(
-        select(KnowledgeBaseMember).where(
-            KnowledgeBaseMember.kb_id == kb.id,
-            KnowledgeBaseMember.role == "kb_admin",
-        ).order_by(KnowledgeBaseMember.granted_at.asc()).limit(1)
-    )
-    admin_member = admin_member_result.scalar_one_or_none()
+    # M2: 按 KB 审批策略解析审批人（排除申请人）；secret 走双人复核
+    # M8: Owner ≠ 审批人——edit 申请排除该条目维护责任人组成员
+    _exclude = None
+    if data.access_type == "edit" and item.owner_group_id:
+        _owner_ids = (await db.execute(
+            select(KnowledgeGroupMember.user_id).where(
+                KnowledgeGroupMember.group_id == item.owner_group_id
+            )
+        )).scalars().all()
+        _exclude = set(_owner_ids)
+    approvers = await _resolve_document_approvers(db, kb, user_uuid, exclude_user_ids=_exclude)
+    required_approvals = 1
+    if classification == "secret":
+        required_approvals = max(1, kb.secret_required_approvals or 2)
+    # 双人复核（required>1）且审批人不足 → 409
+    if required_approvals > 1 and len(approvers) < required_approvals:
+        raise HTTPException(status_code=409, detail="审批人不足，无法发起绝密访问审批")
 
     approval_req = ApprovalRequest(
         workflow_id=workflow.id,
@@ -3036,18 +4124,38 @@ async def request_document_access(
         status="pending",
         current_step=1,
         request_type="document_access",
-        current_assignee_id=admin_member.user_id if admin_member else None,
+        # M2: 双人复核字段——所需复核人数 + 已复核人（初始为空）
+        required_approvals=required_approvals,
+        approved_by_ids=[],
+        current_assignee_id=approvers[0].id if approvers else None,
         auto_check_result={
             "access_type": data.access_type,
             "classification": classification,
             "item_title": item.title,
+            # M8: edit 授权参数（审批通过后写成员授权使用）
+            "reason": data.reason,
+            "duration_days": _duration_days,
         },
     )
     db.add(approval_req)
     await db.flush()
+    # M2: 全部审批人写入 approval_assignees——第二人（非 current_assignee）可继续复核，
+    # 且 pending 列表的 assignees 过滤可命中第二人
+    for u in approvers:
+        db.add(ApprovalAssignee(request_id=approval_req.id, step=1, user_id=u.id))
     return ApiResponse(
         message="访问审批已发起",
-        data={"has_token": False, "request_id": str(approval_req.id), "status": "pending"},
+        data={
+            "has_token": False,
+            "request_id": str(approval_req.id),
+            "status": "pending",
+            "required_approvals": required_approvals,
+            "approvers": [str(u.id) for u in approvers],
+            # M8: edit 授权参数回显（审批列表/详情展示用）
+            "access_type": data.access_type,
+            "reason": data.reason,
+            "duration_days": _duration_days,
+        },
     )
 
 
@@ -3058,11 +4166,15 @@ async def get_document_access_status(
     db: AsyncSession = Depends(get_db),
 ):
     """查询当前用户对该条目的访问状态（含令牌/审批进度）"""
+    from app.core.config import settings as _access_settings
     item = await _get_item_with_tenant_check(item_id, current_user, db)
     classification = item.classification or "internal"
     if classification in ("public", "internal"):
         return ApiResponse(data={
             "classification": classification,
+            # M4: DLP 水印开关/绝密下载开关运行时下发（前端据此叠加水印/禁用下载）
+            "watermark_enabled": _access_settings.WATERMARK_ENABLED,
+            "secret_allow_download": _access_settings.SECRET_ALLOW_DOWNLOAD,
             "preview": {"allowed": True},
             "download": {"allowed": True},
         })
@@ -3092,9 +4204,285 @@ async def get_document_access_status(
 
     return ApiResponse(data={
         "classification": classification,
+        # M4: DLP 水印开关/绝密下载开关运行时下发（前端据此叠加水印/禁用下载）
+        "watermark_enabled": _access_settings.WATERMARK_ENABLED,
+        "secret_allow_download": _access_settings.SECRET_ALLOW_DOWNLOAD,
         "preview": await _status_for("preview"),
         "download": await _status_for("download"),
     })
+
+
+# ==================== M8：维护责任人组（责任岗）API ====================
+
+def _group_to_dict(group: KnowledgeGroup, members: list) -> dict:
+    """责任岗序列化（含成员列表，供列表/详情展示）"""
+    return {
+        "id": str(group.id),
+        "name": group.name,
+        "description": group.description,
+        "parent_group_id": str(group.parent_group_id) if group.parent_group_id else None,
+        "created_at": to_utc_iso(group.created_at),
+        "member_count": len(members),
+        "members": [
+            {
+                "user_id": str(m.user_id),
+                "username": m.username,
+                "display_name": m.display_name,
+            }
+            for m in members
+        ],
+    }
+
+
+@router.get("/groups", response_model=ApiResponse)
+async def list_knowledge_groups(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """M8: 责任岗列表（含成员）——super_admin / kb_admin 可管理，其他角色可查看"""
+    query = select(KnowledgeGroup).order_by(KnowledgeGroup.created_at.asc())
+    groups = (await db.execute(query)).scalars().all()
+    if not groups:
+        return ApiResponse(data={"items": []})
+
+    group_ids = [g.id for g in groups]
+    member_result = await db.execute(
+        select(KnowledgeGroupMember, User.username, User.display_name)
+        .outerjoin(User, User.id == KnowledgeGroupMember.user_id)
+        .where(KnowledgeGroupMember.group_id.in_(group_ids))
+    )
+    members_by_group: dict = {}
+    for gm, username, display_name in member_result.all():
+        gm.username = username
+        gm.display_name = display_name
+        members_by_group.setdefault(str(gm.group_id), []).append(gm)
+
+    data = []
+    for g in groups:
+        members = members_by_group.get(str(g.id), [])
+        data.append(_group_to_dict(g, members))
+    return ApiResponse(data={"items": data, "total": len(data)})
+
+
+@router.post("/groups", response_model=ApiResponse)
+async def create_knowledge_group(
+    data: KnowledgeGroupCreate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """M8: 创建责任岗——super_admin / kb_admin 可管理"""
+    if current_user.get("role") not in ("super_admin", "admin", "kb_admin"):
+        # kb_admin 需属于某知识库管理员（无 kb 上下文，放宽为全局 admin 或 super_admin）
+        raise HTTPException(status_code=403, detail="仅 super_admin / 全局 admin 可创建责任岗")
+    if data.parent_group_id is not None:
+        _parent = await db.execute(select(KnowledgeGroup.id).where(KnowledgeGroup.id == data.parent_group_id))
+        if _parent.scalar_one_or_none() is None:
+            raise HTTPException(status_code=400, detail="父责任岗不存在")
+    group = KnowledgeGroup(
+        name=data.name,
+        description=data.description,
+        parent_group_id=data.parent_group_id,
+    )
+    db.add(group)
+    await db.flush()
+    # 成员批量写入（去重，忽略不存在的用户）
+    valid_ids: list = []
+    if data.member_ids:
+        _u = await db.execute(
+            select(User.id).where(User.id.in_(list(dict.fromkeys(data.member_ids))))
+        )
+        valid_ids = [r[0] for r in _u.all()]
+    for uid in valid_ids:
+        db.add(KnowledgeGroupMember(group_id=group.id, user_id=uid))
+    await db.flush()
+    members = []
+    if valid_ids:
+        _u = await db.execute(
+            select(User.id, User.username, User.display_name).where(User.id.in_(valid_ids))
+        )
+        for uid, uname, dname in _u.all():
+            _m = KnowledgeGroupMember(group_id=group.id, user_id=uid)
+            _m.username = uname
+            _m.display_name = dname
+            members.append(_m)
+    return ApiResponse(
+        message="责任岗创建成功",
+        data=_group_to_dict(group, members),
+    )
+
+
+@router.put("/groups/{group_id}", response_model=ApiResponse)
+async def update_knowledge_group(
+    group_id: uuid.UUID,
+    data: KnowledgeGroupUpdate,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """M8: 更新责任岗（名称/描述/父组/成员全量重设）——super_admin / kb_admin 可管理"""
+    if current_user.get("role") not in ("super_admin", "admin", "kb_admin"):
+        raise HTTPException(status_code=403, detail="仅 super_admin / 全局 admin 可更新责任岗")
+    group = (await db.execute(select(KnowledgeGroup).where(KnowledgeGroup.id == group_id))).scalar_one_or_none()
+    if not group:
+        raise HTTPException(status_code=404, detail="责任岗不存在")
+
+    if data.name is not None:
+        group.name = data.name
+    if data.description is not None:
+        group.description = data.description
+    if data.parent_group_id is not None:
+        if data.parent_group_id == group.id:
+            raise HTTPException(status_code=400, detail="父责任岗不能是自身")
+        _parent = await db.execute(
+            select(KnowledgeGroup.id).where(KnowledgeGroup.id == data.parent_group_id)
+        )
+        if _parent.scalar_one_or_none() is None:
+            raise HTTPException(status_code=400, detail="父责任岗不存在")
+        group.parent_group_id = data.parent_group_id
+    # 成员全量重设（data.member_ids 非 None 时，忽略不存在的用户）
+    if data.member_ids is not None:
+        await db.execute(delete(KnowledgeGroupMember).where(KnowledgeGroupMember.group_id == group.id))
+        _valid = []
+        if data.member_ids:
+            _u = await db.execute(
+                select(User.id).where(User.id.in_(list(dict.fromkeys(data.member_ids))))
+            )
+            _valid = [r[0] for r in _u.all()]
+        for uid in _valid:
+            db.add(KnowledgeGroupMember(group_id=group.id, user_id=uid))
+    await db.flush()
+
+    member_result = await db.execute(
+        select(KnowledgeGroupMember, User.username, User.display_name)
+        .outerjoin(User, User.id == KnowledgeGroupMember.user_id)
+        .where(KnowledgeGroupMember.group_id == group.id)
+    )
+    members = []
+    for gm, username, display_name in member_result.all():
+        gm.username = username
+        gm.display_name = display_name
+        members.append(gm)
+    return ApiResponse(
+        message="责任岗更新成功",
+        data=_group_to_dict(group, members),
+    )
+
+
+@router.delete("/groups/{group_id}", response_model=ApiResponse)
+async def delete_knowledge_group(
+    group_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """M8: 删除责任岗——super_admin / kb_admin 可管理；被条目引用或存在子组时拒绝"""
+    if current_user.get("role") not in ("super_admin", "admin", "kb_admin"):
+        raise HTTPException(status_code=403, detail="仅 super_admin / 全局 admin 可删除责任岗")
+    group = (await db.execute(select(KnowledgeGroup).where(KnowledgeGroup.id == group_id))).scalar_one_or_none()
+    if not group:
+        raise HTTPException(status_code=404, detail="责任岗不存在")
+    # 被条目引用（owner_group_id）→ 拒绝
+    _ref = await db.execute(
+        select(KnowledgeItem.id).where(KnowledgeItem.owner_group_id == group_id).limit(1)
+    )
+    if _ref.scalar_one_or_none() is not None:
+        raise HTTPException(status_code=400, detail="该责任岗仍被知识条目引用，无法删除")
+    # 存在子组 → 拒绝（ondelete=RESTRICT 兜底）
+    _child = await db.execute(
+        select(KnowledgeGroup.id).where(KnowledgeGroup.parent_group_id == group_id).limit(1)
+    )
+    if _child.scalar_one_or_none() is not None:
+        raise HTTPException(status_code=400, detail="该责任岗存在子责任岗，无法删除")
+    await db.delete(group)
+    await db.flush()
+    return ApiResponse(message="责任岗已删除")
+
+
+# ==================== M8：条目复核端点 ====================
+
+async def _check_review_permission(
+    db: AsyncSession, item: KnowledgeItem, current_user: dict
+) -> None:
+    """M8: 复核权限——维护责任人组成员 / 该 KB kb_admin / 全局 admin 可执行复核"""
+    if current_user.get("role") in _GLOBAL_ADMIN_ROLES:
+        return
+    user_id = uuid.UUID(current_user["user_id"])
+    # 该 KB kb_admin
+    member = await _check_kb_member(db, item.kb_id, current_user)
+    if member is not None and member.role == "kb_admin":
+        return
+    # 维护责任人组成员
+    if await _is_owner_group_member(db, item.owner_group_id, user_id):
+        return
+    raise HTTPException(status_code=403, detail="仅维护责任人组成员或知识库管理员可执行复核")
+
+
+@router.post("/items/{item_id}/review", response_model=ApiResponse)
+async def review_knowledge_item(
+    item_id: uuid.UUID,
+    data: ItemReviewRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """M8: 条目复核——责任人对密级条目做定期复核
+
+    action:
+    - valid: 复核通过 → next_review_at = now + review_interval_days
+    - needs_update: 内容需更新 → extra_meta.needs_update=True（待编辑标记）
+    - classification_change: 密级需调整 → 走 M1 密级变更审批（target_classification）
+    """
+    item = await _get_item_with_tenant_check(item_id, current_user, db)
+    kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))).scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    await _check_review_permission(db, item, current_user)
+
+    meta = dict(item.extra_meta or {})
+    if data.action == "valid":
+        _interval = _effective_review_interval_days(item.review_interval_days, kb.review_interval_days)
+        item.next_review_at = datetime.utcnow() + timedelta(days=_interval)
+        # 复核通过：清除超期/待编辑标记
+        meta.pop("needs_review", None)
+        meta.pop("needs_update", None)
+        item.extra_meta = meta
+        msg = f"复核通过，下次复核时间已刷新（{_interval} 天后）"
+    elif data.action == "needs_update":
+        meta["needs_update"] = True
+        meta["needs_update_at"] = datetime.utcnow().isoformat()
+        item.extra_meta = meta
+        msg = "已标记为待编辑，请维护责任人更新内容"
+    else:  # classification_change
+        _target = data.target_classification
+        if _target not in ("public", "internal", "confidential", "secret"):
+            raise HTTPException(status_code=400, detail="无效的目标密级")
+        _old_cls = item.classification or "internal"
+        if _target == _old_cls:
+            raise HTTPException(status_code=400, detail="目标密级与当前密级相同，无需变更")
+        # M8: 目标为密级时必须已有责任岗（升级方向校验）
+        if cls_gt(_target, _old_cls):
+            _assert_owner_group_required(_target, item.owner_group_id)
+        # 走 M1 密级变更审批（降级复用 classification_downgrade 流）
+        approval_req = await _get_or_create_classification_downgrade_request(
+            item.id, current_user, db, _old_cls, _target
+        )
+        await db.flush()
+        return ApiResponse(
+            message="密级变更需走审批流程，已提交审批，审批通过后生效",
+            data={
+                "id": str(item.id),
+                "approval_request_id": str(approval_req.id),
+                "classification_change": True,
+                "from_classification": _old_cls,
+                "to_classification": _target,
+            },
+        )
+    await db.flush()
+    return ApiResponse(
+        message=msg,
+        data={
+            "id": str(item.id),
+            "next_review_at": to_utc_iso(item.next_review_at),
+            "needs_review": bool(meta.get("needs_review")),
+        },
+    )
 
 
 # ==================== 辅助函数 ====================

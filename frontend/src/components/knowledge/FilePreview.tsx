@@ -3,6 +3,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Spin, Alert, Image, Button, Space, Typography, message } from 'antd';
 import { Document, Page, pdfjs } from 'react-pdf';
 import { authApi, API_BASE, knowledgeApi } from '@/services/api';
+import { useAuthStore } from '@/stores';
 import { DocumentAccessStatus, CLASSIFICATION_LABELS } from '@/types';
 
 // Task 5.6: 配置 pdfjs worker（react-pdf v9 用 cdnjs）
@@ -10,15 +11,32 @@ pdfjs.GlobalWorkerOptions.workerSrc = `//cdnjs.cloudflare.com/ajax/libs/pdf.js/$
 
 const { Paragraph, Text } = Typography;
 
+// M4: DLP 水印开关——与后端 settings.WATERMARK_ENABLED 对齐（后端关闭时前端不再叠加）
+export const DLP_WATERMARK_ENABLED = true;
+
+// M4: 生成动态水印文本：`{user 显示名} {YYYY-MM-DD HH:mm} 密级:{classification}`
+export function buildWatermarkText(
+  userName: string,
+  classification: string,
+  now: Date = new Date(),
+): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  return `${userName} ${ts} 密级:${classification}`;
+}
+
 export interface FilePreviewProps {
   fileUrl: string;       // 如 "/api/v1/knowledge/items/{id}/file"
   fileType: string | null;
   fileName: string;
   content?: string | null;  // 不支持格式时降级显示
   itemId?: string;          // 模块 A：知识条目 ID，用于访问审批
+  classification?: string;  // M4: 条目密级（confidential/secret 时叠加水印；缺省回退访问状态接口返回值）
 }
 
-export default function FilePreview({ fileUrl, fileType, fileName, content, itemId }: FilePreviewProps) {
+export default function FilePreview({ fileUrl, fileType, fileName, content, itemId, classification }: FilePreviewProps) {
+  // M4: 当前登录用户（水印显示名来源）
+  const currentUser = useAuthStore((s) => s.user);
   // Task 5.3: 内部状态
   const [fileToken, setFileToken] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -287,13 +305,40 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
   // 归一化 file_type 用于分支判断
   const ft = (fileType || '').toLowerCase();
 
-  // Task 5.5: 分支渲染（按 file_type）
-  if (ft === 'png' || ft === 'jpg' || ft === 'jpeg' || ft === 'gif' || ft === 'webp') {
-    return <Image src={fullUrl} alt={fileName} preview={{}} />;
-  }
+  // M4: 动态水印——confidential/secret 且水印开关开启时叠加（显示名 + 时间 + 密级）
+  // 开关优先取访问状态接口运行时下发值（settings.WATERMARK_ENABLED），
+  // 接口未返回时回退前端常量 DLP_WATERMARK_ENABLED（默认开启，兼容旧后端）
+  const effectiveClassification = classification || accessStatus?.classification || '';
+  const watermarkEnabled = (accessStatus?.watermark_enabled ?? DLP_WATERMARK_ENABLED)
+    && (effectiveClassification === 'confidential' || effectiveClassification === 'secret');
+  const watermarkText = watermarkEnabled && currentUser
+    ? buildWatermarkText(currentUser.display_name || currentUser.username || '', effectiveClassification)
+    : '';
+  // 平铺斜向水印层（SVG data URI + background-repeat，覆盖整个预览区）
+  const watermarkLayer = watermarkText ? (
+    <div
+      aria-hidden
+      style={{
+        position: 'absolute',
+        inset: 0,
+        zIndex: 10,
+        pointerEvents: 'none',
+        overflow: 'hidden',
+        backgroundImage: `url("data:image/svg+xml;utf8,${encodeURIComponent(
+          `<svg xmlns="http://www.w3.org/2000/svg" width="360" height="240"><text x="180" y="120" fill="rgba(0,0,0,0.10)" font-size="16" font-family="sans-serif" text-anchor="middle" transform="rotate(-30 180 120)">${watermarkText}</text></svg>`,
+        )}")`,
+        backgroundRepeat: 'repeat',
+        backgroundSize: '360px 240px',
+      }}
+    />
+  ) : null;
 
-  if (ft === 'pdf') {
-    return (
+  // Task 5.5: 分支渲染（按 file_type）
+  let contentNode: React.ReactNode;
+  if (ft === 'png' || ft === 'jpg' || ft === 'jpeg' || ft === 'gif' || ft === 'webp') {
+    contentNode = <Image src={fullUrl} alt={fileName} preview={{}} />;
+  } else if (ft === 'pdf') {
+    contentNode = (
       <div>
         {pdfError && content && (
           <Alert
@@ -361,10 +406,8 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
         )}
       </div>
     );
-  }
-
-  if (ft === 'docx') {
-    return (
+  } else if (ft === 'docx') {
+    contentNode = (
       <div>
         {docxRendering && (
           <div style={{ textAlign: 'center', padding: 16 }}>
@@ -398,10 +441,8 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
         )}
       </div>
     );
-  }
-
-  if (ft === 'xlsx') {
-    return (
+  } else if (ft === 'xlsx') {
+    contentNode = (
       <div
         style={{
           overflow: 'auto',
@@ -413,12 +454,10 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
         dangerouslySetInnerHTML={{ __html: sheetHtml }}
       />
     );
-  }
-
-  if (ft === 'ppt' || ft === 'pptx') {
+  } else if (ft === 'ppt' || ft === 'pptx') {
     // 将解析后的文本按 ## Slide N 分隔为幻灯片卡片
     const slides = (content || '').split(/\n## Slide \d+/).filter((s: string) => s.trim());
-    return (
+    contentNode = (
       <div style={{ maxHeight: 600, overflow: 'auto', padding: '8px 4px' }}>
         {slides.length > 0 ? (
           slides.map((slideText: string, idx: number) => {
@@ -473,10 +512,8 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
         )}
       </div>
     );
-  }
-
-  if (ft === 'txt' || ft === 'csv' || ft === 'json') {
-    return (
+  } else if (ft === 'txt' || ft === 'csv' || ft === 'json') {
+    contentNode = (
       <pre
         style={{
           whiteSpace: 'pre-wrap',
@@ -493,17 +530,29 @@ export default function FilePreview({ fileUrl, fileType, fileName, content, item
         {textContent}
       </pre>
     );
+  } else {
+    // doc / xls / 其他：降级显示解析后文本
+    contentNode = (
+      <div style={{ maxHeight: 600, overflow: 'auto' }}>
+        <Alert
+          type="info"
+          message={`原文件预览暂不支持 ${ft || '此'} 格式，以下为解析后文本`}
+          style={{ marginBottom: 12 }}
+        />
+        <Paragraph style={{ whiteSpace: 'pre-wrap' }}>{content}</Paragraph>
+      </div>
+    );
   }
 
-  // doc / xls / 其他：降级显示解析后文本
+  // M4: 统一输出——水印层叠加在预览内容之上（confidential/secret），复制/右键 best-effort 拦截
   return (
-    <div style={{ maxHeight: 600, overflow: 'auto' }}>
-      <Alert
-        type="info"
-        message={`原文件预览暂不支持 ${ft || '此'} 格式，以下为解析后文本`}
-        style={{ marginBottom: 12 }}
-      />
-      <Paragraph style={{ whiteSpace: 'pre-wrap' }}>{content}</Paragraph>
+    <div
+      style={{ position: 'relative' }}
+      onCopy={watermarkEnabled ? (e) => e.preventDefault() : undefined}
+      onContextMenu={watermarkEnabled ? (e) => e.preventDefault() : undefined}
+    >
+      {watermarkLayer}
+      {contentNode}
     </div>
   );
 }

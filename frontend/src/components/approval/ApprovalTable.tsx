@@ -117,6 +117,9 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
     if (!currentUser) return false;
     // super_admin 始终可见操作按钮
     if (currentUser.role === 'super_admin') return true;
+    // M2 双人复核：partially_approved 请求后端已按审批人（approval_assignees）过滤，
+    // 能进入待审批列表的即为当前审批人（current_assignee_id 仍是第一人，不能据此拦截第二人）
+    if (record.status === 'partially_approved') return true;
     // 优先用 current_assignee_id 精确匹配当前用户 id
     if (record.current_assignee_id && currentUser.id) {
       return record.current_assignee_id === currentUser.id;

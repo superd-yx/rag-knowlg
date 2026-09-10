@@ -1,12 +1,19 @@
 'use client';
 import React, { useEffect, useState } from 'react';
-import { Form, Input, InputNumber, Button, message, Row, Col, Select, Switch } from 'antd';
+import { Form, Input, InputNumber, Button, message, Row, Col, Select, Switch, Tag } from 'antd';
 import {
   SettingOutlined, ClearOutlined, BugOutlined, FileTextOutlined,
-  HomeOutlined, HolderOutlined, DeleteOutlined,
+  HomeOutlined, HolderOutlined, DeleteOutlined, LockOutlined,
 } from '@ant-design/icons';
 import { opsApi, adminApi } from '@/services/api';
+import { useAuthStore } from '@/stores';
 import PromptConfigForm from './PromptConfigForm';
+
+// 仅 admin / super_admin 可配置（与后端写端点权限一致）
+function useCanConfig(): boolean {
+  const authUser = useAuthStore((s) => s.user);
+  return authUser?.role === 'super_admin' || authUser?.role === 'admin';
+}
 
 export default function ConfigPage() {
   const [activeKey, setActiveKey] = useState('home');
@@ -260,9 +267,20 @@ function HomePageConfigBlock() {
   );
 }
 
+// 非管理员只读提示
+function ReadonlyHint({ visible }: { visible: boolean }) {
+  if (!visible) return null;
+  return (
+    <div className="hq-auto-hint" style={{ marginBottom: 12, color: 'var(--text-tertiary, #8e8e9e)' }}>
+      <LockOutlined /> 当前账号只读，配置仅管理员（admin / super_admin）可修改
+    </div>
+  );
+}
+
 function MonitoringConfigForm() {
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
+  const isAdmin = useCanConfig();
 
   useEffect(() => {
     opsApi.getMonitoringConfig().then((res) => {
@@ -294,44 +312,45 @@ function MonitoringConfigForm() {
 
   return (
     <Form form={form} layout="vertical" style={{ maxWidth: 600 }}>
+      <ReadonlyHint visible={!isAdmin} />
       <Row gutter={16}>
         <Col span={12}>
           <Form.Item label="HighTTFT 阈值（秒）" name="ttft_threshold_sec">
-            <InputNumber min={1} max={60} step={0.5} style={{ width: '100%' }} />
+            <InputNumber min={1} max={60} step={0.5} style={{ width: '100%' }} disabled={!isAdmin} />
           </Form.Item>
         </Col>
         <Col span={12}>
           <Form.Item label="HighErrorRate 阈值（0~1）" name="error_rate_threshold">
-            <InputNumber min={0} max={1} step={0.01} style={{ width: '100%' }} />
+            <InputNumber min={0} max={1} step={0.01} style={{ width: '100%' }} disabled={!isAdmin} />
           </Form.Item>
         </Col>
       </Row>
       <Row gutter={16}>
         <Col span={12}>
           <Form.Item label="LowCacheHitRate 阈值（0~1）" name="cache_hit_rate_threshold">
-            <InputNumber min={0} max={1} step={0.01} style={{ width: '100%' }} />
+            <InputNumber min={0} max={1} step={0.01} style={{ width: '100%' }} disabled={!isAdmin} />
           </Form.Item>
         </Col>
         <Col span={12}>
           <Form.Item label="CeleryTaskBacklog 阈值" name="celery_backlog_threshold">
-            <InputNumber min={1} style={{ width: '100%' }} />
+            <InputNumber min={1} style={{ width: '100%' }} disabled={!isAdmin} />
           </Form.Item>
         </Col>
       </Row>
       <Row gutter={16}>
         <Col span={12}>
           <Form.Item label="HighDBConnections 阈值" name="db_connections_threshold">
-            <InputNumber min={1} style={{ width: '100%' }} />
+            <InputNumber min={1} style={{ width: '100%' }} disabled={!isAdmin} />
           </Form.Item>
         </Col>
         <Col span={12}>
           <Form.Item label="采集间隔（秒）" name="collect_interval_sec">
-            <InputNumber min={10} max={3600} style={{ width: '100%' }} />
+            <InputNumber min={10} max={3600} style={{ width: '100%' }} disabled={!isAdmin} />
           </Form.Item>
         </Col>
       </Row>
-      <Button type="primary" onClick={onSave} loading={loading}>保存</Button>
-      <Button style={{ marginLeft: 8 }} onClick={onTestAlert}>测试告警</Button>
+      <Button type="primary" onClick={onSave} loading={loading} disabled={!isAdmin}>保存</Button>
+      <Button style={{ marginLeft: 8 }} onClick={onTestAlert} disabled={!isAdmin}>测试告警</Button>
     </Form>
   );
 }
@@ -339,6 +358,7 @@ function MonitoringConfigForm() {
 function PipelineConfigForm() {
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
+  const isAdmin = useCanConfig();
 
   useEffect(() => {
     opsApi.getPipelineConfig().then((res) => {
@@ -361,19 +381,20 @@ function PipelineConfigForm() {
 
   return (
     <Form form={form} layout="vertical" style={{ maxWidth: 600 }}>
+      <ReadonlyHint visible={!isAdmin} />
       <Form.Item label="Docker Registry 地址" name="docker_registry">
-        <Input placeholder="如 registry.example.com/rag" />
+        <Input placeholder="如 registry.example.com/rag" disabled={!isAdmin} />
       </Form.Item>
       <Form.Item label="部署目标 SSH 主机" name="deploy_ssh_host">
-        <Input placeholder="如 prod-server.example.com" />
+        <Input placeholder="如 prod-server.example.com" disabled={!isAdmin} />
       </Form.Item>
       <Form.Item label="部署 SSH 用户" name="deploy_ssh_user">
-        <Input placeholder="如 deploy" />
+        <Input placeholder="如 deploy" disabled={!isAdmin} />
       </Form.Item>
       <Form.Item label="环境变量（JSON）" name="env_vars">
-        <Input.TextArea rows={4} placeholder='{"KEY":"value"}' />
+        <Input.TextArea rows={4} placeholder='{"KEY":"value"}' disabled={!isAdmin} />
       </Form.Item>
-      <Button type="primary" onClick={onSave} loading={loading}>保存</Button>
+      <Button type="primary" onClick={onSave} loading={loading} disabled={!isAdmin}>保存</Button>
     </Form>
   );
 }
@@ -381,6 +402,7 @@ function PipelineConfigForm() {
 function TestConfigForm() {
   const [form] = Form.useForm();
   const [loading, setLoading] = useState(false);
+  const isAdmin = useCanConfig();
 
   useEffect(() => {
     opsApi.getTestConfig().then((res) => {
@@ -403,16 +425,17 @@ function TestConfigForm() {
 
   return (
     <Form form={form} layout="vertical" style={{ maxWidth: 600 }}>
+      <ReadonlyHint visible={!isAdmin} />
       <Form.Item label="测试范围（逗号分隔：backend,frontend）" name="scope">
-        <Input placeholder="backend,frontend" />
+        <Input placeholder="backend,frontend" disabled={!isAdmin} />
       </Form.Item>
       <Form.Item label="并发数" name="concurrency">
-        <InputNumber min={1} max={10} style={{ width: '100%' }} />
+        <InputNumber min={1} max={10} style={{ width: '100%' }} disabled={!isAdmin} />
       </Form.Item>
       <Form.Item label="超时（秒）" name="timeout">
-        <InputNumber min={60} max={3600} style={{ width: '100%' }} />
+        <InputNumber min={60} max={3600} style={{ width: '100%' }} disabled={!isAdmin} />
       </Form.Item>
-      <Button type="primary" onClick={onSave} loading={loading}>保存</Button>
+      <Button type="primary" onClick={onSave} loading={loading} disabled={!isAdmin}>保存</Button>
     </Form>
   );
 }
@@ -493,6 +516,7 @@ function ConfigListBlock() {
             <tr>
               <th>配置项</th>
               <th>分类</th>
+              <th>作用域</th>
               <th>当前值</th>
               <th>修改人</th>
               <th>修改时间</th>
@@ -500,11 +524,18 @@ function ConfigListBlock() {
           </thead>
           <tbody>
             {items.length === 0 ? (
-              <tr><td colSpan={5} style={{ textAlign: 'center', color: 'var(--text-tertiary, #8e8e9e)', padding: 32 }}>暂无配置记录</td></tr>
+              <tr><td colSpan={6} style={{ textAlign: 'center', color: 'var(--text-tertiary, #8e8e9e)', padding: 32 }}>暂无配置记录</td></tr>
             ) : items.map((it) => (
               <tr key={it.id}>
                 <td className="font-medium">{it.key}</td>
                 <td><span className="tag tag-default">{it.category_label}</span></td>
+                <td>
+                  {it.scope === 'tenant' ? (
+                    <Tag color="blue">租户自定义</Tag>
+                  ) : (
+                    <Tag>全局默认</Tag>
+                  )}
+                </td>
                 <td className="font-mono text-sm" style={{ maxWidth: 320 }}>
                   {typeof it.value === 'object' ? JSON.stringify(it.value) : String(it.value ?? '-')}
                 </td>

@@ -120,6 +120,8 @@ class KnowledgeBaseCreate(BaseModel):
     embedding_model: str = "BGE-M3"
     # 模块 A：KB 创建时可指定默认密级
     default_classification: str | None = "internal"
+    # M1: 密级上限，默认取 default_classification（未显式指定时由后端填充）
+    max_classification: str | None = None
 
 
 class KnowledgeBaseUpdate(BaseModel):
@@ -130,6 +132,8 @@ class KnowledgeBaseUpdate(BaseModel):
     status: str | None = None
     # 模块 A：KB 策略开关，仅 kb_admin / super_admin 可修改
     default_classification: str | None = None
+    # M1: 密级上限，仅 kb_admin / super_admin 可修改；下调前须先处理更高密级条目
+    max_classification: str | None = None
     allow_confidential_preview: bool | None = None
     allow_confidential_download: bool | None = None
     allow_secret_preview: bool | None = None
@@ -146,12 +150,52 @@ class KnowledgeBaseResponse(UTCSchema):
     doc_count: int
     chunk_count: int
     default_classification: str = "internal"
+    # M1: 密级上限
+    max_classification: str = "internal"
     allow_confidential_preview: bool = False
     allow_confidential_download: bool = False
     allow_secret_preview: bool = False
     allow_secret_download: bool = False
+    # M2: 审批策略（双人复核）
+    approver_source: str = "kb_admins"
+    approver_group_id: UUID | None = None
+    secret_required_approvals: int = 2
+    # M8: 库级复核周期覆盖（天，可空）
+    review_interval_days: int | None = None
     created_by_name: str | None = None
     created_at: datetime
+
+
+# M8: 维护责任人组（责任岗）schema
+class KnowledgeGroupCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200, description="责任岗名称")
+    description: str | None = Field(default=None, max_length=1000)
+    parent_group_id: UUID | None = None
+    member_ids: list[UUID] = Field(default_factory=list, description="组成员 user_id 列表（可空，创建后单独管理）")
+
+
+class KnowledgeGroupUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=1000)
+    parent_group_id: UUID | None = None
+    member_ids: list[UUID] | None = Field(default=None, description="为空表示不修改成员；传列表则全量重设")
+
+
+class KnowledgeGroupResponse(UTCSchema):
+    id: UUID
+    name: str
+    description: str | None
+    parent_group_id: UUID | None
+    created_at: datetime
+    member_count: int = 0
+    members: list[dict] = Field(default_factory=list, description="[{user_id, username, display_name}]")
+
+
+class ItemReviewRequest(BaseModel):
+    """M8: 条目复核动作——valid(通过，刷新 next_review_at) / needs_update(标记待编辑) / classification_change(走密级变更审批)"""
+    action: str = Field(..., pattern="^(valid|needs_update|classification_change)$")
+    target_classification: str | None = Field(default=None, description="classification_change 时的目标密级")
+    comment: str | None = Field(default=None, max_length=500)
 
 
 class KnowledgeItemCreate(BaseModel):
@@ -166,6 +210,10 @@ class KnowledgeItemCreate(BaseModel):
     # P0-02: 知识生命周期（可选）：生效时间/失效时间，UTC；None 表示不限制
     effective_at: datetime | None = None
     expire_at: datetime | None = None
+    # M8: 维护责任人组（confidential/secret 密级条目必填，否则 400）
+    owner_group_id: UUID | None = None
+    # M8: 复核周期（天，可选）；为空时取 KB.review_interval_days → 全局 REVIEW_INTERVAL_DAYS
+    review_interval_days: int | None = Field(default=None, ge=1, le=3650)
 
 
 class KnowledgeItemUpdate(BaseModel):
@@ -179,6 +227,9 @@ class KnowledgeItemUpdate(BaseModel):
     # P0-02: 允许更新效期；显式传 null 表示清除限制
     effective_at: datetime | None = None
     expire_at: datetime | None = None
+    # M8: 责任岗 / 复核周期可更新（owner_group_id 变更需责任岗管理权限，复核周期由责任人配置）
+    owner_group_id: UUID | None = None
+    review_interval_days: int | None = Field(default=None, ge=1, le=3650)
 
 
 class KnowledgeItemResponse(UTCSchema):
@@ -196,6 +247,11 @@ class KnowledgeItemResponse(UTCSchema):
     # P0-02: 生命周期字段随列表/详情返回
     effective_at: datetime | None = None
     expire_at: datetime | None = None
+    # M8: 责任岗与复核状态（needs_review 标记供前端展示复核状态列）
+    owner_group_id: UUID | None = None
+    review_interval_days: int | None = None
+    next_review_at: datetime | None = None
+    needs_review: bool = False
     created_by_name: str | None = None
     updated_by_name: str | None = None
     approved_by_name: str | None = None
@@ -226,7 +282,14 @@ class KnowledgeBaseMemberResponse(UTCSchema):
 
 # 模块 A：文档访问审批请求 schema
 class DocumentAccessRequest(BaseModel):
-    access_type: str = Field(..., pattern="^(preview|download)$")
+    """模块 A/M8: 文档访问/编辑权限审批请求
+
+    access_type: preview(预览)/download(下载)/edit(编辑授权，审批通过后写成员 kb_editor + expires_at)
+    reason / duration_days 仅 edit 使用；duration_days 为空时取全局配置 EDIT_GRANT_DAYS。
+    """
+    access_type: str = Field(..., pattern="^(preview|download|edit)$")
+    reason: str | None = Field(default=None, max_length=500, description="申请原因（edit 必填）")
+    duration_days: int | None = Field(default=None, ge=1, le=365, description="授权时长（天，edit 使用）")
 
 
 class KnowledgeVersionResponse(UTCSchema):

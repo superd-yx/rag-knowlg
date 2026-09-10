@@ -27,6 +27,8 @@ export interface KnowledgeBase {
   chunk_count: number;
   // 模块 A：KB 级密级策略
   default_classification?: string;
+  // M1: 密级上限——库内条目密级不得超过该值
+  max_classification?: string;
   allow_confidential_preview?: boolean;
   allow_confidential_download?: boolean;
   allow_secret_preview?: boolean;
@@ -49,14 +51,32 @@ export interface KnowledgeItem {
   version: number;
   // 模块 A：条目密级 public/internal/confidential/secret
   classification?: string;
+  // 权限隔离：无权限用户的机密/绝密条目 content 为空 + permission_denied=true（后端 list 接口下发）
+  permission_denied?: boolean;
   // P0-02: 知识生命周期（生效/失效时间，UTC ISO 字符串，来自后端）
   effective_at?: string | null;
   expire_at?: string | null;
+  // M8: 维护责任人组与复核状态
+  owner_group_id?: string | null;
+  review_interval_days?: number | null;
+  next_review_at?: string | null;
+  needs_review?: boolean;
   created_by_name?: string;
   updated_by_name?: string;
   approved_by_name?: string;
   created_at: string;
   updated_at?: string;
+}
+
+// M8: 责任岗（维护责任人组）
+export interface KnowledgeGroup {
+  id: string;
+  name: string;
+  description?: string | null;
+  parent_group_id?: string | null;
+  created_at?: string;
+  member_count?: number;
+  members?: Array<{ user_id: string; username?: string; display_name?: string }>;
 }
 
 // 模块 A：密级类型与展示映射
@@ -116,6 +136,9 @@ export interface DocumentAccessToken {
 
 export interface DocumentAccessStatus {
   classification: string;
+  // M4: DLP 水印开关/绝密下载开关运行时下发（后端 settings 下发，前端据此叠加水印/禁用下载）
+  watermark_enabled?: boolean;
+  secret_allow_download?: boolean;
   preview: {
     allowed: boolean;
     has_token?: boolean;
@@ -323,9 +346,15 @@ export interface ApprovalRequest {
   request_type?: string;  // 'knowledge_item' | 'qa_pairs' | 'qa_deletion' | 'document_access' | 'knowledge_deletion'
   qa_count?: number;      // 关联 QA 对数量（仅 qa_pairs 类型）
   // 模块 A：document_access 类型字段
-  access_type?: 'preview' | 'download';
+  access_type?: 'preview' | 'download' | 'edit';
   doc_classification?: string;
   doc_item_title?: string;
+  // M8: edit 授权申请参数（时长/原因）
+  edit_reason?: string;
+  edit_duration_days?: number;
+  // M2: 双人复核（secret 文档访问）——所需复核人数 + 已复核人
+  required_approvals?: number;
+  approved_by_ids?: string[];
   // 批量分组
   batch_group?: string;
   // 超时配置

@@ -167,6 +167,20 @@ class Settings(BaseSettings):
     RAG_GRAPH_TOP_K: int = 5              # 知识图谱检索召回数
     RAG_ENABLE_MULTI_QUERY: bool = False  # [P2] 是否启用 Multi-query 检索（查询扩展+多路RRF融合，召回率+15-25%，但增加延迟）
 
+    # ===== M3: 绝密逻辑隔离（secret 级独立索引）=====
+    # 开启后 classification=="secret" 的条目写入独立 secret collection/index，
+    # 检索时仅具备 secret 直访资格的用户并行查询两套索引；关闭时行为完全回退单索引（默认）。
+    SECRET_PHYSICAL_ISOLATION: bool = False
+    MILVUS_COLLECTION_SECRET: str = "document_chunks_secret"
+    ES_INDEX_SECRET: str = "knowledge_chunks_secret"
+
+    # ===== M4: 防扩散 DLP =====
+    # 机密/绝密预览是否叠加动态水印（用户名 + 时间 + 密级），关闭后前端不再叠加
+    WATERMARK_ENABLED: bool = True
+    # 绝密条目是否允许下载；False（默认）时 secret 下载一律拒绝（仅允许预览），
+    # 即使 KB 策略 allow_secret_download 已开启也强制拦截
+    SECRET_ALLOW_DOWNLOAD: bool = False
+
     # 意图识别
     INTENT_USE_LLM_FALLBACK: bool = True  # 规则未命中时是否调 LLM 兜底分类（GPU 推理 ~180ms）
     INTENT_CACHE_TTL: int = 600           # 意图识别 LLM 结果 Redis 缓存 TTL（秒，默认 10 分钟）
@@ -222,6 +236,20 @@ class Settings(BaseSettings):
     SENSITIVE_DATA_FIELDS: list[str] = ["phone", "id_card", "email", "bank_card"]
     # 审计日志开关; 关闭后 audit_log 直接跳过
     AUDIT_LOG_ENABLED: bool = True
+    # M7: RAG 检索埋点（action=retrieve）采样率，1.0=全量，0~1 按比例随机采样
+    AUDIT_RETRIEVE_SAMPLE_RATE: float = 1.0
+
+    # ===== M10: 端到端生态对接（AD/通讯录同步、OA 审批回调）=====
+    # AD/通讯录成员同步开关；False 时 POST /api/v1/integrations/directory-sync 返回 403
+    DIRECTORY_SYNC_ENABLED: bool = False
+    # 通讯录同步令牌（X-Sync-Token 校验；为空视为未配置，端点返回 401）
+    SYNC_TOKEN: str = ""
+    # OA 审批回调令牌（X-OA-Token 校验；为空视为未配置，端点返回 401）
+    OA_CALLBACK_TOKEN: str = ""
+    # M5: 输出侧防护——会话 30min 内 secret 命中上限（超限后 secret 正文降级为审批提示）
+    COMBINATION_ATTACK_LIMIT: int = 10
+    # M5: 输出侧敏感重叠检测阈值（输出与 secret 片段 n-gram 重叠率 >= 此值即拦截）
+    OUTPUT_LEAK_SIMILARITY: float = 0.6
 
     # 文件上传
     MAX_UPLOAD_SIZE: int = 50 * 1024 * 1024  # 50MB
@@ -266,12 +294,37 @@ class Settings(BaseSettings):
     # true（默认）：新链路（版本/效期/密级/向量/图谱/审批联动 + 血缘）；
     # false：回退旧路径（parse_document_task → embed_chunks_task），旧实现保留可回滚。
     GOVERNANCE_ENABLE: bool = True
+    # M1: 密级上限校验——条目密级提升超过 KB 上限时，是否自动升级 KB 密级上限。
+    # true：自动把 kb.max_classification 升到新密级并落审计；false（默认）：直接拒绝写入。
+    AUTO_ESCALATE_KB: bool = False
     # 低置信度 QA/图谱确认项在确认通过后是否自动触发 QA 向量化
     GOVERNANCE_CONFIRM_TRIGGER_QA_EMBED: bool = True
     # 质量分低于该阈值视为低质量，publish 时自动进入审批复核
     GOVERNANCE_LOW_QUALITY_THRESHOLD: float = 0.6
     # 连接器定时同步扫描间隔（分钟，Celery beat 触发）
     CONNECTOR_SCHEDULE_CHECK_MINUTES: int = 1
+
+    # ===== M8: 权限申请扩展 + 维护责任人 =====
+    # owner 组成员默认具备该条目编辑权（False 时仅 kb_editor/kb_admin 可编辑）
+    OWNER_EDIT_BY_DEFAULT: bool = True
+    # edit 访问审批默认授权时长（天），request-access 未传 duration_days 时使用
+    EDIT_GRANT_DAYS: int = 30
+    # 密级条目默认复核周期（天）：条目/库未单独配置 review_interval_days 时使用
+    REVIEW_INTERVAL_DAYS: int = 90
+    # 复核到期动作：warn=仅提示（needs_review 标记）/ freeze=冻结密级访问（检索/访问按无权限处理）
+    REVIEW_OVERDUE_ACTION: str = "warn"
+    # 责任人来源：knowledge_groups（本任务落地）/ department（预留，后续复用组织架构表）
+    OWNER_SOURCE: str = "knowledge_groups"
+
+    # ===== M9: 智能分级与脱敏披露 =====
+    # 开启后上传/创建条目未显式指定密级时，由 classifier 输出建议密级
+    # （高置信度自动采用；低置信度返回提示强制人工确认密级）
+    AUTO_CLASSIFY_ENABLED: bool = False
+    # 脱敏披露适用密级起点：密级 >= 该值的无权限片段改为脱敏披露（masked）而非直接丢弃；
+    # 低于该值的密级（默认 confidential）仍维持「无权限直接丢弃」语义
+    MASK_LEVEL: str = "secret"
+    # 建议密级置信度阈值：confidence 低于该值标记 low_confidence，强制人工确认
+    CLASSIFY_MIN_CONFIDENCE: float = 0.5
 
     class Config:
         env_file = ".env"

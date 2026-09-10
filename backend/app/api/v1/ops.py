@@ -84,6 +84,70 @@ def _tenant_where(model, current_user: dict):
     return model.tenant_id == uuid.UUID(str(tid))
 
 
+# ==================== 配置中心租户隔离辅助（D 组：租户覆盖 + 全局默认回退） ====================
+
+def _config_tenant_scope(current_user: dict) -> uuid.UUID | None:
+    """配置中心读取视角的租户作用域。
+
+    - 显式切换租户（X-Tenant-Id）：按切换租户
+    - 否则取 current_user 归属租户；super_admin 无归属租户 → None（平台全局视角，仅见全局默认）
+    """
+    switched = current_user.get("switched_tenant_id")
+    if switched:
+        return uuid.UUID(str(switched))
+    tid = current_user.get("tenant_id")
+    return uuid.UUID(str(tid)) if tid else None
+
+
+def _require_config_admin(current_user: dict) -> None:
+    """配置中心写操作仅允许 admin / super_admin（显式兜底，防止权限码扩展引入低权限角色）"""
+    if current_user.get("role") not in ("super_admin", "admin"):
+        raise HTTPException(status_code=403, detail="仅管理员可配置")
+
+
+def _config_target_tenant(current_user: dict, tenant_id: uuid.UUID | None) -> uuid.UUID | None:
+    """配置中心写操作的目标租户。
+
+    - 仅 super_admin 可显式指定 tenant_id（未指定 → 自身归属租户；无归属 → None=写全局默认）
+    - admin 忽略显式 tenant_id，固定写入自身租户（含 X-Tenant-Id 切换后租户）
+    """
+    role = current_user.get("role")
+    if role == "super_admin" and tenant_id is not None:
+        return tenant_id
+    return _config_tenant_scope(current_user)
+
+
+def _config_scope_filter(model, scope_tid: uuid.UUID | None):
+    """按读取视角构造租户过滤：租户级 + 全局默认（scope_tid=None 时仅全局默认）"""
+    if scope_tid is None:
+        return model.tenant_id.is_(None)
+    return or_(model.tenant_id == scope_tid, model.tenant_id.is_(None))
+
+
+async def _config_rows_for_scope(db: AsyncSession, category: str, scope_tid: uuid.UUID | None) -> list:
+    """读取某分类配置：按租户作用域过滤（租户级 + 全局默认），同 key 租户级优先覆盖全局。
+
+    返回按 updated_at 倒序的 OpsConfig 行列表（租户覆盖后的去重结果）。
+    """
+    q = (
+        select(OpsConfig)
+        .where(and_(OpsConfig.category == category, _config_scope_filter(OpsConfig, scope_tid)))
+        .order_by(OpsConfig.updated_at.desc())
+    )
+    rows = (await db.execute(q)).scalars().all()
+    # 租户覆盖全局：同 (category,key) 存在租户级记录时丢弃全局记录
+    tenant_keys = {r.key for r in rows if r.tenant_id is not None}
+    return [r for r in rows if not (r.tenant_id is None and r.key in tenant_keys)]
+
+
+def _config_upsert_where(category: str, key: str, scope_tid: uuid.UUID | None):
+    """upsert 查重条件：精确匹配目标租户（scope_tid=None 时匹配全局 NULL 行）"""
+    cond = and_(OpsConfig.category == category, OpsConfig.key == key)
+    if scope_tid is None:
+        return and_(cond, OpsConfig.tenant_id.is_(None))
+    return and_(cond, OpsConfig.tenant_id == scope_tid)
+
+
 # ==================== 3.1.1 监控接口 ====================
 
 
@@ -1936,23 +2000,17 @@ async def get_test_config(
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取测试配置"""
-    rows = (
-        await db.execute(
-            select(OpsConfig).where(OpsConfig.category == "tests")
-        )
-    ).scalars().all()
+    """获取测试配置（租户覆盖 + 全局默认回退）"""
+    scope_tid = _config_tenant_scope(current_user)
+    rows = await _config_rows_for_scope(db, "tests", scope_tid)
     config = {r.key: r.value for r in rows}
     # 默认值
     config.setdefault("scope", ["backend", "frontend"])
     config.setdefault("concurrency", 1)
     config.setdefault("timeout", 600)
     # 读取 tests_schedule 配置（独立 category，避免与 tests 的 key-value 平铺冲突）
-    schedule_row = (
-        await db.execute(
-            select(OpsConfig).where(OpsConfig.category == "tests_schedule")
-        )
-    ).scalars().first()
+    schedule_rows = await _config_rows_for_scope(db, "tests_schedule", scope_tid)
+    schedule_row = schedule_rows[0] if schedule_rows else None
     if schedule_row and schedule_row.value:
         config["schedule"] = schedule_row.value
     else:
@@ -1963,34 +2021,37 @@ async def get_test_config(
 @router.put("/tests/config", response_model=ApiResponse)
 async def update_test_config(
     payload: dict,
+    tenant_id: uuid.UUID | None = Query(None, description="super_admin 指定写入租户（省略=自身租户/全局）"),
     current_user: dict = Depends(PermissionChecker(["ops:config"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """更新测试配置"""
+    """更新测试配置（仅 admin/super_admin；写入当前租户，super_admin 可指定租户/全局）"""
+    _require_config_admin(current_user)
     uid = uuid.UUID(current_user["user_id"])
+    scope_tid = _config_target_tenant(current_user, tenant_id)
+    # 防止前端把 tenant_id 当配置项平铺写入
+    payload.pop("tenant_id", None)
     # schedule 单独存储到 tests_schedule category（值为完整 dict，不平铺到 tests key-value）
     schedule = payload.pop("schedule", None)
     for key, value in payload.items():
         existing = (
             await db.execute(
-                select(OpsConfig).where(
-                    and_(OpsConfig.category == "tests", OpsConfig.key == key)
-                )
+                select(OpsConfig).where(_config_upsert_where("tests", key, scope_tid))
             )
         ).scalar_one_or_none()
         if existing:
             existing.value = value
             existing.updated_by = uid
         else:
-            db.add(OpsConfig(category="tests", key=key, value=value, updated_by=uid))
+            db.add(OpsConfig(category="tests", key=key, value=value, updated_by=uid, tenant_id=scope_tid))
     if schedule is not None:
         schedule_row = (
             await db.execute(
-                select(OpsConfig).where(OpsConfig.category == "tests_schedule")
+                select(OpsConfig).where(_config_upsert_where("tests_schedule", "schedule", scope_tid))
             )
         ).scalars().first()
         if not schedule_row:
-            schedule_row = OpsConfig(category="tests_schedule", key="schedule", value={}, updated_by=uid)
+            schedule_row = OpsConfig(category="tests_schedule", key="schedule", value={}, updated_by=uid, tenant_id=scope_tid)
             db.add(schedule_row)
         schedule_row.value = schedule
         schedule_row.updated_by = uid
@@ -2951,12 +3012,9 @@ async def get_monitoring_config(
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取监控配置"""
-    rows = (
-        await db.execute(
-            select(OpsConfig).where(OpsConfig.category == "monitoring")
-        )
-    ).scalars().all()
+    """获取监控配置（租户覆盖 + 全局默认回退）"""
+    scope_tid = _config_tenant_scope(current_user)
+    rows = await _config_rows_for_scope(db, "monitoring", scope_tid)
     config = {r.key: r.value for r in rows}
     # 默认告警阈值
     config.setdefault("ttft_threshold_sec", 5)
@@ -2971,24 +3029,26 @@ async def get_monitoring_config(
 @router.put("/config/monitoring", response_model=ApiResponse)
 async def update_monitoring_config(
     payload: dict,
+    tenant_id: uuid.UUID | None = Query(None, description="super_admin 指定写入租户（省略=自身租户/全局）"),
     current_user: dict = Depends(PermissionChecker(["ops:config"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """更新监控配置"""
+    """更新监控配置（仅 admin/super_admin；写入当前租户，super_admin 可指定租户/全局）"""
+    _require_config_admin(current_user)
     uid = uuid.UUID(current_user["user_id"])
+    scope_tid = _config_target_tenant(current_user, tenant_id)
+    payload.pop("tenant_id", None)
     for key, value in payload.items():
         existing = (
             await db.execute(
-                select(OpsConfig).where(
-                    and_(OpsConfig.category == "monitoring", OpsConfig.key == key)
-                )
+                select(OpsConfig).where(_config_upsert_where("monitoring", key, scope_tid))
             )
         ).scalar_one_or_none()
         if existing:
             existing.value = value
             existing.updated_by = uid
         else:
-            db.add(OpsConfig(category="monitoring", key=key, value=value, updated_by=uid))
+            db.add(OpsConfig(category="monitoring", key=key, value=value, updated_by=uid, tenant_id=scope_tid))
     await db.commit()
     return ApiResponse(message="监控配置已更新")
 
@@ -2998,12 +3058,9 @@ async def get_pipeline_config(
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取流水线配置"""
-    rows = (
-        await db.execute(
-            select(OpsConfig).where(OpsConfig.category == "pipeline")
-        )
-    ).scalars().all()
+    """获取流水线配置（租户覆盖 + 全局默认回退）"""
+    scope_tid = _config_tenant_scope(current_user)
+    rows = await _config_rows_for_scope(db, "pipeline", scope_tid)
     config = {r.key: r.value for r in rows}
     config.setdefault("docker_registry", settings.DOCKER_REGISTRY)
     config.setdefault("deploy_ssh_host", settings.DEPLOY_SSH_HOST)
@@ -3015,24 +3072,26 @@ async def get_pipeline_config(
 @router.put("/config/pipeline", response_model=ApiResponse)
 async def update_pipeline_config(
     payload: dict,
+    tenant_id: uuid.UUID | None = Query(None, description="super_admin 指定写入租户（省略=自身租户/全局）"),
     current_user: dict = Depends(PermissionChecker(["ops:config"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """更新流水线配置"""
+    """更新流水线配置（仅 admin/super_admin；写入当前租户，super_admin 可指定租户/全局）"""
+    _require_config_admin(current_user)
     uid = uuid.UUID(current_user["user_id"])
+    scope_tid = _config_target_tenant(current_user, tenant_id)
+    payload.pop("tenant_id", None)
     for key, value in payload.items():
         existing = (
             await db.execute(
-                select(OpsConfig).where(
-                    and_(OpsConfig.category == "pipeline", OpsConfig.key == key)
-                )
+                select(OpsConfig).where(_config_upsert_where("pipeline", key, scope_tid))
             )
         ).scalar_one_or_none()
         if existing:
             existing.value = value
             existing.updated_by = uid
         else:
-            db.add(OpsConfig(category="pipeline", key=key, value=value, updated_by=uid))
+            db.add(OpsConfig(category="pipeline", key=key, value=value, updated_by=uid, tenant_id=scope_tid))
     await db.commit()
     return ApiResponse(message="流水线配置已更新")
 
@@ -3040,20 +3099,30 @@ async def update_pipeline_config(
 @router.get("/config/list", response_model=ApiResponse)
 async def list_ops_config(
     category: str | None = Query(None, description="按分类筛选：monitoring|pipeline|tests|backup"),
+    tenant_id: uuid.UUID | None = Query(None, description="super_admin 指定查看某租户配置（省略=自身租户视角/全局默认）"),
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
     db: AsyncSession = Depends(get_db),
 ):
     """统一配置列表（B 批）：聚合各分类 OpsConfig 记录 → 配置项/分类/修改人/修改时间
 
+    租户隔离：返回「当前租户配置（tenant 级）+ 全局默认（tenant_id NULL）」，
+    同 key 租户级优先（scope="tenant"），全局项标记 scope="global"；
+    super_admin（无归属租户）可经 tenant_id 参数查看指定租户，未传则只看全局默认。
+
     返回：
-    - items: 配置项明细（按修改时间倒序）
-    - stats: 各分类记录数 + 最近修改时间
+    - items: 配置项明细（按修改时间倒序，含 scope 字段）
+    - stats: 各分类记录数 + 最近修改时间（按过滤后结果计算）
     """
-    q = select(OpsConfig)
+    # 租户作用域：super_admin 显式指定优先；否则取当前用户视角（自身租户+全局 / 无租户则全局）
+    scope_tid = tenant_id if (current_user.get("role") == "super_admin" and tenant_id is not None) else _config_tenant_scope(current_user)
+    q = select(OpsConfig).where(_config_scope_filter(OpsConfig, scope_tid))
     if category:
         q = q.where(OpsConfig.category == category)
     q = q.order_by(OpsConfig.updated_at.desc())
     rows = (await db.execute(q)).scalars().all()
+    # 租户覆盖全局：同 (category,key) 存在租户级记录时丢弃全局记录
+    tenant_keys = {(r.category, r.key) for r in rows if r.tenant_id is not None}
+    rows = [r for r in rows if not (r.tenant_id is None and (r.category, r.key) in tenant_keys)]
 
     # 关联修改人姓名
     user_ids = {r.updated_by for r in rows if r.updated_by}
@@ -3073,13 +3142,17 @@ async def list_ops_config(
     for r in rows:
         raw = r.value
         value = raw if not isinstance(raw, dict) else {k: str(v) for k, v in list(raw.items())[:5]}
+        is_global = r.tenant_id is None
+        updated_by = users.get(r.updated_by)
         items.append({
             "id": str(r.id),
             "category": r.category,
             "category_label": category_labels.get(r.category, r.category),
             "key": r.key,
             "value": value,
-            "updated_by": users.get(r.updated_by, "系统默认"),
+            # 全局默认配置项（tenant_id NULL 且无修改人）显示"系统默认/全局默认"
+            "updated_by": updated_by or ("系统默认/全局默认" if is_global else "系统默认"),
+            "scope": "global" if is_global else "tenant",
             "updated_at": to_utc_iso(r.updated_at) if r.updated_at else None,
         })
 
@@ -3738,6 +3811,9 @@ async def create_audit_rule(
     if rule_type not in (
         "failure_rate_spike", "ip_concentration",
         "user_frequency_spike", "off_hours_sensitive",
+        # M7: 密级维度高危规则
+        "secret_retrieve_spike", "secret_403_storm",
+        "combination_attack", "off_hours_secret",
     ):
         raise HTTPException(status_code=400, detail=f"不支持的 rule_type: {rule_type}")
 
@@ -4776,11 +4852,11 @@ async def generate_audit_report(
 ):
     """手动触发报表生成（同步执行 + 容错派发 Celery）
 
-    payload: {period_type: daily|weekly|monthly, period_start?, period_end?}
+    payload: {period_type: daily|weekly|monthly|secret_access_weekly, period_start?, period_end?}
     """
     period_type = payload.get("period_type")
-    if period_type not in ("daily", "weekly", "monthly"):
-        raise HTTPException(status_code=400, detail="period_type 必须为 daily|weekly|monthly")
+    if period_type not in ("daily", "weekly", "monthly", "secret_access_weekly"):
+        raise HTTPException(status_code=400, detail="period_type 必须为 daily|weekly|monthly|secret_access_weekly")
 
     # 默认时间范围
     now_naive = datetime.now(UTC).replace(tzinfo=None)
@@ -4791,7 +4867,7 @@ async def generate_audit_report(
         if period_type == "daily":
             period_end = now_naive.replace(hour=0, minute=0, second=0, microsecond=0)
             period_start = period_end - timedelta(days=1)
-        elif period_type == "weekly":
+        elif period_type in ("weekly", "secret_access_weekly"):
             period_end = now_naive.replace(hour=0, minute=0, second=0, microsecond=0)
             period_start = period_end - timedelta(days=7)
         else:  # monthly
@@ -4812,7 +4888,10 @@ async def generate_audit_report(
     def _run_sync_generate():
         with SyncSessionLocal() as sync_db:
             try:
-                summary = audit_task._build_report_summary(sync_db, period_start, period_end)
+                if period_type == "secret_access_weekly":
+                    summary = audit_task._build_secret_access_weekly_summary(sync_db, period_start, period_end)
+                else:
+                    summary = audit_task._build_report_summary(sync_db, period_start, period_end)
                 report = AuditReport(
                     period_type=period_type,
                     period_start=period_start,
@@ -6138,12 +6217,11 @@ def _backup_record_to_dict(rec) -> dict:
     }
 
 
-async def _get_backup_config(db: AsyncSession) -> dict:
-    row = (
-        await db.execute(
-            select(OpsConfig).where(OpsConfig.category == "backup", OpsConfig.key == "schedule")
-        )
-    ).scalars().first()
+async def _get_backup_config(db: AsyncSession, current_user: dict | None = None) -> dict:
+    """读取定时备份配置（租户覆盖 + 全局默认回退；未传 current_user 时按全局默认读取）"""
+    scope_tid = _config_tenant_scope(current_user) if current_user else None
+    rows = await _config_rows_for_scope(db, "backup", scope_tid)
+    row = next((r for r in rows if r.key == "schedule"), None)
     cfg = DEFAULT_BACKUP_CONFIG.copy()
     if row and row.value:
         cfg.update({k: v for k, v in row.value.items() if k != "last_run_key"})
@@ -6396,27 +6474,30 @@ async def get_backup_config(
     current_user: dict = Depends(PermissionChecker(["ops:view"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """获取定时备份配置"""
-    config = await _get_backup_config(db)
+    """获取定时备份配置（租户覆盖 + 全局默认回退）"""
+    config = await _get_backup_config(db, current_user)
     return ApiResponse(data=config)
 
 
 @router.put("/backup/config", response_model=ApiResponse)
 async def update_backup_config(
     payload: BackupConfigRequest,
+    tenant_id: uuid.UUID | None = Query(None, description="super_admin 指定写入租户（省略=自身租户/全局）"),
     current_user: dict = Depends(PermissionChecker(["ops:manage"])),
     db: AsyncSession = Depends(get_db),
 ):
-    """保存定时备份配置（时间/周期频率/备份范围/保留份数）"""
+    """保存定时备份配置（仅 admin/super_admin；写入当前租户，super_admin 可指定租户/全局）"""
+    _require_config_admin(current_user)
     uid = uuid.UUID(current_user["user_id"])
+    scope_tid = _config_target_tenant(current_user, tenant_id)
     row = (
         await db.execute(
-            select(OpsConfig).where(OpsConfig.category == "backup", OpsConfig.key == "schedule")
+            select(OpsConfig).where(_config_upsert_where("backup", "schedule", scope_tid))
         )
     ).scalars().first()
     value = payload.model_dump()
     if not row:
-        row = OpsConfig(category="backup", key="schedule", value=value, updated_by=uid)
+        row = OpsConfig(category="backup", key="schedule", value=value, updated_by=uid, tenant_id=scope_tid)
         db.add(row)
     else:
         prev = dict(row.value or {})

@@ -35,6 +35,8 @@ from app.rag.embedding import embedding_manager
 from app.rag.generator import generator
 from app.rag.retriever import HybridRetriever
 from app.rag.skill_engine import SkillProgressEvent, skill_engine
+# M10: 端到端血缘组装（QARecord.source_chain）
+from app.services.lineage import build_source_chain
 from app.schemas import (
     ApiResponse,
     ChatFeedbackCreate,
@@ -238,12 +240,22 @@ def _build_qa_record_payload(
         "answer": answer,
         "citations": citations,
         "chain_trace": chain_trace,
+        # M10: 端到端血缘（用户→会话→片段→条目），从检索结果 + 检索链组装
+        "source_chain": build_source_chain(
+            question=question,
+            session_id=session_id,
+            sources=sources,
+            chain_trace=chain_trace,
+        ),
         "feedback": None,
     }
 
 
 async def _write_qa_record_async(payload: dict) -> None:
     """P0-04: fire-and-forget 写入 QARecord（独立 session，失败仅 warning，不阻塞对话）
+
+    M10: 幂等——按 message_id 匹配已存在记录时更新血缘/答案/检索链，
+    避免重试/重复触发导致同一条问答产生多行审计记录。
 
     性能：由调用方 asyncio.create_task 触发，独立 DB session；
     复用现有 audit 写入"失败仅告警"的容错模式。
@@ -253,6 +265,19 @@ async def _write_qa_record_async(payload: dict) -> None:
         from app.models.analytics import QARecord
         from app.models.user import User
         async with async_session_factory() as db:
+            # M10: 幂等更新（同 message_id 已存在则仅更新可变更字段）
+            existing = None
+            if payload.get("message_id"):
+                existing = (await db.execute(
+                    select(QARecord).where(QARecord.message_id == payload["message_id"])
+                )).scalars().first()
+            if existing is not None:
+                existing.answer = payload.get("answer")
+                existing.citations = payload.get("citations")
+                existing.chain_trace = payload.get("chain_trace")
+                existing.source_chain = payload.get("source_chain")
+                await db.commit()
+                return
             # 提问人姓名：payload 未携带时按 user_id 回查（一次轻量查询，位于写路径之外）
             if not payload.get("user_name") and payload.get("user_id"):
                 try:
@@ -512,6 +537,68 @@ async def _build_user_context(db: AsyncSession, current_user: dict, tenant_id: u
         "kb_memberships": members, "kb_policies": policies,
         "switched_tenant_id": switched_tenant_id,
     }
+
+
+# M6: 会话历史 sources 权限过滤（规则与 retriever._post_filter_by_permission 对齐）
+_SOURCE_HIDDEN_PLACEHOLDER = "该内容在当前权限下不可见"
+
+
+def _source_visible_to_user(source: dict, user_context: dict[str, Any]) -> bool:
+    """单个引用来源是否对当前用户可见
+
+    - super_admin/admin：全部可见
+    - public/internal：可见
+    - confidential/secret：需为该 KB 成员且满足密级直访条件
+      （kb_admin 全可见；kb_editor/kb_viewer 需 KB allow_*_preview 开启，否则走审批提权）
+    - 无 kb_id（legacy 数据）的敏感来源一律不可见（兜底）
+    """
+    role = user_context.get("role")
+    if role in ("super_admin", "admin"):
+        return True
+    classification = source.get("classification") or "internal"
+    if classification in ("public", "internal"):
+        return True
+    kb_id = source.get("kb_id")
+    if not kb_id:
+        return False
+    kb_id = str(kb_id)
+    members: dict = user_context.get("kb_memberships") or {}
+    if kb_id not in members:
+        return False
+    policies: dict = user_context.get("kb_policies") or {}
+    pol = policies.get(kb_id) or {}
+    if members.get(kb_id) == "kb_admin":
+        return True
+    if classification == "confidential":
+        return bool(pol.get("allow_confidential_preview"))
+    if classification == "secret":
+        return bool(pol.get("allow_secret_preview"))
+    return False
+
+
+def _filter_message_sources_by_permission(
+    message_dicts: list[dict], user_context: dict[str, Any]
+) -> list[dict]:
+    """M6: 会话历史消息 sources 权限过滤（纯函数，保留数据不删除）
+
+    无权限的 confidential/secret 引用来源：隐藏 title/content 等明细，
+    置为“该内容在当前权限下不可见”占位并标记 permission_hidden=True；
+    消息与来源条目本身保留（仅明细脱敏，审计可追溯 chunk_id 等非敏感字段）。
+    """
+    for m in message_dicts:
+        sources = m.get("sources")
+        if not isinstance(sources, list):
+            continue
+        for s in sources:
+            if not isinstance(s, dict):
+                continue
+            if _source_visible_to_user(s, user_context):
+                continue
+            s["permission_hidden"] = True
+            s["title"] = _SOURCE_HIDDEN_PLACEHOLDER
+            s["content"] = _SOURCE_HIDDEN_PLACEHOLDER
+            s["kb_name"] = None
+    return message_dicts
 
 
 async def _get_tenant_cache_threshold(db: AsyncSession, tenant_id: uuid.UUID | None) -> float:
@@ -849,6 +936,14 @@ async def get_session(
 
     message_dicts = [ChatMessageResponse.model_validate(m).model_dump(mode="json") for m in messages]
 
+    # M6: 会话历史 sources 权限过滤——无权限的 confidential/secret 引用明细隐藏（保留数据不删除）
+    try:
+        _tenant_id = await _chat_tenant_scope(db, current_user)
+        _user_context = await _build_user_context(db, current_user, _tenant_id)
+        message_dicts = _filter_message_sources_by_permission(message_dicts, _user_context)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[get_session] 历史消息权限过滤失败（降级为原样返回）: {e}")
+
     # P0-03 回填：历史消息的 chain_trace 未持久化在 chat_messages（仅存于 QARecord 审计），
     # 按 message_id 从 QARecord 批量反查补全，保证历史会话也能查看证据链（复用 QA 审计追溯数据）
     try:
@@ -891,6 +986,13 @@ async def delete_session(
     # S-5: 会话归属校验
     _check_session_owner(session, current_user)
     await db.delete(session)
+    # M5: 会话删除时清理组合攻击计数器（Redis best-effort，失败不影响删除）
+    try:
+        from app.services.output_protection import attack_alerted_key, secret_hits_key
+        redis = await get_redis()
+        await redis.delete(secret_hits_key(str(session_id)), attack_alerted_key(str(session_id)))
+    except Exception as e:
+        logger.debug(f"[M5] 清理会话组合攻击计数器失败（静默）: {e}")
     return ApiResponse(message="会话已删除")
 
 
@@ -1855,6 +1957,38 @@ async def _execute_data_query_branch(
                 await trace.record("rag_retrieval", "success",
                                    duration_ms=rag_ms,
                                    metadata={"retrieved_count": len(retrieved_docs), "route": "mixed"})
+                # M7: data_query 混合检索埋点（retrieve，采样 + 静默失败）
+                try:
+                    from app.services.audit_classification import (
+                        ACTION_RETRIEVE,
+                        SENSITIVE_CLASSIFICATIONS,
+                        audit_classification_event,
+                        should_sample_retrieve,
+                    )
+                    if should_sample_retrieve():
+                        _cls_set = {
+                            (d.get("classification") or "internal")
+                            for d in retrieved_docs
+                            if d.get("classification")
+                        }
+                        await audit_classification_event(
+                            action=ACTION_RETRIEVE,
+                            user_id=current_user.get("user_id"),
+                            tenant_id=tenant_id,
+                            resource_type="rag_retrieval",
+                            resource_id=None,
+                            detail={
+                                "classification": sorted(_cls_set),
+                                "sensitive_classifications": sorted(
+                                    _cls_set & set(SENSITIVE_CLASSIFICATIONS)
+                                ),
+                                "filtered_count": getattr(retriever_inst, "permission_filtered_count", 0),
+                                "tenant": str(tenant_id) if tenant_id else None,
+                                "permission_key": _build_permission_key(user_context),
+                            },
+                        )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[M7] retrieve 审计埋点失败（静默）: {e}")
                 for node_name in ("vector_search", "keyword_search"):
                     sub = (getattr(retriever_inst, "last_trace", {}) or {}).get(node_name, {})
                     await trace.record(node_name, sub.get("status", "skipped"),
@@ -3032,6 +3166,9 @@ async def send_message(
     # 用户主动上传附件意图明确，应只用附件作为参考来源，避免知识库内容污染附件回答
     rag_start = time.time()
     retriever_inst = HybridRetriever()
+    # M5: 输出侧防护——本次检索的 secret 片段统计（附件/失败场景保持 0）
+    secret_hits = 0
+    secret_contents: list[str] = []
     # A5: user_context 已在缓存阶段提前构建，此处直接复用
     if attachment_texts:
         # 附件场景：跳过 RAG 检索，只用附件作为参考来源
@@ -3050,6 +3187,97 @@ async def send_message(
         try:
             retrieved_docs = await retriever_inst.retrieve(search_query, top_k=10, query_embedding=query_embedding, user_context=user_context)
             rag_status = "success" if retrieved_docs else "success"  # 召回为空不算失败
+            # M7: RAG 检索埋点（retrieve，按 AUDIT_RETRIEVE_SAMPLE_RATE 采样；失败静默）
+            try:
+                from app.services.audit_classification import (
+                    ACTION_RETRIEVE,
+                    SENSITIVE_CLASSIFICATIONS,
+                    audit_classification_event,
+                    should_sample_retrieve,
+                )
+                if should_sample_retrieve():
+                    _cls_set = {
+                        (d.get("classification") or "internal")
+                        for d in retrieved_docs
+                        if d.get("classification")
+                    }
+                    await audit_classification_event(
+                        action=ACTION_RETRIEVE,
+                        user_id=current_user.get("user_id"),
+                        tenant_id=tenant_id,
+                        resource_type="rag_retrieval",
+                        resource_id=None,
+                        detail={
+                            "classification": sorted(_cls_set),
+                            "sensitive_classifications": sorted(
+                                _cls_set & set(SENSITIVE_CLASSIFICATIONS)
+                            ),
+                            "filtered_count": getattr(retriever_inst, "permission_filtered_count", 0),
+                            "tenant": str(tenant_id) if tenant_id else None,
+                            "permission_key": permission_key,
+                        },
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[M7] retrieve 审计埋点失败（静默）: {e}")
+
+            # M5: 输出侧防护——组合攻击计数 + secret 片段降级
+            # 每次检索命中 secret 片段数累计到 Redis（TTL 30min），
+            # 超过 COMBINATION_ATTACK_LIMIT 后该会话 secret 正文降级为审批提示（仍保留 public/internal）。
+            try:
+                from app.services.output_protection import (
+                    SECRET_HITS_TTL,
+                    attack_alerted_key,
+                    bump_secret_hits,
+                    count_secret_hits,
+                    is_combination_attack_exceeded,
+                )
+                secret_hits = count_secret_hits(retrieved_docs)
+                secret_contents = [
+                    (d.get("content") or "")
+                    for d in retrieved_docs
+                    if (d.get("classification") or "") == "secret"
+                ]
+                if secret_hits > 0:
+                    redis = await get_redis()
+                    total_hits = await bump_secret_hits(redis, str(session_id), secret_hits)
+                    if is_combination_attack_exceeded(total_hits):
+                        # 降级：secret 正文片段替换为审批提示，不返回 secret 原文
+                        for d in retrieved_docs:
+                            if (d.get("classification") or "") == "secret":
+                                d["content"] = "（知识库中存在相关密级内容，需审批后查看）"
+                                d["_degraded"] = True
+                        logger.warning(
+                            f"[M5] 会话 {session_id} secret 命中累计 {total_hits} "
+                            f"超过阈值 {settings.COMBINATION_ATTACK_LIMIT}，secret 正文已降级"
+                        )
+                        # 审计告警（同一 30min 窗口只告警一次，避免审计风暴）
+                        if not await redis.get(attack_alerted_key(str(session_id))):
+                            from app.services.audit_classification import (
+                                ACTION_COMBINATION_ATTACK,
+                                audit_classification_event,
+                            )
+                            await audit_classification_event(
+                                action=ACTION_COMBINATION_ATTACK,
+                                user_id=current_user.get("user_id"),
+                                tenant_id=tenant_id,
+                                resource_type="chat_session",
+                                resource_id=session_id,
+                                detail={
+                                    "session_id": str(session_id),
+                                    "secret_hits": secret_hits,
+                                    "total_hits": total_hits,
+                                    "limit": settings.COMBINATION_ATTACK_LIMIT,
+                                    "degraded": True,
+                                    "classification": ["secret"],
+                                },
+                            )
+                            await redis.set(
+                                attack_alerted_key(str(session_id)), "1",
+                                ex=SECRET_HITS_TTL,
+                            )
+            except Exception as e:  # noqa: BLE001
+                # M5 防护失败静默降级：不阻断主流程（检索结果原样返回）
+                logger.warning(f"[M5] 组合攻击防护处理失败（静默）: {e}")
         except Exception as e:
             logger.warning(f"RAG 检索失败: {e}")
             retrieved_docs = []
@@ -3316,6 +3544,42 @@ async def send_message(
                                      "context_truncated": context_truncated,
                                      "context_char_limit": settings.RAG_CONTEXT_CHAR_LIMIT})
 
+        # M5: 输出侧敏感重叠复核（流式结束后在最终汇总文本上检测，避免逐 token 误判）
+        # 输出与本次召回 secret 片段的重叠率 >= OUTPUT_LEAK_SIMILARITY → 拦截：
+        # 返回错误提示给用户、覆盖持久化文本、落审计 action=output_leak_blocked
+        if secret_contents and full_response and not llm_failed:
+            from app.services.output_protection import leak_overlap_ratio
+            overlap_ratio = leak_overlap_ratio(full_response, secret_contents)
+            if overlap_ratio >= settings.OUTPUT_LEAK_SIMILARITY:
+                logger.warning(
+                    f"[M5] 输出侧敏感重叠拦截：overlap={overlap_ratio} "
+                    f">= 阈值 {settings.OUTPUT_LEAK_SIMILARITY}（session={session_id}）"
+                )
+                full_response = "回答包含受保护内容，已拦截"
+                try:
+                    from app.services.audit_classification import (
+                        ACTION_OUTPUT_LEAK_BLOCKED,
+                        audit_classification_event,
+                    )
+                    await audit_classification_event(
+                        action=ACTION_OUTPUT_LEAK_BLOCKED,
+                        user_id=current_user.get("user_id"),
+                        tenant_id=tenant_id,
+                        resource_type="chat_session",
+                        resource_id=session_id,
+                        detail={
+                            "session_id": str(session_id),
+                            "overlap_ratio": overlap_ratio,
+                            "threshold": settings.OUTPUT_LEAK_SIMILARITY,
+                            "blocked": True,
+                            "classification": ["secret"],
+                        },
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[M5] output_leak_blocked 审计失败（静默）: {e}")
+                # 已流式输出的 token 无法撤回，追加 error 事件告知前端拦截结果
+                yield f"event: error\ndata: {json.dumps({'message': '回答包含受保护内容，已拦截', 'blocked': True, 'overlap_ratio': overlap_ratio})}\n\n"
+
         # 限制返回给前端的来源数为 RAG_FINAL_TOP_K（默认 3）
         sources_for_client = sources[:settings.RAG_FINAL_TOP_K]
 
@@ -3380,19 +3644,26 @@ async def send_message(
 
         # 语义缓存回写（A1：使用独立 session，避免使用已随端点返回关闭的注入 db）
         if settings.CHAT_ANSWER_CACHE_ENABLED and settings.SEMANTIC_CACHE_ENABLED and fingerprint is not None and full_response and not attachment_ids and not quoted_message_id:
-            # 若 send_message 阶段已计算 query_embedding 则复用，否则现在计算
-            emb_to_store = query_embedding if query_embedding is not None else await embedding_manager.embed_query(data.content)
-            try:
-                from app.core.database import async_session_factory
-                async with async_session_factory() as cache_db:
-                    await _semantic_cache_store(
-                        cache_db, tenant_id, data.content, emb_to_store, full_response,
-                        sources_for_client, fingerprint, ttft_ms, rag_ms,
-                        settings.CHAT_ANSWER_CACHE_TTL, settings.SEMANTIC_CACHE_MAX_ENTRIES,
-                    )
-                    await cache_db.commit()
-            except Exception as e:
-                logger.warning(f"语义缓存写入失败: {e}")
+            # M5: 检索结果含 secret 片段 → 跳过语义缓存写入（命中读取不受影响），
+            # 避免绝密内容经缓存扩散到其他会话/权限指纹
+            if secret_hits > 0:
+                logger.info(
+                    f"[M5] 跳过语义缓存写回：本次问答含 {secret_hits} 条 secret 片段（session={session_id}）"
+                )
+            else:
+                # 若 send_message 阶段已计算 query_embedding 则复用，否则现在计算
+                emb_to_store = query_embedding if query_embedding is not None else await embedding_manager.embed_query(data.content)
+                try:
+                    from app.core.database import async_session_factory
+                    async with async_session_factory() as cache_db:
+                        await _semantic_cache_store(
+                            cache_db, tenant_id, data.content, emb_to_store, full_response,
+                            sources_for_client, fingerprint, ttft_ms, rag_ms,
+                            settings.CHAT_ANSWER_CACHE_TTL, settings.SEMANTIC_CACHE_MAX_ENTRIES,
+                        )
+                        await cache_db.commit()
+                except Exception as e:
+                    logger.warning(f"语义缓存写入失败: {e}")
 
         await trace.record("persist",
                            "failed" if persist_failed else "success",

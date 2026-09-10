@@ -482,10 +482,26 @@ export default function ApproveModal({
           <Alert
             type="info"
             message="文档访问审批"
-            description="审批通过后将向申请人发放 30 分钟有效的临时访问令牌"
+            description={
+              request?.access_type === 'edit'
+                ? '审批通过后将授予申请人该文档所在知识库的编辑权限（自动到期，可配置时长）'
+                : '审批通过后将向申请人发放 30 分钟有效的临时访问令牌'
+            }
             style={{ marginBottom: 16 }}
             showIcon
           />
+          {/* M2: 双人复核进度（secret 文档访问）——如"待复核 1/2" */}
+          {request?.required_approvals && request.required_approvals > 1 && (
+            <div style={{ marginBottom: 16, padding: '10px 16px', background: '#fffbe6', borderRadius: 4, border: '1px solid #ffe58f' }}>
+              <Text type="secondary" style={{ fontSize: 13 }}>双人复核：</Text>
+              <Tag color={request.status === 'partially_approved' ? 'processing' : 'warning'} style={{ marginLeft: 4 }}>
+                {request.status === 'partially_approved' ? '待复核' : '待审批'} {request.approved_by_ids?.length || 0}/{request.required_approvals}
+              </Tag>
+              <Text type="secondary" style={{ fontSize: 12, marginLeft: 8 }}>
+                需 {request.required_approvals} 名审批人复核通过后发放访问令牌
+              </Text>
+            </div>
+          )}
           <div style={{ marginBottom: 16, padding: 16, background: '#fafafa', borderRadius: 4, border: '1px solid #f0f0f0' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, alignItems: 'center' }}>
               <div>
@@ -498,8 +514,11 @@ export default function ApproveModal({
             <div style={{ marginTop: 12, display: 'flex', flexWrap: 'wrap', gap: 12 }}>
               <div>
                 <Text type="secondary" style={{ fontSize: 13 }}>访问方式：</Text>
-                <Tag color={request?.access_type === 'download' ? 'red' : 'orange'} style={{ marginLeft: 4 }}>
-                  {request?.access_type === 'download' ? '下载' : '预览'}
+                <Tag
+                  color={request?.access_type === 'download' ? 'red' : request?.access_type === 'edit' ? 'purple' : 'orange'}
+                  style={{ marginLeft: 4 }}
+                >
+                  {request?.access_type === 'download' ? '下载' : request?.access_type === 'edit' ? '编辑授权' : '预览'}
                 </Tag>
               </div>
               <div>
@@ -511,6 +530,19 @@ export default function ApproveModal({
                   return <Tag color={color} style={{ marginLeft: 4 }}>{label}</Tag>;
                 })()}
               </div>
+              {/* M8: edit 授权申请详情（时长/原因） */}
+              {request?.access_type === 'edit' && (
+                <>
+                  <div>
+                    <Text type="secondary" style={{ fontSize: 13 }}>授权时长：</Text>
+                    <Text strong style={{ fontSize: 13, marginLeft: 4 }}>{request?.edit_duration_days ?? '-'} 天</Text>
+                  </div>
+                  <div style={{ width: '100%' }}>
+                    <Text type="secondary" style={{ fontSize: 13 }}>申请原因：</Text>
+                    <Text style={{ fontSize: 13, marginLeft: 4 }}>{request?.edit_reason || '-'}</Text>
+                  </div>
+                </>
+              )}
             </div>
             <div style={{ marginTop: 12 }}>
               <Text type="secondary" style={{ fontSize: 13 }}>申请人：</Text>

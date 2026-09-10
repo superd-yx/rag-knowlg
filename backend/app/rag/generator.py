@@ -16,6 +16,7 @@ from typing import Any
 
 from app.core.config import settings
 from app.core.logging import logger
+from app.services.output_protection import annotate_context_with_classification
 
 # 顶层 import：避免每条消息重复 import 开销
 try:
@@ -273,18 +274,9 @@ class ResponseGenerator:
                 )
                 break
 
-        context_text = ""
-        for i, doc in enumerate(context[:top_k]):
-            relevance = doc.get("relevance_score")
-            if relevance is not None:
-                try:
-                    pct = int(float(relevance) * 100)
-                except (TypeError, ValueError):
-                    pct = 0
-                label = f"[参考文档 {i+1} (相关度: {pct}%)]"
-            else:
-                label = f"[参考文档 {i+1}]"
-            context_text += f"\n{label}: {doc.get('content', '')[:settings.RAG_CONTEXT_CHAR_LIMIT]}\n"
+        context_text = annotate_context_with_classification(
+            context, top_k, settings.RAG_CONTEXT_CHAR_LIMIT
+        )
 
         # 附件上下文段：独立于 RAG 参考文档，每个附件截断到 8000 字符
         # 附件优先级高于 RAG 文档（用户主动上传，意图更明确）
@@ -327,6 +319,16 @@ class ResponseGenerator:
         instruction_parts.append("如果参考文档中确实没有任何相关信息，请明确回答'知识库中未找到相关内容'")
         if has_history:
             instruction_parts.append("【重要】用户现在提出了新问题，请针对新问题作答，不要复述历史对话中的答案")
+
+        # M5: 参考文档含 secret 片段时追加输出侧约束——不得复述 secret 原文，仅可概括
+        if any(
+            (doc.get("classification") or "") == "secret"
+            for doc in context[:top_k]
+        ):
+            instruction_parts.append(
+                "参考文档中标记为 [密级:secret] 的片段为绝密内容，"
+                "不得复述其片段原文，仅可概括说明相关事实"
+            )
 
         # [P3] intent 定制指令
         if intent == "data_query":

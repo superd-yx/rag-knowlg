@@ -151,6 +151,7 @@ from app.api.v1.auth import router as auth_router
 from app.api.v1.chat import router as chat_router
 from app.api.v1.governance import graph_router as governance_graph_router
 from app.api.v1.governance import router as governance_router
+from app.api.v1.integrations import router as integrations_router
 from app.api.v1.knowledge import router as knowledge_router
 from app.api.v1.notification import router as notification_router
 from app.api.v1.open_api import router as open_api_router
@@ -164,6 +165,7 @@ app.include_router(chat_router, prefix="/api/v1/chat", tags=["对话"])
 app.include_router(approval_router, prefix="/api/v1/approval", tags=["审批"])
 app.include_router(governance_router, prefix="/api/v1/governance", tags=["治理合规"])
 app.include_router(governance_graph_router, prefix="/api/v1/knowledge/graph", tags=["治理合规-图谱探查"])
+app.include_router(integrations_router, prefix="/api/v1/integrations", tags=["生态对接"])
 app.include_router(analytics_router, prefix="/api/v1/analytics", tags=["数据分析"])
 app.include_router(admin_router, prefix="/api/v1/admin", tags=["管理"])
 app.include_router(ops_router, prefix="/api/v1/ops", tags=["运维管控"])

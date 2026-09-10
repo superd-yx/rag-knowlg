@@ -40,11 +40,21 @@ class KnowledgeBase(Base):
     # 模块 A：KB 级密级策略
     # default_classification: 新建条目默认密级，取值 public/internal/confidential/secret
     default_classification: Mapped[str] = mapped_column(String(20), default="internal", nullable=False)
+    # M1: 密级上限——库内条目密级不得超过该值；下调须先处理更高密级条目，密级降级须走审批
+    max_classification: Mapped[str] = mapped_column(String(20), default="internal", nullable=False)
     # 机密/绝密是否允许直接预览/下载；false 表示需走访问审批
     allow_confidential_preview: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     allow_confidential_download: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     allow_secret_preview: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     allow_secret_download: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # M2: 审批人来源路由——kb_admins(默认: 该 KB 全部 kb_admin) / global_approvers(全局 approver 角色) / custom_group(审批组)
+    approver_source: Mapped[str] = mapped_column(String(20), default="kb_admins", nullable=False)
+    # M2: custom_group 时的审批组 id（M8 责任岗表落地前无组表，未配置时回退 kb_admins）
+    approver_group_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    # M2: secret 文档访问审批所需复核人数（默认 2，双人复核）
+    secret_required_approvals: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    # M8: 库级复核周期覆盖（天，可空）——密级条目未单独配置时取该值，仍为空时取全局 REVIEW_INTERVAL_DAYS
+    review_interval_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
@@ -78,6 +88,13 @@ class KnowledgeItem(Base):
     # vector_hash 为最近一次成功向量化的内容哈希；两者相等且状态已索引/审批时跳过重复向量化
     content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     vector_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # M8: 维护责任人组（密级条目必填；组内成员默认具备编辑权，见 OWNER_EDIT_BY_DEFAULT）
+    owner_group_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("knowledge_groups.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    # M8: 复核周期（天，可空）与下次复核时间——到期后由 celery 任务标记 needs_review
+    review_interval_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    next_review_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     updated_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     approved_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
@@ -148,6 +165,9 @@ class KnowledgeBaseMember(Base):
 
     role 取值：kb_admin(知识库管理员)/kb_editor(可上传编辑)/kb_viewer(只读)
     kb_admin 可管理成员、配置密级策略；kb_editor 可上传/编辑；kb_viewer 只读
+
+    M8: expires_at 为成员授权到期时间（NULL=永久）；到期后由 celery 任务回收
+    （edit 访问审批通过后写入 kb_editor + expires_at=now+授权天数）。
     """
     __tablename__ = "knowledge_base_members"
 
@@ -157,16 +177,59 @@ class KnowledgeBaseMember(Base):
     role: Mapped[str] = mapped_column(String(20), default="kb_viewer", nullable=False)
     granted_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     granted_by: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
+    # M8: 授权到期时间（NULL=永久）
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
 
     knowledge_base: Mapped["KnowledgeBase"] = relationship(back_populates="members")
 
     __table_args__ = (UniqueConstraint("kb_id", "user_id", name="uq_kb_member"),)
 
 
+class KnowledgeGroup(Base):
+    """M8: 维护责任人组（责任岗）——密级条目的维护责任人可配置
+
+    - 密级条目（confidential/secret）创建/上传时 owner_group_id 必填
+    - 组内成员默认具备该条目编辑权（OWNER_EDIT_BY_DEFAULT=True）
+    - 亦作为 M2 custom_group 审批组的落点（approver_group_id → 组内成员）
+    """
+    __tablename__ = "knowledge_groups"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parent_group_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("knowledge_groups.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    members: Mapped[list["KnowledgeGroupMember"]] = relationship(
+        back_populates="group", cascade="all, delete-orphan"
+    )
+
+
+class KnowledgeGroupMember(Base):
+    """M8: 责任岗组成员表（unique(group_id, user_id)）"""
+    __tablename__ = "knowledge_group_members"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("knowledge_groups.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    group: Mapped["KnowledgeGroup"] = relationship(back_populates="members")
+
+    __table_args__ = (UniqueConstraint("group_id", "user_id", name="uq_knowledge_group_member"),)
+
+
 class DocumentAccessToken(Base):
     """模块 A：机密/绝密文档临时访问令牌
 
     审批通过后生成，默认 30 分钟有效期；access_type=preview/download
+    status: active / used / expired / revoked（M6：成员移除或条目密级变更时应用层吊销）
     """
     __tablename__ = "document_access_tokens"
 

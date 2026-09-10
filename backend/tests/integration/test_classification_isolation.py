@@ -75,11 +75,15 @@ def _result(classification: str) -> dict:
 
 
 def test_post_filter_editor_policy_off_drops_conf_secret():
-    """兜底：kb_editor + 策略全关 → confidential/secret 结果被丢弃"""
+    """兜底：kb_editor + 策略全关 → confidential 丢弃，secret 改为 M9 脱敏披露保留"""
     results = [_result("public"), _result("internal"), _result("confidential"), _result("secret")]
     out = retriever._post_filter_by_permission(results, _ctx("kb_editor"))
-    assert len(out) == 2  # 仅 public/internal
-    assert retriever.permission_filtered_count == 2
+    assert len(out) == 3  # public/internal + secret（masked）
+    assert [r["classification"] for r in out] == ["public", "internal", "secret"]
+    assert out[2]["masked"] is True
+    assert out[2]["need_approval"] is True
+    assert retriever.masked_count == 1
+    assert retriever.permission_filtered_count == 1  # confidential（低于 secret 起点）丢弃
 
 
 def test_post_filter_kb_admin_keeps_all():
@@ -90,17 +94,20 @@ def test_post_filter_kb_admin_keeps_all():
 
 
 def test_post_filter_editor_conf_allowed_keeps_conf():
-    """兜底：kb_editor + allow_confidential_preview=True → confidential 保留、secret 丢弃"""
+    """兜底：kb_editor + allow_confidential_preview=True → confidential 保留、secret 脱敏披露"""
     results = [_result("confidential"), _result("secret")]
     out = retriever._post_filter_by_permission(results, _ctx("kb_editor", POLICY_CONF_ONLY))
     titles = [r["classification"] for r in out]
-    assert titles == ["confidential"]
+    assert titles == ["confidential", "secret"]
+    assert out[1]["masked"] is True
 
 
 def test_post_filter_non_member_drops_all_conf_secret():
-    """兜底：非成员 confidential/secret 全部丢弃"""
+    """兜底：非成员 confidential 丢弃、secret 脱敏披露保留（masked）"""
     results = [_result("confidential"), _result("secret")]
     out = retriever._post_filter_by_permission(
         results, {"role": "user", "tenant_id": TENANT, "kb_memberships": {}, "kb_policies": {}}
     )
-    assert out == []
+    assert len(out) == 1
+    assert out[0]["classification"] == "secret"
+    assert out[0]["masked"] is True

@@ -170,6 +170,43 @@ async def _check_approver_permission(db: AsyncSession, approval_req: ApprovalReq
     return result.scalars().first() is not None
 
 
+async def _check_approval_preview_permission(
+    db: AsyncSession,
+    approval_req: ApprovalRequest,
+    item: KnowledgeItem,
+    kb: KnowledgeBase,
+    current_user: dict,
+) -> bool:
+    """审批流内容/文件预览权限校验（权限隔离强化）
+
+    以下任一方可查看审批内容（含 QA 对上下文与 file_url 文件预览）：
+    ① 全局 admin / super_admin（全可见）
+    ② 提交人 submitter（自己上传文档的人，必须放行——即使非 KB 成员）
+    ③ 当前审批处理人 current_assignee 或审批人池（approval_assignees）
+    ④ 该条目所属 KB 的成员（_check_kb_member 非 None，含全局 admin 虚拟成员）
+    否则返回 False，调用方抛 403「无权限查看该审批内容」。
+    """
+    if current_user.get("role") in ("super_admin", "admin"):
+        return True
+    user_id = uuid.UUID(current_user["user_id"])
+    if approval_req.submitter_id == user_id:
+        return True
+    if approval_req.current_assignee_id == user_id:
+        return True
+    result = await db.execute(
+        select(ApprovalAssignee.id).where(
+            ApprovalAssignee.request_id == approval_req.id,
+            ApprovalAssignee.user_id == user_id,
+        ).limit(1)
+    )
+    if result.scalar_one_or_none() is not None:
+        return True
+    # 该条目所属 KB 的成员（含全局 admin/super_admin 虚拟成员）
+    from app.api.v1.knowledge import _check_kb_member
+    member = await _check_kb_member(db, kb.id, current_user)
+    return member is not None
+
+
 async def _resolve_next_assignees(
     db: AsyncSession, workflow_steps: list, next_step: int, tenant_id: uuid.UUID | None
 ) -> tuple[uuid.UUID | None, list[uuid.UUID]]:
@@ -253,6 +290,12 @@ async def list_pending_approvals(
     submitter = aliased(User)
     current_assignee = aliased(User)
 
+    # M2: 默认"待审批"包含 partially_approved（双人复核中间态，等待其余审批人复核）
+    if scope == "my_submissions" and status:
+        _status_cond = ApprovalRequest.status == status
+    else:
+        _status_cond = ApprovalRequest.status.in_(["pending", "partially_approved"])
+
     query = select(
         ApprovalRequest,
         submitter.username.label("submitter_username"),
@@ -271,10 +314,10 @@ async def list_pending_approvals(
         ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
     ).outerjoin(
         current_assignee, ApprovalRequest.current_assignee_id == current_assignee.id
-    ).where(ApprovalRequest.status == (status if (scope == "my_submissions" and status) else "pending"))
+    ).where(_status_cond)
 
     count_query = select(func.count()).select_from(ApprovalRequest).where(
-        ApprovalRequest.status == (status if (scope == "my_submissions" and status) else "pending")
+        _status_cond
     )
 
     # S-5: 非超管仅查看本租户提交的审批
@@ -382,6 +425,9 @@ async def list_pending_approvals(
         access_type = auto_result.get("access_type") if isinstance(auto_result, dict) else None
         doc_classification = auto_result.get("classification") if isinstance(auto_result, dict) else None
         doc_item_title = auto_result.get("item_title") if isinstance(auto_result, dict) else None
+        # M8: edit 授权申请参数（时长/原因，供审批列表/详情展示）
+        edit_reason = auto_result.get("reason") if isinstance(auto_result, dict) else None
+        edit_duration_days = auto_result.get("duration_days") if isinstance(auto_result, dict) else None
 
         items.append({
             "id": str(req.id),
@@ -402,9 +448,15 @@ async def list_pending_approvals(
             "access_type": access_type,
             "doc_classification": doc_classification,
             "doc_item_title": doc_item_title,
+            # M8: edit 授权申请参数
+            "edit_reason": edit_reason,
+            "edit_duration_days": edit_duration_days,
             "current_assignee_id": str(req.current_assignee_id) if req.current_assignee_id else None,
             "current_assignee_name": row.current_assignee_name or row.current_assignee_username,
             "current_assignee_employee_no": row.current_assignee_employee_no,
+            # M2: 双人复核进度（document_access secret 审批）
+            "required_approvals": req.required_approvals,
+            "approved_by_ids": [str(x) for x in (req.approved_by_ids or [])],
             "created_at": to_utc_iso(req.created_at),
             "updated_at": to_utc_iso(req.updated_at),
             "completed_at": to_utc_iso(req.completed_at) if req.completed_at else None,
@@ -544,6 +596,9 @@ async def list_approval_history(
         access_type = auto_result.get("access_type") if isinstance(auto_result, dict) else None
         doc_classification = auto_result.get("classification") if isinstance(auto_result, dict) else None
         doc_item_title = auto_result.get("item_title") if isinstance(auto_result, dict) else None
+        # M8: edit 授权申请参数（时长/原因，供审批列表/详情展示）
+        edit_reason = auto_result.get("reason") if isinstance(auto_result, dict) else None
+        edit_duration_days = auto_result.get("duration_days") if isinstance(auto_result, dict) else None
 
         items.append({
             "id": str(req.id),
@@ -564,9 +619,15 @@ async def list_approval_history(
             "access_type": access_type,
             "doc_classification": doc_classification,
             "doc_item_title": doc_item_title,
+            # M8: edit 授权申请参数
+            "edit_reason": edit_reason,
+            "edit_duration_days": edit_duration_days,
             "current_assignee_id": str(req.current_assignee_id) if req.current_assignee_id else None,
             "current_assignee_name": row.current_assignee_name or row.current_assignee_username,
             "current_assignee_employee_no": row.current_assignee_employee_no,
+            # M2: 双人复核进度（document_access secret 审批）
+            "required_approvals": req.required_approvals,
+            "approved_by_ids": [str(x) for x in (req.approved_by_ids or [])],
             "created_at": to_utc_iso(req.created_at),
             "updated_at": to_utc_iso(req.updated_at),
             "completed_at": to_utc_iso(req.completed_at) if req.completed_at else None,
@@ -604,6 +665,10 @@ async def list_request_qa_pairs(
     if not kb:
         raise HTTPException(status_code=404, detail="审批请求不存在")
     _check_tenant_access(kb.tenant_id, current_user)
+
+    # 权限隔离强化：审批流内 QA 内容仅审批处理人/提交人/该条目 KB 成员可查看
+    if not await _check_approval_preview_permission(db, approval_req, item, kb, current_user):
+        raise HTTPException(status_code=403, detail="无权限查看该审批内容")
 
     qa_result = await db.execute(
         select(QAPair).where(QAPair.approval_request_id == request_id).order_by(QAPair.created_at)
@@ -665,6 +730,11 @@ async def get_request_knowledge_item(
         raise HTTPException(status_code=404, detail="知识条目不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
+    # 权限隔离强化：审批内容/文件预览仅限审批处理人/提交人/该条目 KB 成员
+    # （qa_pairs / qa_deletion 分支返回的 QA 上下文同样受此约束）
+    if not await _check_approval_preview_permission(db, approval_req, item, kb, current_user):
+        raise HTTPException(status_code=403, detail="无权限查看该审批内容")
+
     # qa_pairs / qa_deletion 类型：返回 QA 对列表 + 所属知识条目信息
     # 审批对象是 QA 对，知识条目仅作为上下文（不会删除知识条目）
     if approval_req.request_type in ("qa_pairs", "qa_deletion"):
@@ -709,10 +779,11 @@ async def get_request_knowledge_item(
 
     # 其他类型（knowledge_item / document_access）：返回知识条目完整内容
     # Generate a short-lived file access token for the approver to preview the file
+    # 权限隔离强化：token 绑定条目 item_id，防止"拿一个 token 下载任意文件"
     file_url = None
     if item.file_path:
         try:
-            file_token = create_file_access_token(uuid.UUID(current_user["user_id"]))
+            file_token = create_file_access_token(uuid.UUID(current_user["user_id"]), str(item.id))
             file_url = f"/api/v1/knowledge/items/{item.id}/file?token={file_token}"
         except Exception:
             file_url = f"/api/v1/knowledge/items/{item.id}/file"
@@ -776,8 +847,11 @@ async def approve_request(
     approval_req = result.scalar_one_or_none()
     if not approval_req:
         raise HTTPException(status_code=404, detail="审批请求不存在")
-    if approval_req.status != "pending":
+    # M2: partially_approved 为双人复核中间态（secret 第一人已通过，第二人可继续审批）
+    if approval_req.status not in ("pending", "partially_approved"):
         raise HTTPException(status_code=400, detail="该审批已处理")
+    # M2: 保存进入时的状态（is_final 分支会先置 approved，双人复核分支需基于原始状态判断）
+    _orig_status = approval_req.status
 
     # S-5: 校验审批请求对应知识条目所属知识库的租户归属
     item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
@@ -811,12 +885,14 @@ async def approve_request(
 
     # Task 12.2 / 12.3: 推进 current_step；最后一步才置 approved
     approval_req.current_step = next_step
+    # M2: 双人复核中间态标记（第一人通过后进入 partially_approved，不生成令牌）
+    dual_control_pending = False
+    dual_control_progress: dict | None = None
     if is_final:
         approval_req.status = "approved"
         approval_req.completed_at = datetime.utcnow()
-        approval_req.current_assignee_id = None
-        # 流程完成：清理全部 assignees
-        await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == request_id))
+        # 指派清理（current_assignee / assignees）延迟到本分支末尾统一处理：
+        # document_access 双人复核中间态（partially_approved）需保留指派供第二人继续复核
         msg = "审批已通过（流程完成）"
         # Phase D: 根据 request_type 决定更新哪个对象的状态
         if approval_req.request_type == "qa_pairs":
@@ -847,21 +923,122 @@ async def approve_request(
             msg = f"审批已通过（流程完成），已删除 {deleted_qa_count} 个问答对"
         elif approval_req.request_type == "document_access":
             # 模块 A：文档访问审批通过，生成 30 分钟有效的 DocumentAccessToken
+            # M2: 双人复核——secret 审批需 required_approvals 人复核，第一人通过仅进入 partially_approved 中间态，
+            #     不生成令牌；任一人驳回即终态 rejected。
             from app.models.knowledge import DocumentAccessToken
             acr = approval_req.auto_check_result or {}
             access_type = acr.get("access_type", "preview")
-            from datetime import timedelta
-            token = DocumentAccessToken(
-                request_id=approval_req.id,
-                user_id=approval_req.submitter_id,
-                knowledge_id=approval_req.knowledge_id,
-                access_type=access_type,
-                expires_at=datetime.utcnow() + timedelta(minutes=30),
-                status="active",
-            )
-            db.add(token)
-            msg = "访问审批已通过，已发放 30 分钟访问令牌"
-            # 不修改 item.status（与 knowledge_item 类型不同）
+            approver_id = uuid.UUID(current_user["user_id"])
+            # M2 防勾结：审批人不得是申请人本人
+            if approver_id == approval_req.submitter_id:
+                raise HTTPException(status_code=403, detail="申请人不能审批自己的访问申请")
+            required = approval_req.required_approvals or 1
+            already = [str(x) for x in (approval_req.approved_by_ids or [])]
+            if required > 1:
+                # 同一人不得重复复核
+                if str(approver_id) in already:
+                    raise HTTPException(status_code=403, detail="您已复核过该申请，请勿重复复核")
+                if _orig_status != "partially_approved":
+                    # 第一人（或中间人）通过 → 中间态，不生成令牌
+                    already.append(str(approver_id))
+                    approval_req.approved_by_ids = already
+                    approval_req.status = "partially_approved"
+                    approval_req.completed_at = None  # 中间态非终态，清除 is_final 分支预设的完成时间
+                    dual_control_pending = True
+                    dual_control_progress = {
+                        "required": required,
+                        "approved": len(already),
+                    }
+                    msg = f"已通过第 {len(already)}/{required} 人复核，等待其余审批人复核"
+                else:
+                    # 最后一人通过：记录后生成令牌（下方终态逻辑）
+                    already.append(str(approver_id))
+                    approval_req.approved_by_ids = already
+            if not dual_control_pending:
+                # 单人通过 / 第二人（或最后一人）通过 → 发授权
+                if access_type == "edit":
+                    # M8: 编辑授权——写成员授权（kb_editor + expires_at），非令牌
+                    from app.core.config import settings as _m8_s
+                    from app.models.knowledge import KnowledgeBaseMember
+                    _days = acr.get("duration_days") or int(getattr(_m8_s, "EDIT_GRANT_DAYS", 30))
+                    _member = (await db.execute(
+                        select(KnowledgeBaseMember).where(
+                            KnowledgeBaseMember.kb_id == item.kb_id,
+                            KnowledgeBaseMember.user_id == approval_req.submitter_id,
+                        )
+                    )).scalar_one_or_none()
+                    _expires_at = datetime.utcnow() + timedelta(days=_days)
+                    if _member is None:
+                        _member = KnowledgeBaseMember(
+                            kb_id=item.kb_id,
+                            user_id=approval_req.submitter_id,
+                            role="kb_editor",
+                            granted_by=approver_id,
+                            expires_at=_expires_at,
+                        )
+                        db.add(_member)
+                    else:
+                        _member.role = "kb_editor"
+                        _member.expires_at = _expires_at
+                        _member.granted_by = approver_id
+                    await db.flush()
+                    # M6: 失效该用户 KB 访问缓存（成员授权变更后重查 DB）
+                    from app.services.permission_cache import invalidate_user_kb_access
+                    await invalidate_user_kb_access(approval_req.submitter_id)
+                    # M7/M8: 审计 member_change（edit 授权授予）
+                    from app.services.audit_classification import audit_classification_event
+                    await audit_classification_event(
+                        action="member_change",
+                        user_id=approver_id,
+                        tenant_id=kb.tenant_id,
+                        resource_type="knowledge_base_member",
+                        resource_id=_member.id,
+                        detail={
+                            "kb_id": str(item.kb_id),
+                            "item_id": str(item.id),
+                            "user_id": str(approval_req.submitter_id),
+                            "role": "kb_editor",
+                            "expires_at": _expires_at.isoformat(),
+                            "reason": "edit_access_approved",
+                            "approval_request_id": str(approval_req.id),
+                            "duration_days": _days,
+                            "grant_reason": acr.get("reason"),
+                        },
+                    )
+                    msg = "编辑授权审批已通过，已授予编辑权限"
+                else:
+                    # 单人通过 / 第二人（或最后一人）通过 → 生成 30 分钟访问令牌
+                    token = DocumentAccessToken(
+                        request_id=approval_req.id,
+                        user_id=approval_req.submitter_id,
+                        knowledge_id=approval_req.knowledge_id,
+                        access_type=access_type,
+                        expires_at=datetime.utcnow() + timedelta(minutes=30),
+                        status="active",
+                    )
+                    db.add(token)
+                    await db.flush()
+                    # M7: 令牌签发埋点（token_issued）
+                    from app.services.audit_classification import (
+                        audit_classification_event,
+                        build_token_detail,
+                    )
+                    await audit_classification_event(
+                        action="token_issued",
+                        user_id=current_user.get("user_id"),  # 签发人（审批人）
+                        tenant_id=kb.tenant_id,
+                        resource_type="document_access_token",
+                        resource_id=token.id,
+                        detail=build_token_detail(
+                            token_behavior="document_access",
+                            classification=item.classification or "internal",
+                            kb_id=item.kb_id,
+                            item_id=item.id,
+                            access_type=access_type,
+                        ),
+                    )
+                    msg = "访问审批已通过，已发放 30 分钟访问令牌"
+                # 不修改 item.status（与 knowledge_item 类型不同）
         elif approval_req.request_type == "knowledge_deletion":
             # 知识条目删除审批通过：物理删除知识条目
             # 先清理图谱节点
@@ -874,15 +1051,64 @@ async def approve_request(
             msg = "审批已通过（流程完成），知识条目已删除"
         else:
             # 知识条目审批：更新 KnowledgeItem 状态
-            try:
-                item.status = transition_status(item.status, "approved")
-            except InvalidTransitionError as e:
-                raise HTTPException(status_code=409, detail=f"知识条目状态不允许审批通过: {e}")
-            item.approved_by = uuid.UUID(current_user["user_id"])
-            # 触发文档切片向量化（异步，不阻塞审批响应）
-            _trigger_chunks_vectorization(approval_req.knowledge_id)
-            # 触发知识图谱构建（异步，从 title+tags 抽取实体写入 Neo4j）
-            _trigger_graph_build(item.id, item.title, getattr(item, "tags", None) or [])
+            # M1: 密级降级审批（auto_check_result.classification_downgrade=True）——
+            #     更新条目密级 + 触发重新向量化（embed_chunks_task 幂等重写密级元数据）
+            _acr = approval_req.auto_check_result or {}
+            if _acr.get("classification_downgrade"):
+                _target = _acr.get("target_classification")
+                if _target in ("public", "internal", "confidential", "secret"):
+                    item.classification = _target
+                    logger.info(
+                        f"M1: 密级降级审批通过，条目 {item.id} 密级 "
+                        f"{_acr.get('classification_from', '?')} -> {_target}"
+                    )
+                    # M7: 密级变更生效路径埋点（审批链路）
+                    from app.services.audit_classification import audit_classification_event
+                    await audit_classification_event(
+                        action="classification_change",
+                        user_id=current_user.get("user_id"),  # 审批人
+                        tenant_id=kb.tenant_id,
+                        resource_type="knowledge_item",
+                        resource_id=item.id,
+                        detail={
+                            "old_classification": _acr.get("classification_from", "internal"),
+                            "new_classification": _target,
+                            "kb_id": str(item.kb_id),
+                            "item_id": str(item.id),
+                            "via": "approval",
+                            "approved": True,
+                            "approval_request_id": str(approval_req.id),
+                        },
+                    )
+                # 尝试推进状态（复用内容审批的场景），已处于终态（如 approved）时不阻塞
+                try:
+                    item.status = transition_status(item.status, "approved")
+                except InvalidTransitionError:
+                    pass
+                item.approved_by = uuid.UUID(current_user["user_id"])
+                # 触发重新向量化（异步，不阻塞审批响应）
+                _trigger_chunks_vectorization(approval_req.knowledge_id)
+                # M6: 密级变更后失效相关检索/语义缓存——批量失效该 KB 成员访问缓存 + 吊销该条目旧令牌
+                from app.services.permission_cache import (
+                    invalidate_kb_members_access,
+                    revoke_item_access_tokens,
+                )
+                await invalidate_kb_members_access(db, item.kb_id)
+                await revoke_item_access_tokens(db, item.id)
+            else:
+                try:
+                    item.status = transition_status(item.status, "approved")
+                except InvalidTransitionError as e:
+                    raise HTTPException(status_code=409, detail=f"知识条目状态不允许审批通过: {e}")
+                item.approved_by = uuid.UUID(current_user["user_id"])
+                # 触发文档切片向量化（异步，不阻塞审批响应）
+                _trigger_chunks_vectorization(approval_req.knowledge_id)
+                # 触发知识图谱构建（异步，从 title+tags 抽取实体写入 Neo4j）
+                _trigger_graph_build(item.id, item.title, getattr(item, "tags", None) or [])
+        # 流程完成：清理指派（M2 双人复核中间态保留，等待第二人继续复核）
+        if not dual_control_pending:
+            approval_req.current_assignee_id = None
+            await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == request_id))
     else:
         # 多步流转：保持 pending 状态
         approval_req.status = "pending"
@@ -907,13 +1133,23 @@ async def approve_request(
     # 通知提交人审批进展
     ticket_id = _generate_ticket_id(str(approval_req.id), approval_req.created_at)
     type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除"}.get(approval_req.request_type, approval_req.request_type)
-    await _create_notification(
-        db, approval_req.submitter_id,
-        "审批已通过" if is_final else "审批步骤已通过",
-        f"审批 {ticket_id}（类型：{type_label}，知识条目：{approval_req.knowledge_id}）已{'通过' if is_final else '通过当前步骤'}",
-        "approval_approved" if is_final else "info",
-        approval_req.id,
-    )
+    if dual_control_pending:
+        # M2: 第一人复核通过 → 通知提交人等待其余审批人
+        await _create_notification(
+            db, approval_req.submitter_id,
+            "访问审批已通过第一人复核",
+            f"审批 {ticket_id}（类型：{type_label}，知识条目：{approval_req.knowledge_id}）已通过 {dual_control_progress['approved']}/{dual_control_progress['required']} 人复核，等待其余审批人",
+            "info",
+            approval_req.id,
+        )
+    else:
+        await _create_notification(
+            db, approval_req.submitter_id,
+            "审批已通过" if is_final else "审批步骤已通过",
+            f"审批 {ticket_id}（类型：{type_label}，知识条目：{approval_req.knowledge_id}）已{'通过' if is_final else '通过当前步骤'}",
+            "approval_approved" if is_final else "info",
+            approval_req.id,
+        )
 
     await db.flush()
     return ApiResponse(
@@ -926,6 +1162,7 @@ async def approve_request(
             "workflow_steps": steps,
             "is_final": is_final,
             "request_type": approval_req.request_type,
+            "dual_control": dual_control_progress,
         },
     )
 
@@ -945,7 +1182,8 @@ async def reject_request(
     approval_req = result.scalar_one_or_none()
     if not approval_req:
         raise HTTPException(status_code=404, detail="审批请求不存在")
-    if approval_req.status != "pending":
+    # M2: partially_approved（双人复核中间态）同样可驳回——任一人拒绝即终态 rejected
+    if approval_req.status not in ("pending", "partially_approved"):
         raise HTTPException(status_code=400, detail="该审批已处理")
 
     # S-5: 校验审批请求对应知识条目所属知识库的租户归属
@@ -1523,7 +1761,8 @@ async def get_approval_stats(
         "today_reviewed": today_reviewed,
         "week_reviewed": week_reviewed,
         "avg_processing_hours": round((avg_processing_seconds or 0) / 3600, 1),
-        "total_pending": status_counts.get("pending", 0),
+        # M2: total_pending 含 partially_approved（双人复核中间态）
+        "total_pending": status_counts.get("pending", 0) + status_counts.get("partially_approved", 0),
         "total_approved": status_counts.get("approved", 0),
         "total_rejected": status_counts.get("rejected", 0),
     })

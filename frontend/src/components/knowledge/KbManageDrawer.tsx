@@ -60,6 +60,8 @@ const KbManageDrawer: React.FC<Props> = ({ open, kb, onClose, onUpdated }) => {
       // 初始化策略表单
       policyForm.setFieldsValue({
         default_classification: kb.default_classification || 'internal',
+        // M1: 密级上限
+        max_classification: kb.max_classification || kb.default_classification || 'internal',
         allow_confidential_preview: kb.allow_confidential_preview || false,
         allow_confidential_download: kb.allow_confidential_download || false,
         allow_secret_preview: kb.allow_secret_preview || false,
@@ -202,6 +204,14 @@ const KbManageDrawer: React.FC<Props> = ({ open, kb, onClose, onUpdated }) => {
                       name="default_classification"
                       label="默认密级"
                       tooltip="新建知识条目时若未指定密级，则取此默认值"
+                    >
+                      <Select options={CLASSIFICATION_OPTIONS} />
+                    </Form.Item>
+                    {/* M1: 密级上限——库内条目密级不得超过该值；下调前须先处理更高密级条目 */}
+                    <Form.Item
+                      name="max_classification"
+                      label="密级上限"
+                      tooltip="库内条目密级不得超过该值；下调前须先处理更高密级条目"
                     >
                       <Select options={CLASSIFICATION_OPTIONS} />
                     </Form.Item>

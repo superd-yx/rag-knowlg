@@ -79,6 +79,8 @@ celery_app.conf.update(
         "agent_schedule_check": {"queue": "analytics"},
         # P0-02: 知识生命周期检查（过期清理 + 生效补索引）
         "expire_knowledge_items": {"queue": "analytics"},
+        # M8: 编辑授权到期回收 + 复核到期标记（每日扫描）
+        "m8_owner_review_sweep": {"queue": "analytics"},
         # P2-10 (Task 16): 反馈自动归类（缺失/检索失败/生成错误/权限）
         "classify_feedback": {"queue": "analytics"},
         # P1-06: 知识加工流水线（parse→clean→extract→generate_qa→validate→build_graph）
@@ -165,6 +167,12 @@ celery_app.conf.update(
         "expire-knowledge-items": {
             "task": "expire_knowledge_items",
             "schedule": crontab(minute=0),  # 每小时整点
+            "options": {"queue": "analytics"},
+        },
+        # === M8: 编辑授权到期回收 + 复核到期标记（每日 05:00） ===
+        "m8-owner-review-sweep": {
+            "task": "m8_owner_review_sweep",
+            "schedule": crontab(hour=5, minute=0),  # 每日 05:00
             "options": {"queue": "analytics"},
         },
         # === P2-10 (Task 16): 反馈自动归类（每小时整点） ===

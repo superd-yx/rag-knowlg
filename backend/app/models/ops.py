@@ -165,19 +165,27 @@ class TestCase(Base):
 
 
 class OpsConfig(Base):
-    """运维配置（key-value JSON）"""
+    """运维配置（key-value JSON）
+
+    按租户隔离（租户覆盖 + 全局默认回退）：
+    - tenant_id 为 NULL：全局默认配置（存量数据即全局）
+    - tenant_id 非 NULL：该租户的覆盖配置，读取时租户级优先、未命中回退全局
+    - 唯一约束 (tenant_id, category, key)：PG/SQLite 中 NULL 不参与唯一，
+      多个全局默认行（NULL）可共存；全局唯一性由应用层 upsert 查重保证
+    """
 
     __tablename__ = "ops_config"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    category: Mapped[str] = mapped_column(String(50), nullable=False)  # monitoring|pipeline|tests
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)  # NULL=全局默认
+    category: Mapped[str] = mapped_column(String(50), nullable=False)  # monitoring|pipeline|tests|backup|audit|prompt
     key: Mapped[str] = mapped_column(String(100), nullable=False)
     value: Mapped[dict] = mapped_column(JSON, default=dict)
     updated_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
 
     __table_args__ = (
-        UniqueConstraint("category", "key", name="uq_ops_config_category_key"),
+        UniqueConstraint("tenant_id", "category", "key", name="uq_ops_config_tenant_category_key"),
     )
 
 

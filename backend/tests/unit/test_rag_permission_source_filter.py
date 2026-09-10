@@ -230,21 +230,26 @@ async def test_count_blocked_with_timeout_failure_degrades_to_zero(retriever, mo
 # ==================== 后置过滤兜底 ====================
 
 def test_post_filter_by_permission_backstop_drops_unauthorized_secret(retriever):
-    """后置兜底：无直访策略的 confidential/secret 被丢弃，public 放行"""
+    """后置兜底：无直访策略的 secret 改为 M9 脱敏披露保留，低于脱敏起点的 confidential 丢弃"""
     ctx = {
         "role": "user", "tenant_id": "t1",
         "kb_memberships": {"kb1": "member", "kb2": "member"},
         "kb_policies": {"kb1": {"allow_confidential_preview": True, "allow_secret_preview": True}},
     }
     results = [
-        {"chunk_id": "a", "classification": "internal"},
-        {"chunk_id": "b", "classification": "confidential", "knowledge_base_id": "kb1"},  # 直访放行
-        {"chunk_id": "c", "classification": "secret", "knowledge_base_id": "kb2"},  # 无策略 → 越权丢弃
-        {"chunk_id": "d", "classification": "confidential", "kb_id": None},  # legacy 无 kb_id → 丢弃
+        {"chunk_id": "a", "classification": "internal", "content": "普通"},
+        {"chunk_id": "b", "classification": "confidential", "knowledge_base_id": "kb1", "content": "x"},  # 直访放行
+        {"chunk_id": "c", "classification": "secret", "knowledge_base_id": "kb2", "content": "绝密 123456"},  # 无策略 → M9 脱敏披露
+        {"chunk_id": "d", "classification": "confidential", "kb_id": None, "content": "x"},  # legacy 无 kb_id + 低于 secret 起点 → 丢弃
     ]
     out = retriever._post_filter_by_permission(results, ctx)
-    assert [r["chunk_id"] for r in out] == ["a", "b"]
-    assert retriever.permission_filtered_count == 2
+    assert [r["chunk_id"] for r in out] == ["a", "b", "c"]
+    assert out[2]["masked"] is True
+    assert out[2]["need_approval"] is True
+    assert out[2]["masked_summary"]
+    assert "123456" not in (out[2].get("content") or "")
+    assert retriever.masked_count == 1
+    assert retriever.permission_filtered_count == 1
 
 
 def test_post_filter_by_permission_admin_all_visible(retriever):

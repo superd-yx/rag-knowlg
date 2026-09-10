@@ -1,11 +1,11 @@
 'use client';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs, Steps, Spin, Typography, Select, DatePicker, Row, Col, Badge, Popover, List, Empty } from 'antd';
-import { CheckOutlined, CloseOutlined, BellOutlined, EyeOutlined, ClockCircleOutlined, CheckCircleOutlined, CloseCircleOutlined, CalendarOutlined, FieldTimeOutlined, ArrowUpOutlined, ArrowDownOutlined, DownloadOutlined, SearchOutlined } from '@ant-design/icons';
+import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs, Steps, Spin, Typography, Select, DatePicker, Row, Col, Badge, Popover, List, Empty, Upload } from 'antd';
+import { CheckOutlined, CloseOutlined, BellOutlined, EyeOutlined, ClockCircleOutlined, CheckCircleOutlined, CloseCircleOutlined, CalendarOutlined, FieldTimeOutlined, ArrowUpOutlined, ArrowDownOutlined, DownloadOutlined, SearchOutlined, PlusOutlined, UploadOutlined, InboxOutlined } from '@ant-design/icons';
 import dynamic from 'next/dynamic';
 import { Line } from '@ant-design/charts';
 import { approvalApi, analyticsApi, knowledgeApi } from '@/services/api';
-import { ApprovalRequest, VersionDiff, QAPair, ApprovalNotification, ApprovalStats, ApprovalStatsTrend } from '@/types';
+import { ApprovalRequest, VersionDiff, QAPair, ApprovalNotification, ApprovalStats, ApprovalStatsTrend, KnowledgeBase, KnowledgeGroup, CLASSIFICATION_LABELS, KnowledgeClassification } from '@/types';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import ApprovalTable from '@/components/approval/ApprovalTable';
 import TenantApplicationsPanel from '@/components/approval/TenantApplicationsPanel';
@@ -15,6 +15,9 @@ import { fmtTime } from '@/lib/time';
 const FilePreview = dynamic(() => import('@/components/knowledge/FilePreview'), { ssr: false, loading: () => <Spin size="small" /> });
 const { Paragraph, Text } = Typography;
 const { RangePicker } = DatePicker;
+
+// 密级级别映射（public=0 < internal=1 < confidential=2 < secret=3），与知识库页一致
+const CLASSIFICATION_LEVELS: Record<string, number> = { public: 0, internal: 1, confidential: 2, secret: 3 };
 
 export default function ApprovalPage() {
   const [pending, setPending] = useState<ApprovalRequest[]>([]);
@@ -38,6 +41,18 @@ export default function ApprovalPage() {
   const [previewItem, setPreviewItem] = useState<KnowledgeItemPreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [activeTab, setActiveTab] = useState('pending');
+
+  // 新建审批单：自助上传文档发起审批（上传即自动创建 knowledge_item 审批流）
+  const [createReqOpen, setCreateReqOpen] = useState(false);
+  const [reqBases, setReqBases] = useState<KnowledgeBase[]>([]);
+  const [reqGroups, setReqGroups] = useState<KnowledgeGroup[]>([]);
+  const [reqKbId, setReqKbId] = useState<string | null>(null);
+  const [reqTitle, setReqTitle] = useState('');
+  const [reqClassification, setReqClassification] = useState<string>('internal');
+  const [reqOwnerGroup, setReqOwnerGroup] = useState<string | null>(null);
+  const [reqFile, setReqFile] = useState<File | null>(null);
+  const [reqNote, setReqNote] = useState('');
+  const [reqSubmitting, setReqSubmitting] = useState(false);
 
   // Filters
   const [filterType, setFilterType] = useState<string | undefined>(undefined);
@@ -222,7 +237,10 @@ export default function ApprovalPage() {
     try {
       const res = await approvalApi.getRequestItem(req.id);
       setItemPreview(res.data.data);
-    } catch {} finally { setItemLoading(false); }
+    } catch (err: any) {
+      // 权限隔离：无权限用户预览接口返回 403，展示友好提示
+      if (err?.response?.status === 403) message.error('无权限查看该审批内容，请联系管理员');
+    } finally { setItemLoading(false); }
   };
 
   const loadQaDeletionPreview = async (req: ApprovalRequest) => {
@@ -250,7 +268,10 @@ export default function ApprovalPage() {
       } else {
         setPreviewItem(data);
       }
-    } catch {} finally { setPreviewLoading(false); }
+    } catch (err: any) {
+      // 权限隔离：无权限用户预览接口返回 403，展示友好提示
+      if (err?.response?.status === 403) message.error('无权限查看该审批内容，请联系管理员');
+    } finally { setPreviewLoading(false); }
   };
 
   const handleAction = (record: ApprovalRequest, action: 'approve' | 'reject') => {
@@ -316,6 +337,70 @@ export default function ApprovalPage() {
       },
     });
   };
+
+  // ===== 新建审批单：自助上传文档发起审批 =====
+  const openCreateRequestModal = async () => {
+    setReqKbId(null);
+    setReqTitle('');
+    setReqClassification('internal');
+    setReqOwnerGroup(null);
+    setReqFile(null);
+    setReqNote('');
+    setCreateReqOpen(true);
+    try {
+      // 知识库列表 + 责任岗（维护责任人组）列表：机密/绝密上传时责任岗必填
+      const [basesRes, groupsRes] = await Promise.all([
+        knowledgeApi.listBases(),
+        knowledgeApi.listGroups(),
+      ]);
+      setReqBases(basesRes.data.data.items || []);
+      setReqGroups(groupsRes.data?.data?.items ?? []);
+    } catch {
+      message.error('加载知识库/责任岗失败，请重试');
+    }
+  };
+
+  const handleCreateRequest = async () => {
+    if (!reqKbId) { message.warning('请选择目标知识库'); return; }
+    if (!reqFile) { message.warning('请选择要上传的文档'); return; }
+    // M8: 机密/绝密文档必须指定责任岗（维护责任人组），与上传接口契约一致
+    if ((reqClassification === 'confidential' || reqClassification === 'secret') && !reqOwnerGroup) {
+      message.warning('机密/绝密文档必须指定责任岗（维护责任人组）');
+      return;
+    }
+    let uploadFile = reqFile;
+    // 标题：后端以文件名作为条目标题，填写标题则重命名文件（保留扩展名）
+    const title = reqTitle.trim();
+    if (title) {
+      const dot = reqFile.name.lastIndexOf('.');
+      const ext = dot > 0 ? reqFile.name.slice(dot) : '';
+      uploadFile = new File([reqFile], `${title}${ext}`, { type: reqFile.type });
+    }
+    setReqSubmitting(true);
+    try {
+      await knowledgeApi.uploadDocument(reqKbId, uploadFile, reqClassification, undefined, reqOwnerGroup || undefined, reqNote.trim() || undefined);
+      message.success('审批单已提交，可在「我的提交」中查看进度');
+      setCreateReqOpen(false);
+      loadPending();
+      loadHistory();
+      loadMySubmissions();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '提交失败，请稍后重试');
+    } finally {
+      setReqSubmitting(false);
+    }
+  };
+
+  // 密级选项：按所选知识库密级上限过滤（超过上限的选项禁用）
+  const reqClassificationOptions = useMemo(() => {
+    const kb = reqBases.find((b) => b.id === reqKbId);
+    const maxLevel = CLASSIFICATION_LEVELS[kb?.max_classification || 'internal'] ?? 1;
+    return (Object.keys(CLASSIFICATION_LABELS) as KnowledgeClassification[]).map((v) => ({
+      value: v,
+      label: CLASSIFICATION_LABELS[v],
+      disabled: (CLASSIFICATION_LEVELS[v] ?? 1) > maxLevel,
+    }));
+  }, [reqBases, reqKbId]);
 
   const confirmAction = async () => {
     if (!currentId || !currentAction) return;
@@ -630,6 +715,10 @@ export default function ApprovalPage() {
 
   return (
     <div>
+      {/* 顶部工具条：自助上传文档发起审批（新建审批单） */}
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 16 }}>
+        <Button type="primary" icon={<PlusOutlined />} onClick={openCreateRequestModal}>新建审批单</Button>
+      </div>
       <Tabs activeKey={activeTab} onChange={setActiveTab}>
         <Tabs.TabPane tab={<span>待审批{pending.length > 0 && <span className="tab-badge">{pending.length}</span>}</span>} key="pending">
           <Card>
@@ -770,6 +859,105 @@ export default function ApprovalPage() {
           </Card>
         </Tabs.TabPane>
       </Tabs>
+
+      {/* 新建审批单：自助上传文档发起审批 */}
+      <Modal
+        title="新建审批单"
+        open={createReqOpen}
+        onCancel={() => { if (!reqSubmitting) setCreateReqOpen(false); }}
+        width={640}
+        styles={{ body: { maxHeight: '70vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
+        footer={
+          <Space>
+            <Button onClick={() => setCreateReqOpen(false)} disabled={reqSubmitting}>取消</Button>
+            <Button type="primary" icon={<UploadOutlined />} onClick={handleCreateRequest} loading={reqSubmitting} disabled={!reqFile}>
+              提交审批
+            </Button>
+          </Space>
+        }
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          <div>
+            <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>目标知识库 <span style={{ color: '#ff4d4f' }}>*</span></div>
+            <Select
+              placeholder="选择知识库"
+              style={{ width: '100%' }}
+              value={reqKbId ?? undefined}
+              onChange={(val) => {
+                setReqKbId(val);
+                // 自动取该 KB 的 default_classification 作为默认密级
+                const kb = reqBases.find((b) => b.id === val);
+                setReqClassification(kb?.default_classification || 'internal');
+                setReqOwnerGroup(null);
+              }}
+              options={reqBases.map((b) => ({ label: b.name, value: b.id }))}
+            />
+          </div>
+          <div>
+            <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>标题</div>
+            <Input
+              placeholder="填写标题（不填则使用文件名）"
+              value={reqTitle}
+              maxLength={200}
+              onChange={(e) => setReqTitle(e.target.value)}
+            />
+          </div>
+          <div>
+            <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>密级 <span style={{ color: '#ff4d4f' }}>*</span></div>
+            <Select
+              style={{ width: '100%' }}
+              value={reqClassification}
+              onChange={setReqClassification}
+              options={reqClassificationOptions}
+            />
+            <div style={{ marginTop: 6, fontSize: 12, color: '#999' }}>
+              默认取目标知识库的默认密级；机密/绝密文档需指定责任岗，并走严格审批流程
+            </div>
+          </div>
+          {/* M8: 责任岗（维护责任人组）——机密/绝密必填 */}
+          {(reqClassification === 'confidential' || reqClassification === 'secret') && (
+            <div>
+              <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>责任岗（维护责任人组） <span style={{ color: '#ff4d4f' }}>*</span></div>
+              <Select
+                placeholder="选择责任岗"
+                style={{ width: '100%' }}
+                value={reqOwnerGroup ?? undefined}
+                onChange={setReqOwnerGroup}
+                options={reqGroups.map((g) => ({ label: g.name, value: g.id }))}
+              />
+            </div>
+          )}
+          <div>
+            <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>文档 <span style={{ color: '#ff4d4f' }}>*</span></div>
+            <Upload.Dragger
+              accept=".txt,.csv,.json,.md,.pdf,.docx,.doc,.xlsx,.xls,.pptx,.ppt"
+              maxCount={1}
+              disabled={reqSubmitting}
+              beforeUpload={(file) => { setReqFile(file); return false; }}
+              onRemove={() => setReqFile(null)}
+              fileList={reqFile ? [{ uid: '0', name: reqFile.name, size: reqFile.size }] : []}
+            >
+              <p><InboxOutlined style={{ fontSize: 48, color: '#1677ff' }} /></p>
+              <p>点击或拖拽文件到此区域（仅支持 1 个文件）</p>
+              <p style={{ color: '#999', fontSize: 12 }}>
+                支持 TXT/CSV/JSON/MD/PDF/DOCX/DOC/XLSX/XLS/PPTX/PPT
+              </p>
+            </Upload.Dragger>
+          </div>
+          <div>
+            <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>
+              说明 <span style={{ color: '#999', fontWeight: 400 }}>（可选）</span>
+            </div>
+            <Input.TextArea
+              placeholder="填写补充说明（如文档用途、变更原因等），随审批单提交"
+              value={reqNote}
+              maxLength={500}
+              rows={3}
+              onChange={(e) => setReqNote(e.target.value)}
+            />
+          </div>
+        </div>
+      </Modal>
 
       <ApproveModal
         open={modalOpen}

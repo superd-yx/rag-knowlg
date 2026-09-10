@@ -8,6 +8,7 @@ import AnomalyTab from './AnomalyTab';
 import ReplayTab from './ReplayTab';
 import ReportsTab from './ReportsTab';
 import RetentionTab from './RetentionTab';
+import SecretAccessTab from './SecretAccessTab';
 
 export default function AuditPage() {
   const searchParams = useSearchParams();
@@ -32,6 +33,7 @@ export default function AuditPage() {
         { key: 'replay', label: '操作回放', children: <ReplayTab /> },
         { key: 'reports', label: '合规报表', children: <ReportsTab /> },
         { key: 'retention', label: '保留策略', children: <RetentionTab /> },
+        { key: 'secret', label: '密级维度', children: <SecretAccessTab /> },
       ]}
     />
   );
