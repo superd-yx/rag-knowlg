@@ -1,267 +1,284 @@
 'use client';
-import React, { useState, useEffect, useCallback } from 'react';
-import { Card, Row, Col, Spin, InputNumber, Space, Typography, Tag, Alert, Statistic, Empty } from 'antd';
-import { Column, Line } from '@ant-design/charts';
-import { RiseOutlined, ClockCircleOutlined, AimOutlined, TeamOutlined, CalculatorOutlined } from '@ant-design/icons';
-import { analyticsApi } from '@/services/api';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Button, DatePicker, InputNumber, Space, Typography } from 'antd';
+import { AimOutlined, CalculatorOutlined, ReloadOutlined, RiseOutlined } from '@ant-design/icons';
+import dayjs, { type Dayjs } from 'dayjs';
+import { governanceApi } from '@/services/api';
+import type { GovernanceMetricsResponse, GovernanceMetric } from '@/types';
+import {
+  GovernanceMetricGrid, GovernanceMetricMethodology, formatMetricValue, isHigherBetter,
+} from '@/components/governance/GovernanceMetrics';
 
-const { Text, Title, Paragraph } = Typography;
+const { Text } = Typography;
+const { RangePicker } = DatePicker;
 
-// P1-17 Task 13.2：ROI / 效益对比页
-// 检索时间 / 人工干预率 / 问答命中率 前后对比（基线 vs 当前），
-// 「当前」全部来自真实运营指标（analytics overview/chat），基线为目标值（可配置，localStorage 持久化）。
-// 图表复用 @ant-design/charts。
+/**
+ * ROI / 治理效益页（改造版）：
+ * - 数据全部走后端 GET /governance/metrics（与「成效度量」页同源接口、同参数、同时间窗口，两页数值必然一致）
+ * - 已移除 localStorage 基线自算 / 本地持久化：目标值通过 metrics?targets= 提交并回显后端 target
+ */
 
-interface OverviewData {
-  chat?: { total_sessions?: number; today_messages?: number };
-  users?: { dau?: number; mau?: number };
-  quality?: {
-    hit_rate?: number;
-    satisfaction_rate?: number;
-    avg_latency_ms?: number;
-    hallucination_rate?: number | null;
-  };
-}
-
-interface ChatData {
-  daily_messages?: Array<{ date: string; count: number }>;
-  daily_ai_messages?: Array<{ date: string; count: number }>;
-  total_messages?: number;
-  avg_latency_ms?: number;
-}
-
-const readNum = (key: string, def: number) => {
-  if (typeof window === 'undefined') return def;
-  const v = Number(localStorage.getItem(key));
-  return Number.isFinite(v) && v > 0 ? v : def;
-};
-const writeNum = (key: string, v: number) => {
-  if (typeof window !== 'undefined') localStorage.setItem(key, String(v));
-};
+const DEFAULT_RANGE_DAYS = 30;
 
 export default function RoiPage() {
+  const [metrics, setMetrics] = useState<GovernanceMetricsResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [overview, setOverview] = useState<OverviewData | null>(null);
-  const [chat, setChat] = useState<ChatData | null>(null);
+  const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
+  const [range, setRange] = useState<[Dayjs, Dayjs] | null>([dayjs().subtract(DEFAULT_RANGE_DAYS, 'day'), dayjs()]);
+  const [targetInputs, setTargetInputs] = useState<Record<string, number | null>>({});
 
-  // 可配置基线（目标值）
-  const [baselineManualMs, setBaselineManualMs] = useState(() => readNum('roi_baseline_manual_ms', 30000));   // 人工单次检索耗时 ms
-  const [targetHitRate, setTargetHitRate] = useState(() => readNum('roi_target_hit_rate', 85));               // 目标命中率 %
-  const [targetIntervention, setTargetIntervention] = useState(() => readNum('roi_target_intervention', 15)); // 目标人工干预率 %
-  const [hourlyCost, setHourlyCost] = useState(() => readNum('roi_hourly_cost', 100));                        // 人力成本 元/小时
+  const paramsRef = useRef<{ start?: string; end?: string; targets?: string }>({});
+  const targetList = useMemo(() => metrics?.metrics || [], [metrics]);
 
-  useEffect(() => { writeNum('roi_baseline_manual_ms', baselineManualMs); }, [baselineManualMs]);
-  useEffect(() => { writeNum('roi_target_hit_rate', targetHitRate); }, [targetHitRate]);
-  useEffect(() => { writeNum('roi_target_intervention', targetIntervention); }, [targetIntervention]);
-  useEffect(() => { writeNum('roi_hourly_cost', hourlyCost); }, [hourlyCost]);
+  const buildParams = (): { start?: string; end?: string; targets?: string } => {
+    const params: { start?: string; end?: string; targets?: string } = {};
+    if (range && range[0] && range[1]) {
+      params.start = range[0].toISOString();
+      params.end = range[1].toISOString();
+    }
+    const targets: Record<string, number> = {};
+    targetList.forEach((m: GovernanceMetric) => {
+      const input = targetInputs[m.key];
+      if (input != null && !Number.isNaN(input)) {
+        targets[m.key] = m.unit === 'ratio' ? input / 100 : input;
+      }
+    });
+    if (Object.keys(targets).length) params.targets = JSON.stringify(targets);
+    return params;
+  };
+  paramsRef.current = buildParams();
 
-  const fetchData = useCallback(async () => {
+  const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [ovRes, chatRes] = await Promise.all([
-        analyticsApi.getOverview({ days: 30 }),
-        analyticsApi.getChat({ days: 30 }),
-      ]);
-      setOverview(ovRes.data?.data || {});
-      setChat(chatRes.data?.data || {});
-    } catch (err: any) {
-      // 保持页面可用，指标按 0 展示
-      console.error('ROI 数据加载失败', err);
+      const res = await governanceApi.getMetrics(paramsRef.current);
+      setMetrics(res.data?.data || null);
+      setLastUpdate(new Date());
+    } catch {
+      setMetrics(null);
     } finally {
       setLoading(false);
     }
   }, []);
 
-  useEffect(() => { fetchData(); }, [fetchData]);
+  useEffect(() => { load(); }, [range, load]);
 
-  // ===== 当前真实指标 =====
-  const currentLatencyMs = overview?.quality?.avg_latency_ms ?? 0;
-  const currentHitRate = Math.round((overview?.quality?.hit_rate ?? 0) * 1000) / 10;
-  const currentIntervention = Math.round((overview?.quality?.hallucination_rate ?? 0) * 1000) / 10;
-  const messageCount = overview?.chat?.today_messages ?? chat?.total_messages ?? 0;
-  const dau = overview?.users?.dau ?? 0;
+  const findMetric = (key: string): GovernanceMetric | undefined => targetList.find((m) => m.key === key);
 
-  // ===== 对比计算 =====
-  const latencyDelta = baselineManualMs > 0 ? Math.round(((baselineManualMs - currentLatencyMs) / baselineManualMs) * 1000) / 10 : 0;
-  const hitDelta = Math.round((currentHitRate - targetHitRate) * 10) / 10;
-  const interventionDelta = Math.round((targetIntervention - currentIntervention) * 10) / 10;
+  const savedHours = findMetric('manual_hours_saved');
+  const automation = findMetric('automation_rate');
+  const closedLoop = findMetric('feedback_closed_loop_rate');
+  const actionDuration = findMetric('avg_review_action_duration');
+  const baselineMinutes = metrics?.baseline?.manual_review_minutes_per_item ?? savedHours?.baseline_minutes_per_item ?? null;
 
-  // 节省检索时间（小时）= 问答量 × (人工耗时 - AI 耗时)
-  const savedMs = Math.max(0, baselineManualMs - currentLatencyMs);
-  const savedHours = (messageCount * savedMs) / 1000 / 3600;
-  const savedCost = savedHours * hourlyCost;
+  const targetUnit = (m: GovernanceMetric) =>
+    m.unit === 'ratio' ? '%' : m.unit === 'hour' ? '小时' : m.unit === 'ms' ? 'ms' : m.unit;
 
-  // ===== 图表数据 =====
-  const latencyChartData = [
-    { 指标: '人工检索（基线）', 检索耗时: Math.round(baselineManualMs / 100) / 10, 单位: '秒' },
-    { 指标: 'AI 问答（当前）', 检索耗时: Math.round(currentLatencyMs / 100) / 10, 单位: '秒' },
-  ];
-  const rateChartData = [
-    { 指标: '问答命中率', 类别: '目标基线', 值: targetHitRate },
-    { 指标: '问答命中率', 类别: '当前实际', 值: currentHitRate },
-    { 指标: '人工干预率', 类别: '目标基线', 值: targetIntervention },
-    { 指标: '人工干预率', 类别: '当前实际', 值: currentIntervention },
-  ];
+  /** 目标达成对比：当前值 / 目标值（目标不落本地存储，全部来自后端回显） */
+  const compareRows = targetList.filter((m) => m.target != null || targetInputs[m.key] != null);
 
-  const trendData = (chat?.daily_ai_messages || []).map((d) => ({ date: d.date, count: d.count }));
-
-  const metricCard = (
-    title: string, icon: React.ReactNode, current: number | string, baseline: number | string,
-    delta: number, good: boolean, unit?: string,
-  ) => (
-    <Card size="small" style={{ height: '100%' }}>
-      <Space direction="vertical" size={8} style={{ width: '100%' }}>
-        <Space>
-          {icon}
-          <Text strong>{title}</Text>
-        </Space>
-        <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
-          <Statistic value={current} valueStyle={{ fontSize: 26, fontWeight: 700, color: 'var(--brand, #4B3FE3)' }} suffix={unit} />
-          <Tag color={good ? 'green' : 'red'} style={{ margin: 0 }}>
-            {good ? '+' : ''}{delta}%
-          </Tag>
-        </div>
-        <Text type="secondary" style={{ fontSize: 12 }}>基线 / 目标：{baseline}{unit || ''}</Text>
-        <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 0 }}>{title}对比</Paragraph>
-      </Space>
-    </Card>
-  );
-
-  if (loading) {
+  const renderCompare = (m: GovernanceMetric) => {
+    const higherBetter = isHigherBetter(m.key);
+    const current = m.value ?? null;
+    const target = m.target ?? null;
+    const { text, suffix } = formatMetricValue(m);
+    const met = current != null && target != null
+      ? (higherBetter ? current >= target : current <= target)
+      : null;
+    const denom = Math.max(Math.abs(current ?? 0), Math.abs(target ?? 0)) || 1;
+    const pct = current != null ? Math.min(100, Math.round((Math.abs(current) / denom) * 100)) : 0;
+    const targetText = target != null
+      ? m.unit === 'ratio' ? `${(target * 100).toFixed(1)}%` : m.unit === 'hour' ? `${target.toFixed(1)} 小时` : m.unit === 'ms' ? `${Math.round(target)} ms` : `${target} ${m.unit}`
+      : '未设目标';
     return (
-      <div style={{ textAlign: 'center', padding: 80 }}>
-        <Spin tip="加载运营指标..." />
+      <div className="bar-chart-row" key={m.key}>
+        <span className="bar-chart-label">{m.name}</span>
+        <div className="bar-chart-track">
+          <div
+            className="bar-chart-fill"
+            style={{ width: `${pct}%`, background: met === false ? 'var(--status-warning)' : 'var(--status-success)' }}
+          />
+        </div>
+        <span className="bar-chart-value">
+          <span className="count">{text}{suffix}</span>
+          <span className="pct">目标 {targetText}{met === null ? '' : met ? ' · 达标' : ' · 未达标'}</span>
+        </span>
       </div>
     );
-  }
+  };
 
   return (
-    <div style={{ maxWidth: 1200, margin: '0 auto' }}>
-      <Title level={4} style={{ marginTop: 0 }}>ROI / 效益对比</Title>
-      <Paragraph type="secondary" style={{ marginBottom: 16 }}>
-        「当前」数据来自数据看板真实运营指标（平均响应时间 / 命中率 / 反馈与 QA 统计）；
-        「基线 / 目标值」可配置并本地持久化，用于演示 AI 知识库相对人工检索的投入产出。
-      </Paragraph>
+    <div>
+      <div className="settings-page-header">
+        <div>
+          <h1 className="page-title">ROI / 治理效益</h1>
+          <div className="page-subtitle">
+            指标全部走后端 GET /governance/metrics：与「成效度量」同源接口、同参数、同时间窗口，两页同一指标数值一致；
+            本页不再使用 localStorage 保存基线
+          </div>
+        </div>
+        <div className="page-actions">
+          {lastUpdate && (
+            <Text type="secondary" style={{ fontSize: 'var(--text-sm)' }}>
+              最后更新 {lastUpdate.toLocaleTimeString('zh-CN', { hour12: false })}
+            </Text>
+          )}
+          <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>刷新</Button>
+        </div>
+      </div>
 
-      {/* 基线配置 */}
-      <Card size="small" title={<Space><CalculatorOutlined />基线 / 目标值配置（可编辑，自动持久化）</Space>} style={{ marginBottom: 16 }}>
-        <Row gutter={[16, 12]}>
-          <Col xs={12} md={6}>
-            <Space direction="vertical" size={2}>
-              <Text type="secondary" style={{ fontSize: 12 }}>人工单次检索耗时（ms）</Text>
-              <InputNumber min={1000} max={3600000} step={1000} value={baselineManualMs} onChange={(v) => v != null && setBaselineManualMs(v)} style={{ width: '100%' }} />
+      {/* 周期与目标（管理输入，提交到接口，不本地持久化） */}
+      <div className="config-card" style={{ marginBottom: 'var(--space-4)' }}>
+        <div className="config-card-title">
+          <CalculatorOutlined /> 基线目标（提交至后端口径，不做本地存储）
+          <span className="page-subtitle" style={{ fontWeight: 'var(--font-normal)' }}>
+            目标值经 metrics?targets= 提交并由后端回显；基线取值（人工确认分钟/条）来自治理阈值配置
+          </span>
+        </div>
+        <div className="config-grid">
+          <div className="config-field">
+            <div className="config-label">统计周期（与成效度量页保持一致）</div>
+            <Space wrap>
+              <RangePicker
+                showTime={{ format: 'HH:mm' }}
+                value={range as any}
+                onChange={(v) => setRange(v ? ([v[0] as Dayjs, v[1] as Dayjs]) : null)}
+                allowClear
+                placeholder={['开始', '结束']}
+              />
+              <Button size="small" onClick={() => setRange([dayjs().subtract(DEFAULT_RANGE_DAYS, 'day'), dayjs()])}>近 30 天</Button>
             </Space>
-          </Col>
-          <Col xs={12} md={6}>
-            <Space direction="vertical" size={2}>
-              <Text type="secondary" style={{ fontSize: 12 }}>目标问答命中率（%）</Text>
-              <InputNumber min={0} max={100} step={1} value={targetHitRate} onChange={(v) => v != null && setTargetHitRate(v)} style={{ width: '100%' }} />
-            </Space>
-          </Col>
-          <Col xs={12} md={6}>
-            <Space direction="vertical" size={2}>
-              <Text type="secondary" style={{ fontSize: 12 }}>目标人工干预率（%）</Text>
-              <InputNumber min={0} max={100} step={1} value={targetIntervention} onChange={(v) => v != null && setTargetIntervention(v)} style={{ width: '100%' }} />
-            </Space>
-          </Col>
-          <Col xs={12} md={6}>
-            <Space direction="vertical" size={2}>
-              <Text type="secondary" style={{ fontSize: 12 }}>人力成本（元/小时）</Text>
-              <InputNumber min={0} max={10000} step={10} value={hourlyCost} onChange={(v) => v != null && setHourlyCost(v)} style={{ width: '100%' }} />
-            </Space>
-          </Col>
-        </Row>
-      </Card>
+          </div>
+          <div className="config-field">
+            <div className="config-label">
+              节省工时基线（分钟/条）
+              <span className="config-label-hint">只读：来自治理阈值配置（thresholds）</span>
+            </div>
+            <InputNumber value={baselineMinutes} disabled style={{ width: '100%' }} />
+          </div>
+          <div className="config-field config-field-full">
+            <div className="config-label">
+              目标值
+              <span className="config-label-hint">按各指标单位填写；提交后由后端回显 target，不做本地持久化</span>
+            </div>
+            <div className="config-grid">
+              {targetList.map((m) => (
+                <div className="config-field" key={m.key}>
+                  <div className="config-label">{m.name}</div>
+                  <InputNumber
+                    min={0}
+                    max={m.unit === 'ratio' ? 100 : undefined}
+                    step={m.unit === 'ms' ? 50 : 1}
+                    suffix={targetUnit(m)}
+                    style={{ width: '100%' }}
+                    value={targetInputs[m.key] ?? null}
+                    onChange={(v) => setTargetInputs((cur) => ({ ...cur, [m.key]: v }))}
+                  />
+                </div>
+              ))}
+            </div>
+            <div style={{ marginTop: 'var(--space-3)' }}>
+              <Space>
+                <Button type="primary" icon={<AimOutlined />} onClick={load} loading={loading}>提交目标并重新查询</Button>
+                <Button onClick={() => { setTargetInputs({}); setTimeout(() => load(), 0); }}>清空目标</Button>
+              </Space>
+            </div>
+          </div>
+        </div>
+      </div>
 
-      {/* 三指标对比卡 */}
-      <Row gutter={16}>
-        <Col xs={24} md={8}>
-          {metricCard('平均检索 / 响应时间', <ClockCircleOutlined style={{ color: '#4B3FE3' }} />, Math.round(currentLatencyMs), Math.round(baselineManualMs), latencyDelta, true, 'ms')}
-        </Col>
-        <Col xs={24} md={8}>
-          {metricCard('问答命中率', <AimOutlined style={{ color: '#2D6A6A' }} />, currentHitRate, targetHitRate, hitDelta, currentHitRate >= targetHitRate, '%')}
-        </Col>
-        <Col xs={24} md={8}>
-          {metricCard('人工干预率', <TeamOutlined style={{ color: '#B7791F' }} />, currentIntervention, targetIntervention, interventionDelta, currentIntervention <= targetIntervention, '%')}
-        </Col>
-      </Row>
+      {/* 效益概览（关键结果卡） */}
+      <div className="metric-grid" style={{ marginBottom: 'var(--space-4)' }}>
+        <div className="stat-card">
+          <div className="stat-card-label"><RiseOutlined /> 人工确认节省工时</div>
+          <div className="stat-card-value">
+            {savedHours?.value != null ? savedHours.value.toFixed(1) : '—'}
+            {savedHours?.value != null && <span className="stat-card-unit">小时</span>}
+          </div>
+          <div className="stat-card-delta" style={{ color: 'var(--text-tertiary)' }}>
+            基线 {baselineMinutes != null ? `${baselineMinutes} 分钟/条` : '—'} · 自动通过 {savedHours?.auto_passed_items ?? 0} 项
+          </div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-card-label">加工自动化率</div>
+          <div className="stat-card-value">
+            {automation?.value != null ? (automation.value * 100).toFixed(1) : '—'}
+            {automation?.value != null && <span className="stat-card-unit">%</span>}
+          </div>
+          <div className="stat-card-delta" style={{ color: 'var(--text-tertiary)' }}>
+            分子 {automation?.numerator ?? '-'} / 分母 {automation?.denominator ?? '-'}
+          </div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-card-label">反馈回流闭环率</div>
+          <div className="stat-card-value">
+            {closedLoop?.value != null ? (closedLoop.value * 100).toFixed(1) : '—'}
+            {closedLoop?.value != null && <span className="stat-card-unit">%</span>}
+          </div>
+          <div className="stat-card-delta" style={{ color: 'var(--text-tertiary)' }}>
+            有反馈 {closedLoop?.feedback ?? '-'} / 问答记录 {closedLoop?.total ?? '-'}
+          </div>
+        </div>
+        <div className="stat-card">
+          <div className="stat-card-label">治理处置平均时效</div>
+          <div className="stat-card-value">
+            {actionDuration?.value != null ? Math.round(actionDuration.value) : '—'}
+            {actionDuration?.value != null && <span className="stat-card-unit">ms</span>}
+          </div>
+          <div className="stat-card-delta" style={{ color: 'var(--text-tertiary)' }}>
+            处置记录 {actionDuration?.action_count ?? '-'} 条
+          </div>
+        </div>
+      </div>
 
-      {/* 投入产出估算 */}
-      <Card size="small" style={{ marginTop: 16 }}>
-        <Space direction="vertical" size={8}>
-          <Space>
-            <RiseOutlined style={{ color: '#2D6A6A' }} />
-            <Text strong>投入产出估算（基于真实问答量）</Text>
-            <Tag color="green" style={{ margin: 0 }}>周期内问答量 {messageCount} 条</Tag>
-            <Tag color="blue" style={{ margin: 0 }}>日活 {dau} 人</Tag>
-          </Space>
-          <Text style={{ fontSize: 14 }}>
-            若单次问答平均节省 {Math.round(savedMs / 100) / 10} 秒（{Math.round(baselineManualMs)}ms 人工检索 → {currentLatencyMs}ms AI 响应），
-            周期内累计节省约 <Text strong style={{ color: '#2D6A6A' }}>{savedHours.toFixed(1)} 小时</Text>，
-            按 {hourlyCost} 元/小时折算约 <Text strong style={{ color: '#2D6A6A' }}>{savedCost.toFixed(0)} 元</Text> 人力成本。
-          </Text>
-        </Space>
-      </Card>
+      {/* 8 项指标（与成效度量页共用组件，保证口径与呈现一致） */}
+      <div className="section-card" style={{ marginBottom: 'var(--space-4)' }}>
+        <div className="section-card-header">
+          <div className="section-card-title">治理成效指标（8 项）</div>
+          {metrics?.period?.start && (
+            <span className="page-subtitle">
+              周期 {dayjs(metrics.period.start).format('YYYY-MM-DD HH:mm')} ~ {dayjs(metrics.period.end).format('YYYY-MM-DD HH:mm')}
+            </span>
+          )}
+        </div>
+        <div className="section-card-body">
+          {loading && !metrics ? (
+            <div className="loading-state"><div className="loading-spinner" /><div className="loading-text">加载治理成效指标…</div></div>
+          ) : (
+            <GovernanceMetricGrid metrics={targetList} />
+          )}
+        </div>
+      </div>
 
-      {/* 图表 */}
-      <Row gutter={16} style={{ marginTop: 16 }}>
-        <Col xs={24} lg={12}>
-          <Card size="small" title="检索耗时对比（基线 vs 当前）">
-            <Column
-              data={latencyChartData}
-              xField="指标"
-              yField="检索耗时"
-              height={260}
-              autoFit
-              color={({ 指标 }: any) => (指标.startsWith('AI') ? '#4B3FE3' : '#B8B8C4')}
-              label={{ position: 'top', style: { fontSize: 11 } }}
-              columnStyle={{ radius: [4, 4, 0, 0] }}
-            />
-          </Card>
-        </Col>
-        <Col xs={24} lg={12}>
-          <Card size="small" title="命中率 / 干预率对比（目标基线 vs 当前实际）">
-            <Column
-              data={rateChartData}
-              xField="指标"
-              yField="值"
-              colorField="类别"
-              group
-              height={260}
-              autoFit
-              colors={['#B8B8C4', '#4B3FE3']}
-              label={{ position: 'top', style: { fontSize: 10 } }}
-              legend={{ position: 'top' }}
-            />
-          </Card>
-        </Col>
-      </Row>
+      {/* 目标达成对比 */}
+      <div className="section-card" style={{ marginBottom: 'var(--space-4)' }}>
+        <div className="section-card-header">
+          <div className="section-card-title">目标达成对比</div>
+          <span className="page-subtitle">目标来自后端回显（未设目标则仅显示当前值）</span>
+        </div>
+        <div className="section-card-body">
+          {compareRows.length === 0 ? (
+            <div className="empty-state-v2">
+              <div className="empty-title">尚未设置目标值</div>
+              <div className="empty-desc">在上方填写目标值并提交后，此处按指标展示当前值与目标值的达成对比。</div>
+            </div>
+          ) : (
+            <div className="bar-chart">{compareRows.map((m) => renderCompare(m))}</div>
+          )}
+        </div>
+      </div>
 
-      <Card size="small" title="智能问答量趋势（近 30 天，AI 回答消息数）" style={{ marginTop: 16 }}>
-        {trendData.length < 2 ? (
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="本周期暂无对话趋势数据" style={{ height: 260, display: 'flex', flexDirection: 'column', justifyContent: 'center' }} />
-        ) : (
-          <Line
-            data={trendData}
-            xField="date"
-            yField="count"
-            height={260}
-            autoFit
-            color="#4B3FE3"
-            point={{ size: 3, shape: 'circle' }}
-            xAxis={{ label: { autoRotate: true, style: { fontSize: 10 } } }}
-            smooth
-          />
-        )}
-      </Card>
+      {/* 节省工时的投入产出说明 */}
+      <div className="info-panel" style={{ marginBottom: 'var(--space-4)' }}>
+        <RiseOutlined style={{ marginRight: 'var(--space-2)' }} />
+        投入产出：周期内自动通过 {savedHours?.auto_passed_items ?? 0} 项，按基线 {baselineMinutes ?? '-'} 分钟/条折算，
+        累计节省约 <b>{savedHours?.value != null ? savedHours.value.toFixed(2) : '—'} 小时</b>
+        {savedHours?.saved_minutes != null ? `（${savedHours.saved_minutes.toFixed(0)} 分钟）` : ''}；
+        指标口径与「成效度量」页完全一致（同一后端接口、同一时间窗口与参数）。
+      </div>
 
-      <Alert
-        type="info"
-        showIcon
-        style={{ marginTop: 16, background: 'rgb(232, 234, 240)', borderColor: 'rgb(214, 218, 228)' }}
-        message="数据口径说明"
-        description="平均响应时间来自 ChatMessage.latency_ms 均值；问答命中率 = 有引用来源的助手消息占比；人工干预率 = 无引用来源消息占比（需人工核实，近似口径）。所有指标与数据看板共用同一 analytics API 与统计口径。"
-      />
+      {/* 口径说明 */}
+      <GovernanceMetricMethodology metrics={targetList} baselineMinutesPerItem={baselineMinutes} />
     </div>
   );
 }

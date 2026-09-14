@@ -55,6 +55,10 @@ class KnowledgeBase(Base):
     secret_required_approvals: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     # M8: 库级复核周期覆盖（天，可空）——密级条目未单独配置时取该值，仍为空时取全局 REVIEW_INTERVAL_DAYS
     review_interval_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 所属部门（可空，历史数据无部门）；仅存 id，部门名请在 API 层 join 查询
+    department_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("departments.id", ondelete="SET NULL"), nullable=True
+    )
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
@@ -95,6 +99,16 @@ class KnowledgeItem(Base):
     # M8: 复核周期（天，可空）与下次复核时间——到期后由 celery 任务标记 needs_review
     review_interval_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
     next_review_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    # 治理工作台：文档生命周期阶段（与 status 独立）
+    # 权威取值（与迁移 0072 列默认值一致）：
+    # admission(准入) → processing(加工) → published(发布) → reviewing(复核) → expired(过期) → retired(淘汰)
+    lifecycle_stage: Mapped[str] = mapped_column(
+        String(20), default="admission", nullable=False, index=True
+    )
+    # 治理工作台：复核状态 none(未排期) / pending(待复核) / overdue(逾期) / done(已完成)
+    review_status: Mapped[str] = mapped_column(
+        String(20), default="none", nullable=False, index=True
+    )
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     updated_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     approved_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
@@ -152,6 +166,8 @@ class QAPair(Base):
     status: Mapped[str] = mapped_column(String(20), default="pending_review")
     ask_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    # 治理工作台：来源加工批次（PipelineRun.run_id），流水线产出 QA/图谱确认时回填
+    source_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     # Phase D: 反向外键，关联到一条 ApprovalRequest（同一知识条目下多 QA 对合并为一条审批流）
     approval_request_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("approval_requests.id"), nullable=True
@@ -205,6 +221,9 @@ class KnowledgeGroup(Base):
     members: Mapped[list["KnowledgeGroupMember"]] = relationship(
         back_populates="group", cascade="all, delete-orphan"
     )
+    # 责任岗-知识库绑定（多对多，经 knowledge_group_bases 关联表）
+    # 注意：接口内一律显式查询/删除绑定行，不依赖异步关系懒加载
+    bases: Mapped[list["KnowledgeGroupBase"]] = relationship(cascade="all, delete-orphan")
 
 
 class KnowledgeGroupMember(Base):
@@ -223,6 +242,26 @@ class KnowledgeGroupMember(Base):
     group: Mapped["KnowledgeGroup"] = relationship(back_populates="members")
 
     __table_args__ = (UniqueConstraint("group_id", "user_id", name="uq_knowledge_group_member"),)
+
+
+class KnowledgeGroupBase(Base):
+    """责任岗-知识库绑定关系（多对多）
+
+    - 责任岗的配置/管理权限由其绑定的知识库决定（kb_admin 及以上）
+    - 密级条目的维护责任人组需明确归属知识库，用于租户可见性过滤
+    """
+    __tablename__ = "knowledge_group_bases"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("knowledge_groups.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    kb_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("knowledge_bases.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("group_id", "kb_id", name="uq_knowledge_group_base"),)
 
 
 class DocumentAccessToken(Base):

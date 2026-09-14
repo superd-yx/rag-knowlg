@@ -22,12 +22,14 @@ from app.core.item_status_machine import transition_status
 from app.core.logging import logger
 from app.core.security import get_current_user, verify_file_access_token
 from app.models.approval import ApprovalAssignee, ApprovalRequest, ApprovalWorkflow
+from app.models.department import Department
 from app.models.knowledge import (
     DocumentAccessToken,
     DocumentChunk,
     KnowledgeBase,
     KnowledgeBaseMember,
     KnowledgeGroup,
+    KnowledgeGroupBase,
     KnowledgeGroupMember,
     KnowledgeItem,
     KnowledgeVersion,
@@ -599,11 +601,32 @@ async def _get_or_create_classification_downgrade_request(
 
 # ==================== 知识库 CRUD ====================
 
+async def _resolve_department_id(db: AsyncSession, value) -> uuid.UUID | None:
+    """解析并校验知识库所属部门 id。
+
+    - 传 None / 空串 → 返回 None（表示未分配部门）
+    - 非空值必须是存在的部门，否则 400「部门不存在」
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    try:
+        dept_id = uuid.UUID(str(value))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="部门不存在")
+    exists = (await db.execute(select(Department.id).where(Department.id == dept_id))).scalar_one_or_none()
+    if exists is None:
+        raise HTTPException(status_code=400, detail="部门不存在")
+    return dept_id
+
+
 @router.get("/bases", response_model=ApiResponse)
 async def list_knowledge_bases(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     status: str | None = None,
+    department_id: str | None = Query(None, description="按所属部门筛选；传 unassigned 表示未分配部门"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -613,13 +636,28 @@ async def list_knowledge_bases(
         KnowledgeBase,
         creator.username.label("created_by_username"),
         creator.display_name.label("created_by_display"),
-    ).outerjoin(creator, KnowledgeBase.created_by == creator.id)
+        Department.name.label("department_name"),
+    ).outerjoin(creator, KnowledgeBase.created_by == creator.id).outerjoin(
+        Department, KnowledgeBase.department_id == Department.id
+    )
     if status:
         query = query.where(KnowledgeBase.status == status)
 
     count_query = select(func.count()).select_from(KnowledgeBase)
     if status:
         count_query = count_query.where(KnowledgeBase.status == status)
+
+    # 部门筛选：unassigned → 未分配部门；其余按部门 id 精确匹配
+    if department_id == "unassigned":
+        query = query.where(KnowledgeBase.department_id.is_(None))
+        count_query = count_query.where(KnowledgeBase.department_id.is_(None))
+    elif department_id:
+        try:
+            dept_id = uuid.UUID(department_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="部门 ID 无效")
+        query = query.where(KnowledgeBase.department_id == dept_id)
+        count_query = count_query.where(KnowledgeBase.department_id == dept_id)
 
     # S-5: 非超管只能查看本租户知识库
     user_tenant = _user_tenant_filter(current_user)
@@ -653,6 +691,8 @@ async def list_knowledge_bases(
             "allow_confidential_download": kb.allow_confidential_download,
             "allow_secret_preview": kb.allow_secret_preview,
             "allow_secret_download": kb.allow_secret_download,
+            "department_id": str(kb.department_id) if kb.department_id else None,
+            "department_name": row.department_name,
             "created_by_name": created_by_name,
             "created_at": to_utc_iso(kb.created_at),
         })
@@ -676,6 +716,8 @@ async def create_knowledge_base(
     # S-5: 必须有所属租户
     if not current_user.get("tenant_id"):
         raise HTTPException(status_code=403, detail="当前用户无所属租户，无法创建知识库")
+    # 所属部门校验（可选）
+    department_id = await _resolve_department_id(db, data.department_id)
     kb = KnowledgeBase(
         tenant_id=uuid.UUID(current_user["tenant_id"]),
         name=data.name,
@@ -686,6 +728,7 @@ async def create_knowledge_base(
         default_classification=data.default_classification or "internal",
         # M1: 密级上限，未显式指定时取默认密级
         max_classification=data.max_classification or data.default_classification or "internal",
+        department_id=department_id,
         created_by=uuid.UUID(current_user["user_id"]),
     )
     db.add(kb)
@@ -708,13 +751,21 @@ async def get_knowledge_base(
     db: AsyncSession = Depends(get_db),
 ):
     """获取知识库详情"""
-    result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
-    kb = result.scalar_one_or_none()
-    if not kb:
+    result = await db.execute(
+        select(KnowledgeBase, Department.name.label("department_name"))
+        .outerjoin(Department, KnowledgeBase.department_id == Department.id)
+        .where(KnowledgeBase.id == kb_id)
+    )
+    row = result.first()
+    if not row:
         raise HTTPException(status_code=404, detail="知识库不存在")
+    kb = row[0]
     # S-5: 租户归属校验
     _check_tenant_access(kb.tenant_id, current_user)
-    return ApiResponse(data=KnowledgeBaseResponse.model_validate(kb).model_dump(mode="json"))
+    payload = KnowledgeBaseResponse.model_validate(kb).model_dump(mode="json")
+    # 部门名来自 join 结果，非模型字段，需显式回填
+    payload["department_name"] = row.department_name
+    return ApiResponse(data=payload)
 
 
 @router.put("/bases/{kb_id}", response_model=ApiResponse)
@@ -733,6 +784,9 @@ async def update_knowledge_base(
     _check_tenant_access(kb.tenant_id, current_user)
 
     update_data = data.model_dump(exclude_unset=True)
+    # 所属部门：显式传 null 表示清空，传非空值须校验部门存在
+    if "department_id" in update_data:
+        update_data["department_id"] = await _resolve_department_id(db, update_data["department_id"])
     # 模块 A：密级策略字段仅 kb_admin / super_admin / admin 可修改
     # M2: 审批策略字段（approver_source / approver_group_id / secret_required_approvals）同样仅管理员可改
     _POLICY_FIELDS = {
@@ -2383,6 +2437,57 @@ async def reupload_document(
             "mode": _dispatch.get("mode"),
             "status": "pending_review",
         }
+    )
+
+
+@router.post("/items/{item_id}/reprocess", response_model=ApiResponse)
+async def reprocess_knowledge_item(
+    item_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """重新解析（重试）知识条目：按原文件重新派发解析/向量化链路
+
+    - 用于解析/向量化失败（failed）或需重新加工的场景，不修改 item.status：
+      重试成功后由治理流水线/向量化 worker 自动推进状态（parsed → indexed → approved）
+    - 权限：该 KB 的 kb_admin / kb_editor（全局 admin 经 _check_kb_member 返回虚拟 kb_admin）
+    """
+    result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == item_id))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # 权限校验：需要知识库编辑者或管理员权限
+    member = await _check_kb_member(db, item.kb_id, current_user)
+    if member is None or member.role not in ("kb_admin", "kb_editor"):
+        raise HTTPException(status_code=403, detail="需要知识库编辑者或管理员权限才能重新解析")
+
+    # 无原文件路径则无法重新解析
+    if not item.file_path:
+        raise HTTPException(status_code=400, detail="该条目无原文件路径，无法重新解析")
+
+    ext = item.file_type or (item.file_path.rsplit(".", 1)[-1].lower() if "." in item.file_path else "")
+    # 重新派发加工链路（治理模式 run_pipeline → publish；GOVERNANCE_ENABLE=false 回退旧路径）
+    dispatch = await _dispatch_governance_or_legacy(
+        db, item.id, item.file_path, ext,
+        classification=item.classification,
+        actor_id=str(current_user["user_id"]),
+    )
+
+    return ApiResponse(
+        message="已重新派发解析链路，处理完成后状态将自动更新",
+        data={
+            "item_id": str(item.id),
+            "mode": dispatch.get("mode"),
+            "run_id": dispatch.get("run_id"),
+            "task_id": dispatch.get("task_id"),
+        },
     )
 
 
@@ -4214,8 +4319,14 @@ async def get_document_access_status(
 
 # ==================== M8：维护责任人组（责任岗）API ====================
 
-def _group_to_dict(group: KnowledgeGroup, members: list) -> dict:
-    """责任岗序列化（含成员列表，供列表/详情展示）"""
+def _group_to_dict(
+    group: KnowledgeGroup,
+    members: list,
+    kb_ids: list | None = None,
+    kb_names: list | None = None,
+    can_manage: bool = False,
+) -> dict:
+    """责任岗序列化（含成员列表与绑定知识库，供列表/详情展示）"""
     return {
         "id": str(group.id),
         "name": group.name,
@@ -4231,19 +4342,108 @@ def _group_to_dict(group: KnowledgeGroup, members: list) -> dict:
             }
             for m in members
         ],
+        "kb_ids": kb_ids or [],
+        "kb_names": kb_names or [],
+        "can_manage": can_manage,
     }
+
+
+async def _load_group_bindings(
+    db: AsyncSession, group_ids: list[uuid.UUID]
+) -> tuple[dict, dict]:
+    """批量查询责任岗-知识库绑定，返回 (kb_ids_by_group, kb_names_by_group)
+
+    key 为 group_id 字符串，value 为对应 kb_id / kb_name 字符串列表（顺序一致），避免 N+1。
+    """
+    if not group_ids:
+        return {}, {}
+    result = await db.execute(
+        select(KnowledgeGroupBase.group_id, KnowledgeGroupBase.kb_id, KnowledgeBase.name)
+        .join(KnowledgeBase, KnowledgeBase.id == KnowledgeGroupBase.kb_id)
+        .where(KnowledgeGroupBase.group_id.in_(group_ids))
+    )
+    kb_ids_by_group: dict = {}
+    kb_names_by_group: dict = {}
+    for gid, kid, kname in result.all():
+        kb_ids_by_group.setdefault(str(gid), []).append(str(kid))
+        kb_names_by_group.setdefault(str(gid), []).append(kname)
+    return kb_ids_by_group, kb_names_by_group
+
+
+async def _load_group_kb_ids(db: AsyncSession, group_id: uuid.UUID) -> list[uuid.UUID]:
+    """查询单个责任岗绑定的知识库 id 列表"""
+    result = await db.execute(
+        select(KnowledgeGroupBase.kb_id).where(KnowledgeGroupBase.group_id == group_id)
+    )
+    return [r[0] for r in result.all()]
+
+
+async def _validate_kb_ids(db: AsyncSession, kb_ids: list[uuid.UUID]) -> list[uuid.UUID]:
+    """去重并校验知识库存在性；存在不存在的知识库抛 400"""
+    if not kb_ids:
+        return []
+    uniq = list(dict.fromkeys(kb_ids))
+    result = await db.execute(select(KnowledgeBase.id).where(KnowledgeBase.id.in_(uniq)))
+    existing = {r[0] for r in result.all()}
+    if len(existing) != len(uniq):
+        raise HTTPException(status_code=400, detail="知识库不存在")
+    return uniq
+
+
+async def _assert_can_manage_group(
+    db: AsyncSession, kb_ids: list[uuid.UUID], current_user: dict
+) -> None:
+    """责任岗配置权限：全局管理员直接通过；否则需在绑定的任一知识库为 kb_admin
+
+    kb_ids 为空时（非全局管理员）视为无管理归属，抛 403。
+    """
+    if current_user.get("role") in _GLOBAL_ADMIN_ROLES:
+        return
+    if not kb_ids:
+        raise HTTPException(status_code=403, detail="责任岗必须绑定知识库后才能配置")
+    for kb_id in kb_ids:
+        member = await _check_kb_member(db, kb_id, current_user)
+        if member is not None and member.role == "kb_admin":
+            return
+    raise HTTPException(status_code=403, detail="仅所属知识库的知识库管理员及以上权限可配置责任岗")
+
+
+async def _can_manage_group(
+    db: AsyncSession, kb_ids: list[uuid.UUID], current_user: dict
+) -> bool:
+    """_assert_can_manage_group 的布尔版本（供列表 can_manage 使用）"""
+    try:
+        await _assert_can_manage_group(db, kb_ids, current_user)
+        return True
+    except HTTPException:
+        return False
 
 
 @router.get("/groups", response_model=ApiResponse)
 async def list_knowledge_groups(
+    kb_id: uuid.UUID | None = Query(None),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """M8: 责任岗列表（含成员）——super_admin / kb_admin 可管理，其他角色可查看"""
+    """M8: 责任岗列表（含成员与绑定知识库）
+
+    租户作用域：非全局管理员仅见绑定了本租户知识库的责任岗；
+    全局管理员未切换租户时可见全部（含历史未绑定责任岗）。
+    """
+    scope_tid = _user_tenant_filter(current_user)
     query = select(KnowledgeGroup).order_by(KnowledgeGroup.created_at.asc())
+    if scope_tid is not None or kb_id is not None:
+        query = query.join(
+            KnowledgeGroupBase, KnowledgeGroupBase.group_id == KnowledgeGroup.id
+        ).join(KnowledgeBase, KnowledgeBase.id == KnowledgeGroupBase.kb_id)
+        if scope_tid is not None:
+            query = query.where(KnowledgeBase.tenant_id == scope_tid)
+        if kb_id is not None:
+            query = query.where(KnowledgeGroupBase.kb_id == kb_id)
+        query = query.distinct()
     groups = (await db.execute(query)).scalars().all()
     if not groups:
-        return ApiResponse(data={"items": []})
+        return ApiResponse(data={"items": [], "total": 0})
 
     group_ids = [g.id for g in groups]
     member_result = await db.execute(
@@ -4257,11 +4457,79 @@ async def list_knowledge_groups(
         gm.display_name = display_name
         members_by_group.setdefault(str(gm.group_id), []).append(gm)
 
+    kb_ids_by_group, kb_names_by_group = await _load_group_bindings(db, group_ids)
     data = []
     for g in groups:
         members = members_by_group.get(str(g.id), [])
-        data.append(_group_to_dict(g, members))
+        kb_ids = kb_ids_by_group.get(str(g.id), [])
+        can_manage = await _can_manage_group(db, [uuid.UUID(x) for x in kb_ids], current_user)
+        data.append(
+            _group_to_dict(
+                g,
+                members,
+                kb_ids=kb_ids,
+                kb_names=kb_names_by_group.get(str(g.id), []),
+                can_manage=can_manage,
+            )
+        )
     return ApiResponse(data={"items": data, "total": len(data)})
+
+
+@router.get("/groups/available-users", response_model=ApiResponse)
+async def list_group_available_users(
+    kb_id: uuid.UUID | None = Query(None),
+    keyword: str | None = Query(None),
+    limit: int = Query(50, ge=1, le=200),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """M8: 责任岗可选成员用户列表
+
+    - 传 kb_id：需为该库租户可见且调用方为全局管理员 / 该库 kb_admin，按该库租户过滤
+    - 不传 kb_id：非全局管理员按其租户过滤，全局管理员未切换租户不过滤
+    """
+    if kb_id is not None:
+        kb = (
+            await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
+        ).scalar_one_or_none()
+        if kb is None:
+            raise HTTPException(status_code=404, detail="知识库不存在")
+        _check_tenant_access(kb.tenant_id, current_user)
+        if current_user.get("role") not in _GLOBAL_ADMIN_ROLES:
+            member = await _check_kb_member(db, kb_id, current_user)
+            if member is None or member.role != "kb_admin":
+                raise HTTPException(status_code=403, detail="需要知识库管理员权限")
+        query = select(User).where(User.tenant_id == kb.tenant_id)
+    else:
+        scope_tid = _user_tenant_filter(current_user)
+        query = select(User)
+        if scope_tid is not None:
+            query = query.where(User.tenant_id == scope_tid)
+
+    query = query.where(User.status == "active")
+    if keyword:
+        like = f"%{keyword}%"
+        query = query.where(
+            or_(
+                User.username.ilike(like),
+                User.display_name.ilike(like),
+                User.employee_no.ilike(like),
+            )
+        )
+    query = query.order_by(User.username.asc()).limit(limit)
+    users = (await db.execute(query)).scalars().all()
+    return ApiResponse(
+        data=[
+            {
+                "id": str(u.id),
+                "username": u.username,
+                "display_name": u.display_name,
+                "employee_no": u.employee_no,
+                "role": u.role,
+            }
+            for u in users
+        ]
+    )
 
 
 @router.post("/groups", response_model=ApiResponse)
@@ -4270,10 +4538,12 @@ async def create_knowledge_group(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """M8: 创建责任岗——super_admin / kb_admin 可管理"""
-    if current_user.get("role") not in ("super_admin", "admin", "kb_admin"):
-        # kb_admin 需属于某知识库管理员（无 kb 上下文，放宽为全局 admin 或 super_admin）
-        raise HTTPException(status_code=403, detail="仅 super_admin / 全局 admin 可创建责任岗")
+    """M8: 创建责任岗——需绑定至少一个知识库，且具备其 kb_admin 及以上权限"""
+    kb_ids = await _validate_kb_ids(db, data.kb_ids)
+    # 权限：非全局管理员需在绑定知识库上任一 kb_admin（kb_ids 为空时抛 403）
+    await _assert_can_manage_group(db, kb_ids, current_user)
+    if not kb_ids:
+        raise HTTPException(status_code=400, detail="责任岗必须至少绑定一个知识库")
     if data.parent_group_id is not None:
         _parent = await db.execute(select(KnowledgeGroup.id).where(KnowledgeGroup.id == data.parent_group_id))
         if _parent.scalar_one_or_none() is None:
@@ -4285,6 +4555,9 @@ async def create_knowledge_group(
     )
     db.add(group)
     await db.flush()
+    # 知识库绑定写入
+    for kb_id in kb_ids:
+        db.add(KnowledgeGroupBase(group_id=group.id, kb_id=kb_id))
     # 成员批量写入（去重，忽略不存在的用户）
     valid_ids: list = []
     if data.member_ids:
@@ -4305,9 +4578,18 @@ async def create_knowledge_group(
             _m.username = uname
             _m.display_name = dname
             members.append(_m)
+    kb_names = (
+        await db.execute(select(KnowledgeBase.name).where(KnowledgeBase.id.in_(kb_ids)))
+    ).scalars().all()
     return ApiResponse(
         message="责任岗创建成功",
-        data=_group_to_dict(group, members),
+        data=_group_to_dict(
+            group,
+            members,
+            kb_ids=[str(x) for x in kb_ids],
+            kb_names=list(kb_names),
+            can_manage=True,
+        ),
     )
 
 
@@ -4318,12 +4600,13 @@ async def update_knowledge_group(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """M8: 更新责任岗（名称/描述/父组/成员全量重设）——super_admin / kb_admin 可管理"""
-    if current_user.get("role") not in ("super_admin", "admin", "kb_admin"):
-        raise HTTPException(status_code=403, detail="仅 super_admin / 全局 admin 可更新责任岗")
+    """M8: 更新责任岗（名称/描述/父组/成员/绑定知识库全量重设）——需具备绑定库 kb_admin 及以上权限"""
     group = (await db.execute(select(KnowledgeGroup).where(KnowledgeGroup.id == group_id))).scalar_one_or_none()
     if not group:
         raise HTTPException(status_code=404, detail="责任岗不存在")
+    # 基于现有绑定校验管理权限
+    existing_kb_ids = await _load_group_kb_ids(db, group.id)
+    await _assert_can_manage_group(db, existing_kb_ids, current_user)
 
     if data.name is not None:
         group.name = data.name
@@ -4349,6 +4632,18 @@ async def update_knowledge_group(
             _valid = [r[0] for r in _u.all()]
         for uid in _valid:
             db.add(KnowledgeGroupMember(group_id=group.id, user_id=uid))
+    # 绑定知识库全量重设（data.kb_ids 非 None 时）
+    final_kb_ids = existing_kb_ids
+    if data.kb_ids is not None:
+        if not data.kb_ids:
+            raise HTTPException(status_code=400, detail="责任岗必须至少绑定一个知识库")
+        new_kb_ids = await _validate_kb_ids(db, data.kb_ids)
+        # 防止把自己无管理权限的知识库挂上来
+        await _assert_can_manage_group(db, new_kb_ids, current_user)
+        await db.execute(delete(KnowledgeGroupBase).where(KnowledgeGroupBase.group_id == group.id))
+        for kb_id in new_kb_ids:
+            db.add(KnowledgeGroupBase(group_id=group.id, kb_id=kb_id))
+        final_kb_ids = new_kb_ids
     await db.flush()
 
     member_result = await db.execute(
@@ -4361,9 +4656,17 @@ async def update_knowledge_group(
         gm.username = username
         gm.display_name = display_name
         members.append(gm)
+    kb_ids_by_group, kb_names_by_group = await _load_group_bindings(db, [group.id])
+    kb_ids_str = kb_ids_by_group.get(str(group.id), [str(x) for x in final_kb_ids])
     return ApiResponse(
         message="责任岗更新成功",
-        data=_group_to_dict(group, members),
+        data=_group_to_dict(
+            group,
+            members,
+            kb_ids=kb_ids_str,
+            kb_names=kb_names_by_group.get(str(group.id), []),
+            can_manage=await _can_manage_group(db, [uuid.UUID(x) for x in kb_ids_str], current_user),
+        ),
     )
 
 
@@ -4373,12 +4676,13 @@ async def delete_knowledge_group(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """M8: 删除责任岗——super_admin / kb_admin 可管理；被条目引用或存在子组时拒绝"""
-    if current_user.get("role") not in ("super_admin", "admin", "kb_admin"):
-        raise HTTPException(status_code=403, detail="仅 super_admin / 全局 admin 可删除责任岗")
+    """M8: 删除责任岗——需具备绑定库 kb_admin 及以上权限；被条目引用或存在子组时拒绝"""
     group = (await db.execute(select(KnowledgeGroup).where(KnowledgeGroup.id == group_id))).scalar_one_or_none()
     if not group:
         raise HTTPException(status_code=404, detail="责任岗不存在")
+    # 基于现有绑定校验管理权限
+    existing_kb_ids = await _load_group_kb_ids(db, group.id)
+    await _assert_can_manage_group(db, existing_kb_ids, current_user)
     # 被条目引用（owner_group_id）→ 拒绝
     _ref = await db.execute(
         select(KnowledgeItem.id).where(KnowledgeItem.owner_group_id == group_id).limit(1)
@@ -4391,6 +4695,8 @@ async def delete_knowledge_group(
     )
     if _child.scalar_one_or_none() is not None:
         raise HTTPException(status_code=400, detail="该责任岗存在子责任岗，无法删除")
+    # 显式删除知识库绑定行（不依赖异步关系懒加载）
+    await db.execute(delete(KnowledgeGroupBase).where(KnowledgeGroupBase.group_id == group_id))
     await db.delete(group)
     await db.flush()
     return ApiResponse(message="责任岗已删除")

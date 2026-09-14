@@ -48,7 +48,10 @@ def test_polling_due():
 
 
 def test_connector_registry():
-    assert set(CONNECTOR_REGISTRY) == {"postgres", "mysql", "http_api"}
+    assert set(CONNECTOR_REGISTRY) == {
+        "postgres", "mysql", "http_api",
+        "object_storage", "vector_db", "kafka", "dw_http",
+    }
     assert issubclass(PostgresConnector, BaseConnector)
     assert issubclass(MySQLConnector, BaseConnector)
     assert issubclass(HttpApiConnector, BaseConnector)
@@ -203,11 +206,13 @@ def test_run_connector_sync_happy_path(monkeypatch):
         yield session
 
     monkeypatch.setattr(conn_mod, "sync_session_scope", _scope)
-    monkeypatch.setattr(conn_mod, "_fetch_postgres", lambda config: {
-        "columns": ["id", "name"],
-        "rows": [{"id": 1, "name": "泵A"}, {"id": 2, "name": "阀B"}],
-        "row_count": 2,
-    })
+
+    async def _fake_read(st, config):
+        return {"columns": ["id", "name"],
+                "rows": [{"id": 1, "name": "泵A"}, {"id": 2, "name": "阀B"}],
+                "row_count": 2}
+
+    monkeypatch.setattr(conn_mod, "_read_via_engine", _fake_read)
     monkeypatch.setattr(gov_mod, "run_pipeline", lambda sid, st="document", config=None, run_id=None: {
         "status": "success", "run_id": run_id or "pl-x", "quality_score": 0.92,
     })
@@ -255,7 +260,11 @@ def test_run_connector_sync_failure(monkeypatch):
         yield session
 
     monkeypatch.setattr(conn_mod, "sync_session_scope", _scope)
-    monkeypatch.setattr(conn_mod, "_fetch_postgres", lambda config: (_ for _ in ()).throw(RuntimeError("连接失败")))
+
+    async def _fake_read_fail(st, config):
+        raise RuntimeError("连接失败")
+
+    monkeypatch.setattr(conn_mod, "_read_via_engine", _fake_read_fail)
 
     from app.models.knowledge import KnowledgeBase
     from app.models.governance import ConnectorSync, DataSourceConnector

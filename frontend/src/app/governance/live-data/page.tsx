@@ -122,7 +122,7 @@ export default function LiveDataPage() {
 
   return (
     <div style={{ maxWidth: 1100, margin: '0 auto' }}>
-      <Title level={4} style={{ marginTop: 0 }}>ERP / 活数据联动演示</Title>
+      <Title level={4} style={{ marginTop: 0 }}>智能问数</Title>
       <Paragraph type="secondary" style={{ marginBottom: 16 }}>
         自然语言直接查询业务库，返回结构化表格与图表。本页与对话页共用同一 data_query 链路
         （会话 SSE 接口），并复用研发可视化的 DataResultBlock 组件渲染，不重复拉数逻辑。

@@ -1,11 +1,12 @@
 'use client';
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
-import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs, Steps, Spin, Typography, Select, DatePicker, Row, Col, Badge, Popover, List, Empty, Upload } from 'antd';
-import { CheckOutlined, CloseOutlined, BellOutlined, EyeOutlined, ClockCircleOutlined, CheckCircleOutlined, CloseCircleOutlined, CalendarOutlined, FieldTimeOutlined, ArrowUpOutlined, ArrowDownOutlined, DownloadOutlined, SearchOutlined, PlusOutlined, UploadOutlined, InboxOutlined } from '@ant-design/icons';
+import { Card, Table, Button, Tag, Space, message, Modal, Input, Tabs, Steps, Spin, Typography, Select, DatePicker, Row, Col, Badge, Popover, List, Empty, Upload, Tooltip } from 'antd';
+import { CheckOutlined, CloseOutlined, BellOutlined, EyeOutlined, ClockCircleOutlined, CheckCircleOutlined, CloseCircleOutlined, CalendarOutlined, FieldTimeOutlined, ArrowUpOutlined, ArrowDownOutlined, DownloadOutlined, SearchOutlined, PlusOutlined, UploadOutlined, InboxOutlined, ToolOutlined, DeleteOutlined, FormOutlined } from '@ant-design/icons';
 import dynamic from 'next/dynamic';
 import { Line } from '@ant-design/charts';
-import { approvalApi, analyticsApi, knowledgeApi } from '@/services/api';
+import { approvalApi, analyticsApi, knowledgeApi, adminApi } from '@/services/api';
 import { ApprovalRequest, VersionDiff, QAPair, ApprovalNotification, ApprovalStats, ApprovalStatsTrend, KnowledgeBase, KnowledgeGroup, CLASSIFICATION_LABELS, KnowledgeClassification } from '@/types';
+import { useAuthStore } from '@/stores';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import ApprovalTable from '@/components/approval/ApprovalTable';
 import TenantApplicationsPanel from '@/components/approval/TenantApplicationsPanel';
@@ -53,6 +54,21 @@ export default function ApprovalPage() {
   const [reqFile, setReqFile] = useState<File | null>(null);
   const [reqNote, setReqNote] = useState('');
   const [reqSubmitting, setReqSubmitting] = useState(false);
+
+  // 审批流配置（仅超管/管理员可见）
+  const currentUser = useAuthStore((s) => s.user);
+  const isWfAdmin = ['super_admin', 'admin', 'tenant_admin'].includes(currentUser?.role || '');
+  const [wfConfigOpen, setWfConfigOpen] = useState(false);
+  const [workflows, setWorkflows] = useState<any[]>([]);
+  const [workflowsLoading, setWorkflowsLoading] = useState(false);
+  const [wfFormOpen, setWfFormOpen] = useState(false);
+  const [editingWf, setEditingWf] = useState<any | null>(null);
+  const [wfName, setWfName] = useState('');
+  const [wfSteps, setWfSteps] = useState<{ name: string; type: 'manual' | 'auto'; approver_ids: string[]; role: string; approver_scope: 'kb_admin' | 'dept_leader' | 'any' }[]>([{ name: '', type: 'manual', approver_ids: [], role: '', approver_scope: 'any' }]);
+  const [wfSaving, setWfSaving] = useState(false);
+  const [userOptions, setUserOptions] = useState<{ label: string; value: string }[]>([]);
+  // 审批人范围 → 候选审批人缓存（kb_admin / dept_leader / any），按范围切换直接取缓存避免串台
+  const [approverCandidates, setApproverCandidates] = useState<Record<string, { label: string; value: string }[]>>({});
 
   // Filters
   const [filterType, setFilterType] = useState<string | undefined>(undefined);
@@ -114,12 +130,13 @@ export default function ApprovalPage() {
     else loadData(activeTab);
   }, [filterParams, activeTab]);
 
-  const loadPending = async () => {
-    setLoading(true);
+  // silent=true 时不置 loading（用于轮询静默刷新，避免表格 loading 闪烁）
+  const loadPending = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const res = await approvalApi.listPending(filterParams);
       setPending(res.data.data.items || []);
-    } catch {} finally { setLoading(false); }
+    } catch {} finally { if (!silent) setLoading(false); }
   };
 
   const loadHistory = async () => {
@@ -129,12 +146,13 @@ export default function ApprovalPage() {
     } catch {}
   };
 
-  const loadMySubmissions = async () => {
-    setLoading(true);
+  // silent=true 时不置 loading（用于轮询静默刷新，避免表格 loading 闪烁）
+  const loadMySubmissions = async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const res = await approvalApi.listPending({ ...filterParams, scope: 'my_submissions' });
       setMySubmissions(res.data.data.items || []);
-    } catch {} finally { setLoading(false); }
+    } catch {} finally { if (!silent) setLoading(false); }
   };
 
   const loadStats = async () => {
@@ -338,6 +356,195 @@ export default function ApprovalPage() {
     });
   };
 
+  // ===== 催单 =====
+  const handleRemind = (record: ApprovalRequest) => {
+    Modal.confirm({
+      title: '催办',
+      content: `确定要对审批电子流 ${record.ticket_id || record.id} 发起催单吗？将通知当前审批人。`,
+      okText: '确认催单',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await approvalApi.remind(record.id);
+          message.success('已催办');
+          loadMySubmissions();
+          loadPending();
+          loadHistory();
+        } catch (err: any) {
+          message.error(err.response?.data?.detail || '催单失败');
+        }
+      },
+    });
+  };
+
+  // ===== 知识条目解析失败重试 =====
+  // 审批已通过但条目向量化解析失败时，重新派发解析/向量化
+  const handleRetryReprocess = async (record: ApprovalRequest) => {
+    try {
+      await knowledgeApi.reprocessItem(record.knowledge_id);
+      message.success('已重新提交解析，完成后将自动更新状态');
+      loadData(activeTab);
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '重试失败');
+    }
+  };
+
+  // ===== 解析中条目静默轮询 =====
+  // 当前激活 tab 的列表是否存在「等待向量化推进」的知识条目（解析中）
+  const hasWaitingItem = useMemo(() => {
+    const list = activeTab === 'pending' ? pending : activeTab === 'my_submissions' ? mySubmissions : activeTab === 'history' ? history : [];
+    return list.some((r) => r.request_type === 'knowledge_item' && ['pending', 'parsed'].includes(r.item_status || ''));
+  }, [activeTab, pending, mySubmissions, history]);
+
+  // 存在解析中条目时每 5 秒静默刷新当前 tab（不置 loading）；不存在时停止轮询
+  useEffect(() => {
+    if (!hasWaitingItem) return;
+    const timer = window.setInterval(() => {
+      if (activeTab === 'pending') loadPending(true);
+      else if (activeTab === 'my_submissions') loadMySubmissions(true);
+      else if (activeTab === 'history') loadHistory();
+    }, 5000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, hasWaitingItem, filterParams]);
+
+  // ===== 审批流配置 =====
+  const loadWorkflows = async () => {
+    setWorkflowsLoading(true);
+    try {
+      const res = await approvalApi.listWorkflows();
+      setWorkflows(res.data.data || []);
+    } catch { message.error('加载审批流失败'); }
+    finally { setWorkflowsLoading(false); }
+  };
+
+  // 加载三种审批人范围的候选审批人并缓存（一次并发请求，切换范围时直接取缓存）
+  const loadApproverCandidates = async () => {
+    const scopes: ('kb_admin' | 'dept_leader' | 'any')[] = ['kb_admin', 'dept_leader', 'any'];
+    const entries: [string, { label: string; value: string }[]][] = await Promise.all(scopes.map(async (scope) => {
+      try {
+        const res = await approvalApi.listWorkflowApproverCandidates({ scope });
+        const items: any[] = res.data?.data?.items || [];
+        const opts = items.map((u) => ({
+          label: `${u.name || u.display_name || u.username || u.id}（${u.employee_no || u.id}）${u.department ? ` · ${u.department}` : ''}`,
+          value: u.id,
+        }));
+        return [scope, opts] as [string, { label: string; value: string }[]];
+      } catch {
+        return [scope, []] as [string, { label: string; value: string }[]];
+      }
+    }));
+    setApproverCandidates(Object.fromEntries(entries));
+  };
+
+  const openWfConfig = async () => {
+    setWfConfigOpen(true);
+    await loadWorkflows();
+    loadApproverCandidates();
+    try {
+      const res = await adminApi.getSimpleUsers({ limit: 100 });
+      const users: any[] = res.data?.data || [];
+      setUserOptions(users.map((u) => ({
+        label: `${u.display_name || u.username}（${u.employee_no || u.username}）`,
+        value: u.id,
+      })));
+    } catch { /* 用户选项加载失败不影响流程列表 */ }
+  };
+
+  const openWfCreate = () => {
+    setEditingWf(null);
+    setWfName('');
+    setWfSteps([{ name: '', type: 'manual', approver_ids: [], role: '', approver_scope: 'any' }]);
+    setWfFormOpen(true);
+  };
+
+  const openWfEdit = (wf: any) => {
+    setEditingWf(wf);
+    setWfName(wf.name || '');
+    setWfSteps((wf.steps || []).map((s: any) => ({
+      name: s.name || '',
+      type: s.type === 'auto' ? 'auto' : 'manual',
+      approver_ids: s.approver_ids || [],
+      role: s.role || '',
+      approver_scope: s.approver_scope || 'any',
+    })));
+    if ((wf.steps || []).length === 0) setWfSteps([{ name: '', type: 'manual', approver_ids: [], role: '', approver_scope: 'any' }]);
+    setWfFormOpen(true);
+  };
+
+  const updateStep = (idx: number, patch: Partial<{ name: string; type: 'manual' | 'auto'; approver_ids: string[]; role: string; approver_scope: 'kb_admin' | 'dept_leader' | 'any' }>) => {
+    setWfSteps((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
+  };
+
+  // 步骤「审批人」选项：按该步骤的审批人范围取候选（缓存未命中回退全量用户），
+  // 并合并已选但不在候选中的用户，保证编辑已有流程时 approver_ids 能正确回显
+  const approverOptionsFor = (scope: string, selectedIds: string[]) => {
+    const base = approverCandidates[scope] || (scope === 'any' ? userOptions : []);
+    const have = new Set(base.map((o) => o.value));
+    const extra = selectedIds
+      .filter((id) => !have.has(id))
+      .map((id) => userOptions.find((u) => u.value === id) || { label: id, value: id });
+    return [...base, ...extra];
+  };
+
+  const saveWorkflow = async () => {
+    if (!wfName.trim()) { message.warning('请填写流程名称'); return; }
+    if (wfSteps.some((s) => !s.name.trim())) { message.warning('每个步骤都需要填写名称'); return; }
+    for (const s of wfSteps) {
+      if (s.type === 'manual' && s.approver_ids.length === 0 && !s.role.trim()) {
+        message.warning(`步骤「${s.name}」需选择审批人或填写角色`);
+        return;
+      }
+    }
+    const payload = {
+      name: wfName.trim(),
+      steps: wfSteps.map((s) => ({
+        name: s.name.trim(),
+        type: s.type,
+        approver_ids: s.type === 'manual' ? (s.role.trim() ? undefined : s.approver_ids) : undefined,
+        role: s.type === 'manual' ? s.role.trim() || undefined : undefined,
+        approver_scope: s.type === 'manual' ? (s.approver_scope || 'any') : undefined,
+      })),
+    };
+    setWfSaving(true);
+    try {
+      if (editingWf) {
+        await approvalApi.updateWorkflow(editingWf.id, payload);
+      } else {
+        await approvalApi.createWorkflow(payload);
+      }
+      message.success(editingWf ? '流程已更新' : '流程已创建');
+      setWfFormOpen(false);
+      loadWorkflows();
+    } catch (err: any) {
+      message.error(err.response?.data?.detail || '保存失败');
+    } finally { setWfSaving(false); }
+  };
+
+  const handleDeleteWorkflow = (wf: any) => {
+    Modal.confirm({
+      title: '确认停用/删除流程',
+      content: `确定要停用并删除审批流程「${wf.name}」吗？`,
+      okText: '确认删除',
+      okType: 'danger',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          const res = await approvalApi.deleteWorkflow(wf.id);
+          const d = res.data?.data;
+          if (d?.status === 'disabled' && d?.id) {
+            message.info('流程已停用（关联数据保留）');
+          } else {
+            message.info('流程已删除');
+          }
+          loadWorkflows();
+        } catch (err: any) {
+          message.error(err.response?.data?.detail || '删除失败');
+        }
+      },
+    });
+  };
+
   // ===== 新建审批单：自助上传文档发起审批 =====
   const openCreateRequestModal = async () => {
     setReqKbId(null);
@@ -429,11 +636,25 @@ export default function ApprovalPage() {
     const ws = currentRequest.workflow_steps || [];
     if (ws.length === 0) return [{ title: '审批' }];
     return ws.map((s: any) => {
-      let description = '';
-      const approvers = s.approvers || [];
+      let description: React.ReactNode = '';
+      const approvers: any[] = s.approvers || [];
       if (approvers.length > 0) {
-        const names = approvers.map((a: any) => `${a.name}（${a.employee_no || a.id.slice(0, 8)}）`).join('、');
-        description = `审批人：${names}`;
+        // 有工号显示「姓名（工号）」，无工号只显示姓名；成员较多时截断 + hover 看全
+        const labelOf = (a: any) => (a.employee_no ? `${a.name}（${a.employee_no}）` : `${a.name}`);
+        const shown = approvers.slice(0, 3);
+        const restCount = approvers.length - shown.length;
+        description = (
+          <span>
+            审批人：{shown.map(labelOf).join('、')}
+            {restCount > 0 && (
+              <Tooltip title={approvers.map(labelOf).join('、')}>
+                <span style={{ color: 'var(--accent-primary, #1677ff)', cursor: 'default' }}>
+                  {' '}等 {approvers.length} 人（+{restCount}）
+                </span>
+              </Tooltip>
+            )}
+          </span>
+        );
       } else if (s.role) {
         description = `按角色 ${s.role}`;
       } else if (s.type === 'auto') {
@@ -715,8 +936,11 @@ export default function ApprovalPage() {
 
   return (
     <div>
-      {/* 顶部工具条：自助上传文档发起审批（新建审批单） */}
-      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 16 }}>
+      {/* 顶部工具条：自助上传文档发起审批（新建审批单）+ 审批流配置（仅超管/管理员） */}
+      <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 16, gap: 8 }}>
+        {isWfAdmin && (
+          <Button icon={<ToolOutlined />} onClick={openWfConfig}>审批流配置</Button>
+        )}
         <Button type="primary" icon={<PlusOutlined />} onClick={openCreateRequestModal}>新建审批单</Button>
       </div>
       <Tabs activeKey={activeTab} onChange={setActiveTab}>
@@ -724,13 +948,13 @@ export default function ApprovalPage() {
           <Card>
             {inlineStats}
             {filterBar}
-            <ApprovalTable dataSource={pending} loading={loading} showActions onAction={handleAction} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} />
+            <ApprovalTable dataSource={pending} loading={loading} showActions onAction={handleAction} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} onRetry={handleRetryReprocess} />
           </Card>
         </Tabs.TabPane>
         <Tabs.TabPane tab={<span>我的提交{mySubmissions.length > 0 && <span className="tab-badge">{mySubmissions.length}</span>}</span>} key="my_submissions">
           <Card>
             {filterBar}
-            <ApprovalTable dataSource={mySubmissions} loading={loading} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} />
+            <ApprovalTable dataSource={mySubmissions} loading={loading} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} onRemind={handleRemind} onRetry={handleRetryReprocess} />
           </Card>
         </Tabs.TabPane>
         <Tabs.TabPane tab="审批历史" key="history">
@@ -789,7 +1013,7 @@ export default function ApprovalPage() {
                 <Button className="filter-btn" icon={<DownloadOutlined />} onClick={exportHistoryCsv}>导出 CSV</Button>
               </div>
             </div>
-            <ApprovalTable dataSource={history} onDetail={handleHistoryDetail} onWithdraw={handleWithdraw} onRowClick={handleHistoryDetail} />
+            <ApprovalTable dataSource={history} onDetail={handleHistoryDetail} onWithdraw={handleWithdraw} onRowClick={handleHistoryDetail} onRetry={handleRetryReprocess} />
           </div>
         </Tabs.TabPane>
         <Tabs.TabPane tab="审批统计" key="stats">
@@ -1084,6 +1308,131 @@ export default function ApprovalPage() {
         ) : (
           <div style={{ textAlign: 'center', padding: 40, color: '#999' }}>暂无内容</div>
         )}
+      </Modal>
+
+      {/* 审批流配置（仅超管/管理员） */}
+      <Modal
+        title="审批流配置"
+        open={wfConfigOpen}
+        onCancel={() => setWfConfigOpen(false)}
+        width={720}
+        footer={null}
+        styles={{ body: { maxHeight: '70vh', overflow: 'auto', overscrollBehavior: 'contain' } }}
+      >
+        <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 12 }}>
+          <Button type="primary" icon={<PlusOutlined />} onClick={openWfCreate}>新建流程</Button>
+        </div>
+        <Table
+          rowKey="id"
+          loading={workflowsLoading}
+          dataSource={workflows}
+          pagination={false}
+          columns={[
+            { title: '名称', dataIndex: 'name', key: 'name' },
+            { title: '步骤数', key: 'steps', width: 90,
+              render: (_: any, r: any) => (r.steps || []).length },
+            { title: '状态', dataIndex: 'status', key: 'status', width: 90,
+              render: (s: string) => <Tag color={s === 'active' ? 'success' : 'default'}>{s === 'active' ? '启用' : (s || '启用')}</Tag> },
+            { title: '操作', key: 'actions', width: 160,
+              render: (_: any, r: any) => (
+                <Space>
+                  <Button size="small" type="link" icon={<FormOutlined />} onClick={() => openWfEdit(r)}>编辑</Button>
+                  {r.status === 'active' ? (
+                    <Button size="small" type="link" danger icon={<DeleteOutlined />} onClick={() => handleDeleteWorkflow(r)}>停用</Button>
+                  ) : (
+                    <Button size="small" type="link" danger icon={<DeleteOutlined />} onClick={() => handleDeleteWorkflow(r)}>删除</Button>
+                  )}
+                </Space>
+              ) },
+          ]}
+        />
+      </Modal>
+
+      {/* 新建/编辑审批流 */}
+      <Modal
+        title={editingWf ? '编辑审批流' : '新建审批流'}
+        open={wfFormOpen}
+        onCancel={() => { if (!wfSaving) setWfFormOpen(false); }}
+        width={720}
+        okText={editingWf ? '保存' : '创建'}
+        okButtonProps={{ loading: wfSaving }}
+        onOk={saveWorkflow}
+      >
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>流程名称 <span style={{ color: '#ff4d4f' }}>*</span></div>
+          <Input placeholder="如：机密文档发布审批" value={wfName} onChange={(e) => setWfName(e.target.value)} maxLength={100} />
+        </div>
+        <div style={{ marginBottom: 8, color: '#666', fontSize: 13 }}>审批步骤</div>
+        {wfSteps.map((s, idx) => (
+          <div key={idx} style={{ padding: 12, border: '1px solid #f0f0f0', borderRadius: 6, marginBottom: 12, background: '#fafafa' }}>
+            <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 8 }} align="center">
+              <Text strong>步骤 {idx + 1}</Text>
+              {wfSteps.length > 1 && (
+                <Button size="small" type="text" danger icon={<DeleteOutlined />} onClick={() => setWfSteps((prev) => prev.filter((_, i) => i !== idx))}>删除</Button>
+              )}
+            </Space>
+            <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+              <Input
+                placeholder="步骤名称（如：主管审批）"
+                value={s.name}
+                style={{ flex: 1 }}
+                onChange={(e) => updateStep(idx, { name: e.target.value })}
+              />
+              <Select
+                style={{ width: 120 }}
+                value={s.type}
+                onChange={(v) => updateStep(idx, { type: v })}
+                options={[
+                  { value: 'manual', label: '人工审批' },
+                  { value: 'auto', label: '自动审批' },
+                ]}
+              />
+            </div>
+            {s.type === 'manual' && (
+              <>
+                <div style={{ marginBottom: 4, color: '#666', fontSize: 12 }}>
+                  审批人范围
+                  <span style={{ marginLeft: 6, color: '#999' }}>（可选项随范围变化，切换会清空已选）</span>
+                </div>
+                <Select
+                  style={{ width: '100%', marginBottom: 8 }}
+                  value={s.approver_scope || 'any'}
+                  onChange={(v) => {
+                    // 切换范围后候选列表变化：清空已选，避免残留范围外审批人被服务端拒绝
+                    updateStep(idx, { approver_scope: v, approver_ids: [] });
+                  }}
+                  options={[
+                    { value: 'kb_admin', label: '知识库管理员及以上' },
+                    { value: 'dept_leader', label: '部门主管' },
+                    { value: 'any', label: '不限' },
+                  ]}
+                />
+                <div style={{ marginBottom: 4, color: '#666', fontSize: 12 }}>审批人</div>
+                <Select
+                  mode="multiple"
+                  allowClear
+                  style={{ width: '100%', marginBottom: 8 }}
+                  placeholder="选择审批人（可多选）"
+                  value={s.approver_ids}
+                  onChange={(v) => updateStep(idx, { approver_ids: v as string[] })}
+                  options={approverOptionsFor(s.approver_scope || 'any', s.approver_ids)}
+                />
+                <Input
+                  placeholder="或填写审批角色（与审批人二选一）"
+                  value={s.role}
+                  onChange={(e) => updateStep(idx, { role: e.target.value })}
+                  maxLength={50}
+                />
+              </>
+            )}
+            {s.type === 'auto' && (
+              <Text type="secondary" style={{ fontSize: 12 }}>系统自动审核，无需指定审批人</Text>
+            )}
+          </div>
+        ))}
+        <Button block type="dashed" icon={<PlusOutlined />} onClick={() => setWfSteps((prev) => [...prev, { name: '', type: 'manual', approver_ids: [], role: '', approver_scope: 'any' }])}>
+          添加步骤
+        </Button>
       </Modal>
     </div>
   );

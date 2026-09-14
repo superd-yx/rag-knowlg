@@ -68,6 +68,32 @@ class WeeklyReport(Base):
     )
 
 
+class CustomDashboard(Base):
+    """自定义看板（S5/M3）：按 用户/租户 持久化的拖拽布局
+
+    layout 存前端组件清单 JSON，每个 widget：
+      {key, type, x, y, w, h, params:{timeRange:[start,end]|null, filter, page, topN}}
+
+    - owner_id / user_id：归属用户（服务端 owner 作用域，S9 依赖）
+    - tenant_id：租户隔离（索引）
+    - is_shared：是否共享给同租户其他用户（GET 列表可含共享）
+    """
+
+    __tablename__ = "custom_dashboards"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
+    layout: Mapped[list] = mapped_column(JSON, default=list)
+    is_shared: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now()
+    )
+
+
 class QARecord(Base):
     """P0-04 问答级推理链审计记录
 

@@ -3,14 +3,15 @@
 
 PipelineRun 记录一次 run_pipeline_task 的完整状态：
 id / run_id / source_id / source_type / status / current_step / error /
-total_steps / created_at / finished_at
+total_steps / result_summary / created_at / finished_at
 
-status: pending -> running -> success | failed
+status: pending -> running -> awaiting_review -> publishing -> success
+异常分支: running -> failed（非终态，可通过续跑恢复回 running）
 """
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, Integer, String, Text, Uuid, func
+from sqlalchemy import JSON, DateTime, Integer, String, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -26,11 +27,15 @@ class PipelineRun(Base):
     # 流水线处理的源对象（知识条目 ID）
     source_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     source_type: Mapped[str] = mapped_column(String(50), default="document")
-    # pending / running / success / failed
-    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False)
+    # pending / running / awaiting_review / publishing / success / failed
+    # failed 非终态：POST /governance/pipelines/{run_id}/resume 从失败步骤续跑
+    status: Mapped[str] = mapped_column(String(20), default="pending", nullable=False, index=True)
     # 当前执行步骤：parse / clean / extract / generate_qa / validate / build_graph
     current_step: Mapped[str | None] = mapped_column(String(50), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     total_steps: Mapped[int] = mapped_column(Integer, default=6, nullable=False)
+    # 加工结果摘要：qa_count / pending_review_count / quality_score / entity_count /
+    # relation_count / conflict_count / step_durations
+    result_summary: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

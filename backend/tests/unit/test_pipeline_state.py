@@ -2,8 +2,11 @@
 
 覆盖：
 - create_pipeline_run / update_pipeline_run 状态机
-- run_pipeline_task 全链路成功（mock 各步骤）
+- run_pipeline_task 全链路成功（mock 各步骤）→ publishing（发布前态）
 - run_pipeline_task 失败 → status=failed + error
+
+可恢复化后：待确认项为 0 时流水线收尾为 publishing（发布完成后置 success），
+以待确认项 >0 时收尾为 awaiting_review；本文件同步更新对应状态断言。
 """
 import uuid
 from contextlib import contextmanager
@@ -23,6 +26,9 @@ class _FakeQuery:
 
     def filter(self, *criteria, **kwargs):
         return self
+
+    def all(self):
+        return [o for o in self.session.objects if isinstance(o, self.model)]
 
     def first(self):
         return next((o for o in self.session.objects if isinstance(o, self.model)), None)
@@ -65,6 +71,15 @@ def fake_session(monkeypatch):
 
     monkeypatch.setattr(pt, "sync_session_scope", _scope)
     return session
+
+
+@pytest.fixture(autouse=True)
+def _no_step_retry(monkeypatch):
+    """测试中禁用步骤级重试与退避等待，避免无谓 sleep"""
+    monkeypatch.setattr(pt, "step_retry_config", lambda: (0, 0))
+    monkeypatch.setattr(pt.time, "sleep", lambda *_: None)
+    # 文档质量评估钩子会触达真实 DB，这里置为空操作
+    monkeypatch.setattr(pt, "_evaluate_doc_quality", lambda *a, **k: None)
 
 
 def test_create_and_update_run(fake_session):
@@ -110,14 +125,38 @@ def test_run_pipeline_task_success(monkeypatch, fake_session):
 
     result = pt.run_pipeline_task(source_id)
 
+    # 无待确认项 → 收尾为 publishing（发布完成后由 mark_run_published 置 success）
     assert result["status"] == "success"
     assert result["qa_count"] == 5
     assert result["clean"]["final_count"] == 2
+    assert result["result_summary"]["pending_confirm_count"] == 0
     run = fake_session.objects[0]
-    assert run.status == "success"
-    assert run.current_step == "done"
-    assert run.finished_at is not None
+    assert run.status == "publishing"
+    assert run.current_step == "publish"
     assert result["run_id"] == run.run_id
+
+
+def test_run_pipeline_task_awaiting_review(monkeypatch, fake_session):
+    """产出待确认项 → 状态 awaiting_review，不自动发布"""
+    source_id = str(uuid.uuid4())
+    doc = ParsedDoc(source_id=source_id, title="待确认文档", content="内容", chunks=["段落A"])
+    monkeypatch.setattr(pt, "_step_parse", lambda sid: doc)
+    monkeypatch.setattr(pt, "_step_clean", lambda rid, d, c: CleanResult(original_count=1, final_count=1))
+    monkeypatch.setattr(pt, "_step_extract", lambda rid, d, c: (Entities(), []))
+    monkeypatch.setattr(pt, "_step_generate_qa", lambda rid, d, c: 2)
+    monkeypatch.setattr(pt, "_step_validate", lambda rid, d, c: MagicMock(total=0.7))
+    monkeypatch.setattr(
+        pt, "_step_build_graph",
+        lambda rid, d, e, c: {"written_entities": 0, "written_relations": 0,
+                              "pending_confirm": [], "confirm_count": 1},
+    )
+    monkeypatch.setattr(pt, "_count_pending_confirms", lambda sid: 1)
+
+    result = pt.run_pipeline_task(source_id)
+    assert result["status"] == "awaiting_review"
+    run = fake_session.objects[0]
+    assert run.status == "awaiting_review"
+    assert run.result_summary["pending_confirm_count"] == 1
 
 
 def test_run_pipeline_task_failure(monkeypatch, fake_session):
@@ -132,6 +171,8 @@ def test_run_pipeline_task_failure(monkeypatch, fake_session):
     assert run.status == "failed"
     assert run.error == "无内容可加工"
     assert run.finished_at is not None
+    # 失败也写入已完成部分的 result_summary
+    assert "result_summary" in result
 
 
 def test_run_pipeline_task_failure_on_later_step(monkeypatch, fake_session):

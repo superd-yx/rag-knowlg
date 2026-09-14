@@ -3,7 +3,16 @@
 
 REST 接口（prefix /api/v1/governance）：
 - POST   /pipelines                       创建治理管线任务（调 run_pipeline_task）
+- POST   /pipelines/{run_id}/resume        从失败步骤续跑（调 pipeline.resume）
 - GET    /pipelines/{run_id}              管线状态/进度
+- GET    /review-queue                    统一加工确认队列（QA/图谱/文档问题项聚合）
+- POST   /review-queue/actions            批量处置确认队列（逐条返回成败）
+- GET    /review-actions                  处置留痕读取（审计追溯）
+- GET    /documents                       文档治理列表（质量分档/生命周期/复核）
+- GET    /documents/stats                 文档治理统计（分布/逾期/过期/合格率）
+- POST   /documents/actions               文档批量处置（重新加工/退回修订/复核完成/归档）
+- GET    /documents/{knowledge_id}        文档治理详情（五维度/问题项/血缘/处置历史）
+- GET    /metrics                         治理成效 8 项指标（口径/目标/环比）
 - PUT    /rules                           清洗/校验规则配置（可版本化）
 - GET    /rules                           规则列表
 - GET    /jobs/{run_id}/low-confidence    低置信度项（QAPair pending_review + graph_confirm）
@@ -17,8 +26,11 @@ REST 接口（prefix /api/v1/governance）：
 - GET    /quality                         质量分看板聚合
 
 图谱探查（graph_router，prefix /api/v1/knowledge/graph，供前端图谱探查页）：
-- GET    /graph/explore?entity=           邻域/一跳
-- GET    /graph/paths?from=&to=           多跳路径
+- GET    /graph/explore?entity=&depth=&relation_type=   邻域（支持 depth 1-3 跳 + 关系过滤）
+- GET    /graph/entity?entity=             实体详情（属性/关系/来源知识项）
+- GET    /graph/health                     图谱健康度（孤立实体/低置信关系/待确认项）
+- POST   /graph/relations/enqueue-review   低置信关系批量转入确认队列
+- GET    /graph/paths?from=&to=            多跳路径
 
 鉴权：admin/治理角色（super_admin/admin/tenant_admin）+ 租户隔离。
 """
@@ -28,11 +40,12 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.logging import logger
+from app.core.redaction import scrub_secrets
 from app.core.security import get_current_user
 from app.models.governance import (
     ConnectorSync,
@@ -48,7 +61,7 @@ router = APIRouter()
 graph_router = APIRouter()
 
 _GOVERNANCE_ROLES = {"super_admin", "admin", "tenant_admin"}
-_RULE_TYPES = {"clean", "dedup", "term", "validate"}
+_RULE_TYPES = {"clean", "dedup", "term", "validate", "doc_lifecycle", "doc_quality"}
 
 
 def _to_uuid(value) -> uuid.UUID | None:
@@ -87,6 +100,22 @@ def _scope_filter(tenant_id_col, scope: uuid.UUID | None):
     return or_(tenant_id_col.is_(None), tenant_id_col == scope)
 
 
+def _tenant_visible(owner_tenant, scope: uuid.UUID | None) -> bool:
+    """租户可见性判定：与 _scope_filter 严格同语义，用于详情/操作类端点的严格相等校验。
+
+    - scope 为空（super_admin 未切换租户）= 全量可见；
+    - 全局资源（owner_tenant 为 None，即 tenant_id IS NULL）= 所有租户可见；
+    - 否则要求 owner_tenant == scope。
+
+    安全说明：本函数沿用「可见即可操作」策略——全局资源对租户级角色同样可操作，
+    与列表查询（_scope_filter 放行全局行）保持一致，修复的是「列表可见但操作报不存在」
+    的不一致。若后续需限制为仅超管可修改全局资源，应单独引入更严格的授权规则（本次不做）。
+    """
+    if scope is None:
+        return True
+    return owner_tenant is None or owner_tenant == scope
+
+
 # ==================== 派发辅助（供测试 monkeypatch，保持端点可测） ====================
 
 def _enqueue_run_pipeline(source_id: str, source_type: str, config: dict, run_id: str) -> None:
@@ -104,6 +133,18 @@ def _enqueue_connector_sync(sync_id: str) -> None:
     connector_sync_task.delay(sync_id)
 
 
+def _enqueue_resume_pipeline(run_id: str, actor_id: str | None = None) -> None:
+    """派发流水线续跑任务（pipeline.resume），与 POST /pipelines 的派发风格一致"""
+    from app.workers.pipeline_tasks import resume_pipeline_task
+    resume_pipeline_task.delay(run_id, actor_id)
+
+
+def _enqueue_publish(source_id: str, run_id: str) -> None:
+    """确认队列清空后派发发布：复用 services/governance 的发布入口（先版本→向量/图谱→审批→血缘）"""
+    from app.services.governance import publish
+    publish(source_id, run_id=run_id, dispatch=True)
+
+
 # ==================== 请求模型 ====================
 
 class PipelineCreateRequest(BaseModel):
@@ -114,7 +155,7 @@ class PipelineCreateRequest(BaseModel):
 
 class RuleUpsertRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
-    rule_type: str = Field(..., pattern="^(clean|dedup|term|validate)$")
+    rule_type: str = Field(..., pattern="^(clean|dedup|term|validate|doc_lifecycle|doc_quality)$")
     config: dict = Field(default_factory=dict)
     enabled: bool = True
 
@@ -127,8 +168,9 @@ class ConfirmRequest(BaseModel):
 
 class ConnectorCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
-    connector_type: str = Field(..., pattern="^(postgres|mysql|http_api)$")
-    config: dict = Field(default_factory=dict, description="连接器配置（含 target_kb_id）")
+    connector_type: str = Field(..., description="postgres/mysql/http_api/object_storage/vector_db/kafka/dw_http")
+    config: dict = Field(default_factory=dict, description="连接器配置（含 target_kb_id；敏感字段可存 vault://cred/<id> 引用）")
+    capabilities: list[str] | None = Field(None, description="能力标签 query|ingest|event|auth；缺省按类型推导")
     owner_id: str | None = None
 
 
@@ -163,7 +205,7 @@ async def create_pipeline(
     )).scalar_one_or_none()
     if kb is not None:
         scope = _tenant_scope(current_user)
-        if scope is not None and kb.tenant_id != scope:
+        if not _tenant_visible(kb.tenant_id, scope):
             raise HTTPException(status_code=404, detail="知识条目不存在")
 
     run_id = f"pl-{uuid.uuid4().hex[:16]}"
@@ -178,8 +220,9 @@ async def create_pipeline(
     try:
         _enqueue_run_pipeline(str(source_uuid), data.source_type, data.config or {}, run_id)
     except Exception as e:
-        logger.warning("[governance] 派发管线任务失败 run_id={} : {}", run_id, e)
-        raise HTTPException(status_code=502, detail=f"派发管线任务失败: {e}")
+        # L1：内部异常原文不回显（可能含凭证），日志留详情、响应给「固定文案 + 擦洗摘要」
+        logger.warning("[governance] 派发管线任务失败 run_id={} : {}", run_id, scrub_secrets(e))
+        raise HTTPException(status_code=502, detail=f"派发管线任务失败: {scrub_secrets(e)[:200]}")
     return {"success": True, "message": "治理管线任务已创建", "data": {"run_id": run_id, "status": "pending"}}
 
 
@@ -437,17 +480,100 @@ async def list_rules(
     }
 
 
+# ==================== 治理阈值配置 ====================
+
+class ThresholdUpdateRequest(BaseModel):
+    """阈值更新（全字段可选，仅更新传入项；空体等于只读当前值）"""
+    low_confidence_threshold: float | None = Field(None, ge=0.05, le=0.99, description="低置信阈值（默认 0.70）")
+    graph_confirm_threshold: float | None = Field(None, ge=0.05, le=0.99, description="图谱确认阈值（默认 0.80）")
+    quality_high_threshold: float | None = Field(None, ge=0.50, le=1.0, description="质量分档-高边界（默认 0.90）")
+    quality_medium_threshold: float | None = Field(None, ge=0.05, le=0.90, description="质量分档-中边界（默认 0.60）")
+    doc_quality_pass_threshold: float | None = Field(None, ge=0.05, le=1.0, description="文档质量合格阈值（默认 0.75）")
+    review_remind_days: int | None = Field(None, ge=1, le=365, description="复核提前提醒天数（默认 7）")
+    manual_review_minutes_per_item: int | None = Field(None, ge=1, le=1440, description="人工确认节省工时基线（分钟/条，默认 15）")
+
+
+@router.get("/thresholds", response_model=dict)
+async def get_thresholds(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """治理阈值读取（登录即可读；非治理角色返回只读标记，前端不提供保存操作）"""
+    from app.services.thresholds import DEFAULT_THRESHOLDS, get_thresholds_async
+    scope = _tenant_scope(current_user)
+    values = await get_thresholds_async(db, scope)
+    readonly = current_user.get("role") not in _GOVERNANCE_ROLES
+    return {
+        "success": True,
+        "data": {
+            "readonly": readonly,
+            "tenant_id": str(scope) if scope else None,
+            "values": values,
+            "defaults": dict(DEFAULT_THRESHOLDS),
+        },
+    }
+
+
+@router.put("/thresholds", response_model=dict)
+async def update_thresholds(
+    data: ThresholdUpdateRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """治理阈值更新（治理角色）：租户行覆盖全局行；历史处置记录不受影响"""
+    from app.models.governance import GovernanceThreshold
+    from app.services.thresholds import get_thresholds_async, invalidate_cache, sanitize_thresholds
+
+    _require_governance_role(current_user)
+    scope = _tenant_scope(current_user)
+    updates = sanitize_thresholds(data.model_dump(exclude_none=True))
+    if not updates:
+        raise HTTPException(status_code=400, detail="无可更新的阈值字段")
+
+    from app.services.thresholds import DEFAULT_THRESHOLDS
+    row = (await db.execute(select(GovernanceThreshold).where(
+        GovernanceThreshold.tenant_id.is_(scope)
+    ))).scalar_one_or_none()
+    if row is None:
+        row = GovernanceThreshold(
+            tenant_id=scope,
+            updated_by=_to_uuid(current_user.get("user_id")),
+            **dict(DEFAULT_THRESHOLDS),
+        )
+        db.add(row)
+    for k, v in updates.items():
+        setattr(row, k, v)
+    row.updated_by = _to_uuid(current_user.get("user_id"))
+    # flush 后读取合并值（租户行/全局行/默认值），保证校验基于真实生效口径
+    await db.flush()
+    merged = await get_thresholds_async(db, scope)
+    if merged["quality_high_threshold"] <= merged["quality_medium_threshold"]:
+        raise HTTPException(status_code=400, detail="质量分档边界需满足 高边界 > 中边界")
+    invalidate_cache()
+    return {
+        "success": True,
+        "message": "治理阈值已更新",
+        "data": {"tenant_id": str(scope) if scope else None, "values": merged, "updated": sorted(updates.keys())},
+    }
+
+
 # ==================== 低置信度确认 ====================
 
 @router.get("/jobs/{run_id}/low-confidence", response_model=dict)
 async def list_low_confidence(
     run_id: str,
     qa_type: str | None = Query(None, description="过滤 qa_type（graph_confirm 等）"),
+    include_all: bool = Query(False, description="true 时返回全部 pending_review（旧行为）；默认按统一阈值过滤"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """低置信度项列表：该 run 对应知识条目的 QAPair pending_review（含 graph_confirm）"""
+    """低置信度项列表：该 run 对应知识条目的 QAPair pending_review（含 graph_confirm）
+
+    默认按租户统一低置信阈值过滤（quality_score < 阈值 或无分数）；
+    include_all=true 保留旧的「返回全部待确认」行为。
+    """
     _require_governance_role(current_user)
+    from app.services.thresholds import get_thresholds_async
     run = (await db.execute(
         select(PipelineRun).where(PipelineRun.run_id == run_id)
     )).scalar_one_or_none()
@@ -459,6 +585,9 @@ async def list_low_confidence(
     )
     if qa_type:
         q = q.where(QAPair.qa_type == qa_type)
+    if not include_all:
+        threshold = (await get_thresholds_async(db, _tenant_scope(current_user)))["low_confidence_threshold"]
+        q = q.where(or_(QAPair.quality_score.is_(None), QAPair.quality_score < threshold))
     pairs = (await db.execute(q.order_by(QAPair.qa_type, QAPair.created_at))).scalars().all()
     return {
         "success": True,
@@ -582,6 +711,608 @@ async def _write_graph_confirm(db: AsyncSession, pair: QAPair, knowledge_id) -> 
         return False
 
 
+# ==================== 统一加工确认队列（Task 1.1） ====================
+
+def _unresolved_doc_issues(dimensions: dict | None) -> list[dict]:
+    """DocumentQuality.dimensions → 未处置问题项列表（对齐 review_queue 读取口径）"""
+    out: list[dict] = []
+    for dim_key, dim in (dimensions or {}).items():
+        if not isinstance(dim, dict):
+            continue
+        for issue in dim.get("issues") or []:
+            if not isinstance(issue, dict) or issue.get("status"):
+                continue
+            out.append({
+                "dimension": issue.get("dimension") or dim_key,
+                "severity": issue.get("severity"),
+                "description": issue.get("description") or issue.get("message") or "",
+                "location": issue.get("location"),
+            })
+    return out
+
+
+class ReviewQueueActionItem(BaseModel):
+    """队列项处置入参（id 为复合 ID：qa:{id} / graph:{id} / docissue:{kid}:{dim}:{idx}）"""
+    id: str
+    question: str | None = Field(None, description="edit_approve 时的就地编辑问题")
+    answer: str | None = Field(None, description="edit_approve 时的就地编辑答案")
+
+
+class ReviewQueueActionsRequest(BaseModel):
+    action: str = Field(..., pattern="^(approve|reject|edit_approve)$", description="批量处置动作")
+    items: list[ReviewQueueActionItem] = Field(..., min_length=1, description="待处置队列项")
+    note: str | None = Field(None, description="处置备注（写入留痕）")
+
+
+@router.get("/review-queue", response_model=dict)
+async def get_review_queue(
+    source_type: str | None = Query(None, description="来源类型：qa/graph/docissue（document 等价 docissue），缺省全部"),
+    kb_id: uuid.UUID | None = Query(None),
+    knowledge_id: uuid.UUID | None = Query(None),
+    conf_min: float | None = Query(None, ge=0.0, le=1.0),
+    conf_max: float | None = Query(None, ge=0.0, le=1.0),
+    start: datetime | None = Query(None, description="入队时间下界"),
+    end: datetime | None = Query(None, description="入队时间上界"),
+    to_approval: bool | None = Query(None, description="是否已转审批：true 仅已转审批 / false 仅未转审批 / 缺省不过滤"),
+    order: str = Query("enqueued_desc", pattern="^(enqueued_desc|confidence_asc)$"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """统一加工确认队列：聚合 QA 待确认 / 图谱确认 / 文档问题项，含五维置信拆解与生效阈值"""
+    _require_governance_role(current_user)
+    from app.services.review_queue import list_review_queue
+    from app.services.thresholds import get_thresholds_async
+
+    scope = _tenant_scope(current_user)
+    thresholds = await get_thresholds_async(db, scope)
+    # 兼容前端 source_type=document 语义（文档级问题项）
+    normalized_type = "docissue" if source_type in ("document", "docissue") else source_type
+    data = await list_review_queue(
+        db, scope, thresholds,
+        source_type=normalized_type, kb_id=kb_id, knowledge_id=knowledge_id,
+        conf_min=conf_min, conf_max=conf_max, start=start, end=end,
+        to_approval=to_approval,
+        order=order, page=page, page_size=page_size,
+    )
+    return {"success": True, "data": data}
+
+
+@router.post("/review-queue/actions", response_model=dict)
+async def apply_review_queue_actions(
+    data: ReviewQueueActionsRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """批量处置确认队列：逐条返回成败（部分失败不整体报错）
+
+    回调注入：图谱确认写入复用 _write_graph_confirm；QA 确认触发 QA 向量化任务；
+    文档问题项写回 dimensions；来源批次待确认清空后派发发布（services.governance）。
+    """
+    _require_governance_role(current_user)
+    from app.services.review_queue import apply_queue_actions
+
+    scope = _tenant_scope(current_user)
+    actor_id = _to_uuid(current_user.get("user_id"))
+    try:
+        result = await apply_queue_actions(
+            db, scope,
+            action=data.action,
+            items=[it.model_dump() for it in data.items],
+            actor_id=actor_id,
+            note=data.note,
+            write_graph_fn=_write_graph_confirm,
+            enqueue_qa_embed_fn=_enqueue_qa_embed,
+            enqueue_publish_fn=_enqueue_publish,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    # 收尾：队列清空推进 publishing 的批次，在本会话内标记发布完成（与 mark_run_published 语义一致）
+    for rid in result.get("publishing_runs") or []:
+        run = (await db.execute(
+            select(PipelineRun).where(PipelineRun.run_id == rid)
+        )).scalar_one_or_none()
+        if run is not None:
+            run.status = "success"
+            run.current_step = "done"
+            run.finished_at = datetime.utcnow()
+    await db.flush()
+    return {
+        "success": True,
+        "message": f"已处置 {result['processed']} 项，失败 {len(result['failed'])} 项",
+        "data": result,
+    }
+
+
+# ==================== 处置留痕读取（Task 0.3.2） ====================
+
+@router.get("/review-actions", response_model=dict)
+async def list_review_actions(
+    source_type: str | None = Query(None, description="按来源类型过滤：qa/graph/document_issue/conflict"),
+    action: str | None = Query(None, description="按动作过滤"),
+    object_id: uuid.UUID | None = Query(None, description="按处置对象 ID 过滤"),
+    start: datetime | None = Query(None, description="处置时间下界"),
+    end: datetime | None = Query(None, description="处置时间上界"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """处置留痕读取（审计追溯）：租户隔离 + 分页 + 多维筛选"""
+    _require_governance_role(current_user)
+    from app.models.governance import ReviewActionRecord
+
+    scope = _tenant_scope(current_user)
+    q = select(ReviewActionRecord)
+    cq = select(func.count()).select_from(ReviewActionRecord)
+    scope_f = _scope_filter(ReviewActionRecord.tenant_id, scope)
+    if scope_f is not None:
+        q = q.where(scope_f)
+        cq = cq.where(scope_f)
+    if source_type:
+        q = q.where(ReviewActionRecord.item_type == source_type)
+        cq = cq.where(ReviewActionRecord.item_type == source_type)
+    if action:
+        q = q.where(ReviewActionRecord.action == action)
+        cq = cq.where(ReviewActionRecord.action == action)
+    if object_id:
+        q = q.where(ReviewActionRecord.item_id == object_id)
+        cq = cq.where(ReviewActionRecord.item_id == object_id)
+    if start:
+        q = q.where(ReviewActionRecord.created_at >= start)
+        cq = cq.where(ReviewActionRecord.created_at >= start)
+    if end:
+        q = q.where(ReviewActionRecord.created_at <= end)
+        cq = cq.where(ReviewActionRecord.created_at <= end)
+
+    total = (await db.execute(cq)).scalar_one() or 0
+    rows = (await db.execute(
+        q.order_by(ReviewActionRecord.created_at.desc())
+        .offset((page - 1) * page_size).limit(page_size)
+    )).scalars().all()
+    return {
+        "success": True,
+        "data": {
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "items": [{
+                "id": str(r.id),
+                "tenant_id": str(r.tenant_id) if r.tenant_id else None,
+                "item_type": r.item_type,
+                "item_id": str(r.item_id),
+                "run_id": r.run_id,
+                "action": r.action,
+                "actor_id": str(r.actor_id) if r.actor_id else None,
+                "duration_ms": r.duration_ms,
+                "edit_diff": r.edit_diff,
+                "note": r.note,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            } for r in rows],
+        },
+    }
+
+
+# ==================== 流水线续跑（Task 1.3） ====================
+
+@router.post("/pipelines/{run_id}/resume", response_model=dict)
+async def resume_pipeline(
+    run_id: str,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """从失败步骤续跑流水线（保持同一 run_id）：success 明确「无需续跑」；未确认/发布阶段不支持步骤续跑"""
+    _require_governance_role(current_user)
+    run = (await db.execute(
+        select(PipelineRun).where(PipelineRun.run_id == run_id)
+    )).scalar_one_or_none()
+    if run is None:
+        raise HTTPException(status_code=404, detail="管线任务不存在")
+    if run.status == "success":
+        return {"success": True, "message": "批次已完成，无需续跑",
+                "data": {"run_id": run_id, "status": run.status, "resumed": False, "dispatched": False}}
+    if run.status in ("awaiting_review", "publishing"):
+        return {"success": True, "message": "批次处于待确认/发布阶段，不支持步骤续跑",
+                "data": {"run_id": run_id, "status": run.status, "resumed": False, "dispatched": False}}
+    actor_id = current_user.get("user_id")
+    try:
+        _enqueue_resume_pipeline(run_id, str(actor_id) if actor_id else None)
+    except Exception as e:
+        # L1：内部异常原文不回显（可能含凭证），日志留详情、响应给「固定文案 + 擦洗摘要」
+        logger.warning("[governance] 派发续跑任务失败 run_id={} : {}", run_id, scrub_secrets(e))
+        raise HTTPException(status_code=502, detail=f"派发续跑任务失败: {scrub_secrets(e)[:200]}")
+    return {
+        "success": True,
+        "message": "已派发续跑任务",
+        "data": {"run_id": run_id, "status": run.status, "resumed": True, "dispatched": True},
+    }
+
+
+# ==================== 文档质量与生命周期（Task 1.4 / 1.5） ====================
+
+def _record_document_action(db: AsyncSession, item_id, action: str, actor_id, tenant_id, note) -> None:
+    """文档级批量处置留痕（动作超出统一留痕枚举，直接落 ReviewActionRecord；失败仅告警）"""
+    try:
+        from app.models.governance import ReviewActionRecord
+        db.add(ReviewActionRecord(
+            tenant_id=_to_uuid(tenant_id),
+            item_type="document_issue",
+            item_id=_to_uuid(item_id),
+            action=action,
+            actor_id=_to_uuid(actor_id),
+            note=note,
+        ))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[governance] 文档处置留痕写入失败 item={} action={} : {}", item_id, action, e)
+
+
+@router.get("/documents", response_model=dict)
+async def list_governance_documents(
+    lifecycle_stage: str | None = Query(None, description="生命周期阶段（含历史别名归一）"),
+    review_status: str | None = Query(
+        None, description="复核状态：ok/due/overdue（筛选时已按历史值 none/pending 归一）"
+    ),
+    grade: str | None = Query(None, description="质量分档：high/medium/low/pending"),
+    kb_id: uuid.UUID | None = Query(None),
+    only_failed: bool = Query(False, description="仅不合格（总分 < 合格阈值）"),
+    keyword: str | None = Query(None, description="标题关键词"),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """文档治理列表：质量总分/分档 + 生命周期阶段/复核状态 + 问题标签 + doc_lifecycle 违规标记"""
+    _require_governance_role(current_user)
+    from app.models.governance import DocumentQuality
+    from app.models.knowledge import KnowledgeBase, KnowledgeItem
+    from app.services.document_lifecycle import (
+        check_lifecycle_rule_violations,
+        load_doc_lifecycle_rules,
+        normalize_review_status,
+        normalize_stage,
+        review_status_filter_values,
+        review_status_label,
+        stage_filter_values,
+        stage_label,
+    )
+    from app.services.thresholds import get_thresholds_async
+
+    scope = _tenant_scope(current_user)
+    th = await get_thresholds_async(db, scope)
+    pass_th = float(th["doc_quality_pass_threshold"])
+
+    base = (
+        select(KnowledgeItem, KnowledgeBase.name, DocumentQuality)
+        .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+        .outerjoin(DocumentQuality, DocumentQuality.knowledge_id == KnowledgeItem.id)
+    )
+    count_q = (
+        select(func.count())
+        .select_from(KnowledgeItem)
+        .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+        .outerjoin(DocumentQuality, DocumentQuality.knowledge_id == KnowledgeItem.id)
+    )
+    conditions = []
+    if scope is not None:
+        conditions.append(KnowledgeBase.tenant_id == scope)
+    if kb_id is not None:
+        conditions.append(KnowledgeItem.kb_id == kb_id)
+    if lifecycle_stage:
+        conditions.append(KnowledgeItem.lifecycle_stage.in_(stage_filter_values(lifecycle_stage)))
+    if review_status:
+        conditions.append(KnowledgeItem.review_status.in_(review_status_filter_values(review_status)))
+    if grade == "pending":
+        conditions.append(or_(DocumentQuality.id.is_(None), DocumentQuality.grade == "pending"))
+    elif grade:
+        conditions.append(DocumentQuality.grade == grade)
+    if only_failed:
+        conditions.append(and_(
+            DocumentQuality.total_score.isnot(None),
+            DocumentQuality.total_score < pass_th,
+        ))
+    if keyword and keyword.strip():
+        conditions.append(KnowledgeItem.title.ilike(f"%{keyword.strip()}%"))
+    for c in conditions:
+        base = base.where(c)
+        count_q = count_q.where(c)
+
+    total = (await db.execute(count_q)).scalar_one() or 0
+    rows = (await db.execute(
+        base.order_by(KnowledgeItem.created_at.desc())
+        .offset((page - 1) * page_size).limit(page_size)
+    )).all()
+
+    rules = load_doc_lifecycle_rules(db, scope)
+    items = []
+    for item, kb_name, dq in rows:
+        dimensions = (dq.dimensions if dq is not None else {}) or {}
+        issues = _unresolved_doc_issues(dimensions)
+        stage = normalize_stage(item.lifecycle_stage)
+        total_score = dq.total_score if dq is not None else None
+        violations = check_lifecycle_rule_violations([item], rules)
+        items.append({
+            "knowledge_id": str(item.id),
+            "title": item.title,
+            "kb_id": str(item.kb_id),
+            "kb_name": kb_name,
+            "total_score": total_score,
+            "grade": dq.grade if dq is not None and dq.grade else "pending",
+            "lifecycle_stage": stage,
+            "lifecycle_stage_label": stage_label(stage),
+            "review_status": item.review_status,
+            "review_status_label": review_status_label(normalize_review_status(item.review_status)),
+            "issue_count": dq.issue_count if dq is not None else 0,
+            "issue_tags": [
+                {"dimension": i["dimension"], "severity": i["severity"], "description": i["description"]}
+                for i in issues[:5]
+            ],
+            "passed": bool(total_score is not None and float(total_score) >= pass_th),
+            "is_violation": bool(violations),
+            "violations": violations,
+        })
+    return {
+        "success": True,
+        "data": {
+            "total": total, "page": page, "page_size": page_size,
+            "pass_threshold": pass_th, "items": items,
+        },
+    }
+
+
+@router.get("/documents/stats", response_model=dict)
+async def governance_document_stats(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """文档治理统计：质量分布 / 阶段分布 / 逾期数 / 过期数 / 合格率（分母排除 pending）"""
+    _require_governance_role(current_user)
+    from app.models.governance import DocumentQuality
+    from app.models.knowledge import KnowledgeBase, KnowledgeItem
+    from app.services.doc_quality import document_quality_pass_rate
+    from app.services.document_lifecycle import document_lifecycle_stats
+    from app.services.thresholds import get_thresholds_async
+
+    scope = _tenant_scope(current_user)
+    th = await get_thresholds_async(db, scope)
+    base = await document_lifecycle_stats(db, scope)
+
+    dq_q = (
+        select(DocumentQuality)
+        .join(KnowledgeItem, DocumentQuality.knowledge_id == KnowledgeItem.id)
+        .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+    )
+    if scope is not None:
+        dq_q = dq_q.where(KnowledgeBase.tenant_id == scope)
+    dq_rows = (await db.execute(dq_q)).scalars().all()
+    pass_info = document_quality_pass_rate(dq_rows, th)
+
+    quality = {"high": 0, "medium": 0, "low": 0, "pending": 0}
+    for r in dq_rows:
+        key = str(r.grade or "pending")
+        quality[key] = quality.get(key, 0) + 1
+    quality["pending"] = max(0, int(base["total"]) - int(pass_info["evaluated"]))
+
+    return {
+        "success": True,
+        "data": {
+            "total": base["total"],
+            "quality_distribution": quality,
+            "stage_distribution": base["stage_distribution"],
+            "review_distribution": base["review_distribution"],
+            "review_due": base["review_due"],
+            "review_overdue": base["review_overdue"],
+            "expired": base["expired"],
+            "archived": base["archived"],
+            "pass_rate": pass_info["pass_rate"],
+            "pass_threshold": pass_info["pass_threshold"],
+            "pass_evaluated": pass_info["evaluated"],
+            "pass_passed": pass_info["passed"],
+            "pass_pending": pass_info["pending"],
+        },
+    }
+
+
+class DocumentActionsRequest(BaseModel):
+    """文档级批量处置：reprocess（重新加工）/ return_revision（退回修订）/ mark_reviewed（复核完成）/ archive（归档淘汰）"""
+    action: str = Field(..., pattern="^(reprocess|return_revision|mark_reviewed|archive)$")
+    knowledge_ids: list[str] = Field(..., min_length=1)
+    note: str | None = None
+
+
+@router.post("/documents/actions", response_model=dict)
+async def governance_document_actions(
+    data: DocumentActionsRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """文档批量处置：逐条返回成败，写处置留痕"""
+    _require_governance_role(current_user)
+    from app.models.knowledge import KnowledgeBase, KnowledgeItem
+    from app.services.document_lifecycle import (
+        REVIEW_OK,
+        STAGE_PROCESSING,
+        STAGE_PUBLISHED,
+        STAGE_RETIRED,
+        STAGE_REVIEWING,
+        normalize_stage,
+    )
+
+    scope = _tenant_scope(current_user)
+    actor_id = current_user.get("user_id")
+    results: list[dict] = []
+    for raw in data.knowledge_ids:
+        kid = _to_uuid(raw)
+        if kid is None:
+            results.append({"knowledge_id": raw, "success": False, "error": "无效的知识条目 ID"})
+            continue
+        row = (await db.execute(
+            select(KnowledgeItem, KnowledgeBase.tenant_id)
+            .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+            .where(KnowledgeItem.id == kid)
+        )).first()
+        if row is None or not _tenant_visible(row[1], scope):
+            results.append({"knowledge_id": raw, "success": False, "error": "知识条目不存在或无权操作"})
+            continue
+        item = row[0]
+        try:
+            if data.action == "reprocess":
+                run_id = f"pl-{uuid.uuid4().hex[:16]}"
+                db.add(PipelineRun(
+                    run_id=run_id, source_id=item.id, source_type="document",
+                    status="pending", total_steps=6,
+                ))
+                item.lifecycle_stage = STAGE_PROCESSING
+                await db.flush()
+                _enqueue_run_pipeline(str(item.id), "document", {}, run_id)
+                detail = {"run_id": run_id, "lifecycle_stage": STAGE_PROCESSING}
+            elif data.action == "return_revision":
+                item.lifecycle_stage = STAGE_PROCESSING
+                detail = {"lifecycle_stage": STAGE_PROCESSING}
+            elif data.action == "mark_reviewed":
+                item.review_status = REVIEW_OK
+                if normalize_stage(item.lifecycle_stage) == STAGE_REVIEWING:
+                    item.lifecycle_stage = STAGE_PUBLISHED
+                detail = {"review_status": REVIEW_OK, "lifecycle_stage": normalize_stage(item.lifecycle_stage)}
+            else:  # archive
+                item.lifecycle_stage = STAGE_RETIRED
+                detail = {"lifecycle_stage": STAGE_RETIRED}
+            _record_document_action(db, item.id, data.action, actor_id, row[1], data.note)
+            results.append({"knowledge_id": str(item.id), "success": True, **detail})
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[governance] 文档处置失败 kid={} action={} : {}", item.id, data.action, e)
+            results.append({"knowledge_id": str(item.id), "success": False, "error": str(e)})
+
+    await db.flush()
+    processed = sum(1 for r in results if r["success"])
+    return {
+        "success": True,
+        "message": f"已处置 {processed} 项，失败 {len(results) - processed} 项",
+        "data": {"action": data.action, "processed": processed, "results": results},
+    }
+
+
+@router.get("/documents/{knowledge_id}", response_model=dict)
+async def governance_document_detail(
+    knowledge_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """文档治理详情：五维度明细 + 问题项 + 血缘（复用血缘链路）+ 处置历史"""
+    _require_governance_role(current_user)
+    from app.models.governance import DocumentQuality, LineageRecord, ReviewActionRecord
+    from app.models.knowledge import KnowledgeBase, KnowledgeItem
+    from app.services.document_lifecycle import (
+        check_lifecycle_rule_violations,
+        load_doc_lifecycle_rules,
+        normalize_review_status,
+        normalize_stage,
+        review_status_label,
+        stage_label,
+    )
+
+    scope = _tenant_scope(current_user)
+    row = (await db.execute(
+        select(KnowledgeItem, KnowledgeBase.name, KnowledgeBase.tenant_id)
+        .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+        .where(KnowledgeItem.id == knowledge_id)
+    )).first()
+    if row is None or not _tenant_visible(row[2], scope):
+        raise HTTPException(status_code=404, detail="文档不存在")
+    item, kb_name, tenant_id = row
+
+    dq = (await db.execute(
+        select(DocumentQuality).where(DocumentQuality.knowledge_id == knowledge_id)
+    )).scalar_one_or_none()
+    dimensions = {}
+    for dim_key, dim in ((dq.dimensions if dq is not None else {}) or {}).items():
+        if not isinstance(dim, dict):
+            continue
+        dimensions[dim_key] = {
+            "label": dim.get("label"),
+            "score": dim.get("score"),
+            "weight": dim.get("weight"),
+            "issues": dim.get("issues") or [],
+        }
+    issues = _unresolved_doc_issues(dq.dimensions if dq is not None else {})
+
+    lineage = (await db.execute(
+        select(LineageRecord)
+        .where(LineageRecord.asset_id == knowledge_id)
+        .order_by(LineageRecord.created_at.desc())
+    )).scalars().all()
+    actions = (await db.execute(
+        select(ReviewActionRecord)
+        .where(ReviewActionRecord.item_id == knowledge_id)
+        .order_by(ReviewActionRecord.created_at.desc())
+    )).scalars().all()
+
+    stage = normalize_stage(item.lifecycle_stage)
+    rules = load_doc_lifecycle_rules(db, scope)
+    return {
+        "success": True,
+        "data": {
+            "knowledge_id": str(item.id),
+            "title": item.title,
+            "kb_id": str(item.kb_id),
+            "kb_name": kb_name,
+            "version": item.version,
+            "status": item.status,
+            "classification": item.classification,
+            "lifecycle_stage": stage,
+            "lifecycle_stage_label": stage_label(stage),
+            "review_status": item.review_status,
+            "review_status_label": review_status_label(normalize_review_status(item.review_status)),
+            "total_score": dq.total_score if dq is not None else None,
+            "grade": dq.grade if dq is not None and dq.grade else "pending",
+            "issue_count": dq.issue_count if dq is not None else 0,
+            "dimensions": dimensions,
+            "issues": issues,
+            "violations": check_lifecycle_rule_violations([item], rules),
+            "lineage": [{
+                "run_id": r.run_id,
+                "source_id": str(r.source_id) if r.source_id else None,
+                "source_type": r.source_type,
+                "version": r.version,
+                "paragraph_hash": r.paragraph_hash,
+                "quality_score": r.quality_score,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            } for r in lineage],
+            "actions": [{
+                "id": str(a.id),
+                "action": a.action,
+                "item_type": a.item_type,
+                "actor_id": str(a.actor_id) if a.actor_id else None,
+                "duration_ms": a.duration_ms,
+                "edit_diff": a.edit_diff,
+                "note": a.note,
+                "created_at": a.created_at.isoformat() if a.created_at else None,
+            } for a in actions],
+        },
+    }
+
+
+# ==================== 治理成效度量（Task 1.6） ====================
+
+@router.get("/metrics", response_model=dict)
+async def governance_metrics(
+    start: datetime | None = Query(None, description="统计周期起（缺省=全量）"),
+    end: datetime | None = Query(None, description="统计周期止（缺省=全量）"),
+    targets: str | None = Query(None, description="目标值 JSON，如 {\"automation_rate\": 0.8}；缺省不返回对比"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """治理成效 8 项指标：含口径说明、目标对比与环比趋势"""
+    _require_governance_role(current_user)
+    from app.services.governance_metrics import compute_governance_metrics, parse_targets
+
+    scope = _tenant_scope(current_user)
+    data = await compute_governance_metrics(
+        db, scope, start=start, end=end, targets=parse_targets(targets),
+    )
+    return {"success": True, "data": data}
+
+
 # ==================== 连接器 ====================
 
 @router.post("/connectors", response_model=dict)
@@ -590,16 +1321,33 @@ async def create_connector(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """连接器注册（postgres|mysql|http_api）"""
+    """连接器注册（含扩展类型 object_storage/vector_db/kafka/dw_http）
+
+    config 中的敏感字段（密码/token/access_key/secret_key/DSN 等）提交明文即可：
+    落库前经 vault.store_sensitive_fields 加密写入凭证保险库，config 仅保存 vault://cred/<id> 引用。
+    """
     _require_governance_role(current_user)
-    from app.governance.connectors import CONNECTOR_REGISTRY
+    from app.governance.connectors import CONNECTOR_REGISTRY, default_capabilities
+    from app.services.vault import mask_sensitive_fields, store_sensitive_fields
     if data.connector_type not in CONNECTOR_REGISTRY:
         raise HTTPException(status_code=400, detail=f"不支持的连接器类型: {data.connector_type}")
     scope = _tenant_scope(current_user)
+    # 能力标签：显式声明或按类型推导；校验合法值
+    caps = list(data.capabilities or default_capabilities(data.connector_type))
+    unknown = [c for c in caps if c not in ("query", "ingest", "event", "auth")]
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"非法能力标签: {unknown}")
+    # 敏感字段加密落库（明文 → vault://cred/<id> 引用；已是引用的值保持不变）
+    # M1 fail-closed：绑定他租户凭证引用时 store_sensitive_fields 抛 ValueError → 400
+    try:
+        secure_config = store_sensitive_fields(data.config or {}, tenant_id=scope, name_prefix=data.name)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     connector = DataSourceConnector(
         name=data.name,
         connector_type=data.connector_type,
-        config=data.config,
+        config=secure_config,
+        capabilities=caps,
         schedule={},
         owner_id=_to_uuid(data.owner_id or current_user.get("user_id")),
         tenant_id=scope,
@@ -614,7 +1362,57 @@ async def create_connector(
             "id": str(connector.id),
             "name": connector.name,
             "connector_type": connector.connector_type,
+            "capabilities": connector.capabilities,
             "tenant_id": str(connector.tenant_id) if connector.tenant_id else None,
+            # 不回显明文：仅返回按 key 脱敏后的 config
+            "config": mask_sensitive_fields(secure_config),
+        },
+    }
+
+
+@router.get("/connectors/samples", response_model=dict)
+async def list_connector_samples(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """连接器配置样例（7 类）：必填字段 / 样例 config / 注意事项，供前端填充与文档使用。
+
+    路由须声明在任何 /connectors/{connector_id} 形式的 GET 路由之前，避免 "samples" 被当作路径参数。
+    """
+    _require_governance_role(current_user)
+    from app.governance.connectors import connector_samples
+    return {"success": True, "data": {"types": connector_samples()}}
+
+
+@router.post("/connectors/{connector_id}/test", response_model=dict)
+async def test_connector(
+    connector_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """统一连通性检测：复用 data_source_engine.test()，落 last_test_at/status"""
+    _require_governance_role(current_user)
+    connector = await _get_connector(db, connector_id, current_user)
+    from app.rag.data_source_engine import data_source_engine
+    from app.services.vault import resolve_credentials
+    raw = dict(connector.config or {})
+    # M1：解析引用时透传 connector.tenant_id，拒绝跨租户凭证
+    cfg = resolve_credentials(raw, tenant_id=connector.tenant_id)
+    result = await data_source_engine.test(connector.connector_type, cfg)
+    connector.last_test_at = datetime.utcnow()
+    connector.last_test_status = result.get("status")
+    await db.flush()
+    detail = result.get("detail")
+    return {
+        "success": True,
+        "data": {
+            "id": str(connector.id),
+            "connector_type": connector.connector_type,
+            "status": result.get("status"),
+            # H1 双保险：即便引擎层已擦洗，这里再擦一遍，确保 detail 不含明文凭证
+            "detail": scrub_secrets(detail) if detail is not None else None,
+            "elapsed_ms": result.get("elapsed_ms"),
+            "last_test_at": connector.last_test_at.isoformat() if connector.last_test_at else None,
         },
     }
 
@@ -626,7 +1424,7 @@ async def _get_connector(db: AsyncSession, connector_id, current_user: dict) -> 
     if connector is None:
         raise HTTPException(status_code=404, detail="连接器不存在")
     scope = _tenant_scope(current_user)
-    if scope is not None and connector.tenant_id != scope:
+    if not _tenant_visible(connector.tenant_id, scope):
         raise HTTPException(status_code=404, detail="连接器不存在")
     return connector
 
@@ -676,8 +1474,9 @@ async def trigger_connector_sync(
     try:
         _enqueue_connector_sync(str(sync_rec.id))
     except Exception as e:
-        logger.warning("[governance] 派发连接器同步失败 sync_id={} : {}", sync_rec.id, e)
-        raise HTTPException(status_code=502, detail=f"派发同步失败: {e}")
+        # L1：内部异常原文不回显（可能含凭证），日志留详情、响应给「固定文案 + 擦洗摘要」
+        logger.warning("[governance] 派发连接器同步失败 sync_id={} : {}", sync_rec.id, scrub_secrets(e))
+        raise HTTPException(status_code=502, detail=f"派发同步失败: {scrub_secrets(e)[:200]}")
     return {
         "success": True,
         "message": "连接器同步已触发",
@@ -714,9 +1513,12 @@ async def list_connector_syncs(
                 "sync_id": str(s.id),
                 "run_id": s.run_id,
                 "status": s.status,
-                "error": s.error,
+                # M2：error 可能残留内部异常原文（含 DSN），回显前擦洗
+                "error": scrub_secrets(s.error) if s.error else s.error,
                 "rows_synced": s.rows_synced,
                 "asset_id": str(s.asset_id) if s.asset_id else None,
+                "cursor": s.cursor,
+                "consecutive_failures": s.consecutive_failures,
                 "started_at": s.started_at.isoformat() if s.started_at else None,
                 "finished_at": s.finished_at.isoformat() if s.finished_at else None,
                 "heartbeat_at": s.heartbeat_at.isoformat() if s.heartbeat_at else None,
@@ -730,8 +1532,9 @@ async def list_connectors(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """连接器列表（租户隔离）"""
+    """连接器列表（租户隔离，config 按 key 脱敏后返回：敏感字段为引用/掩码，非敏感字段可读）"""
     _require_governance_role(current_user)
+    from app.services.vault import mask_sensitive_fields, mask_value
     scope = _tenant_scope(current_user)
     q = select(DataSourceConnector)
     scope_f = _scope_filter(DataSourceConnector.tenant_id, scope)
@@ -744,11 +1547,47 @@ async def list_connectors(
             "id": str(c.id),
             "name": c.name,
             "connector_type": c.connector_type,
+            "capabilities": c.capabilities,
+            # M3：credential_ref 掩码化，不暴露完整 UUID
+            "credential_ref": mask_value(c.credential_ref) if c.credential_ref else None,
+            "config": mask_sensitive_fields(c.config or {}),
+            "last_test_at": c.last_test_at.isoformat() if c.last_test_at else None,
+            "last_test_status": c.last_test_status,
             "schedule": c.schedule,
             "enabled": c.enabled,
             "last_sync_at": c.last_sync_at.isoformat() if c.last_sync_at else None,
             "tenant_id": str(c.tenant_id) if c.tenant_id else None,
         } for c in rows],
+    }
+
+
+# ==================== P3: 统一 Connector 管理入口 ====================
+
+@router.get("/registry", response_model=dict)
+async def connector_registry(
+    capability: str | None = Query(None, description="按能力过滤 query|ingest|event|auth"),
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """统一连接器能力分类视图（P3）：跨三载体按 capabilities 归并与过滤。
+
+    开关 CONNECTOR_UNIFIED_ENTRY_ENABLE=true 时可用；否则返回 404 提示未启用。
+    """
+    _require_governance_role(current_user)
+    from app.core.config import settings
+    if not settings.CONNECTOR_UNIFIED_ENTRY_ENABLE:
+        raise HTTPException(status_code=404, detail="统一连接管理入口未启用（CONNECTOR_UNIFIED_ENTRY_ENABLE）")
+    scope = _tenant_scope(current_user)
+    from app.governance.registry import query_registry
+    caps = [capability] if capability else None
+    items = await query_registry(db, caps, scope)
+    return {
+        "success": True,
+        "data": {
+            "total": len(items),
+            "capability": capability,
+            "items": items,
+        },
     }
 
 
@@ -797,27 +1636,35 @@ async def quality_dashboard(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """质量分看板聚合：总量/平均分/分布/分来源统计/各资产最新质量"""
+    """质量分看板聚合：总量/平均分/分布/分来源统计/各资产最新质量（分档边界取租户阈值）"""
     _require_governance_role(current_user)
+    from app.services.thresholds import get_thresholds_async
+    th = await get_thresholds_async(db, _tenant_scope(current_user))
+    high_edge, medium_edge = th["quality_high_threshold"], th["quality_medium_threshold"]
     total = (await db.execute(select(func.count()).select_from(LineageRecord))).scalar_one() or 0
     avg = (await db.execute(select(func.avg(LineageRecord.quality_score)))).scalar_one()
     by_type = (await db.execute(
         select(LineageRecord.source_type, func.count(), func.avg(LineageRecord.quality_score))
         .group_by(LineageRecord.source_type)
     )).all()
-    # 质量分桶分布
+    # 质量分桶分布（边界来自治理阈值配置；保留旧键别名兼容既有前端/测试）
     buckets = {
-        "high_ge_0_9": 0, "medium_0_6_0_9": 0, "low_lt_0_6": 0, "none": 0,
+        "high": 0, "medium": 0, "low": 0, "none": 0,
+        "high_threshold": high_edge, "medium_threshold": medium_edge,
+        "high_ge_0_9": 0, "medium_0_6_0_9": 0, "low_lt_0_6": 0,
     }
     scores = (await db.execute(select(LineageRecord.quality_score))).scalars().all()
     for s in scores:
         if s is None:
             buckets["none"] += 1
-        elif s >= 0.9:
+        elif s >= high_edge:
+            buckets["high"] += 1
             buckets["high_ge_0_9"] += 1
-        elif s >= 0.6:
+        elif s >= medium_edge:
+            buckets["medium"] += 1
             buckets["medium_0_6_0_9"] += 1
         else:
+            buckets["low"] += 1
             buckets["low_lt_0_6"] += 1
     return {
         "success": True,
@@ -877,6 +1724,11 @@ async def governance_health(
         "recall_quality": round(qa_with_citation / total_qa, 4) if total_qa else None,
         "coverage_rate": round(qa_with_citation / (total_qa or 1), 4) if total_qa else None,
     }
+    # 复用治理成效度量实现（原响应字段保持不变，新增 metrics/values 供前端复用统一口径）
+    from app.services.governance_metrics import compute_governance_metrics
+    metrics = await compute_governance_metrics(db, _tenant_scope(current_user))
+    health["metrics"] = metrics["metrics"]
+    health["metrics_values"] = metrics["values"]
     return {"success": True, "data": health}
 
 
@@ -911,56 +1763,293 @@ async def governance_roi(
         "intervention_rate": round((total_qa - qa_with_feedback) / total_qa, 4) if total_qa else None,
         "total_qa": total_qa,
     }
+    # 复用治理成效度量实现（原响应字段保持不变，新增 metrics/values 供前端复用统一口径）
+    from app.services.governance_metrics import compute_governance_metrics
+    metrics = await compute_governance_metrics(db, _tenant_scope(current_user))
+    roi["metrics"] = metrics["metrics"]
+    roi["metrics_values"] = metrics["values"]
     return {"success": True, "data": roi}
 
 
 # ==================== 图谱探查（前端图谱探查页） ====================
 
+def _build_graph_explore_cypher(hops: int, with_rel_filter: bool) -> str:
+    """构造 /graph/explore 的多跳邻域 Cypher（纯函数，便于单测）。
+
+    - `hops` 必须是调用方已按 1..3 校验过的整数：变长关系的上下界不支持参数绑定，
+      只能以整数字面量插值，因此严禁直接拼接用户原始输入。
+    - `relation_type` 过滤通过 `$rel_types` 参数绑定（逗号分隔多值 → 列表），避免注入。
+    - 每个邻居取最短路径（ORDER BY length(p) 后 head(collect(p))），返回最小跳距 `hop`，
+      并以最短路径的末跳关系作为 `relation_type`/置信度/kb_id。
+    - 必带 `LIMIT $limit`，沿用既有上限，不放大到无界。
+    """
+    rel_filter = " AND all(r IN relationships(p) WHERE type(r) IN $rel_types)" if with_rel_filter else ""
+    return (
+        f"MATCH p = (e:Entity {{name: $entity}})-[*1..{hops}]-(n) "
+        f"WHERE (n:Entity OR n:KnowledgeItem){rel_filter} "
+        "WITH n, p ORDER BY length(p) "
+        "WITH n, head(collect(p)) AS p "
+        "RETURN n.id AS nid, n.name AS nname, n.title AS ntitle, labels(n) AS nlabels, "
+        "length(p) AS hop, type(last(relationships(p))) AS rtype, "
+        "last(relationships(p)).confidence AS rconf, last(relationships(p)).kb_id AS rkb "
+        "ORDER BY hop, nname LIMIT $limit"
+    )
+
+
 @graph_router.get("/explore", response_model=dict)
 async def graph_explore(
     entity: str = Query(..., description="实体名"),
-    depth: int = Query(1, ge=1, le=3, description="跳数（1=一跳邻域）"),
+    depth: int = Query(1, ge=1, le=3, description="跳数（1-3，真正生效）"),
+    relation_type: str | None = Query(None, description="关系类型过滤（逗号分隔）"),
+    limit: int = Query(100, ge=1, le=300, description="返回邻域节点上限"),
     current_user: dict = Depends(get_current_user),
 ):
-    """实体邻域探查（一跳）：Entity 关联实体 + 关联知识项"""
+    """实体邻域探查：支持 depth 1-3 跳 + 关系类型过滤，返回每邻居最小跳距与节点/边统计"""
     from app.rag.graph_client import graph_client
     try:
-        cypher = """
-        MATCH (e:Entity {name: $entity})
-        OPTIONAL MATCH (e)-[r]-(n)
-        WHERE (n:Entity OR n:KnowledgeItem)
-        RETURN n.id AS nid, n.name AS nname, n.title AS ntitle,
-               labels(n) AS nlabels, type(r) AS rtype, r.kb_id AS rkb
-        LIMIT 100
-        """
-        params = {"entity": entity}
         if not graph_client._ensure_driver():
             return {"success": True, "data": {"available": False, "entity": entity, "error": "知识图谱未启用/不可用"}}
-        records = []
+        # depth 已由 Query 校验为 1-3 的 int；hops 以整数字面量插入，relation_type 走参数绑定
+        hops = int(depth)
+        rel_types = [t.strip() for t in (relation_type or "").split(",") if t.strip()]
+        cypher = _build_graph_explore_cypher(hops, bool(rel_types))
+        params: dict = {"entity": entity, "limit": int(limit)}
+        if rel_types:
+            params["rel_types"] = rel_types
+        records: list[dict] = []
+        node_ids: set[str] = set()
+        edges: set[tuple] = set()
         async with graph_client._driver.session() as session:
             result = await session.run(cypher, params)
             async for rec in result:
+                rtype = rec.get("rtype")
+                nid = str(rec.get("nid") or rec.get("nname") or "")
+                hop = rec.get("hop")
                 records.append({
-                    "id": str(rec.get("nid") or rec.get("nname") or ""),
-                    "name": rec.get("nname") or rec.get("ntitle") or str(rec.get("nid") or ""),
+                    "id": nid,
+                    "name": rec.get("nname") or rec.get("ntitle") or nid,
                     "labels": list(rec.get("nlabels") or []),
-                    "relation_type": rec.get("rtype"),
+                    "relation_type": rtype,
+                    "confidence": rec.get("rconf"),
                     "kb_id": rec.get("rkb"),
+                    "hop": int(hop) if hop is not None else None,
                 })
+                node_ids.add(nid)
+                if rtype:
+                    edges.add((nid, rtype))
         # 补充 Entity 自身的 MENTIONS 知识项
         mentions = await graph_client.search_by_entities([entity], top_k=10)
+        max_hop = max((r["hop"] for r in records if isinstance(r.get("hop"), int)), default=0)
         return {
             "success": True,
             "data": {
                 "available": True,
                 "entity": entity,
+                "depth": hops,
+                "relation_types": rel_types,
                 "neighbors": records,
                 "mentions": mentions,
+                "stats": {"node_count": len(node_ids) + 1, "edge_count": len(edges), "max_hop": max_hop},
             },
         }
     except Exception as e:
         logger.warning("[governance] 图谱探查失败 entity={} : {}", entity, e)
         return {"success": True, "data": {"available": False, "entity": entity, "error": str(e)}}
+
+
+@graph_router.get("/entity", response_model=dict)
+async def graph_entity_detail(
+    entity: str = Query(..., description="实体名"),
+    limit: int = Query(200, ge=1, le=500, description="关系返回上限"),
+    current_user: dict = Depends(get_current_user),
+):
+    """实体详情：属性 + 关系列表（类型/置信度）+ 来源知识条目；图谱不可用降级不 500"""
+    from app.rag.graph_client import graph_client
+    try:
+        if not graph_client._ensure_driver():
+            return {"success": True, "data": {"available": False, "entity": entity, "error": "知识图谱未启用/不可用"}}
+        cypher = """
+        MATCH (e:Entity {name: $entity})
+        OPTIONAL MATCH (e)-[r]-(n)
+        WHERE (n:Entity OR n:KnowledgeItem)
+        RETURN e.name AS ename, e.type AS etype, labels(e) AS elabels, properties(e) AS eprops,
+               n.id AS nid, n.name AS nname, n.title AS ntitle, labels(n) AS nlabels,
+               type(r) AS rtype, r.confidence AS rconf, r.kb_id AS rkb
+        LIMIT $limit
+        """
+        properties: dict = {}
+        relations: list[dict] = []
+        sources: list[dict] = []
+        seen_src: set[str] = set()
+        async with graph_client._driver.session() as session:
+            result = await session.run(cypher, {"entity": entity, "limit": int(limit)})
+            async for rec in result:
+                if not properties:
+                    props = dict(rec.get("eprops") or {})
+                    properties = {
+                        "name": rec.get("ename"),
+                        "type": rec.get("etype"),
+                        "labels": list(rec.get("elabels") or []),
+                        "attributes": {k: v for k, v in props.items() if k not in ("name", "type")},
+                    }
+                nlabels = list(rec.get("nlabels") or [])
+                rtype = rec.get("rtype")
+                if rtype:
+                    relations.append({
+                        "target_id": str(rec.get("nid") or rec.get("nname") or ""),
+                        "target_name": rec.get("nname") or rec.get("ntitle"),
+                        "target_labels": nlabels,
+                        "relation_type": rtype,
+                        "confidence": rec.get("rconf"),
+                        "kb_id": rec.get("rkb"),
+                    })
+                if rtype == "MENTIONS" and "KnowledgeItem" in nlabels:
+                    key = str(rec.get("nid") or "")
+                    if key and key not in seen_src:
+                        seen_src.add(key)
+                        sources.append({"knowledge_id": key, "title": rec.get("ntitle")})
+        if not properties:
+            return {"success": True, "data": {"available": True, "entity": entity, "found": False}}
+        return {
+            "success": True,
+            "data": {
+                "available": True,
+                "entity": entity,
+                "found": True,
+                "properties": properties,
+                "relations": relations,
+                "sources": sources,
+                "stats": {"relation_count": len(relations), "source_count": len(sources)},
+            },
+        }
+    except Exception as e:
+        logger.warning("[governance] 实体详情查询失败 entity={} : {}", entity, e)
+        return {"success": True, "data": {"available": False, "entity": entity, "error": str(e)}}
+
+
+@graph_router.get("/health", response_model=dict)
+async def graph_health(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """图谱健康度：孤立实体数 / 低置信关系数（Neo4j） + 待确认图谱项数（DB 口径）"""
+    from app.models.knowledge import QAPair
+    from app.services.thresholds import get_thresholds_async
+
+    scope = _tenant_scope(current_user)
+    th_val = float((await get_thresholds_async(db, scope))["graph_confirm_threshold"])
+
+    # 待确认图谱项（DB 口径，图谱不可用也可统计）
+    pending_confirms = (await db.execute(
+        select(func.count()).select_from(QAPair).where(
+            QAPair.qa_type == "graph_confirm",
+            QAPair.status == "pending_review",
+        )
+    )).scalar_one() or 0
+
+    isolated: int | None = None
+    low_conf: int | None = None
+    available = False
+    error: str | None = None
+    from app.rag.graph_client import graph_client
+    try:
+        if graph_client._ensure_driver():
+            async with graph_client._driver.session() as session:
+                r1 = await session.run("MATCH (e:Entity) WHERE NOT (e)--() RETURN count(e) AS c")
+                rec1 = await r1.single()
+                isolated = int(rec1["c"]) if rec1 else 0
+                r2 = await session.run(
+                    "MATCH ()-[r]->() WHERE r.confidence IS NOT NULL AND r.confidence < $th RETURN count(r) AS c",
+                    {"th": th_val},
+                )
+                rec2 = await r2.single()
+                low_conf = int(rec2["c"]) if rec2 else 0
+            available = True
+        else:
+            error = "知识图谱未启用/不可用"
+    except Exception as e:
+        error = str(e)
+        logger.warning("[governance] 图谱健康度查询失败 : {}", e)
+
+    return {
+        "success": True,
+        "data": {
+            "available": available,
+            "error": error,
+            "isolated_entities": isolated,
+            "low_confidence_relations": low_conf,
+            "pending_graph_confirms": pending_confirms,
+            "graph_confirm_threshold": th_val,
+        },
+    }
+
+
+class GraphRelationReviewRequest(BaseModel):
+    """低置信关系批量转确认队列入参"""
+    relations: list[dict] = Field(..., min_length=1, description="[{subject, predicate, object, confidence?}]")
+    knowledge_id: str = Field(..., description="关联知识条目 ID（队列项归属）")
+    note: str | None = None
+
+
+@graph_router.post("/relations/enqueue-review", response_model=dict)
+async def enqueue_relation_review(
+    data: GraphRelationReviewRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """低置信关系批量转入确认队列（写 qa_type=graph_confirm 的 pending_review QAPair，幂等去重）"""
+    _require_governance_role(current_user)
+    from app.models.knowledge import KnowledgeBase, KnowledgeItem, QAPair
+
+    kid = _to_uuid(data.knowledge_id)
+    if kid is None:
+        raise HTTPException(status_code=400, detail="无效的 knowledge_id")
+    row = (await db.execute(
+        select(KnowledgeItem, KnowledgeBase.tenant_id)
+        .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+        .where(KnowledgeItem.id == kid)
+    )).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    scope = _tenant_scope(current_user)
+    if not _tenant_visible(row[1], scope):
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+
+    # 复用 graph_builder.persist_graph_confirms 的幂等写法：按 question 去重 + 统一问题/答案模板
+    existing = set((await db.execute(
+        select(QAPair.question).where(QAPair.knowledge_id == kid)
+    )).scalars().all())
+    created = 0
+    results: list[dict] = []
+    for rel in data.relations:
+        rel = rel if isinstance(rel, dict) else {}
+        subject = str(rel.get("subject") or "").strip()
+        predicate = str(rel.get("predicate") or "").strip()
+        obj = str(rel.get("object") or "").strip()
+        if not (subject and predicate and obj):
+            results.append({"relation": rel, "success": False, "error": "关系三元组不完整"})
+            continue
+        question = f"图谱确认：关系『{subject} -{predicate}-> {obj}』是否入库？"
+        if question in existing:
+            results.append({"relation": rel, "success": True, "duplicate": True})
+            continue
+        existing.add(question)
+        db.add(QAPair(
+            knowledge_id=kid,
+            question=question,
+            answer=f"待确认三元组：({subject}, {predicate}, {obj})。确认后写入知识图谱。",
+            qa_type="graph_confirm",
+            quality_score=float(rel.get("confidence") or 0.5),
+            status="pending_review",
+        ))
+        created += 1
+        results.append({"relation": rel, "success": True, "duplicate": False})
+    await db.flush()
+    return {
+        "success": True,
+        "message": f"已入队 {created} 条低置信关系（去重后）",
+        "data": {"knowledge_id": str(kid), "created": created, "results": results},
+    }
 
 
 @graph_router.get("/paths", response_model=dict)

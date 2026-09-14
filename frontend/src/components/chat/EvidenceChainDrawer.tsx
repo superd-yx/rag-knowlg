@@ -1,6 +1,6 @@
 'use client';
 import React from 'react';
-import { Drawer, Tag, Typography, Empty, Tooltip } from 'antd';
+import { Drawer, Tag, Typography, Empty, Tooltip, Collapse, Table } from 'antd';
 import {
   QuestionCircleOutlined,
   PartitionOutlined,
@@ -31,6 +31,7 @@ const RECALL_META: Record<string, { label: string; color: string }> = {
   vector: { label: '向量检索', color: 'blue' },
   keyword: { label: '关键词检索', color: 'geekblue' },
   graph: { label: '知识图谱', color: 'purple' },
+  database: { label: '数据查询', color: 'cyan' },
 };
 
 const ROUTE_LABELS: Record<string, string> = {
@@ -89,6 +90,89 @@ export function ChainTraceView({ chain, questionFallback }: {
   const renderDuration = (ms?: number | null) =>
     ms != null ? <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--text-tertiary, #8E8E9E)' }}>{ms}ms</span> : null;
 
+  /** 数据类召回卡片（database 证据卡） */
+  const renderDataCard = (r: ChainRecallItem) => {
+    const hitCount = r.row_count ?? r.count ?? 0;
+    const rows = Array.isArray(r.rows_sample) ? r.rows_sample : [];
+    const columns = (Array.isArray(r.columns) && r.columns.length > 0)
+      ? r.columns
+      : rows.length > 0 ? Object.keys(rows[0]) : [];
+
+    const tableCols = columns.map((c) => ({
+      title: c,
+      dataIndex: c,
+      key: c,
+      render: (v: unknown) => (v == null ? '-' : String(v)),
+    }));
+
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, background: 'var(--bg-subtle, #F0EFEB)', borderRadius: 6, padding: '10px 12px' }}>
+        {/* 头部：来源 + 表名 + 命中行数 + 状态 + 耗时 */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <Tag color="cyan" style={{ margin: 0, fontSize: 11 }}>数据查询</Tag>
+          <Text strong style={{ fontSize: 13, color: 'var(--text-primary, #1A1A2E)' }}>{r.data_source || '数据库'}</Text>
+          {r.schema_table && (
+            <Tag color="cyan" style={{ margin: 0, fontSize: 11, fontFamily: 'var(--font-mono)' }}>{r.schema_table}</Tag>
+          )}
+          <span style={{ fontSize: 12, color: 'var(--text-secondary, #5A5A6E)' }}>
+            命中 <Text strong>{hitCount}</Text> 行
+          </span>
+          {renderStatusTag(r.status)}
+          {renderDuration(r.duration_ms)}
+        </div>
+
+        {/* 失败原因 */}
+        {r.status === 'failed' && ((r as any).reason || r.error) && (
+          <Paragraph type="danger" style={{ fontSize: 12, marginBottom: 0, color: 'var(--text-tertiary, #8E8E9E)' }}>
+            {(r as any).reason || (r as any).error}
+          </Paragraph>
+        )}
+
+        {/* SQL */}
+        {r.sql ? (
+          <Collapse
+            items={[{
+              key: 'sql',
+              label: '查看 SQL',
+              children: (
+                <pre style={{
+                  margin: 0,
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: 12,
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-all',
+                  background: 'var(--bg-subtle, #F0EFEB)',
+                  color: 'var(--text-secondary, #5A5A6E)',
+                  padding: 8,
+                  borderRadius: 4,
+                  overflowX: 'auto',
+                }}>{r.sql}</pre>
+              ),
+            }]}
+            size="small"
+            ghost
+            style={{ fontSize: 12 }}
+          />
+        ) : null}
+
+        {/* 命中明细表 */}
+        {rows.length > 0 ? (
+          <Table
+            rowKey={(_, idx) => String(idx)}
+            dataSource={rows.map((row, idx) => ({ ...row, __idx: idx }))}
+            columns={[
+              { title: '#', key: '__idx', width: 40, render: (_: unknown, __: unknown, idx: number) => <span style={{ color: 'var(--text-tertiary, #8E8E9E)' }}>{idx + 1}</span> },
+              ...tableCols,
+            ]}
+            pagination={{ pageSize: 8, simple: true }}
+            size="small"
+            scroll={{ x: true }}
+          />
+        ) : null}
+      </div>
+    );
+  };
+
   const stageRow = (icon: React.ReactNode, label: string, content: React.ReactNode, extra?: React.ReactNode) => (
     <div style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
       <div
@@ -146,6 +230,9 @@ export function ChainTraceView({ chain, questionFallback }: {
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             {recall.map((r, i) => {
+              if (r.source === 'database') {
+                return <div key={i}>{renderDataCard(r)}</div>;
+              }
               const meta = RECALL_META[r.source] || { label: r.source, color: 'default' };
               return (
                 <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', background: 'var(--bg-subtle, #F0EFEB)', borderRadius: 6, padding: '6px 10px' }}>

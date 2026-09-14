@@ -184,6 +184,8 @@ export const knowledgeApi = {
       timeout: 120000,
     });
   },
+  // 重新派发解析/向量化（审批通过后条目解析失败时重试）
+  reprocessItem: (itemId: string) => api.post(`/knowledge/items/${itemId}/reprocess`),
   // Task 13 / 14: 版本管理
   listVersions: (itemId: string) => api.get(`/knowledge/items/${itemId}/versions`),
   rollback: (itemId: string, version: number, changeReason?: string) =>
@@ -244,10 +246,13 @@ export const knowledgeApi = {
     }),
   getDocumentAccessStatus: (itemId: string) => api.get(`/knowledge/items/${itemId}/access-status`),
   // M8: 责任岗（维护责任人组）
-  listGroups: () => api.get('/knowledge/groups'),
+  listGroups: (params?: { kb_id?: string }) => api.get('/knowledge/groups', { params }),
   createGroup: (data: any) => api.post('/knowledge/groups', data),
   updateGroup: (groupId: string, data: any) => api.put(`/knowledge/groups/${groupId}`, data),
   deleteGroup: (groupId: string) => api.delete(`/knowledge/groups/${groupId}`),
+  // M8: 责任岗可选成员检索（返回数组；传 kb_id 时按该知识库所属租户检索）
+  listGroupAvailableUsers: (params?: { kb_id?: string; keyword?: string; limit?: number }) =>
+    api.get('/knowledge/groups/available-users', { params }),
   // M8: 条目复核（valid / needs_update / classification_change）
   reviewItem: (itemId: string, data: { action: string; target_classification?: string; comment?: string }) =>
     api.post(`/knowledge/items/${itemId}/review`, data),
@@ -286,6 +291,14 @@ export const approvalApi = {
   reject: (id: string, comment?: string) => api.post(`/approval/${id}/reject`, { comment }),
   submitForApproval: (knowledgeId: string) => api.post(`/approval/submit/${knowledgeId}`),
   listWorkflows: () => api.get('/approval/workflows'),
+  // 审批流配置：按审批人范围（kb_admin 知识库管理员 / dept_leader 部门主管 / any 不限）检索候选审批人
+  listWorkflowApproverCandidates: (params?: { scope?: string; keyword?: string }) =>
+    api.get('/approval/workflow-approver-candidates', { params }),
+  // 审批流配置：增删改 + 催单
+  createWorkflow: (data: { name: string; steps: any[]; auto_rules?: any }) => api.post('/approval/workflows', data),
+  updateWorkflow: (id: string, data: any) => api.put(`/approval/workflows/${id}`, data),
+  deleteWorkflow: (id: string) => api.delete(`/approval/workflows/${id}`),
+  remind: (requestId: string, comment?: string) => api.post(`/approval/${requestId}/remind`, { comment }),
   // Phase D: 获取审批请求关联的 QA 对明细（用于批量审批 Modal 展示）
   listRequestQAPairs: (requestId: string) => api.get(`/approval/${requestId}/qa-pairs`),
   // B4: 获取审批请求关联的知识条目内容（用于审批 Modal 预览）
@@ -336,24 +349,28 @@ export const analyticsApi = {
   trackEvent: (data: any) => api.post('/analytics/events', data),
   getEvents: (params?: any) => api.get('/analytics/events', { params }),
   // B5: 扩展指标（真实 DB 数据）
-  getHotKnowledge: (limit?: number, refresh?: boolean) =>
-    api.get('/analytics/knowledge/hot', { params: refresh ? { limit, refresh: 1 } : { limit } }),
+  getHotKnowledge: (params?: AnalyticsTimeParams & { limit?: number; page?: number }) =>
+    api.get('/analytics/knowledge/hot', { params: params || {} }),
   getQualityTrend: (params?: AnalyticsTimeParams) => api.get('/analytics/quality/trend', { params }),
-  getMissedQuestions: (params?: AnalyticsTimeParams & { limit?: number }) => api.get('/analytics/chat/missed', { params }),
+  getMissedQuestions: (params?: AnalyticsTimeParams & { limit?: number; page?: number }) => api.get('/analytics/chat/missed', { params }),
   getLowQualityDist: (params?: AnalyticsTimeParams) => api.get('/analytics/quality/low_dist', { params }),
   getNewUserTrend: (params?: AnalyticsTimeParams) => api.get('/analytics/users/new_trend', { params }),
+  // S4/M2：用户留存曲线（COHORT）+ 会话深度分布 + 活跃→提问→反馈漏斗
+  // 留存由看板聊天会话数据派生，与 ops 的审计日志保留配置（/ops/audit/retention）无关
+  getUserRetention: (params?: AnalyticsTimeParams) => api.get('/analytics/users/retention', { params }),
   // 高保真设计稿缺失图表的补充数据集（对话来源/时长、活跃用户、时段热力、热门关键词、知识库质量排名等）
   getExtra: (params?: AnalyticsTimeParams) => api.get('/analytics/extra', { params }),
-  // 系统：服务调用分布 + 错误类型分布（Prometheus）
-  getOpsDist: () => api.get('/analytics/ops/dist'),
+  // 系统：服务调用分布 + 错误类型分布已归口运维（/ops 模块），业务看板不再提供此接口
+  // getOpsDist（原 /analytics/ops/dist）已停用，请改引 opsApi 的 /ops/monitoring 系列
+  // 平均响应别名指标见 analytics.getOverview().quality（主指标名 hit_rate）
   // 首 token 耗时 TOP20 排行（质量分析）
   getTtftTop: (params?: AnalyticsTimeParams & { limit?: number }) => api.get('/analytics/quality/ttft_top', { params }),
   // 点踩反馈意见列表（质量分析）
   getNegativeFeedback: (params?: AnalyticsTimeParams & { limit?: number }) => api.get('/analytics/feedback/negative', { params }),
   // P2-10 (Task 16): 知识库健康度仪表盘
-  getKbHealth: (params?: { days?: number }) => api.get('/analytics/kb-health', { params }),
+  getKbHealth: (params?: AnalyticsTimeParams) => api.get('/analytics/kb-health', { params }),
   // 数据导出（Excel）
-  exportData: (params?: AnalyticsTimeParams & { tabs?: string }) =>
+  exportData: (params?: AnalyticsTimeParams & { tabs?: string; layout?: string }) =>
     api.get('/analytics/export', { params, responseType: 'blob' }),
   // 指标下钻
   drilldown: (metric: string, params?: AnalyticsTimeParams & { limit?: number }) =>
@@ -370,6 +387,7 @@ export const analyticsApi = {
     format: string;
     scope?: string;
     include?: string;
+    layout?: string;
   }) => api.post('/analytics/reports/generate', null, { params }),
   listReports: (params?: any) => api.get('/analytics/reports', { params }),
   downloadReport: (reportId: string) =>
@@ -378,6 +396,47 @@ export const analyticsApi = {
   listQARecords: (params?: { user_id?: string; start_date?: string; end_date?: string; keyword?: string; page?: number; page_size?: number }) =>
     api.get('/analytics/qa-records', { params }),
   getQARecord: (recordId: string) => api.get(`/analytics/qa-records/${recordId}`),
+  // S6 · 看板业务阈值告警配置（命中率/采纳率/反馈率/未命中数），租户隔离
+  getDashboardAlertConfig: () => api.get('/analytics/dashboard/alerts/config'),
+  saveDashboardAlertConfig: (data: { rules: any[] }) => api.put('/analytics/dashboard/alerts/config', data),
+};
+
+// ========== 自定义看板（S5c/M3：按 用户/租户 持久化 + 共享可见；localStorage 仅离线兜底） ==========
+export interface DashboardWidget {
+  key: string;
+  type: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  params?: {
+    timeRange?: [string, string] | null;
+    filter?: string;
+    page?: number;
+    topN?: number;
+  };
+}
+export interface CustomDashboard {
+  id: string;
+  name: string;
+  owner_id: string | null;
+  user_id: string | null;
+  tenant_id: string | null;
+  layout: DashboardWidget[];
+  is_shared: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export const dashboardApi = {
+  getDashboards: (params?: { include_shared?: boolean }) =>
+    api.get('/analytics/dashboards', { params: params || {} }),
+  createDashboard: (data: { name: string; layout: DashboardWidget[]; is_shared?: boolean }) =>
+    api.post('/analytics/dashboards', data),
+  updateDashboard: (id: string, data: Partial<{ name: string; layout: DashboardWidget[]; is_shared: boolean }>) =>
+    api.put(`/analytics/dashboards/${id}`, data),
+  deleteDashboard: (id: string) =>
+    api.delete(`/analytics/dashboards/${id}`),
 };
 
 // ========== 管理 ==========
@@ -509,11 +568,118 @@ export const governanceApi = {
   getLineage: (assetId: string) => api.get('/governance/lineage', { params: { asset_id: assetId } }),
   // 质量分聚合看板
   getQuality: () => api.get('/governance/quality'),
-  // 图谱探查：实体邻域 / 多跳路径（graph_router 挂载在 /knowledge/graph 前缀）
-  graphExplore: (entity: string, depth: number = 1) =>
-    api.get('/knowledge/graph/explore', { params: { entity, depth } }),
+  // 创建加工批次（预建 PipelineRun 并派发）
+  createPipeline: (data: { source_id: string; source_type?: string; config?: Record<string, any> }) =>
+    api.post('/governance/pipelines', data),
+  // 从失败步骤续跑（保持同一 run_id）
+  resumePipeline: (runId: string) => api.post(`/governance/pipelines/${runId}/resume`),
+  // 统一加工确认队列（QA / 图谱确认 / 文档问题项聚合）
+  getReviewQueue: (params?: {
+    source_type?: 'qa' | 'graph' | 'docissue' | 'document';
+    kb_id?: string;
+    knowledge_id?: string;
+    conf_min?: number;
+    conf_max?: number;
+    start?: string;
+    end?: string;
+    to_approval?: boolean;
+    order?: 'enqueued_desc' | 'confidence_asc';
+    page?: number;
+    page_size?: number;
+  }) => api.get('/governance/review-queue', { params }),
+  // 批量处置确认队列（approve/reject/edit_approve，逐条返回成败）
+  actOnReviewQueue: (data: {
+    action: 'approve' | 'reject' | 'edit_approve';
+    items: Array<{ id: string; question?: string; answer?: string }>;
+    note?: string;
+  }) => api.post('/governance/review-queue/actions', data),
+  // 处置留痕（审计追溯）
+  listReviewActions: (params?: {
+    source_type?: string;
+    action?: string;
+    object_id?: string;
+    start?: string;
+    end?: string;
+    page?: number;
+    page_size?: number;
+  }) => api.get('/governance/review-actions', { params }),
+  // 文档治理列表（质量分档 / 生命周期 / 复核 / 违规）
+  listDocuments: (params?: {
+    lifecycle_stage?: string;
+    review_status?: string;
+    grade?: string;
+    kb_id?: string;
+    only_failed?: boolean;
+    keyword?: string;
+    page?: number;
+    page_size?: number;
+  }) => api.get('/governance/documents', { params }),
+  // 文档治理统计（分布 / 逾期 / 过期 / 合格率）
+  getDocumentStats: () => api.get('/governance/documents/stats'),
+  // 文档批量处置（重新加工/退回修订/复核完成/归档）
+  documentActions: (data: {
+    action: 'reprocess' | 'return_revision' | 'mark_reviewed' | 'archive';
+    knowledge_ids: string[];
+    note?: string;
+  }) => api.post('/governance/documents/actions', data),
+  // 文档治理详情（五维度 / 问题项 / 血缘 / 处置历史）
+  getDocument: (knowledgeId: string) => api.get(`/governance/documents/${knowledgeId}`),
+  // 治理成效 8 项指标（含口径说明 / 目标 / 环比）
+  getMetrics: (params?: { start?: string; end?: string; targets?: string }) =>
+    api.get('/governance/metrics', { params }),
+  // 治理阈值（登录即可读；readonly=true 表示当前用户不可修改）
+  getThresholds: () => api.get('/governance/thresholds'),
+  updateThresholds: (data: Partial<{
+    low_confidence_threshold: number;
+    graph_confirm_threshold: number;
+    quality_high_threshold: number;
+    quality_medium_threshold: number;
+    doc_quality_pass_threshold: number;
+    review_remind_days: number;
+    manual_review_minutes_per_item: number;
+  }>) => api.put('/governance/thresholds', data),
+  // 治理规则（清洗/去重/术语/校验/文档生命周期/文档质量）
+  listRules: (params?: { rule_type?: string }) => api.get('/governance/rules', { params }),
+  upsertRule: (data: { name: string; rule_type: string; config?: Record<string, any>; enabled?: boolean }) =>
+    api.put('/governance/rules', data),
+  // ========== 数据源接入（连接器 / 统一注册表） ==========
+  listConnectors: () => api.get('/governance/connectors'),
+  getConnectorSamples: () => api.get('/governance/connectors/samples'),
+  createConnector: (data: {
+    name: string;
+    connector_type: string;
+    config?: Record<string, any>;
+    capabilities?: string[];
+    owner_id?: string | null;
+  }) => api.post('/governance/connectors', data),
+  testConnector: (connectorId: string) => api.post(`/governance/connectors/${connectorId}/test`),
+  scheduleConnector: (connectorId: string, data: { cron?: string | null; polling_seconds?: number | null; enabled?: boolean | null }) =>
+    api.put(`/governance/connectors/${connectorId}/schedule`, data),
+  syncConnector: (connectorId: string) => api.post(`/governance/connectors/${connectorId}/sync`),
+  listConnectorSyncs: (connectorId: string, params?: { page?: number; page_size?: number }) =>
+    api.get(`/governance/connectors/${connectorId}/syncs`, { params }),
+  // 统一连接器能力分类视图
+  getRegistry: (params?: { capability?: string }) => api.get('/governance/registry', { params }),
+  // ========== 图谱探查（graph_router 挂载在 /knowledge/graph 前缀） ==========
+  // 实体邻域：depth/relation_type/limit 为可选扩展，旧调用 graphExplore(name, 1) 仍可用
+  graphExplore: (entity: string, depth: number = 1, options?: { relation_type?: string; limit?: number }) =>
+    api.get('/knowledge/graph/explore', {
+      params: { entity, depth, relation_type: options?.relation_type, limit: options?.limit },
+    }),
+  // 多跳路径（保持旧调用 graphPaths(from, to, 5) 兼容）
   graphPaths: (from: string, to: string, maxHops: number = 5) =>
     api.get('/knowledge/graph/paths', { params: { from, to, max_hops: maxHops } }),
+  // 实体详情（属性 / 关系类型+置信度 / 来源知识条目）
+  graphEntity: (entity: string, limit?: number) =>
+    api.get('/knowledge/graph/entity', { params: { entity, limit } }),
+  // 图谱健康度（孤立实体 / 低置信关系 / 待确认项）
+  graphHealth: () => api.get('/knowledge/graph/health'),
+  // 低置信关系批量转确认队列
+  enqueueGraphRelations: (data: {
+    relations: Array<{ subject: string; predicate: string; object: string; confidence?: number }>;
+    knowledge_id: string;
+    note?: string;
+  }) => api.post('/knowledge/graph/relations/enqueue-review', data),
 };
 
 // ========== 运维管控（Ops Console）==========

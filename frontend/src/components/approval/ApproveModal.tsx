@@ -81,7 +81,8 @@ export interface ApproveModalProps {
   onCancel: () => void;
   diffData: VersionDiff | null;
   diffLoading: boolean;
-  stepsItems: { title: string }[];
+  // 步骤项：description 支持富文本（如审批人列表 + Tooltip 看全）
+  stepsItems: { title: string; description?: React.ReactNode }[];
   currentStepIndex: number;
   // Phase D: QA 对批量审批相关
   qaPairs: QAPair[];

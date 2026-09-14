@@ -59,6 +59,10 @@ def pipeline_publish_task(source_id: str, source_type: str = "document", config:
                 source_type=source_type,
             )
             result["publish"] = pub
+            # 发布动作完成 → 批次 publishing → success（可恢复化的收尾）
+            if pub.get("status") == "success":
+                from app.workers.pipeline_tasks import mark_run_published
+                mark_run_published(result.get("run_id"))
         except Exception as e:
             logger.error("[governance] publish 失败 source_id={} : {}", source_id, e)
             result["publish"] = {"status": "error", "error": str(e)}
@@ -96,3 +100,13 @@ def connector_schedule_check():
             logger.warning("[governance] 派发连接器同步失败 connector={} : {}", connector_id, e)
     logger.info(f"[governance] connector.schedule_check: 到期 {len(due)} 个，已触发 {triggered} 个")
     return {"status": "success", "triggered": triggered, "due": due}
+
+
+# ==================== 流水线续跑（re-export，供 API 层统一入口） ====================
+# 实现位于 app.workers.pipeline_tasks，此处转发以便 API 从治理任务模块导入：
+#   from app.workers.governance_tasks import resume_pipeline_run, resume_pipeline_task
+from app.workers.pipeline_tasks import (  # noqa: E402,F401
+    resume_pipeline_run,
+    resume_pipeline_task,
+)
+

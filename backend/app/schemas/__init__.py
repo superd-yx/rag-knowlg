@@ -122,6 +122,8 @@ class KnowledgeBaseCreate(BaseModel):
     default_classification: str | None = "internal"
     # M1: 密级上限，默认取 default_classification（未显式指定时由后端填充）
     max_classification: str | None = None
+    # 所属部门（可选）；传 null/不传表示未分配部门
+    department_id: str | None = None
 
 
 class KnowledgeBaseUpdate(BaseModel):
@@ -138,6 +140,8 @@ class KnowledgeBaseUpdate(BaseModel):
     allow_confidential_download: bool | None = None
     allow_secret_preview: bool | None = None
     allow_secret_download: bool | None = None
+    # 所属部门：传 null 表示清空（与「未传」通过 exclude_unset 区分）
+    department_id: str | None = None
 
 
 class KnowledgeBaseResponse(UTCSchema):
@@ -162,6 +166,9 @@ class KnowledgeBaseResponse(UTCSchema):
     secret_required_approvals: int = 2
     # M8: 库级复核周期覆盖（天，可空）
     review_interval_days: int | None = None
+    # 所属部门 id 与部门名（无部门时均为 null）
+    department_id: UUID | None = None
+    department_name: str | None = None
     created_by_name: str | None = None
     created_at: datetime
 
@@ -172,6 +179,7 @@ class KnowledgeGroupCreate(BaseModel):
     description: str | None = Field(default=None, max_length=1000)
     parent_group_id: UUID | None = None
     member_ids: list[UUID] = Field(default_factory=list, description="组成员 user_id 列表（可空，创建后单独管理）")
+    kb_ids: list[UUID] = Field(default_factory=list, description="所属知识库 id 列表，至少一个")
 
 
 class KnowledgeGroupUpdate(BaseModel):
@@ -179,6 +187,7 @@ class KnowledgeGroupUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=1000)
     parent_group_id: UUID | None = None
     member_ids: list[UUID] | None = Field(default=None, description="为空表示不修改成员；传列表则全量重设")
+    kb_ids: list[UUID] | None = Field(default=None, description="为空表示不修改绑定；传列表则全量重设")
 
 
 class KnowledgeGroupResponse(UTCSchema):
@@ -189,6 +198,9 @@ class KnowledgeGroupResponse(UTCSchema):
     created_at: datetime
     member_count: int = 0
     members: list[dict] = Field(default_factory=list, description="[{user_id, username, display_name}]")
+    kb_ids: list[UUID] = Field(default_factory=list)
+    kb_names: list[str] = Field(default_factory=list)
+    can_manage: bool = False
 
 
 class ItemReviewRequest(BaseModel):

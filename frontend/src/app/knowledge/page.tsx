@@ -4,13 +4,14 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { Card, Button, Modal, Form, Input, InputNumber, Upload, Select, Tag, Space, message, Tabs, Drawer, Switch, Progress, Alert, DatePicker, Table } from 'antd';
 import { PlusOutlined, UploadOutlined, SearchOutlined, DeleteOutlined, EditOutlined, HistoryOutlined, ExclamationCircleOutlined, SettingOutlined, InboxOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
-import { knowledgeApi, analyticsApi, approvalApi, API_BASE } from '@/services/api';
+import { knowledgeApi, analyticsApi, approvalApi, API_BASE, adminApi } from '@/services/api';
 import { KnowledgeBase, KnowledgeItem, KnowledgeVersion, VersionDiff, KnowledgeGroup, CLASSIFICATION_LABELS, CLASSIFICATION_CARD_COLORS } from '@/types';
 import { toBeijingDayjs } from '@/lib/time';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import KnowledgeTable from '@/components/knowledge/KnowledgeTable';
 import VersionDrawer from '@/components/knowledge/VersionDrawer';
 import KbManageDrawer from '@/components/knowledge/KbManageDrawer';
+import UserMultiSelect from '@/components/common/UserMultiSelect';
 import QAPairsTab from './qa-pairs-tab';
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -38,6 +39,9 @@ export default function KnowledgePage() {
   const [searchKeyword, setSearchKeyword] = useState('');
   const [statusFilter, setStatusFilter] = useState<string | null>(null);
   const [baseSearchKeyword, setBaseSearchKeyword] = useState('');
+  // 所属部门：部门列表（表单/筛选可选）+ 列表按部门筛选值（空字符串表示全部）
+  const [departments, setDepartments] = useState<any[]>([]);
+  const [deptFilter, setDeptFilter] = useState<string>('');
   const [form] = Form.useForm();
   const [editModalOpen, setEditModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<KnowledgeItem | null>(null);
@@ -79,8 +83,11 @@ export default function KnowledgePage() {
   const [groupLoading, setGroupLoading] = useState(false);
   const [groupName, setGroupName] = useState('');
   const [groupDesc, setGroupDesc] = useState('');
+  const [groupKbIds, setGroupKbIds] = useState<string[]>([]);
   const [groupMemberIds, setGroupMemberIds] = useState<string[]>([]);
   const [groupSubmitting, setGroupSubmitting] = useState(false);
+  // 编辑态：非空表示当前为编辑该责任岗，空表示新建
+  const [editingGroup, setEditingGroup] = useState<KnowledgeGroup | null>(null);
   // 左侧知识库树实时统计：条目总数 + 每个知识库条目数（依据 list_items 的 total）
   const [totalItemCount, setTotalItemCount] = useState(0);
   const [baseItemCounts, setBaseItemCounts] = useState<Record<string, number>>({});
@@ -105,6 +112,13 @@ export default function KnowledgePage() {
     loadItems();
   }, []);
 
+  // 部门列表（用于「所属部门」表单选项与列表按部门筛选）
+  useEffect(() => {
+    adminApi.listDepartments()
+      .then((res) => setDepartments(res.data.data?.items || []))
+      .catch(() => { /* 部门加载失败不影响知识库主流程 */ });
+  }, []);
+
   // 实时统计：知识条目新增/删除后（items 变化）或知识库列表变化后，刷新左侧树的总数与每库条目数。
   // 轻量实现——按库请求 page_size=1 读取 list_items 返回的 total，避免拉取全部条目。
   const refreshCounts = async () => {
@@ -126,9 +140,11 @@ export default function KnowledgePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bases, items]);
 
-  const loadBases = async () => {
+  const loadBases = async (departmentId?: string) => {
+    // 未显式传入时沿用当前筛选；空字符串表示「全部」
+    const dept = departmentId !== undefined ? departmentId : deptFilter;
     try {
-      const res = await knowledgeApi.listBases();
+      const res = await knowledgeApi.listBases(dept ? { department_id: dept } : undefined);
       setBases(res.data.data.items || []);
     } catch {}
   };
@@ -146,6 +162,7 @@ export default function KnowledgePage() {
       chunk_strategy: record.chunk_strategy,
       // M1: 密级上限
       max_classification: record.max_classification || record.default_classification || 'internal',
+      department_id: record.department_id ?? undefined,
     });
     setEditBaseModalOpen(true);
   };
@@ -164,7 +181,8 @@ export default function KnowledgePage() {
     if (!editingBase) return;
     try {
       const values = await editBaseForm.validateFields();
-      await knowledgeApi.updateBase(editingBase.id, values);
+      // 清空部门时统一传 null，便于后端解除分配
+      await knowledgeApi.updateBase(editingBase.id, { ...values, department_id: values.department_id ?? null });
       message.success('更新成功');
       setEditBaseModalOpen(false);
       setEditingBase(null);
@@ -210,7 +228,8 @@ export default function KnowledgePage() {
   const handleCreateBase = async () => {
     try {
       const values = await form.validateFields();
-      await knowledgeApi.createBase(values);
+      // 留空表示未分配，统一传 null
+      await knowledgeApi.createBase({ ...values, department_id: values.department_id ?? null });
       message.success('知识库创建成功');
       setCreateModalOpen(false);
       form.resetFields();
@@ -272,6 +291,8 @@ export default function KnowledgePage() {
     }
     setUploading(true);
     const lifecycle = { effective_at: toUtcIso(uploadEffectiveAt), expire_at: toUtcIso(uploadExpireAt) };
+    // 是否存在失败文件：有失败时保留弹窗与失败明细，避免「选了 N 个只入库 M 个」被当成整体成功
+    let hasFailure = false;
     // M8: 机密/绝密上传必须指定维护责任人组
     if ((uploadClassification === 'confidential' || uploadClassification === 'secret') && !uploadOwnerGroup) {
       message.warning('机密/绝密文档必须指定维护责任人组');
@@ -295,6 +316,7 @@ export default function KnowledgePage() {
           analyticsApi.trackEvent({ event_type: 'knowledge_upload', event_data: { base_id: selectedBase } });
         } catch {}
       } catch (err: any) {
+        hasFailure = true;
         message.error(err.response?.data?.detail || '上传失败');
       }
     } else {
@@ -318,30 +340,39 @@ export default function KnowledgePage() {
             owner_group_id: uploadOwnerGroup || undefined,
           });
           const data = res.data?.data || {};
-          success += data.success_count || batch.length;
-          if (data.failed_count) {
-            failed += data.failed_count;
-          }
-          if (data.errors && Array.isArray(data.errors)) {
-            errors.push(...data.errors);
-          }
+          // 后端返回 success_count / error_count 与 items[{status, error}]；
+          // 逐项统计，不再用 `|| batch.length` 兜底（会把 0 成功误报为整批成功）
+          const items: any[] = Array.isArray(data.items) ? data.items : [];
+          const failedItems = items.filter((it) => it.status === 'error');
+          success += typeof data.success_count === 'number' ? data.success_count : items.length - failedItems.length;
+          failed += typeof data.error_count === 'number' ? data.error_count : failedItems.length;
+          failedItems.forEach((it) =>
+            errors.push(`${it.filename || '文件'}：${it.error || '上传失败'}`),
+          );
         } catch (err: any) {
           failed += batch.length;
           errors.push(`第 ${i + 1} 批上传失败: ${err.response?.data?.detail || err.message}`);
         }
         setUploadProgress({ done: i + 1, total: batches.length, success, failed, errors });
       }
+      hasFailure = failed > 0;
       if (failed === 0) {
         message.success(`批量上传完成：${success} 个文件已提交，正在异步解析`);
       } else if (success === 0) {
-        message.error(`批量上传失败：${failed} 个文件上传失败`);
+        message.error(`批量上传失败：${failed} 个文件上传失败，失败原因见弹窗`);
       } else {
-        message.warning(`批量上传部分成功：成功 ${success} 个，失败 ${failed} 个`);
+        message.warning(`批量上传部分成功：成功 ${success} 个，失败 ${failed} 个，失败原因见弹窗`);
       }
     }
-    // 关闭弹窗并刷新列表
+    // 刷新列表（入库条数以服务端为准）
     loadBases();
     loadItems(selectedBase);
+    if (hasFailure) {
+      // 有失败：保留弹窗与已选文件，展示失败明细，便于用户修正后重试
+      setUploading(false);
+      return;
+    }
+    // 全部成功：关闭弹窗并清空状态
     setUploadModalOpen(false);
     setUploadFileList([]);
     setUploadProgress({ done: 0, total: 0, success: 0, failed: 0, errors: [] });
@@ -436,7 +467,7 @@ export default function KnowledgePage() {
     }
   };
 
-  // M8: 责任岗配置（列表加载 / 创建 / 删除）
+  // M8: 责任岗配置（列表加载 / 创建 / 编辑 / 删除）
   const loadGroups = async () => {
     setGroupLoading(true);
     try {
@@ -448,29 +479,57 @@ export default function KnowledgePage() {
       setGroupLoading(false);
     }
   };
+  // 重置表单回新建态
+  const resetGroupForm = () => {
+    setEditingGroup(null);
+    setGroupName('');
+    setGroupDesc('');
+    setGroupKbIds([]);
+    setGroupMemberIds([]);
+  };
   const openGroupModal = () => {
+    resetGroupForm();
     setGroupModalOpen(true);
     loadGroups();
   };
-  const handleCreateGroup = async () => {
+  // 进入编辑态并回填表单
+  const handleEditGroup = (g: KnowledgeGroup) => {
+    setEditingGroup(g);
+    setGroupName(g.name || '');
+    setGroupDesc(g.description || '');
+    setGroupKbIds(g.kb_ids || []);
+    setGroupMemberIds((g.members || []).map((m) => m.user_id));
+  };
+  const handleSubmitGroup = async () => {
     if (!groupName.trim()) {
       message.warning('请填写责任岗名称');
       return;
     }
+    if (!groupKbIds.length) {
+      message.warning('请至少选择一个所属知识库');
+      return;
+    }
     setGroupSubmitting(true);
+    const payload = {
+      name: groupName.trim(),
+      description: groupDesc || undefined,
+      kb_ids: groupKbIds,
+      member_ids: groupMemberIds,
+    };
     try {
-      await knowledgeApi.createGroup({
-        name: groupName.trim(),
-        description: groupDesc || undefined,
-        member_ids: groupMemberIds,
-      });
-      message.success('责任岗创建成功');
-      setGroupName('');
-      setGroupDesc('');
-      setGroupMemberIds([]);
+      if (editingGroup) {
+        await knowledgeApi.updateGroup(editingGroup.id, payload);
+        message.success('责任岗已更新');
+      } else {
+        await knowledgeApi.createGroup(payload);
+        message.success('责任岗创建成功');
+      }
+      resetGroupForm();
       loadGroups();
     } catch (err: any) {
-      message.error(err.response?.data?.detail || '创建责任岗失败');
+      message.error(
+        err.response?.data?.detail || (editingGroup ? '更新责任岗失败' : '创建责任岗失败'),
+      );
     } finally {
       setGroupSubmitting(false);
     }
@@ -672,6 +731,15 @@ export default function KnowledgePage() {
     );
   }, [bases, baseSearchKeyword]);
 
+  // 列表「按部门筛选」选项：全部（空字符串） + 部门列表
+  const deptFilterOptions = useMemo(
+    () => [
+      { label: '全部部门', value: '' },
+      ...departments.map((d) => ({ label: d.name, value: d.id })),
+    ],
+    [departments]
+  );
+
   // 统计卡片：按知识库统计条目数 / 向量化进度
   const baseStats = useMemo(() => {
     const itemCount: Record<string, number> = {};
@@ -776,6 +844,13 @@ export default function KnowledgePage() {
                 prefix={<SearchOutlined />}
                 style={{ width: 300 }}
               />
+              {/* 按所属部门筛选：选中后带 department_id 重新请求列表 */}
+              <Select
+                value={deptFilter}
+                onChange={(v) => { setDeptFilter(v); loadBases(v); }}
+                options={deptFilterOptions}
+                style={{ width: 180 }}
+              />
               {/* 右侧工具区：新建知识库紧邻责任岗配置，整体右侧靠齐 */}
               <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateModalOpen(true)}>新建知识库</Button>
@@ -802,6 +877,7 @@ export default function KnowledgePage() {
                       <div style={{ fontFamily: 'var(--font-display)', fontSize: 16, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 12 }}>{kb.name}</div>
                       <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap', alignItems: 'center' }}>
                         <span style={{ display: 'inline-flex', padding: '2px 8px', borderRadius: 4, fontSize: 11, fontWeight: 500, background: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}>分类: {CATEGORY_LABELS[kb.category] || kb.category || '未分类'}</span>
+                        <span style={{ display: 'inline-flex', padding: '2px 8px', borderRadius: 4, fontSize: 11, fontWeight: 500, background: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}>所属部门: {kb.department_name || '未分配'}</span>
                         <Tag color={clsColor}>{clsLabel}</Tag>
                       </div>
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', marginBottom: 16 }}>
@@ -883,6 +959,10 @@ export default function KnowledgePage() {
           <Form.Item name="max_classification" label="密级上限" initialValue="internal" tooltip="库内条目密级不得超过该值；未指定时默认等于默认密级，仅管理员可修改">
             <Select options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))} />
           </Form.Item>
+          {/* 所属部门：可留空表示未分配 */}
+          <Form.Item name="department_id" label="所属部门" tooltip="留空表示未分配部门">
+            <Select allowClear placeholder="选择所属部门" options={departments.map((d) => ({ label: d.name, value: d.id }))} />
+          </Form.Item>
         </Form>
       </Modal>
 
@@ -913,6 +993,10 @@ export default function KnowledgePage() {
           {/* M1: 密级上限——下调时后端会校验库内最高密级条目 */}
           <Form.Item name="max_classification" label="密级上限" tooltip="库内条目密级不得超过该值；下调前须先处理更高密级条目">
             <Select options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))} />
+          </Form.Item>
+          {/* 所属部门：可留空表示未分配 */}
+          <Form.Item name="department_id" label="所属部门" tooltip="留空表示未分配部门">
+            <Select allowClear placeholder="选择所属部门" options={departments.map((d) => ({ label: d.name, value: d.id }))} />
           </Form.Item>
         </Form>
       </Modal>
@@ -1009,7 +1093,7 @@ export default function KnowledgePage() {
               <p><InboxOutlined style={{ fontSize: 48, color: '#1677ff' }} /></p>
               <p>点击或拖拽文件到此区域（支持单文件 / 批量多选）</p>
               <p style={{ color: '#999', fontSize: 12 }}>
-                支持 TXT/CSV/JSON/MD/PDF/DOCX/DOC/XLSX/XLS，单文件最大 10MB
+                支持 TXT/CSV/JSON/MD/PDF/DOCX/DOC/XLSX/XLS/PPTX/PPT，单文件最大 10MB
               </p>
               <p style={{ color: '#999', fontSize: 12 }}>
                 单次最多 50 个文件/批，超过将自动分批上传
@@ -1196,7 +1280,7 @@ export default function KnowledgePage() {
       <Modal
         title="责任岗配置（维护责任人组）"
         open={groupModalOpen}
-        onCancel={() => setGroupModalOpen(false)}
+        onCancel={() => { setGroupModalOpen(false); resetGroupForm(); }}
         footer={null}
         width={640}
       >
@@ -1204,20 +1288,46 @@ export default function KnowledgePage() {
           type="info"
           showIcon
           message="机密/绝密条目必须指定维护责任人组；组内成员默认具备该条目编辑权并负责定期复核。"
+          description={
+            groups.length > 0 && !groups.some((g) => g.can_manage !== false)
+              ? '仅 super_admin/admin 或所属知识库的知识库管理员及以上权限可配置。'
+              : undefined
+          }
           style={{ marginBottom: 16 }}
         />
-        <Card size="small" title="新建责任岗" style={{ marginBottom: 16 }}>
+        <Card size="small" title={editingGroup ? '编辑责任岗' : '新建责任岗'} style={{ marginBottom: 16 }}>
           <Space direction="vertical" style={{ width: '100%' }}>
             <Input placeholder="责任岗名称（必填）" value={groupName} onChange={(e) => setGroupName(e.target.value)} />
             <Input placeholder="描述（可选）" value={groupDesc} onChange={(e) => setGroupDesc(e.target.value)} />
-            <Input
-              placeholder="成员 user_id（逗号分隔，可选）"
-              value={groupMemberIds.join(',')}
-              onChange={(e) => setGroupMemberIds(e.target.value.split(',').map((s) => s.trim()).filter(Boolean))}
+            {/* 所属知识库（必填，可多选）：决定责任岗的生效范围 */}
+            <Select
+              mode="multiple"
+              placeholder="所属知识库（必填，可多选）"
+              value={groupKbIds}
+              onChange={setGroupKbIds}
+              options={bases.map((b) => ({ label: b.name, value: b.id }))}
+              style={{ width: '100%' }}
+              allowClear
             />
-            <Button type="primary" icon={<PlusOutlined />} loading={groupSubmitting} onClick={handleCreateGroup}>
-              创建责任岗
-            </Button>
+            {/* 成员：按当前第一个已选知识库的用户范围检索 */}
+            <UserMultiSelect
+              value={groupMemberIds}
+              onChange={setGroupMemberIds}
+              kbId={groupKbIds[0]}
+              placeholder="搜索并选择成员（可选）"
+              initialOptions={(editingGroup?.members || []).map((m) => ({
+                label: m.display_name || m.username || m.user_id,
+                value: m.user_id,
+              }))}
+            />
+            <Space>
+              <Button type="primary" icon={<PlusOutlined />} loading={groupSubmitting} onClick={handleSubmitGroup}>
+                {editingGroup ? '保存修改' : '创建责任岗'}
+              </Button>
+              {editingGroup && (
+                <Button onClick={resetGroupForm}>取消编辑</Button>
+              )}
+            </Space>
           </Space>
         </Card>
         <Table
@@ -1229,12 +1339,23 @@ export default function KnowledgePage() {
           columns={[
             { title: '名称', dataIndex: 'name', key: 'name' },
             { title: '描述', dataIndex: 'description', key: 'description', ellipsis: true, render: (t: string) => t || '-' },
+            {
+              title: '所属知识库', dataIndex: 'kb_names', key: 'kb_names', ellipsis: true,
+              render: (names: string[]) => (names && names.length ? names.join('、') : '-'),
+            },
             { title: '成员数', dataIndex: 'member_count', key: 'member_count', width: 80 },
             {
-              title: '操作', key: 'actions', width: 90,
-              render: (_: any, g: KnowledgeGroup) => (
-                <Button type="text" danger size="small" onClick={() => handleDeleteGroup(g.id)}>删除</Button>
-              ),
+              title: '操作', key: 'actions', width: 140,
+              // can_manage === false 的行不渲染编辑/删除，改为灰色提示文本
+              render: (_: any, g: KnowledgeGroup) =>
+                g.can_manage === false ? (
+                  <span style={{ color: '#999' }}>无配置权限</span>
+                ) : (
+                  <Space size={4}>
+                    <Button type="link" size="small" onClick={() => handleEditGroup(g)}>编辑</Button>
+                    <Button type="text" danger size="small" onClick={() => handleDeleteGroup(g.id)}>删除</Button>
+                  </Space>
+                ),
             },
           ]}
         />

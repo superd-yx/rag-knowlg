@@ -171,8 +171,8 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
         ]
         es_n = index_chunks_to_es(es_rows, index=secret_index)
 
-        # 6. 更新 KnowledgeItem 状态：仅在 parsed/failed 时置为 indexed，
-        # 避免覆盖审批通过的 approved 状态（审批通过后再次触发向量化时应保持 approved）
+        # 6. 更新 KnowledgeItem 状态：先置为 indexed；若该条目已有审批通过的请求，
+        #    再把 indexed 补推进 approved（需求：仅向量化入库完成才走到「已通过」）
         with sync_session_scope() as db:
             item = db.get(KnowledgeItem, item_id)
             if item is not None and item.status in ("parsed", "failed"):
@@ -180,6 +180,23 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
                     item.status = transition_status(item.status, "indexed")
                 except InvalidTransitionError as e:
                     logger.warning(f"状态迁移被拒绝，保留原状态: {e}")
+            # 审批可能早于向量化完成（上传即建审批，审批与向量化并行）：
+            # 若存在 knowledge_item 类型的已通过审批请求，则把置好的 indexed 补推进 approved
+            if item is not None and item.status == "indexed":
+                from app.models.approval import ApprovalRequest
+                approved_req = db.query(ApprovalRequest).filter(
+                    ApprovalRequest.knowledge_id == item_id,
+                    ApprovalRequest.status == "approved",
+                    ApprovalRequest.request_type == "knowledge_item",
+                ).first()
+                if approved_req is not None:
+                    try:
+                        item.status = transition_status("indexed", "approved")
+                        logger.info(
+                            f"向量化完成且审批已通过，补推进 approved: item_id={item_id}"
+                        )
+                    except InvalidTransitionError as e:
+                        logger.warning(f"补推进 approved 被拒绝，保留 indexed: {e}")
             # 三写一致性：向量化成功后记录本次向量化的内容哈希，
             # 下次触发时 content_hash == vector_hash 直接跳过，避免重复向量化
             if item is not None and item.content_hash:

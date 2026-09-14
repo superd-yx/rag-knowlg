@@ -18,11 +18,178 @@ from app.core.item_status_machine import InvalidTransitionError, transition_stat
 from app.core.logging import logger
 from app.core.security import create_file_access_token, get_current_user
 from app.models.approval import ApprovalAssignee, ApprovalRecord, ApprovalRequest, ApprovalWorkflow
-from app.models.knowledge import KnowledgeBase, KnowledgeItem, QAPair
+from app.models.department import Department
+from app.models.knowledge import KnowledgeBase, KnowledgeBaseMember, KnowledgeItem, QAPair
 from app.models.user import User
 from app.schemas import ApiResponse, ApprovalActionRequest, to_utc_iso
 
 router = APIRouter()
+
+
+async def _enrich_steps_approvers(
+    db: AsyncSession, steps: list, tenant_id: uuid.UUID | None = None
+) -> list:
+    """批量解析 workflow.steps 每步的审批人详情，返回每步加 approvers 的 dict 副本
+
+    一次查 User 构建 id→{id,name,employee_no} 映射，保持每步原有字段与 index 顺序。
+    前端 stepsItems 读 s.approvers；/pending /history 的 workflow_steps 同样走此函数。
+
+    - approver_ids 优先：step 有非空 approver_ids 时 approvers 取这些用户
+    - 否则回退 step.role：取该 role 的 active 用户（tenant_id 非空时限定同租户）
+    - tenant_id 为新增可选参数，保持向后兼容（调用方可不传）
+    """
+    if not steps:
+        return []
+    all_user_ids: set[uuid.UUID] = set()
+    all_roles: set[str] = set()
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        for uid in (step.get("approver_ids") or []):
+            try:
+                all_user_ids.add(uuid.UUID(str(uid)))
+            except (ValueError, TypeError):
+                continue
+        role = step.get("role")
+        if isinstance(role, str) and role.strip():
+            all_roles.add(role.strip())
+    users_map: dict[str, dict] = {}
+    if all_user_ids:
+        users_result = await db.execute(select(User).where(User.id.in_(all_user_ids)))
+        for u in users_result.scalars().all():
+            users_map[str(u.id)] = {
+                "id": str(u.id),
+                "name": u.display_name or u.username,
+                "employee_no": u.employee_no,
+            }
+    # role → [用户详情]，一次查库避免逐步查询
+    roles_map: dict[str, list[dict]] = {}
+    if all_roles:
+        role_query = select(User).where(User.role.in_(all_roles), User.status == "active")
+        if tenant_id is not None:
+            role_query = role_query.where(User.tenant_id == tenant_id)
+        role_result = await db.execute(role_query)
+        for u in role_result.scalars().all():
+            roles_map.setdefault(u.role, []).append({
+                "id": str(u.id),
+                "name": u.display_name or u.username,
+                "employee_no": u.employee_no,
+            })
+    enriched = []
+    for step in steps:
+        step_dict = dict(step) if isinstance(step, dict) else (step or {})
+        approver_ids = step_dict.get("approver_ids") or []
+        if approver_ids:
+            # 保持现有优先级：显式 approver_ids 优先于 role
+            step_dict["approvers"] = [
+                users_map[str(uid)] for uid in approver_ids if str(uid) in users_map
+            ]
+        else:
+            role = step_dict.get("role")
+            role_key = role.strip() if isinstance(role, str) else ""
+            step_dict["approvers"] = list(roles_map.get(role_key) or [])
+        enriched.append(step_dict)
+    return enriched
+
+
+def _build_scope_user_query(scope: str, tenant_id: uuid.UUID | None):
+    """构造"审批人范围"对应的在职用户查询。
+
+    候选列表接口与审批流配置校验共用此函数，确保"能选谁"与"谁合法"口径一致。
+    - kb_admin：知识库 kb_admin 成员（同一用户可能命中多个库，调用方需去重）
+    - dept_leader：部门负责人（departments.leader_id）
+    - any：全部在职用户（不限范围）
+    tenant_id 为 None 时不加租户过滤（super_admin 跨租户场景）。
+    """
+    if scope == "kb_admin":
+        query = (
+            select(User)
+            .join(KnowledgeBaseMember, KnowledgeBaseMember.user_id == User.id)
+            .join(KnowledgeBase, KnowledgeBase.id == KnowledgeBaseMember.kb_id)
+            .where(KnowledgeBaseMember.role == "kb_admin", User.status == "active")
+        )
+        if tenant_id is not None:
+            query = query.where(KnowledgeBase.tenant_id == tenant_id, User.tenant_id == tenant_id)
+        return query
+    if scope == "dept_leader":
+        leader_ids = select(Department.leader_id).where(Department.leader_id.isnot(None))
+        query = select(User).where(User.status == "active", User.id.in_(leader_ids))
+        if tenant_id is not None:
+            query = query.where(User.tenant_id == tenant_id)
+        return query
+    query = select(User).where(User.status == "active")
+    if tenant_id is not None:
+        query = query.where(User.tenant_id == tenant_id)
+    return query
+
+
+_SCOPE_LABELS = {"kb_admin": "知识库管理员及以上", "dept_leader": "部门主管"}
+
+
+async def _validate_workflow_steps(db: AsyncSession, steps: list, tenant_id: uuid.UUID) -> None:
+    """校验审批流步骤配置
+
+    - 每步必须 dict、有非空 name、type ∈ {manual, auto}
+    - manual 步骤必须满足 approver_ids（非空 list、元素为合法 UUID）或 role（非空 str）至少其一
+    - approver_ids 中用户必须存在、同租户、status=active
+    - approver_scope 若传值须 ∈ {kb_admin, dept_leader, any}（缺省按 any 处理）
+    - approver_scope 非 any 时，所选 approver_ids 必须落在该范围内（服务端强制，防止绕过前端直接提交）
+    """
+    if not steps:
+        raise HTTPException(status_code=400, detail="审批流至少需要一个步骤")
+    # 范围 → 允许的用户 id 集合（按需查询并缓存，避免多步重复查库）
+    scope_user_ids: dict[str, set[uuid.UUID]] = {}
+    for i, step in enumerate(steps):
+        idx = i + 1
+        if not isinstance(step, dict):
+            raise HTTPException(status_code=400, detail=f"第 {idx} 步格式错误")
+        name = step.get("name")
+        if not name or not str(name).strip():
+            raise HTTPException(status_code=400, detail=f"第 {idx} 步缺少名称")
+        stype = step.get("type")
+        if stype not in ("manual", "auto"):
+            raise HTTPException(status_code=400, detail=f"第 {idx} 步 type 无效")
+        # 审批人范围：仅允许 kb_admin/dept_leader/any，未传视为 any
+        approver_scope = step.get("approver_scope")
+        if approver_scope is not None and approver_scope not in ("kb_admin", "dept_leader", "any"):
+            raise HTTPException(status_code=400, detail=f"第 {idx} 步审批人范围无效")
+        if stype != "manual":
+            continue
+        approver_ids = step.get("approver_ids") or []
+        role = step.get("role")
+        has_ids = isinstance(approver_ids, list) and len(approver_ids) > 0
+        has_role = isinstance(role, str) and bool(role.strip())
+        if not (has_ids or has_role):
+            raise HTTPException(status_code=400, detail=f"第 {idx} 步 manual 必须配置审批人或角色")
+        if not has_ids:
+            continue
+        user_ids = []
+        for uid in approver_ids:
+            try:
+                user_ids.append(uuid.UUID(str(uid)))
+            except (ValueError, TypeError):
+                raise HTTPException(status_code=400, detail=f"第 {idx} 步审批人 ID 非法")
+        if not user_ids:
+            raise HTTPException(status_code=400, detail=f"第 {idx} 步审批人 ID 非法")
+        users_result = await db.execute(select(User).where(User.id.in_(user_ids)))
+        user_map = {u.id: u for u in users_result.scalars().all()}
+        for uid in user_ids:
+            u = user_map.get(uid)
+            if not u or str(u.tenant_id) != str(tenant_id) or u.status != "active":
+                raise HTTPException(status_code=400, detail="审批人不存在或不在本租户")
+        # 服务端强制：scope 非 any 时，所选审批人必须落在该范围内
+        scope_key = approver_scope or "any"
+        if scope_key != "any":
+            if scope_key not in scope_user_ids:
+                scope_result = await db.execute(_build_scope_user_query(scope_key, tenant_id))
+                scope_user_ids[scope_key] = {u.id for u in scope_result.scalars().all()}
+            allowed = scope_user_ids[scope_key]
+            if any(uid not in allowed for uid in user_ids):
+                label = _SCOPE_LABELS.get(scope_key, scope_key)
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"第 {idx} 步审批人超出所选范围（{label}）",
+                )
 
 
 def _trigger_qa_vectorization(knowledge_id: uuid.UUID, qa_ids: list) -> None:
@@ -47,6 +214,38 @@ def _trigger_chunks_vectorization(knowledge_id: uuid.UUID) -> None:
         logger.info(f"已触发文档向量化: knowledge_id={knowledge_id}")
     except Exception as e:
         logger.warning(f"触发文档向量化失败（不阻塞审批）: {e}")
+
+
+def _promote_approved_if_indexed(item) -> bool:
+    """需求2：审批通过时按条目加工状态决定是否推进 approved（仅向量化入库完成才置已通过）
+
+    上传链路在发布时即派发向量化任务，「向量化」与「审批」并行，因此审批通过时
+    条目可能仍在解析/向量化中。规则：
+
+    - indexed：向量化已完成 → 置为 approved（与原有行为一致）
+    - pending/parsed：解析/向量化进行中 → 保持原状态不动，记录日志，由 worker 完成后推进
+    - failed：解析/向量化失败 → 保持不动（等用户重试，重试成功后由 worker 推进），不抛异常
+    - 其它状态（如 draft）：不在受控集合内，返回 False，由调用方按原有逻辑处理
+      （普通分支抛 409；密级降级分支忽略 InvalidTransitionError）
+
+    返回 True 表示已按规则处理（调用方无需再修改 item.status）；False 表示需回退原逻辑。
+    """
+    if item.status == "indexed":
+        item.status = transition_status(item.status, "approved")
+        return True
+    if item.status in ("pending", "parsed"):
+        logger.info(
+            f"审批通过但条目尚未完成向量化，保持 {item.status}，"
+            f"待向量化完成后由 worker 推进 approved: item_id={item.id}"
+        )
+        return True
+    if item.status == "failed":
+        logger.info(
+            f"审批通过但条目处于 failed（解析/向量化失败），保持不动，"
+            f"待用户重试成功后由 worker 推进 approved: item_id={item.id}"
+        )
+        return True
+    return False
 
 
 def _trigger_graph_build(knowledge_id: uuid.UUID, title: str, tags: list | None = None) -> None:
@@ -138,6 +337,16 @@ def _check_tenant_access(resource_tenant_id, current_user):
     user_tenant = current_user.get("tenant_id")
     if user_tenant is None or str(resource_tenant_id) != str(user_tenant):
         raise HTTPException(status_code=404, detail="资源不存在")
+
+
+def _require_workflow_admin(current_user: dict = Depends(get_current_user)) -> dict:
+    """审批流写接口鉴权：仅 admin / super_admin / tenant_admin 可配置审批流。
+
+    作为 FastAPI 依赖使用，校验失败抛 403。
+    """
+    if current_user.get("role") in ("super_admin", "admin", "tenant_admin"):
+        return current_user
+    raise HTTPException(status_code=403, detail="无权限管理审批流")
 
 
 def _user_tenant_filter(current_user):
@@ -304,12 +513,17 @@ async def list_pending_approvals(
         current_assignee.employee_no.label("current_assignee_employee_no"),
         current_assignee.username.label("current_assignee_username"),
         KnowledgeItem.title.label("knowledge_title"),
+        # 需求1：随查询带出条目加工状态，供响应 item_status 使用（避免循环内逐条查库）
+        KnowledgeItem.status.label("knowledge_status"),
         ApprovalWorkflow.steps.label("workflow_steps"),
         ApprovalWorkflow.name.label("workflow_name"),
+        KnowledgeBase.tenant_id.label("kb_tenant_id"),
     ).join(
         submitter, ApprovalRequest.submitter_id == submitter.id
     ).join(
         KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
     ).outerjoin(
         ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
     ).outerjoin(
@@ -413,10 +627,23 @@ async def list_pending_approvals(
 
         # 获取当前步骤名称
         steps = row.workflow_steps or []
+        enriched_steps = await _enrich_steps_approvers(db, steps, row.kb_tenant_id)
         if req.current_step < len(steps):
             step_name = steps[req.current_step].get("name", f"步骤{req.current_step}")
         else:
             step_name = "已完成"
+        # 当前步骤的全部可审批人：复用富化结果（approver_ids 优先，回退 role）；
+        # 该步未配置审批人或流程已完成时回退为当前处理人（无则空数组）
+        if req.current_step < len(enriched_steps):
+            current_step_approvers = list(enriched_steps[req.current_step].get("approvers") or [])
+            if not current_step_approvers and req.current_assignee_id:
+                current_step_approvers = [{
+                    "id": str(req.current_assignee_id),
+                    "name": row.current_assignee_name or row.current_assignee_username,
+                    "employee_no": row.current_assignee_employee_no,
+                }]
+        else:
+            current_step_approvers = []
 
         # Phase D: 从 auto_check_result 提取 qa_count
         # 模块 A：document_access 类型提取 access_type / classification / item_title
@@ -439,8 +666,12 @@ async def list_pending_approvals(
             "current_step": req.current_step,
             "submitter_name": submitter_name,
             "knowledge_title": knowledge_title,
+            # 需求1：知识条目类型返回条目加工状态；其它类型/条目已删除返回 null
+            "item_status": row.knowledge_status if req.request_type == "knowledge_item" else None,
             "current_step_name": step_name,
-            "workflow_steps": steps,
+            "current_step_approvers": current_step_approvers,
+            "workflow_steps": enriched_steps,
+            "remind_count": req.remind_count,
             "workflow_name": row.workflow_name,
             "request_type": req.request_type,
             "priority": _priority_of(req.request_type),
@@ -502,12 +733,17 @@ async def list_approval_history(
         current_assignee.employee_no.label("current_assignee_employee_no"),
         current_assignee.username.label("current_assignee_username"),
         KnowledgeItem.title.label("knowledge_title"),
+        # 需求1：随查询带出条目加工状态，供响应 item_status 使用（避免循环内逐条查库）
+        KnowledgeItem.status.label("knowledge_status"),
         ApprovalWorkflow.steps.label("workflow_steps"),
         ApprovalWorkflow.name.label("workflow_name"),
+        KnowledgeBase.tenant_id.label("kb_tenant_id"),
     ).join(
         submitter, ApprovalRequest.submitter_id == submitter.id
     ).join(
         KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
+    ).join(
+        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
     ).outerjoin(
         ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
     ).outerjoin(
@@ -584,10 +820,23 @@ async def list_approval_history(
 
         # 获取当前步骤名称
         steps = row.workflow_steps or []
+        enriched_steps = await _enrich_steps_approvers(db, steps, row.kb_tenant_id)
         if req.current_step < len(steps):
             step_name = steps[req.current_step].get("name", f"步骤{req.current_step}")
         else:
             step_name = "已完成"
+        # 当前步骤的全部可审批人：复用富化结果（approver_ids 优先，回退 role）；
+        # 该步未配置审批人或流程已完成时回退为当前处理人（无则空数组）
+        if req.current_step < len(enriched_steps):
+            current_step_approvers = list(enriched_steps[req.current_step].get("approvers") or [])
+            if not current_step_approvers and req.current_assignee_id:
+                current_step_approvers = [{
+                    "id": str(req.current_assignee_id),
+                    "name": row.current_assignee_name or row.current_assignee_username,
+                    "employee_no": row.current_assignee_employee_no,
+                }]
+        else:
+            current_step_approvers = []
 
         # Phase D: 从 auto_check_result 提取 qa_count
         # 模块 A：document_access 类型提取 access_type / classification / item_title
@@ -610,8 +859,12 @@ async def list_approval_history(
             "current_step": req.current_step,
             "submitter_name": submitter_name,
             "knowledge_title": knowledge_title,
+            # 需求1：知识条目类型返回条目加工状态；其它类型/条目已删除返回 null
+            "item_status": row.knowledge_status if req.request_type == "knowledge_item" else None,
             "current_step_name": step_name,
-            "workflow_steps": steps,
+            "current_step_approvers": current_step_approvers,
+            "workflow_steps": enriched_steps,
+            "remind_count": req.remind_count,
             "workflow_name": row.workflow_name,
             "request_type": req.request_type,
             "priority": _priority_of(req.request_type),
@@ -788,27 +1041,41 @@ async def get_request_knowledge_item(
         except Exception:
             file_url = f"/api/v1/knowledge/items/{item.id}/file"
 
-    # PPTX 兜底解析：若 content 为空或解析失败（旧文档 worker 无 python-pptx 时上传），
-    # 同步读取原始文件重新解析，确保审批预览可正常渲染幻灯片
+    # 兜底解析：若 content 为空 / 解析失败 / 二进制占位（旧文档 worker 缺解析依赖时上传），
+    # 同步读取原始文件重新解析，确保审批预览可正常渲染。
+    # 覆盖类型：pptx/ppt（幻灯片）以及 txt/csv/json/md/markdown 等纯文本
     preview_content = item.content
     file_type_lower = (item.file_type or "").lower()
     needs_reparse = (
-        file_type_lower in ("pptx", "ppt")
+        file_type_lower in ("pptx", "ppt", "txt", "csv", "json", "md", "markdown")
         and item.file_path
         and os.path.exists(item.file_path)
-        and (not preview_content or preview_content.startswith("[解析失败"))
+        and (
+            not preview_content
+            or preview_content.startswith("[解析失败")
+            or preview_content.startswith("[二进制文件")
+        )
     )
     if needs_reparse:
-        def _reparse_pptx():
+        logger.warning(
+            f"审批预览兜底解析: item_id={item.id}, file_type={file_type_lower}"
+        )
+
+        reparse_ext = "md" if file_type_lower == "markdown" else file_type_lower
+
+        def _reparse_document():
             try:
                 from app.api.v1.knowledge import parse_document_content
                 with open(item.file_path, "rb") as f:
                     content_bytes = f.read()
-                return parse_document_content(content_bytes, file_type_lower, item.title or "document")
+                # parse_document_content 为 async 函数（内部无 await），在线程内用 asyncio.run 取回文本
+                return asyncio.run(
+                    parse_document_content(content_bytes, reparse_ext, item.title or "document")
+                )
             except Exception as e:
-                logger.warning(f"PPTX 兜底解析失败: {e}")
+                logger.warning(f"兜底解析失败: {e}")
                 return preview_content
-        preview_content = await asyncio.to_thread(_reparse_pptx)
+        preview_content = await asyncio.to_thread(_reparse_document)
 
     return ApiResponse(data={
         "id": str(item.id),
@@ -1096,10 +1363,13 @@ async def approve_request(
                 await invalidate_kb_members_access(db, item.kb_id)
                 await revoke_item_access_tokens(db, item.id)
             else:
-                try:
-                    item.status = transition_status(item.status, "approved")
-                except InvalidTransitionError as e:
-                    raise HTTPException(status_code=409, detail=f"知识条目状态不允许审批通过: {e}")
+                # 需求2：仅向量化完成(indexed)才置 approved；pending/parsed/failed 保持不动；
+                # 其它状态回退原有逻辑（抛 409）
+                if not _promote_approved_if_indexed(item):
+                    try:
+                        item.status = transition_status(item.status, "approved")
+                    except InvalidTransitionError as e:
+                        raise HTTPException(status_code=409, detail=f"知识条目状态不允许审批通过: {e}")
                 item.approved_by = uuid.UUID(current_user["user_id"])
                 # 触发文档切片向量化（异步，不阻塞审批响应）
                 _trigger_chunks_vectorization(approval_req.knowledge_id)
@@ -1606,6 +1876,53 @@ async def list_approval_records(
     return ApiResponse(data={"items": items, "total": len(items)})
 
 
+@router.get("/workflow-approver-candidates", response_model=ApiResponse)
+async def list_workflow_approver_candidates(
+    scope: str = Query("any", description="审批人范围: kb_admin | dept_leader | any（缺省 any）"),
+    keyword: str | None = Query(None, description="按姓名/用户名/工号模糊搜索"),
+    current_user: dict = Depends(_require_workflow_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """审批人范围候选查询（审批流配置步骤选择审批人时使用）
+
+    - kb_admin：租户内所有知识库的 kb_admin 成员（去重、status=active）
+    - dept_leader：部门负责人（Departments.leader_id，去重、status=active）
+    - any：租户内全部 status=active 用户
+
+    均限 current_user 租户；super_admin 且无 tenant_id 时不加租户过滤。
+    """
+    if scope not in ("kb_admin", "dept_leader", "any"):
+        raise HTTPException(status_code=400, detail="审批人范围无效")
+    user_tenant = _user_tenant_filter(current_user)
+    # 非超管且无租户归属 → 空集（不泄露跨租户数据）
+    if user_tenant is None and current_user.get("role") != "super_admin":
+        return ApiResponse(data={"items": [], "total": 0})
+    query = _build_scope_user_query(scope, user_tenant)
+
+    if keyword:
+        kw = f"%{keyword}%"
+        query = query.where(or_(
+            User.display_name.ilike(kw),
+            User.username.ilike(kw),
+            User.employee_no.ilike(kw),
+        ))
+
+    result = await db.execute(query)
+    # 去重（kb_admin 可能命中同一用户的多个库成员记录）
+    users = {str(u.id): u for u in result.scalars().all()}
+    items = [{
+        "id": str(u.id),
+        "name": u.display_name or u.username,
+        "employee_no": u.employee_no,
+        "role": u.role,
+        "department": u.department,
+        "position": u.position,
+    } for u in users.values()]
+    items.sort(key=lambda x: x["name"] or "")
+    items = items[:200]
+    return ApiResponse(data={"items": items, "total": len(items)})
+
+
 @router.get("/workflows", response_model=ApiResponse)
 async def list_workflows(
     current_user: dict = Depends(get_current_user),
@@ -1626,35 +1943,9 @@ async def list_workflows(
     result = await db.execute(query)
     workflows = result.scalars().all()
 
-    # Task 10.8: 批量查询所有 steps 中引用的 approver_ids 对应用户
-    all_user_ids: set[uuid.UUID] = set()
-    for w in workflows:
-        for step in (w.steps or []):
-            for uid in (step.get("approver_ids") or []):
-                try:
-                    all_user_ids.add(uuid.UUID(str(uid)))
-                except (ValueError, TypeError):
-                    continue
-    users_map: dict[str, dict] = {}
-    if all_user_ids:
-        users_result = await db.execute(select(User).where(User.id.in_(all_user_ids)))
-        for u in users_result.scalars().all():
-            users_map[str(u.id)] = {
-                "id": str(u.id),
-                "name": u.display_name or u.username,
-                "employee_no": u.employee_no,
-            }
-
     data = []
     for w in workflows:
-        enriched_steps = []
-        for step in (w.steps or []):
-            step_dict = dict(step) if step else {}
-            approver_ids = step_dict.get("approver_ids") or []
-            step_dict["approvers"] = [
-                users_map[str(uid)] for uid in approver_ids if str(uid) in users_map
-            ]
-            enriched_steps.append(step_dict)
+        enriched_steps = await _enrich_steps_approvers(db, w.steps or [], w.tenant_id)
         data.append({
             "id": str(w.id),
             "name": w.name,
@@ -1662,6 +1953,226 @@ async def list_workflows(
             "auto_rules": w.auto_rules,
         })
     return ApiResponse(data=data)
+
+
+class WorkflowStep(BaseModel):
+    """审批流步骤"""
+    name: str = Field(..., description="步骤名称")
+    type: str = Field(..., description="manual | auto")
+    approver_ids: list[str] | None = Field(None, description="审批人 user_id 列表")
+    role: str | None = Field(None, description="按角色解析审批人")
+    # 审批人范围：kb_admin(库管理员) | dept_leader(部门负责人) | any(全部)，缺省按 any 处理
+    approver_scope: str | None = Field(None, description="审批人范围: kb_admin | dept_leader | any")
+
+
+class WorkflowCreateRequest(BaseModel):
+    """创建审批流请求体"""
+    name: str = Field(..., min_length=1, description="审批流名称")
+    steps: list[WorkflowStep] = Field(..., description="审批步骤")
+    auto_rules: dict = Field(default_factory=dict, description="自动审核规则")
+    tenant_id: str | None = Field(None, description="租户 ID（super_admin 无租户时必须）")
+
+
+class WorkflowUpdateRequest(BaseModel):
+    """更新审批流请求体（仅传需要更新的字段）"""
+    name: str | None = Field(None, min_length=1)
+    steps: list[WorkflowStep] | None = Field(None)
+    status: str | None = Field(None, description="active | disabled")
+
+
+class RemindRequest(BaseModel):
+    """催单请求体"""
+    comment: str | None = Field(None, description="催办留言")
+
+
+@router.post("/workflows", response_model=ApiResponse)
+async def create_workflow(
+    data: WorkflowCreateRequest,
+    current_user: dict = Depends(_require_workflow_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """创建审批流配置"""
+    tenant_id = current_user.get("tenant_id")
+    if tenant_id is None:
+        tenant_id = data.tenant_id
+    if tenant_id is None:
+        raise HTTPException(status_code=400, detail="缺少租户")
+    try:
+        tenant_uuid = uuid.UUID(str(tenant_id))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="租户 ID 无效")
+
+    steps_list = [dict(s) for s in data.steps]
+    await _validate_workflow_steps(db, steps_list, tenant_uuid)
+
+    wf = ApprovalWorkflow(
+        tenant_id=tenant_uuid,
+        name=data.name,
+        steps=steps_list,
+        auto_rules=data.auto_rules or {},
+        status="active",
+    )
+    db.add(wf)
+    await db.flush()
+    enriched_steps = await _enrich_steps_approvers(db, wf.steps, wf.tenant_id)
+    return ApiResponse(message="审批流创建成功", data={
+        "id": str(wf.id),
+        "name": wf.name,
+        "steps": enriched_steps,
+        "status": wf.status,
+    })
+
+
+@router.put("/workflows/{workflow_id}", response_model=ApiResponse)
+async def update_workflow(
+    workflow_id: uuid.UUID,
+    data: WorkflowUpdateRequest,
+    current_user: dict = Depends(_require_workflow_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """更新审批流配置"""
+    result = await db.execute(select(ApprovalWorkflow).where(ApprovalWorkflow.id == workflow_id))
+    wf = result.scalar_one_or_none()
+    if not wf:
+        raise HTTPException(status_code=404, detail="审批流不存在")
+    _check_tenant_access(wf.tenant_id, current_user)
+
+    if data.name is not None:
+        wf.name = data.name
+    if data.steps is not None:
+        steps_list = [dict(s) for s in data.steps]
+        await _validate_workflow_steps(db, steps_list, wf.tenant_id)
+        wf.steps = steps_list
+    if data.status is not None:
+        if data.status not in ("active", "disabled"):
+            raise HTTPException(status_code=400, detail="状态无效")
+        wf.status = data.status
+    await db.flush()
+    enriched_steps = await _enrich_steps_approvers(db, wf.steps, wf.tenant_id)
+    return ApiResponse(message="审批流更新成功", data={
+        "id": str(wf.id),
+        "name": wf.name,
+        "steps": enriched_steps,
+        "status": wf.status,
+    })
+
+
+@router.delete("/workflows/{workflow_id}", response_model=ApiResponse)
+async def delete_workflow(
+    workflow_id: uuid.UUID,
+    current_user: dict = Depends(_require_workflow_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """删除审批流配置"""
+    result = await db.execute(select(ApprovalWorkflow).where(ApprovalWorkflow.id == workflow_id))
+    wf = result.scalar_one_or_none()
+    if not wf:
+        raise HTTPException(status_code=404, detail="审批流不存在")
+    _check_tenant_access(wf.tenant_id, current_user)
+
+    # 有进行中的审批引用 → 停用而非删除
+    ref_count = (await db.execute(
+        select(func.count()).select_from(ApprovalRequest).where(
+            ApprovalRequest.workflow_id == workflow_id,
+            ApprovalRequest.status.in_(["pending", "partially_approved"]),
+        )
+    )).scalar() or 0
+    if ref_count > 0:
+        wf.status = "disabled"
+        await db.flush()
+        return ApiResponse(message="该审批流存在进行中的审批，已停用", data={
+            "id": str(workflow_id),
+            "status": wf.status,
+        })
+    await db.delete(wf)
+    await db.flush()
+    return ApiResponse(message="审批流已删除", data={
+        "id": str(workflow_id),
+        "status": "deleted",
+    })
+
+
+@router.post("/{request_id}/remind", response_model=ApiResponse)
+async def remind_approval(
+    request_id: uuid.UUID,
+    data: RemindRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """催单：提交人催办当前审批人尽快处理"""
+    result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
+    approval_req = result.scalar_one_or_none()
+    if not approval_req:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+
+    # S-5: 通过知识条目→知识库校验租户归属
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
+    item = item_result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    # 状态必须待审批
+    if approval_req.status not in ("pending", "partially_approved"):
+        raise HTTPException(status_code=400, detail="该审批已处理")
+
+    # 仅提交人或 super_admin 可催单
+    if (approval_req.submitter_id != uuid.UUID(current_user["user_id"])
+            and current_user.get("role") != "super_admin"):
+        raise HTTPException(status_code=403, detail="仅提交人可催单")
+
+    # 防骚扰：60 秒内仅允许一次
+    last_remind = (await db.execute(
+        select(ApprovalRecord)
+        .where(ApprovalRecord.request_id == request_id, ApprovalRecord.action == "remind")
+        .order_by(ApprovalRecord.created_at.desc())
+        .limit(1)
+    )).scalar_one_or_none()
+    if last_remind is not None and last_remind.created_at is not None:
+        elapsed = (datetime.utcnow() - last_remind.created_at).total_seconds()
+        if elapsed < 60:
+            raise HTTPException(status_code=429, detail="催单过于频繁，请稍后再试")
+
+    approval_req.remind_count = (approval_req.remind_count or 0) + 1
+
+    # 通知当前审批人（current_assignee + 审批人池，去重剔除 None）
+    notify_user_ids: set[uuid.UUID] = set()
+    if approval_req.current_assignee_id is not None:
+        notify_user_ids.add(approval_req.current_assignee_id)
+    assignee_ids = (await db.execute(
+        select(ApprovalAssignee.user_id).where(ApprovalAssignee.request_id == request_id)
+    )).scalars().all()
+    for uid in assignee_ids:
+        if uid is not None:
+            notify_user_ids.add(uid)
+
+    ticket_id = _generate_ticket_id(str(approval_req.id), approval_req.created_at)
+    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除"}.get(approval_req.request_type, approval_req.request_type)
+    for uid in notify_user_ids:
+        await _create_notification(
+            db, uid, "审批催办提醒",
+            f"审批 {ticket_id}（类型：{type_label}，知识条目：{approval_req.knowledge_id}）已被提交人催办，请尽快处理",
+            "approval_reminded", approval_req.id,
+        )
+
+    # 写催单审计记录
+    record = ApprovalRecord(
+        request_id=request_id,
+        approver_id=approval_req.submitter_id,
+        step=approval_req.current_step,
+        action="remind",
+        comment=data.comment or "",
+    )
+    db.add(record)
+    await db.flush()
+    return ApiResponse(message="催单已发送", data={
+        "request_id": str(approval_req.id),
+        "remind_count": approval_req.remind_count,
+    })
 
 
 @router.get("/stats", response_model=ApiResponse)

@@ -21,6 +21,7 @@ from sqlalchemy import text as sa_text
 
 from app.core.config import settings
 from app.core.logging import logger
+from app.core.redaction import scrub_secrets
 from app.models.agent import AgentDataSource
 
 # ===== SQL 只读校验 =====
@@ -187,11 +188,155 @@ def _run_sync_sql(dsn: str, sql: str, params: dict, max_rows: int) -> list:
 class DataSourceEngine:
     """数据源执行器（单例）"""
 
+    @staticmethod
+    def _resolve_conn_config(config: dict) -> dict:
+        """解析 config 中的凭证引用（vault://cred/<id> → 明文），返回新 dict。
+
+        加载失败/未配置引用时原样返回，兼容历史明文 config。
+        """
+        try:
+            from app.services.vault import resolve_credentials
+            return resolve_credentials(config)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"数据源配置凭证解析失败，使用原始配置: {e}")
+            return config
+
+    async def test(self, source_type: str, config: dict) -> dict:
+        """统一连通性检测：做轻量连接，返回 {status: connected|disconnected, detail, elapsed_ms}。
+
+        不抛业务异常；失败返回 disconnected + 原因。供数据源与治理连接器共用。
+        """
+        config = self._resolve_conn_config(config or {})
+        start = time.time()
+        try:
+            if source_type == "postgres":
+                await self._test_postgres(config)
+            elif source_type == "http_api":
+                await self._test_http_api(config)
+            elif source_type in ("mysql", "oracle"):
+                self._test_sql_family(source_type, config)
+            elif source_type == "mongodb":
+                await self._test_mongodb(config)
+            elif source_type == "elasticsearch":
+                self._test_elasticsearch(config)
+            elif source_type == "hdfs":
+                await self._test_hdfs(config)
+            elif source_type == "orm":
+                self._test_orm(config)
+            else:
+                return {"status": "error", "detail": f"不支持的数据源类型: {source_type}"}
+        except Exception as e:  # noqa: BLE001
+            return {
+                "status": "disconnected",
+                # H1：异常文本可能含明文 DSN（SQLAlchemy 解析失败会把整条 URL 带进异常），返回前擦洗
+                "detail": scrub_secrets(e),
+                "elapsed_ms": int((time.time() - start) * 1000),
+            }
+        return {
+            "status": "connected",
+            "detail": "连接成功",
+            "elapsed_ms": int((time.time() - start) * 1000),
+        }
+
+    async def _test_postgres(self, config: dict) -> None:
+        from app.core.database import engine as app_engine
+        async with asyncio.timeout(settings.DATA_SOURCE_TIMEOUT):
+            async with app_engine.connect() as conn:
+                await conn.execute(sa_text("SELECT 1"))
+
+    def _test_sql_family(self, source_type: str, config: dict) -> None:
+        dsn = self._sql_dsn(source_type, config)
+        from sqlalchemy import create_engine
+        eng = create_engine(dsn, pool_pre_ping=True)
+        try:
+            with eng.connect() as conn:
+                conn.execute(sa_text("SELECT 1"))
+        finally:
+            eng.dispose()
+
+    async def _test_http_api(self, config: dict) -> None:
+        url = config.get("url", "")
+        if not url:
+            raise ValueError("HTTP API 数据源缺少 url")
+        _check_ssrf(url)
+        timeout = float(config.get("timeout") or settings.DATA_SOURCE_TIMEOUT)
+        import httpx
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            resp = await client.request("GET", url)
+            if resp.status_code >= 500:
+                raise ValueError(f"HTTP {resp.status_code}")
+
+    async def _test_mongodb(self, config: dict) -> None:
+        import motor.motor_asyncio
+        uri = config.get("uri") or "mongodb://localhost:27017"
+        client = motor.motor_asyncio.AsyncIOMotorClient(uri, serverSelectionTimeoutMS=15000)
+        try:
+            await client.admin.command("ping")
+        finally:
+            client.close()
+
+    def _test_elasticsearch(self, config: dict) -> None:
+        from app.rag.es_client import es_client as es_manager
+        client = es_manager.get_client()
+        if client is None:
+            raise ValueError("ES 客户端不可用")
+        client.ping()
+
+    async def _test_hdfs(self, config: dict) -> None:
+        import httpx
+        endpoint = config.get("endpoint")
+        if not endpoint:
+            raise ValueError("HDFS 数据源缺少 endpoint")
+        url = f"{endpoint}/webhdfs/v1/?op=LISTSTATUS"
+        async with httpx.AsyncClient(timeout=settings.DATA_SOURCE_TIMEOUT) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+
+    def _test_orm(self, config: dict) -> None:
+        model_name = config.get("model", "")
+        if model_name not in _orm_whitelist():
+            raise ValueError(f"ORM 数据源模型不在白名单内: {model_name}")
+
+    async def read(self, source_type: str, config: dict, runtime_ctx: dict | None = None) -> dict:
+        """统一只读取数（供数据源与治理连接器共用）：按 source_type 读取并规范化。
+
+        config 中 credential_ref 引用自动解析；失败返回 {"error": ...}（不抛异常）。
+        """
+        start = time.time()
+        ctx = runtime_ctx or {}
+        config = self._resolve_conn_config(config or {})
+        try:
+            if source_type == "postgres":
+                result = await self._execute_postgres(config, ctx)
+            elif source_type == "http_api":
+                result = await self._execute_http_api(config, ctx)
+            elif source_type in ("mysql", "oracle"):
+                result = await self._execute_sql_family(source_type, config, ctx)
+            elif source_type == "mongodb":
+                result = await self._execute_mongodb(config, ctx)
+            elif source_type == "elasticsearch":
+                result = await self._execute_elasticsearch(config, ctx)
+            elif source_type == "hdfs":
+                result = await self._execute_hdfs(config, ctx)
+            elif source_type == "orm":
+                result = await self._execute_orm(config, ctx)
+            else:
+                return {"error": f"不支持的数据源类型: {source_type}"}
+        except TimeoutError:
+            logger.warning(f"数据源 {source_type} 查询超时")
+            return {"error": "数据源查询超时"}
+        except Exception as e:  # noqa: BLE001
+            # H3：日志落盘/可被运维日志查询读取，异常文本可能含明文 DSN，落日志前擦洗
+            logger.warning(f"数据源 {source_type} 执行失败: {scrub_secrets(e)}")
+            return {"error": scrub_secrets(e)}
+        result["elapsed_ms"] = int((time.time() - start) * 1000)
+        return result
+
     async def execute(self, ds: AgentDataSource, runtime_ctx: dict | None = None) -> dict:
         """执行数据源查询，返回规范化结果；失败返回 {"error": ...}（不抛异常）"""
         start = time.time()
         ctx = runtime_ctx or {}
-        config = ds.config or {}
+        config = self._resolve_conn_config(ds.config or {})
         st = ds.source_type
         try:
             if st == "postgres":
@@ -214,8 +359,9 @@ class DataSourceEngine:
             logger.warning(f"数据源 {ds.name} 查询超时")
             return {"error": "数据源查询超时"}
         except Exception as e:
-            logger.warning(f"数据源 {ds.name} 执行失败: {e}")
-            return {"error": str(e)}
+            # H3：日志落盘/可被运维日志查询读取，异常文本可能含明文 DSN，落日志前擦洗
+            logger.warning(f"数据源 {ds.name} 执行失败: {scrub_secrets(e)}")
+            return {"error": scrub_secrets(e)}
         result["elapsed_ms"] = int((time.time() - start) * 1000)
         return result
 

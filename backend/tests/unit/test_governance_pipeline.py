@@ -78,7 +78,7 @@ async def test_low_confidence_and_confirm(gov_admin_client, test_db, monkeypatch
     await test_db.flush()
     qa_ids = list((await test_db.execute(select(QAPair.id))).scalars().all())
 
-    resp = await gov_admin_client.get(f"/api/v1/governance/jobs/{run_id}/low-confidence")
+    resp = await gov_admin_client.get(f"/api/v1/governance/jobs/{run_id}/low-confidence?include_all=true")
     assert resp.status_code == 200, resp.text
     data = resp.json()["data"]
     assert data["total"] == 2

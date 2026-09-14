@@ -130,8 +130,13 @@ export default function KnowledgeTable({
     });
   };
 
-  // 列收敛：对齐设计稿 .kb-table（复选 / 标题+类型图标 / 知识库 / 类型 / 密级 / 更新时间 / 操作）
+  // 列收敛：对齐设计稿 .kb-table（复选 / 知识条目ID / 标题+类型图标 / 知识库 / 类型 / 密级 / 更新时间 / 操作）
   const columns = [
+    { title: '知识条目ID', key: 'item_id', width: 150, ellipsis: true,
+      render: (_: any, record: KnowledgeItem) => (
+        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--text-secondary, #6B7280)' }} title={record.id}>{record.id}</span>
+      ),
+    },
     { title: '标题', dataIndex: 'title', key: 'title', ellipsis: true,
       render: (_: string, record: KnowledgeItem) => {
         const cfg = getFileConfig(record.file_type);

@@ -36,6 +36,7 @@ from app.rag.generator import generator
 from app.rag.retriever import HybridRetriever
 from app.rag.skill_engine import SkillProgressEvent, skill_engine
 # M10: 端到端血缘组装（QARecord.source_chain）
+from app.services.evidence import build_database_evidence
 from app.services.lineage import build_source_chain
 from app.schemas import (
     ApiResponse,
@@ -177,6 +178,7 @@ def _build_qa_record_payload(
     answer: str | None,
     sources: list,
     chain_trace: dict | None,
+    database_evidence: dict | None = None,
 ) -> dict:
     """P0-04: 从一次对话回答的上下文构建 QARecord 落库 payload
 
@@ -241,11 +243,13 @@ def _build_qa_record_payload(
         "citations": citations,
         "chain_trace": chain_trace,
         # M10: 端到端血缘（用户→会话→片段→条目），从检索结果 + 检索链组装
+        # 证据链泛化：混入数据库证据（问数 data_query）→ source_chain.hits 含两类证据
         "source_chain": build_source_chain(
             question=question,
             session_id=session_id,
             sources=sources,
             chain_trace=chain_trace,
+            database_evidence=database_evidence,
         ),
         "feedback": None,
     }
@@ -2037,6 +2041,18 @@ async def _execute_data_query_branch(
             except Exception as e:
                 await trace.record("persist", "failed", error_message=str(e))
             chain_trace["generation"] = {"model": settings.LLM_MODEL, "duration_ms": int((time.time() - llm_start) * 1000), "status": "failed", "reason": "text2sql_failed"}
+            # 证据链泛化：生成失败时记录数据库证据失败项（无 SQL 可复跑）
+            chain_trace.setdefault("recall", []).append({
+                "source": "database",
+                "count": 0,
+                "row_count": 0,
+                "rows_sample": [],
+                "data_source": ds.display_name or ds.name,
+                "status": "failed",
+                "reason": "text2sql_failed",
+                "route": route,
+                "duration_ms": int((time.time() - llm_start) * 1000),
+            })
             trace.chain_trace = chain_trace
             await trace.flush(message_id=assistant_msg.id)
             asyncio.create_task(_write_qa_record_async(_build_qa_record_payload(
@@ -2086,6 +2102,21 @@ async def _execute_data_query_branch(
             except Exception as e:
                 await trace.record("persist", "failed", error_message=str(e))
             chain_trace["generation"] = {"model": settings.LLM_MODEL, "duration_ms": int((time.time() - llm_start) * 1000), "status": "failed", "reason": "ds_exec_failed"}
+            # 证据链泛化：执行失败时记录数据库证据失败项（保留已生成的可复跑 SQL 供复核）
+            _fail_sql = gen.get("sql") or ""
+            chain_trace.setdefault("recall", []).append({
+                "source": "database",
+                "count": 0,
+                "row_count": 0,
+                "rows_sample": [],
+                "data_source": ds.display_name or ds.name,
+                "schema_table": _extract_sql_table(_fail_sql),
+                **({"sql": _fail_sql} if _fail_sql else {}),
+                "status": "failed",
+                "reason": "ds_exec_failed",
+                "route": route,
+                "duration_ms": int((time.time() - llm_start) * 1000),
+            })
             trace.chain_trace = chain_trace
             await trace.flush(message_id=assistant_msg.id)
             asyncio.create_task(_write_qa_record_async(_build_qa_record_payload(
@@ -2097,11 +2128,15 @@ async def _execute_data_query_branch(
             yield f"event: done\ndata: {json.dumps({'sources': [], 'intent': intent_label, 'chain_trace': chain_trace, 'data_result': None})}\n\n"
             return
 
-        # ---- 组装结构化结果 ----
+        # 组装结构化结果
         table = {"columns": exec_result.get("columns") or [], "rows": exec_result.get("rows") or []}
         chart = text_to_sql.suggest_chart(table["columns"], table["rows"], query)
         summary = await _build_data_summary(query, exec_result, ds, retrieved_docs if route == "mixed" else None)
         sql_text = gen.get("sql") or ""
+        # 证据链泛化：数据库查询结果作为最小可复核证据（采样 + 敏感列掩码，安全内建）
+        db_evidence = build_database_evidence(
+            ds=ds, sql=sql_text, exec_result=exec_result, route=route, status="success",
+        )
         data_result = {
             "table": table,
             "chart": chart,
@@ -2112,7 +2147,22 @@ async def _execute_data_query_branch(
             "row_count": exec_result.get("row_count", len(table["rows"])),
             "elapsed_ms": exec_result.get("elapsed_ms"),
             "route": route,
+            "evidence": db_evidence,  # 证据链泛化：数据库证据随 data_result 透出（前端/审计可复核）
         }
+
+        # 证据链泛化：数据查询召回项并入 chain_trace.recall（route=data 不再空白；mixed 与文档证据并存）
+        chain_trace.setdefault("recall", []).append({
+            "source": "database",
+            "count": db_evidence["row_count"],
+            "data_source": db_evidence["data_source_name"],
+            "schema_table": db_evidence["schema_table"],
+            "sql": db_evidence.get("sql"),
+            "row_count": db_evidence["row_count"],
+            "rows_sample": db_evidence["rows_sample"],
+            "status": "success",
+            "duration_ms": exec_result.get("elapsed_ms"),
+            "route": route,
+        })
 
         # 流式输出摘要文本（结构化结果随 done 事件透出）
         full_response = summary
@@ -2183,6 +2233,7 @@ async def _execute_data_query_branch(
             answer=summary,
             sources=sources_for_client,
             chain_trace=chain_trace,
+            database_evidence=db_evidence,
         )))
 
         yield f"event: done\ndata: {json.dumps({'message_id': str(assistant_msg.id), 'sources': sources_for_client, 'intent': intent_label, 'chain_trace': chain_trace, 'data_result': data_result})}\n\n"

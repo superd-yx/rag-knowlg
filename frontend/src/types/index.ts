@@ -33,6 +33,9 @@ export interface KnowledgeBase {
   allow_confidential_download?: boolean;
   allow_secret_preview?: boolean;
   allow_secret_download?: boolean;
+  // 所属部门（可空，null 表示未分配）
+  department_id?: string | null;
+  department_name?: string | null;
   created_by_name?: string;
   created_at: string;
 }
@@ -77,6 +80,11 @@ export interface KnowledgeGroup {
   created_at?: string;
   member_count?: number;
   members?: Array<{ user_id: string; username?: string; display_name?: string }>;
+  // 所属知识库（一个责任岗可绑定多个知识库）
+  kb_ids?: string[];
+  kb_names?: string[];
+  // 当前用户是否有配置（编辑/删除）权限
+  can_manage?: boolean;
 }
 
 // 模块 A：密级类型与展示映射
@@ -204,6 +212,22 @@ export interface DataChart {
   y: string | null;
 }
 
+/** 数据类回答的证据（对齐后端 DataResult.evidence） */
+export interface DataEvidence {
+  evidence_id?: string | null;
+  evidence_type?: string | null;
+  data_source_id?: string | null;
+  data_source_name?: string | null;
+  schema_table?: string | null;
+  sql?: string | null;
+  columns?: string[] | null;
+  row_count?: number | null;
+  rows_sample?: Array<Record<string, string | number | boolean | null>> | null;
+  executed_at?: string | null;
+  status?: string | null;
+  reason?: string | null;
+}
+
 /** 数据类回答的结构化结果 */
 export interface DataResult {
   table: DataTable;
@@ -215,17 +239,27 @@ export interface DataResult {
   row_count?: number;
   elapsed_ms?: number;
   route?: 'data' | 'mixed';
+  // P1-08 溯源：数据类证据（选自链 recall 中的 database 项）
+  evidence?: DataEvidence | null;
 }
 
 // ========== P0-03: 证据链 / 推理链（对齐后端 retriever.chain_trace / chat.py done 事件） ==========
 
-/** 单一召回源明细（vector/keyword/graph） */
+/** 单一召回源明细（vector/keyword/graph/database） */
 export interface ChainRecallItem {
-  source: string;          // vector | keyword | graph
+  source: string;          // vector | keyword | graph | database
   count: number;
   status: string;          // success | failed | skipped
   duration_ms?: number | null;
   error?: string | null;
+  // P1-08 溯源：database 数据类召回项（Text-to-SQL 结果）
+  data_source?: string | null;
+  schema_table?: string | null;
+  sql?: string | null;
+  columns?: string[] | null;
+  row_count?: number | null;
+  rows_sample?: Array<Record<string, string | number | boolean | null>> | null;
+  route?: string | null;
 }
 
 /** 重排阶段 */
@@ -345,6 +379,9 @@ export interface ApprovalRequest {
   workflow_name?: string;
   request_type?: string;  // 'knowledge_item' | 'qa_pairs' | 'qa_deletion' | 'document_access' | 'knowledge_deletion'
   qa_count?: number;      // 关联 QA 对数量（仅 qa_pairs 类型）
+  // 知识条目的加工状态：'draft' | 'pending' | 'pending_review' | 'parsed' | 'indexed' | 'approved' | 'rejected' | 'failed'
+  // 非知识条目类型或条目已删除时为 null；审批通过后仅当条目完成向量化入库（indexed）才会置为 approved
+  item_status?: string | null;
   // 模块 A：document_access 类型字段
   access_type?: 'preview' | 'download' | 'edit';
   doc_classification?: string;
@@ -366,13 +403,20 @@ export interface ApprovalRequest {
   current_assignee_id?: string;
   current_assignee_name?: string;
   current_assignee_employee_no?: string;
+  // 当前审批节点的全部可审批人（后端 pending/history 下发；缺省回退 current_assignee_*）
+  current_step_approvers?: { id?: string; name: string; employee_no?: string | null }[];
+  // 催单：已催单次数（>0 时列表展示「已催单 N 次」）
+  remind_count?: number;
 }
 
 export interface ApprovalStep {
   name?: string;
+  type?: 'manual' | 'auto';
   role?: string;
   approver_ids?: string[];
-  approvers?: { id: string; name: string; employee_no: string }[];
+  // 审批人范围：知识库管理员 / 部门主管 / 不限（缺省不限）
+  approver_scope?: 'kb_admin' | 'dept_leader' | 'any';
+  approvers?: { id: string; name: string; employee_no?: string | null }[];
   [key: string]: any;
 }
 
@@ -484,19 +528,21 @@ export interface AnalyticsOverview {
   chat: { total_sessions: number; today_messages: number; avg_rounds?: number; avg_rating?: number };
   users: { total_users: number; dau?: number; wau?: number; mau?: number };
   quality?: {
-    recall_rate: number;
-    hit_rate: number;
-    satisfaction_rate: number;
-    accuracy_rate: number;
+    recall_rate: number | null;
+    hit_rate: number | null;
+    satisfaction_rate: number | null;
+    accuracy_rate: number | null;
     avg_latency_ms: number;
     avg_ttft_ms: number;
-    adoption_rate?: number;
-    coverage_rate?: number;
-    feedback_coverage?: number;
+    adoption_rate?: number | null;
+    coverage_rate?: number | null;
+    feedback_coverage?: number | null;
     hallucination_rate?: number | null;
     satisfaction_score?: number;
-    quality_radar?: Array<{ dim: string; value: number }>;
+    quality_radar?: Array<{ dim: string; value: number | null }>;
   };
+  /** §6.1 数据质量标记（后端新增，向后兼容）：metric_code → ok | low | na */
+  quality_flags?: Record<string, 'ok' | 'low' | 'na'>;
 }
 
 export interface ApiResponse<T = any> {
@@ -979,15 +1025,25 @@ export interface GraphNeighbor {
   name: string;
   labels?: string[];
   relation_type?: string | null;
+  /** 关系置信度（graph/explore 下发） */
+  confidence?: number | null;
   kb_id?: string | null;
+  /** 距起点实体的最小跳距（depth 2/3 时分层依据；旧响应可能缺失） */
+  hop?: number | null;
 }
 
 /** 图谱探查结果（GET /knowledge/graph/explore） */
 export interface GraphExploreData {
   available: boolean;
   entity: string;
+  /** 实际生效跳数（1-3） */
+  depth?: number;
+  /** 关系类型过滤条件（请求回显） */
+  relation_types?: string[];
   neighbors?: GraphNeighbor[];
   mentions?: Array<{ entity?: string; item_id?: string; title?: string; score?: number }>;
+  /** 节点/边统计 */
+  stats?: GraphExploreStats;
   error?: string | null;
 }
 
@@ -1007,3 +1063,660 @@ export interface GraphPathData {
   paths?: Array<{ nodes: GraphPathNode[]; relationships: string[] }>;
   error?: string | null;
 }
+
+// ========== 数据治理中台：统一确认队列（Task 1.1） ==========
+
+/** 队列来源类型：流水线 QA / 图谱确认 / 文档级问题项 */
+export type ReviewQueueSourceType = 'qa' | 'graph' | 'docissue';
+
+/** 队列项处置动作 */
+export type ReviewQueueAction = 'approve' | 'reject' | 'edit_approve';
+
+/** 置信度维度拆解（对齐后端 pipeline.confidence_breakdown） */
+export interface ReviewConfidenceBreakdown {
+  total: number;
+  base: number;
+  dimensions: Array<{ key: string; label: string; score: number; max: number }>;
+}
+
+/** 队列项证据片段引用 */
+export interface ReviewQueueEvidence {
+  chunk_id?: string | null;
+  chunk_index?: number | null;
+  snippet?: string;
+  document?: string | null;
+  /** 文档问题项：命中规则名 */
+  rule?: string | null;
+}
+
+/** 统一确认队列项（qa / graph / docissue 三类共用结构） */
+export interface ReviewQueueItem {
+  /** 复合 ID：qa:{id} / graph:{id} / docissue:{kid}:{dim}:{idx} */
+  id: string;
+  item_type: ReviewQueueSourceType;
+  item_id: string;
+  run_id?: string | null;
+  knowledge_id: string;
+  knowledge_title?: string | null;
+  kb_id?: string | null;
+  /** 置信度（0-1，越低越需人工确认；文档问题项按严重级映射） */
+  confidence?: number | null;
+  confidence_breakdown?: ReviewConfidenceBreakdown | null;
+  question: string;
+  answer: string;
+  qa_type?: string | null;
+  evidence?: ReviewQueueEvidence | null;
+  enqueued_at?: string | null;
+  /** 是否已转审批 */
+  to_approval?: boolean;
+  approval_request_id?: string | null;
+  /** 文档问题项严重级 */
+  severity?: 'high' | 'medium' | 'low' | null;
+}
+
+/** GET /governance/review-queue 响应 data */
+export interface ReviewQueueResponse {
+  total: number;
+  page: number;
+  page_size: number;
+  counts: { qa: number; graph: number; docissue: number };
+  low_confidence_threshold: number;
+  items: ReviewQueueItem[];
+}
+
+/** POST /governance/review-queue/actions 入参 */
+export interface ReviewQueueActionPayload {
+  action: ReviewQueueAction;
+  items: Array<{ id: string; question?: string; answer?: string }>;
+  note?: string;
+}
+
+/** 单条队列项处置结果（含失败原因） */
+export interface ReviewQueueActionItemResult {
+  id: string;
+  success: boolean;
+  error?: string;
+}
+
+/** POST /governance/review-queue/actions 响应 data */
+export interface ReviewQueueActionResult {
+  action: ReviewQueueAction;
+  processed: number;
+  failed: ReviewQueueActionItemResult[];
+  results: ReviewQueueActionItemResult[];
+  graph_written: number;
+  qa_embedded: string[];
+  publishing_runs: string[];
+}
+
+/** 处置留痕编辑差异（就地编辑/问题项处置） */
+export interface ReviewActionEditDiff {
+  question?: { before?: string | null; after?: string | null };
+  answer?: { before?: string | null; after?: string | null };
+  issue?: { dim: string; idx: number; status: string };
+}
+
+/** 处置留痕记录（GET /governance/review-actions） */
+export interface ReviewActionRecord {
+  id: string;
+  tenant_id?: string | null;
+  item_type: string;
+  item_id: string;
+  run_id?: string | null;
+  action: string;
+  actor_id?: string | null;
+  duration_ms?: number | null;
+  edit_diff?: ReviewActionEditDiff | null;
+  note?: string | null;
+  created_at?: string | null;
+}
+
+// ========== 治理阈值（GET/PUT /governance/thresholds） ==========
+
+/** 阈值键值集合（与后端 DEFAULT_THRESHOLDS 一一对应） */
+export interface GovernanceThresholdValues {
+  low_confidence_threshold: number;
+  graph_confirm_threshold: number;
+  quality_high_threshold: number;
+  quality_medium_threshold: number;
+  doc_quality_pass_threshold: number;
+  review_remind_days: number;
+  manual_review_minutes_per_item: number;
+}
+
+/** 阈值字段元信息（类型 + 取值范围） */
+export interface GovernanceThresholdFieldMeta {
+  type: 'float' | 'int';
+  min: number;
+  max: number;
+}
+
+/** GET /governance/thresholds 响应 data（readonly=true 时前端不提供保存操作） */
+export interface GovernanceThresholdMeta {
+  readonly: boolean;
+  tenant_id?: string | null;
+  values: GovernanceThresholdValues;
+  defaults: GovernanceThresholdValues;
+  /** 字段元信息（后端可选下发） */
+  meta?: Record<string, GovernanceThresholdFieldMeta>;
+}
+
+/** PUT /governance/thresholds 入参（部分字段更新） */
+export type GovernanceThresholdUpdatePayload = Partial<GovernanceThresholdValues>;
+
+/** PUT /governance/thresholds 响应 data */
+export interface GovernanceThresholdUpdateResult {
+  tenant_id?: string | null;
+  values: GovernanceThresholdValues;
+  updated: string[];
+}
+
+// ========== 文档治理（文档质量 + 生命周期） ==========
+
+/** 生命周期阶段（权威存储值） */
+export type DocumentLifecycleStage =
+  | 'admission'
+  | 'processing'
+  | 'published'
+  | 'reviewing'
+  | 'expired'
+  | 'retired';
+
+/** 复核状态 */
+export type DocumentReviewStatus = 'ok' | 'due' | 'overdue';
+
+/** 质量分档（pending 表示待加工、无总分） */
+export type DocumentQualityGrade = 'high' | 'medium' | 'low' | 'pending';
+
+/** 文档批量处置动作 */
+export type DocumentActionType = 'reprocess' | 'return_revision' | 'mark_reviewed' | 'archive';
+
+/** 文档质量问题项（对齐 doc_quality.compute_document_quality 输出） */
+export interface DocumentQualityIssue {
+  dimension?: string;
+  idx?: number;
+  severity?: 'high' | 'medium' | 'low';
+  description?: string;
+  deduction?: number;
+  location?: string | null;
+  paragraph_index?: number | null;
+  excerpt?: string;
+  rule?: string | null;
+  /** 已处置时后端写回；未处置项缺省 */
+  status?: string | null;
+  resolved_at?: string | null;
+}
+
+/** 文档质量单维度（score/weight/label/issues） */
+export interface DocumentQualityDimension {
+  label?: string | null;
+  score?: number | null;
+  weight?: number | null;
+  issues: DocumentQualityIssue[];
+}
+
+/** doc_lifecycle 规则违规项 */
+export interface DocumentLifecycleViolation {
+  knowledge_id?: string | null;
+  title?: string | null;
+  rule: string;
+  reason: string;
+}
+
+/** 文档治理列表行（GET /governance/documents） */
+export interface DocumentGovernanceRow {
+  knowledge_id: string;
+  title: string;
+  kb_id: string;
+  kb_name?: string | null;
+  total_score?: number | null;
+  grade: DocumentQualityGrade;
+  lifecycle_stage: DocumentLifecycleStage;
+  lifecycle_stage_label: string;
+  review_status: DocumentReviewStatus | null;
+  review_status_label: string;
+  issue_count: number;
+  issue_tags: Array<{ dimension?: string; severity?: string; description?: string }>;
+  /** 总分是否达到合格阈值 */
+  passed: boolean;
+  is_violation: boolean;
+  violations: DocumentLifecycleViolation[];
+}
+
+/** 文档处置历史（详情 actions） */
+export interface DocumentActionRecord {
+  id: string;
+  action: string;
+  item_type: string;
+  actor_id?: string | null;
+  duration_ms?: number | null;
+  edit_diff?: ReviewActionEditDiff | null;
+  note?: string | null;
+  created_at?: string | null;
+}
+
+/** 文档治理详情（GET /governance/documents/{knowledge_id}） */
+export interface DocumentGovernanceDetail {
+  knowledge_id: string;
+  title: string;
+  kb_id: string;
+  kb_name?: string | null;
+  version?: number;
+  status?: string;
+  classification?: string | null;
+  lifecycle_stage: DocumentLifecycleStage;
+  lifecycle_stage_label: string;
+  review_status: DocumentReviewStatus | null;
+  review_status_label: string;
+  total_score?: number | null;
+  grade: DocumentQualityGrade;
+  issue_count: number;
+  /** 五维度明细：key 为维度英文名（completeness/standardness/timeliness/consistency/retrievability） */
+  dimensions: Record<string, DocumentQualityDimension>;
+  issues: DocumentQualityIssue[];
+  violations: DocumentLifecycleViolation[];
+  lineage: LineageChainItem[];
+  actions: DocumentActionRecord[];
+}
+
+/** 文档治理统计（GET /governance/documents/stats） */
+export interface DocumentLifecycleStats {
+  total: number;
+  quality_distribution: Record<DocumentQualityGrade, number>;
+  stage_distribution: Record<DocumentLifecycleStage, number>;
+  review_distribution: Record<string, number>;
+  review_due: number;
+  review_overdue: number;
+  expired: number;
+  archived: number;
+  /** 合格率（分母排除 pending；无已评估文档时为 null） */
+  pass_rate?: number | null;
+  pass_threshold: number;
+  pass_evaluated: number;
+  pass_passed: number;
+  pass_pending: number;
+}
+
+/** POST /governance/documents/actions 入参 */
+export interface DocumentActionPayload {
+  action: DocumentActionType;
+  knowledge_ids: string[];
+  note?: string;
+}
+
+/** 文档处置单条结果 */
+export interface DocumentActionResultItem {
+  knowledge_id: string;
+  success: boolean;
+  error?: string;
+  run_id?: string;
+  lifecycle_stage?: DocumentLifecycleStage;
+  review_status?: DocumentReviewStatus;
+}
+
+/** POST /governance/documents/actions 响应 data */
+export interface DocumentActionResponse {
+  action: DocumentActionType;
+  processed: number;
+  results: DocumentActionResultItem[];
+}
+
+// ========== 治理成效度量（GET /governance/metrics） ==========
+
+/** 单项指标环比趋势（同长度前一周期） */
+export interface GovernanceMetricTrend {
+  previous: number;
+  delta: number;
+}
+
+/** 单项治理成效指标（含口径说明与目标对比） */
+export interface GovernanceMetric {
+  key: string;
+  name: string;
+  value?: number | null;
+  unit: string;
+  /** 指标口径说明（禁止前端硬编码） */
+  description: string;
+  target?: number | null;
+  trend?: GovernanceMetricTrend | null;
+  numerator?: number;
+  denominator?: number;
+  low_confidence_threshold?: number;
+  baseline_minutes_per_item?: number;
+  saved_minutes?: number;
+  auto_passed_items?: number;
+  evaluated?: number;
+  passed?: number;
+  scheduled?: number;
+  overdue?: number;
+  expired?: number;
+  total?: number;
+  feedback?: number;
+  action_count?: number;
+  hours?: number | null;
+}
+
+/** GET /governance/metrics 响应 data */
+export interface GovernanceMetricsResponse {
+  period: { start?: string | null; end?: string | null };
+  baseline: { manual_review_minutes_per_item: number };
+  metrics: GovernanceMetric[];
+  /** key → 指标值（快速取值） */
+  values: Record<string, number | null>;
+}
+
+// ========== 图谱实体详情 / 健康度（/knowledge/graph） ==========
+
+/** 图谱探查节点/边统计 */
+export interface GraphExploreStats {
+  node_count: number;
+  edge_count: number;
+  /** 返回邻居中的最大跳距（graph/explore 下发） */
+  max_hop?: number;
+}
+
+/** 图谱实体属性 */
+export interface GraphEntityProperties {
+  name?: string | null;
+  type?: string | null;
+  labels?: string[];
+  attributes?: Record<string, string | number | boolean | null>;
+}
+
+/** 图谱实体关系（类型/置信度） */
+export interface GraphEntityRelation {
+  target_id: string;
+  target_name?: string | null;
+  target_labels?: string[];
+  relation_type: string;
+  confidence?: number | null;
+  kb_id?: string | null;
+}
+
+/** 图谱实体来源知识条目（可跳转） */
+export interface GraphEntitySource {
+  knowledge_id: string;
+  title?: string | null;
+}
+
+/** GET /knowledge/graph/entity 响应 data */
+export interface GraphEntityDetail {
+  available: boolean;
+  entity: string;
+  found?: boolean;
+  properties?: GraphEntityProperties;
+  relations?: GraphEntityRelation[];
+  sources?: GraphEntitySource[];
+  stats?: { relation_count: number; source_count: number };
+  error?: string | null;
+}
+
+/** GET /knowledge/graph/health 响应 data */
+export interface GraphHealth {
+  available: boolean;
+  error?: string | null;
+  isolated_entities?: number | null;
+  low_confidence_relations?: number | null;
+  pending_graph_confirms: number;
+  graph_confirm_threshold: number;
+}
+
+/** 低置信关系三元组入参 */
+export interface GraphRelationInput {
+  subject: string;
+  predicate: string;
+  object: string;
+  confidence?: number | null;
+}
+
+/** POST /knowledge/graph/relations/enqueue-review 入参 */
+export interface EnqueueGraphRelationsPayload {
+  relations: GraphRelationInput[];
+  knowledge_id: string;
+  note?: string | null;
+}
+
+/** 单条关系入队结果 */
+export interface EnqueueGraphRelationResult {
+  relation: GraphRelationInput;
+  success: boolean;
+  duplicate?: boolean;
+  error?: string;
+}
+
+/** POST /knowledge/graph/relations/enqueue-review 响应 data */
+export interface EnqueueGraphRelationsResult {
+  knowledge_id: string;
+  created: number;
+  results: EnqueueGraphRelationResult[];
+}
+
+// ========== 数据源接入（连接器 / 统一注册表） ==========
+
+/** 连接器能力标签 */
+export type ConnectorCapability = 'query' | 'ingest' | 'event' | 'auth';
+
+/** 统一注册表连接状态 */
+export type ConnectorRegistryStatus = 'connected' | 'disconnected' | 'error' | 'disabled';
+
+/** 连接器调度策略 */
+export interface ConnectorSchedule {
+  cron?: string;
+  polling_seconds?: number;
+}
+
+/** 连接器列表项（GET /governance/connectors） */
+export interface GovernanceConnector {
+  id: string;
+  name: string;
+  connector_type: string;
+  capabilities?: ConnectorCapability[];
+  credential_ref?: string | null;
+  /** 已脱敏 config（敏感字段为引用/掩码，非敏感字段可读） */
+  config?: Record<string, unknown>;
+  last_test_at?: string | null;
+  last_test_status?: string | null;
+  schedule?: ConnectorSchedule | null;
+  enabled: boolean;
+  last_sync_at?: string | null;
+  tenant_id?: string | null;
+}
+
+/** 连接器配置样例（GET /governance/connectors/samples） */
+export interface ConnectorSample {
+  connector_type: string;
+  capabilities: ConnectorCapability[];
+  required_fields: string[];
+  sample_config: Record<string, unknown>;
+  notes?: string;
+}
+
+/** POST /governance/connectors 入参 */
+export interface ConnectorCreatePayload {
+  name: string;
+  connector_type: string;
+  config: Record<string, unknown>;
+  capabilities?: ConnectorCapability[];
+  owner_id?: string | null;
+}
+
+/** PUT /governance/connectors/{id}/schedule 入参 */
+export interface ConnectorSchedulePayload {
+  cron?: string | null;
+  polling_seconds?: number | null;
+  enabled?: boolean | null;
+}
+
+/** 连接器连通性检测结果（POST /governance/connectors/{id}/test） */
+export interface ConnectorTestResult {
+  id: string;
+  connector_type: string;
+  status?: string | null;
+  detail?: string | null;
+  elapsed_ms?: number | null;
+  last_test_at?: string | null;
+}
+
+/** 连接器同步记录（GET /governance/connectors/{id}/syncs） */
+export interface ConnectorSyncRecord {
+  sync_id: string;
+  run_id?: string | null;
+  status: string;
+  error?: string | null;
+  rows_synced?: number | null;
+  asset_id?: string | null;
+  cursor?: string | null;
+  consecutive_failures?: number | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  heartbeat_at?: string | null;
+}
+
+/** GET /governance/connectors/{id}/syncs 响应 data */
+export interface ConnectorSyncListResponse {
+  connector_id: string;
+  name: string;
+  total: number;
+  items: ConnectorSyncRecord[];
+}
+
+/** POST /governance/connectors/{id}/sync 响应 data */
+export interface ConnectorSyncTriggerResult {
+  sync_id: string;
+  connector_id: string;
+  status: string;
+}
+
+/** 统一注册表条目（GET /governance/registry） */
+export interface GovernanceRegistryItem {
+  connector_id: string;
+  name: string;
+  kind: 'data_source' | 'connector' | 'integration';
+  capabilities: ConnectorCapability[];
+  connector_type?: string | null;
+  status: ConnectorRegistryStatus;
+  credential_ref?: string | null;
+  owner_id?: string | null;
+  tenant_id?: string | null;
+  last_test_at?: string | null;
+  last_sync_at?: string | null;
+}
+
+/** GET /governance/registry 响应 data */
+export interface GovernanceRegistryResponse {
+  total: number;
+  capability?: ConnectorCapability | null;
+  items: GovernanceRegistryItem[];
+}
+
+// ========== 治理规则（GET/PUT /governance/rules） ==========
+
+/** 治理规则类型 */
+export type GovernanceRuleType = 'clean' | 'dedup' | 'term' | 'validate' | 'doc_lifecycle' | 'doc_quality';
+
+/** 治理规则（列表项） */
+export interface GovernanceRule {
+  id: string;
+  name: string;
+  rule_type: GovernanceRuleType;
+  config: Record<string, unknown>;
+  enabled: boolean;
+  version: number;
+  tenant_id?: string | null;
+  updated_at?: string | null;
+}
+
+/** PUT /governance/rules 入参 */
+export interface GovernanceRuleUpsertPayload {
+  name: string;
+  rule_type: GovernanceRuleType;
+  config?: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+/** PUT /governance/rules 响应 data */
+export interface GovernanceRuleUpsertResult {
+  id: string;
+  name: string;
+  rule_type: GovernanceRuleType;
+  version: number;
+  enabled: boolean;
+  tenant_id?: string | null;
+}
+
+// ========== 加工批次创建 / 续跑 ==========
+
+/** POST /governance/pipelines 入参 */
+export interface PipelineCreatePayload {
+  source_id: string;
+  source_type?: string;
+  config?: Record<string, unknown>;
+}
+
+/** POST /governance/pipelines 响应 data */
+export interface PipelineCreateResult {
+  run_id: string;
+  status: string;
+}
+
+/** POST /governance/pipelines/{run_id}/resume 响应 data */
+export interface PipelineResumeResult {
+  run_id: string;
+  status: string;
+  resumed: boolean;
+  dispatched: boolean;
+}
+
+// ========== 治理枚举中文标签（页面复用，避免重复硬编码） ==========
+
+export const LIFECYCLE_STAGE_LABELS: Record<DocumentLifecycleStage, string> = {
+  admission: '准入',
+  processing: '加工',
+  published: '发布',
+  reviewing: '复核',
+  expired: '过期',
+  retired: '淘汰',
+};
+
+export const REVIEW_STATUS_LABELS: Record<DocumentReviewStatus | 'none' | 'pending', string> = {
+  ok: '正常',
+  due: '临近到期',
+  overdue: '逾期',
+  none: '未评估',
+  pending: '待复核',
+};
+
+export const QUALITY_GRADE_LABELS: Record<DocumentQualityGrade, string> = {
+  high: '高',
+  medium: '中',
+  low: '低',
+  pending: '待加工',
+};
+
+export const REVIEW_QUEUE_SOURCE_LABELS: Record<ReviewQueueSourceType, string> = {
+  qa: '知识问答',
+  graph: '图谱确认',
+  docissue: '文档问题',
+};
+
+export const REVIEW_ACTION_LABELS: Record<ReviewQueueAction, string> = {
+  approve: '确认通过',
+  reject: '驳回',
+  edit_approve: '编辑后通过',
+};
+
+export const DOCUMENT_ACTION_LABELS: Record<DocumentActionType, string> = {
+  reprocess: '重新加工',
+  return_revision: '退回修订',
+  mark_reviewed: '复核完成',
+  archive: '归档淘汰',
+};
+
+export const GOVERNANCE_RULE_TYPE_LABELS: Record<GovernanceRuleType, string> = {
+  clean: '清洗',
+  dedup: '去重',
+  term: '术语统一',
+  validate: '校验',
+  doc_lifecycle: '文档生命周期',
+  doc_quality: '文档质量',
+};

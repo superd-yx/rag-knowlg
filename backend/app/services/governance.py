@@ -398,6 +398,10 @@ def run_and_publish(source_id, source_type: str = "document", config: dict | Non
             source_id=source_id, source_type=source_type,
         )
         result["publish"] = pub
+        # 发布动作完成 → 批次 publishing → success（可恢复化的收尾）
+        if pub.get("status") == "success" and result.get("run_id"):
+            from app.workers.pipeline_tasks import mark_run_published
+            mark_run_published(result.get("run_id"))
     except Exception as e:
         logger.error("[governance] publish 失败 source_id={} : {}", source_id, e)
         result["publish"] = {"status": "error", "error": str(e)}
@@ -520,6 +524,13 @@ async def dispatch_pipeline_publish(db, source_id, source_type: str = "document"
         total_steps=7,  # 6 流水线步骤 + publish
     ))
     await db.flush()
+    # 先提交再入队：Celery worker 是独立连接，若在调用方事务提交前消费该任务，
+    # 会出现「KnowledgeItem 不存在 / PipelineRun 不存在」→ 流水线失败且 run 永远停在
+    # pending、条目 content 永远为空（表现为审批预览无正文）。此处提交使 worker 可见。
+    try:
+        await db.commit()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[governance] 提交 PipelineRun 失败 run_id={} : {}", run_id, e)
     try:
         from app.workers.governance_tasks import pipeline_publish_task
         pipeline_publish_task.delay(

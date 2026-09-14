@@ -1,7 +1,7 @@
 'use client';
 import React from 'react';
 import { Table, Tag, Button, Space, Tooltip } from 'antd';
-import { CheckOutlined, CloseOutlined, EyeOutlined, UndoOutlined, AppstoreOutlined, DeleteOutlined, FileProtectOutlined, KeyOutlined } from '@ant-design/icons';
+import { CheckOutlined, CloseOutlined, EyeOutlined, UndoOutlined, AppstoreOutlined, DeleteOutlined, FileProtectOutlined, KeyOutlined, BellOutlined, ReloadOutlined } from '@ant-design/icons';
 import { ApprovalRequest } from '@/types';
 import { useAuthStore } from '@/stores';
 import { fmtTime } from '@/lib/time';
@@ -23,6 +23,27 @@ const STATUS_META: Record<string, { text: string; color: string }> = {
   rejected: { text: '已驳回', color: 'failed' },
   recalled: { text: '已召回', color: 'cancelled' },
   withdrawn: { text: '已撤回', color: 'cancelled' },
+};
+
+/**
+ * 状态展示派生（仅 knowledge_item 类型）：
+ * 知识条目审批通过后仍需完成向量化入库，条目加工状态（item_status）才是真实进度，
+ * 因此按「审批状态 + 条目加工状态」派生文案与颜色；未命中规则时回落审批流状态原逻辑。
+ */
+const deriveStatusMeta = (record: ApprovalRequest): { text: string; color: string } => {
+  const fallback = STATUS_META[record.status] || { text: record.status || '-', color: 'default' };
+  if (record.request_type !== 'knowledge_item') return fallback;
+  const itemStatus = record.item_status;
+  if (record.status === 'approved') {
+    if (itemStatus === 'indexed' || itemStatus === 'approved') return { text: '已通过', color: 'success' };
+    if (itemStatus === 'pending' || itemStatus === 'parsed') return { text: '解析中', color: 'running' };
+    if (itemStatus === 'failed') return { text: '解析失败', color: 'failed' };
+  }
+  if (record.status === 'pending' || record.status === 'in_review') {
+    if (itemStatus === 'indexed') return { text: '已索引', color: 'info' };
+    if (itemStatus === 'pending' || itemStatus === 'parsed') return { text: '解析中', color: 'running' };
+  }
+  return fallback;
 };
 
 // 申请人头像彩色变体：按姓名哈希取 6 色
@@ -52,7 +73,10 @@ export interface ApprovalTableProps {
   onPreview?: (record: ApprovalRequest) => void;
   onDetail?: (record: ApprovalRequest) => void;
   onWithdraw?: (record: ApprovalRequest) => void;
+  onRemind?: (record: ApprovalRequest) => void;
   onRowClick?: (record: ApprovalRequest) => void;
+  // 重试解析：知识条目审批通过但向量化解析失败时的重新派发入口
+  onRetry?: (record: ApprovalRequest) => void;
 }
 
 /**
@@ -62,7 +86,7 @@ export interface ApprovalTableProps {
  * - 预览文件按钮：始终显示（只要传入 onPreview）
  * - 通过/驳回按钮：仅当当前登录用户是该请求的当前处理人时显示
  */
-export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview, onDetail, onWithdraw, onRowClick }: ApprovalTableProps) {
+export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview, onDetail, onWithdraw, onRemind, onRowClick, onRetry }: ApprovalTableProps) {
   // 处理人显示：彩色字母头像 + 姓名（对齐设计稿 .applicant-cell）
   const renderSubmitter = (name?: string) => {
     if (!name) return '-';
@@ -76,6 +100,40 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
   };
   // 当前登录用户，用于判断是否为当前处理人
   const currentUser = useAuthStore((s) => s.user);
+
+  // 当前处理人：优先取 current_step_approvers（当前节点全部可审批人），缺省回退单个 current_assignee_*
+  const renderCurrentApprovers = (record: ApprovalRequest) => {
+    const list: { id?: string; name: string; employee_no?: string | null }[] =
+      record.current_step_approvers && record.current_step_approvers.length > 0
+        ? record.current_step_approvers
+        : record.current_assignee_name
+          ? [{ id: record.current_assignee_id, name: record.current_assignee_name, employee_no: record.current_assignee_employee_no }]
+          : [];
+    if (list.length === 0) return '-';
+    // 缩略标签：有工号显示「姓名（工号）」，无工号只显示姓名
+    const labelOf = (a: { name: string; employee_no?: string | null }) =>
+      a.employee_no ? `${a.name}（${a.employee_no}）` : a.name;
+    // 1–2 人全部显示（、分隔）；超过 2 人显示前 2 人 + 「+N」
+    const restCount = list.length - 2;
+    const text = restCount > 0
+      ? `${list.slice(0, 2).map(labelOf).join('、')} +${restCount}`
+      : list.map(labelOf).join('、');
+    // hover 浮框：列出全部处理人（每行一个）
+    const fullList = (
+      <div>
+        {list.map((a, i) => (
+          <div key={`${a.id || a.name}-${i}`}>{labelOf(a)}</div>
+        ))}
+      </div>
+    );
+    return (
+      <Tooltip title={fullList}>
+        <span style={{ display: 'inline-block', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', verticalAlign: 'bottom' }}>
+          {text}
+        </span>
+      </Tooltip>
+    );
+  };
 
   const columns: any[] = [
     // 类型：圆形图标徽章
@@ -104,12 +162,24 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
         const [color, label] = map[p];
         return <Tag color={color}>{label}</Tag>;
       } },
-    // 状态：中文 + 语义色
-    { title: '状态', dataIndex: 'status', key: 'status', width: 100,
-      render: (s: string) => {
-        const meta = STATUS_META[s] || { text: s || '-', color: 'default' };
-        return <Tag className={`history-status-tag ${meta.color}`} bordered={false}>{meta.text}</Tag>;
+    // 状态：中文 + 语义色（knowledge_item 按条目加工状态派生，含催单标记）
+    { title: '状态', dataIndex: 'status', key: 'status', width: 130,
+      render: (_: any, record: ApprovalRequest) => {
+        const meta = deriveStatusMeta(record);
+        return (
+          <Space size={4} wrap>
+            <Tag className={`history-status-tag ${meta.color}`} bordered={false}>{meta.text}</Tag>
+            {(record.remind_count ?? 0) > 0 && (
+              <Tooltip title={`已催单 ${record.remind_count} 次`}>
+                <Tag color="warning" icon={<BellOutlined />} bordered={false}>已催单 {record.remind_count} 次</Tag>
+              </Tooltip>
+            )}
+          </Space>
+        );
       } },
+    // 当前处理人：当前审批节点的全部可审批人（>2 缩略为前 2 个 + 「+N」，hover 看全）
+    { title: '当前处理人', key: 'current_approvers', width: 180,
+      render: (_: any, record: ApprovalRequest) => renderCurrentApprovers(record) },
   ];
 
   // 判断当前登录用户是否为某条请求的当前处理人
@@ -137,7 +207,7 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
 
   // 操作列：审批详情（历史）/ 通过·拒绝（当前处理人）/ 撤回（提交人），无边框语义按钮
   columns.push({
-    title: '操作', key: 'actions', width: 230,
+    title: '操作', key: 'actions', width: 290,
     render: (_: any, record: ApprovalRequest) => (
       <Space>
         {onDetail ? (
@@ -160,6 +230,19 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
         )}
         {onWithdraw && record.status === 'pending' && isSubmitter(record) && (
           <Button size="small" className="op-btn-withdraw" icon={<UndoOutlined />} onClick={() => onWithdraw(record)}>撤回</Button>
+        )}
+        {onRemind && (record.status === 'pending' || record.status === 'partially_approved') && (
+          <Button size="small" icon={<BellOutlined />} onClick={() => onRemind(record)}>催单</Button>
+        )}
+        {onRetry && record.request_type === 'knowledge_item' && record.status === 'approved' && record.item_status === 'failed' && (
+          <Button
+            size="small"
+            type="link"
+            icon={<ReloadOutlined />}
+            onClick={(e) => { e.stopPropagation?.(); onRetry(record); }}
+          >
+            重试解析
+          </Button>
         )}
       </Space>
     ),

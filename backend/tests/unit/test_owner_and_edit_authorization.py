@@ -539,6 +539,7 @@ async def test_group_crud(client, test_db, fake_session_factory):
             "name": "新责任岗",
             "description": "测试",
             "member_ids": [str(APPROVER)],
+            "kb_ids": [str(kb.id)],
         })
     finally:
         app.dependency_overrides.pop(get_current_user, None)

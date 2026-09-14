@@ -7,8 +7,9 @@ import {
   KeyOutlined, UploadOutlined, SafetyCertificateOutlined,
   AppstoreOutlined, RobotOutlined, ApartmentOutlined,
   AlertOutlined, CarryOutOutlined, CodeOutlined,
-  FileDoneOutlined, FileProtectOutlined, FileSearchOutlined,
-  FundOutlined,
+  FileDoneOutlined, FileProtectOutlined, FileSearchOutlined, FileTextOutlined,
+  FundProjectionScreenOutlined, ControlOutlined, ApiOutlined, NodeIndexOutlined,
+  RiseOutlined, PlayCircleOutlined,
 } from '@ant-design/icons';
 import { useRouter, usePathname } from 'next/navigation';
 import { useAuthStore, useChatStore, useUIStore } from '@/stores';
@@ -22,11 +23,12 @@ const { Header, Sider, Content } = Layout;
 const { Text } = Typography;
 
 // v3 信息架构（整改方案 4.12.1）：侧边栏 5 组
-// 工作台 / 知识中心 / 能力中心 / 治理合规 / 研发运维
+// 工作台 / 知识中心 / 能力中心 / 数据与治理 / 运维管控
 // 说明：
-// - 带 query 的 key（如 /knowledge?tab=qa）用于同页深链，避免与平级入口 key 重复；
+// - 带 query 的 key（如 /approval?view=todo）用于同页深链，避免与平级入口 key 重复；
 // - 「开发者中心」为 P2 占位，disabled 不产生跳转、无 404；
-// - /approval 同时挂「我的待办」（工作台高频入口）与「审批工作台」（治理合规）。
+// - 治理域统一收敛到 /governance 前缀（QA 加工确认、图谱探查已从「知识中心」迁入）；
+// - /approval 同时挂「我的待办」（工作台高频入口）与「审批工作台」（数据与治理）。
 const menuItems = [
   {
     type: 'group' as const,
@@ -42,9 +44,6 @@ const menuItems = [
     label: '知识中心',
     children: [
       { key: '/knowledge', icon: <BookOutlined />, label: '知识管理' },
-      { key: '/knowledge?tab=qa', icon: <FileDoneOutlined />, label: 'QA 加工确认' },
-      // P1-16 Task 12.5：图谱探查（实体邻域/多跳路径/聚类可视化）
-      { key: '/knowledge/graph-explore', icon: <ApartmentOutlined />, label: '图谱探查' },
     ],
   },
   {
@@ -57,15 +56,23 @@ const menuItems = [
     ],
   },
   {
+    // 治理域信息架构：/governance 前缀统一承载治理子页，顺序即推荐使用顺序
+    // （QA 加工确认 / 图谱探查已从「知识中心」迁入治理域）
     type: 'group' as const,
     label: '数据与治理',
     children: [
       { key: '/analytics', icon: <DashboardOutlined />, label: '数据看板' },
-      { key: '/approval', icon: <AuditOutlined />, label: '审批工作台' },
+      { key: '/governance', icon: <FundProjectionScreenOutlined />, label: '治理总览' },
+      { key: '/governance/processing-review', icon: <FileDoneOutlined />, label: '加工确认' },
+      { key: '/governance/documents', icon: <FileTextOutlined />, label: '文档治理' },
+      { key: '/governance/rules', icon: <ControlOutlined />, label: '质量与规则' },
+      { key: '/governance/connectors', icon: <ApiOutlined />, label: '数据源接入' },
+      { key: '/governance/graph-explore', icon: <ApartmentOutlined />, label: '图谱探查' },
+      { key: '/governance/lineage-trace', icon: <NodeIndexOutlined />, label: '血缘追溯' },
       { key: '/governance/audit', icon: <FileProtectOutlined />, label: '审计追溯' },
-      { key: '/governance/effectiveness', icon: <FundOutlined />, label: '效果运营' },
-      // v12 方案 A：演示项收敛到 demo-center 页内 Tab，侧边栏仅保留单一「演示中心」入口
-      { key: '/governance/demo-center', icon: <FundOutlined />, label: '演示中心' },
+      { key: '/governance/effectiveness', icon: <RiseOutlined />, label: '成效度量' },
+      { key: '/governance/demo-center', icon: <PlayCircleOutlined />, label: '演示中心' },
+      { key: '/approval', icon: <AuditOutlined />, label: '审批工作台' },
       // 系统管理入口（权限敏感，保留在治理/管理域）
       { key: '/admin', icon: <SettingOutlined />, label: '系统管理' },
     ],
@@ -107,18 +114,21 @@ export default function DashboardLayout({ children, themeWrapper }: {
     const full = pathname + (typeof window !== 'undefined' ? window.location.search : '');
     if (allMenuKeys.includes(full)) return full;
     const plainKeys = allMenuKeys.filter((k: string) => !k.includes('?')).sort((a: string, b: string) => b.length - a.length);
-    const prefix = plainKeys.find((k: string) => full === k || full.startsWith(k + '/'));
+    // 带 query 的深链（如 /governance/documents?review_status=overdue）按去掉 query 后的最长前缀匹配，
+    // 确保下钻到子页时侧边栏仍高亮对应菜单项
+    const prefix = plainKeys.find((k: string) => full === k || full.startsWith(k + '/') || full.startsWith(k + '?'));
     if (prefix) return prefix;
     return '/' + (pathname.split('/')[1] || '');
   })();
 
   // v3 面包屑：按当前分组显示（含带 query 的入口 key，按最长 key 优先匹配）
+  // /governance 前缀统一归「数据与治理」；证据链虽挂在 /governance/evidence，但归属「工作台」。
   const groupLabelMap: Record<string, string> = {
     '/chat': '工作台',
     '/chat?panel=evidence': '工作台',
     '/approval?view=todo': '工作台',
+    '/governance/evidence': '工作台',
     '/knowledge': '知识中心',
-    '/knowledge?tab=qa': '知识中心',
     '/skill-market': '能力中心',
     '/agent-market': '能力中心',
     '/analytics': '数据与治理',

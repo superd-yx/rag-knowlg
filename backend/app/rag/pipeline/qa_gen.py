@@ -61,6 +61,7 @@ def persist_qa_pairs(
     knowledge_id,
     qa_rows: list[dict],
     pending_review: bool = True,
+    source_run_id: str | None = None,
 ) -> int:
     """将 QA 行写入 QAPair 表（幂等：同 question 跳过）
 
@@ -69,6 +70,7 @@ def persist_qa_pairs(
         knowledge_id: KnowledgeItem.id（uuid.UUID）
         qa_rows: generate_qa / agenerate_qa 的输出
         pending_review: True → status=pending_review（默认，人工确认工作台可见）
+        source_run_id: 来源加工批次 PipelineRun.run_id（治理工作台回填，缺省 None 向后兼容）
 
     Returns:
         实际写入条数
@@ -99,6 +101,7 @@ def persist_qa_pairs(
             quality_score=row.get("confidence") or row.get("quality_score"),
             source_chunk_id=row.get("source_chunk_id"),
             status="pending_review" if pending_review else "approved",
+            source_run_id=source_run_id,
         ))
         count += 1
     return count

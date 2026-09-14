@@ -19,6 +19,7 @@ from app.core.security import get_current_user
 from app.main import app
 from app.models.analytics import AuditLog, QARecord
 from app.models.approval import ApprovalRequest
+from app.models.chat import ChatSession
 from app.models.knowledge import (
     DocumentAccessToken,
     KnowledgeBase,
@@ -258,6 +259,142 @@ async def test_get_question_lineage_fallback_for_legacy_record(test_db):
     assert lineage is not None
     assert lineage["hits"][0]["chunk_id"] == "chunk-a"
     assert lineage["generated"]["status"] == "success"
+
+
+# ==================== 2.1 证据链泛化：database 证据 ====================
+
+def test_build_source_chain_chunk_hits_have_evidence_type():
+    """证据链泛化：文档命中命中项补 evidence_type=chunk"""
+    chain = build_source_chain(
+        question="Q", session_id=SESSION_ID, sources=_sample_sources(),
+        chain_trace=_sample_chain_trace(),
+    )
+    assert all(h["evidence_type"] == "chunk" for h in chain["hits"])
+
+
+def test_build_source_chain_includes_database_evidence():
+    """证据链泛化：database 证据并入 hits（透传数据字段，不回退文档字段）"""
+    db_ev = {
+        "evidence_id": "ev_db_1",
+        "evidence_type": "database",
+        "data_source_id": "ds-1",
+        "data_source_name": "生产台账",
+        "schema_table": "public.work_orders",
+        "sql": "SELECT id FROM public.work_orders",
+        "columns": ["id"],
+        "row_count": 137,
+        "rows_sample": [{"id": 1}],
+        "executed_at": "2026-09-10T10:00:00Z",
+    }
+    chain = build_source_chain(
+        question="Q", session_id=SESSION_ID, sources=_sample_sources(),
+        chain_trace=None, database_evidence=db_ev,
+    )
+    db_hit = [h for h in chain["hits"] if h["evidence_type"] == "database"]
+    assert len(db_hit) == 1
+    hit = db_hit[0]
+    assert hit["data_source_name"] == "生产台账"
+    assert hit["schema_table"] == "public.work_orders"
+    assert hit["sql"].startswith("SELECT id")
+    assert hit["row_count"] == 137
+    assert hit["rows_sample"] == [{"id": 1}]
+    assert "status" not in hit  # success 证据不写 status
+
+
+def test_build_source_chain_database_failed():
+    """证据链泛化：失败的 database 证据带 status/status=reason"""
+    db_ev = {
+        "evidence_type": "database",
+        "data_source_name": "台账", "schema_table": "public.work_orders",
+        "sql": "SELECT * FROM public.work_orders", "columns": [],
+        "row_count": 0, "rows_sample": [],
+        "status": "failed", "reason": "ds_exec_failed",
+    }
+    chain = build_source_chain(
+        question="Q", session_id=SESSION_ID, sources=[],
+        chain_trace=None, database_evidence=db_ev,
+    )
+    db_hit = [h for h in chain["hits"] if h["evidence_type"] == "database"][0]
+    assert db_hit["status"] == "failed"
+    assert db_hit["reason"] == "ds_exec_failed"
+
+
+@pytest.mark.integration
+async def test_get_question_lineage_fallback_reconstructs_from_recall(test_db):
+    """兜底：无 source_chain 时从 chain_trace.recall['database'] 重建数据库证据"""
+    test_db.add(Tenant(id=TENANT_ID, name="M10租户db1", code="m10_db1"))
+    test_db.add(User(id=USER_ID, tenant_id=TENANT_ID, username="m10_db_user1",
+                     display_name="DB用户1", role="user", status="active", hashed_password="x"))
+    data_recall_chain = {
+        "question": "本月工单数",
+        "route": "data",
+        "recall": [
+            {"source": "database", "data_source": "生产台账",
+             "schema_table": "public.work_orders", "sql": "SELECT count(*) FROM public.work_orders",
+             "row_count": 137, "rows_sample": [{"count": 137}], "status": "success"},
+        ],
+        "rerank": {"enabled": False, "count": 0, "status": "skipped"},
+        "generation": {"model": "gpt-4", "duration_ms": 500, "status": "success"},
+    }
+    test_db.add(QARecord(
+        tenant_id=TENANT_ID, user_id=USER_ID, user_name="DB用户1",
+        session_id=SESSION_ID, question="本月工单数", intent_route="data_query",
+        answer="137", hit_documents=[], hit_chunks=[], citations=[],
+        chain_trace=data_recall_chain, source_chain=None,
+    ))
+    await test_db.commit()
+
+    lineage = await get_question_lineage(
+        test_db, user_id=str(USER_ID), session_id=SESSION_ID, question="本月工单数"
+    )
+    assert lineage is not None
+    db_hit = [h for h in lineage["hits"] if h["evidence_type"] == "database"]
+    assert len(db_hit) == 1
+    assert db_hit[0]["data_source_name"] == "生产台账"
+    assert db_hit[0]["row_count"] == 137
+    assert db_hit[0]["rows_sample"] == [{"count": 137}]
+
+
+@pytest.mark.integration
+async def test_get_question_lineage_fallback_from_data_result(test_db):
+    """兜底第二层：无 recall database 时按 message_id 从 ChatMessage.data_result 重建"""
+    from app.models.chat import ChatMessage
+    test_db.add(Tenant(id=TENANT_ID, name="M10租户db2", code="m10_db2"))
+    test_db.add(User(id=USER_ID, tenant_id=TENANT_ID, username="m10_db_user2",
+                     display_name="DB用户2", role="user", status="active", hashed_password="x"))
+    sess = ChatSession(id=SESSION_ID, user_id=USER_ID, tenant_id=TENANT_ID, title="DB会话")
+    test_db.add(sess)
+    await test_db.commit()
+    msg = ChatMessage(
+        id=uuid.uuid4(), session_id=SESSION_ID, role="assistant", content="137",
+        sources=[], intent="data_query",
+        data_result={
+            "table": {"columns": ["count"], "rows": [{"count": 137}]},
+            "sql": "SELECT count(*) FROM public.work_orders",
+            "table_name": "public.work_orders",
+            "data_source": "生产台账",
+            "row_count": 137,
+        },
+    )
+    test_db.add(msg)
+    # 无 recall database、无 source_chain 的旧记录
+    test_db.add(QARecord(
+        tenant_id=TENANT_ID, user_id=USER_ID, user_name="DB用户2",
+        session_id=SESSION_ID, message_id=msg.id, question="本月工单数",
+        intent_route="data_query", answer="137", hit_documents=[], hit_chunks=[],
+        citations=[], chain_trace=None, source_chain=None,
+    ))
+    await test_db.commit()
+
+    lineage = await get_question_lineage(
+        test_db, user_id=str(USER_ID), session_id=SESSION_ID, question="本月工单数"
+    )
+    assert lineage is not None
+    db_hit = [h for h in lineage["hits"] if h["evidence_type"] == "database"]
+    assert len(db_hit) == 1
+    assert db_hit[0]["data_source_name"] == "生产台账"
+    assert db_hit[0]["sql"].startswith("SELECT count(*)")
+    assert db_hit[0]["rows_sample"] == [{"count": 137}]
 
 
 # ==================== 3. AD/通讯录成员同步 ====================

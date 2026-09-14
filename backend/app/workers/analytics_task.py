@@ -321,7 +321,10 @@ def generate_weekly_report_task(report_id: str):
                     ChatMessage.role == "assistant",
                     ChatMessage.created_at >= since,
                     ChatMessage.created_at < until,
-                    func.json_array_length(ChatMessage.sources) > 0,
+                    or_(  # 证据链泛化：数据库查询命中（data_result 非空）同样计入命中，避免纯数据路径误判未命中
+                        func.json_array_length(ChatMessage.sources) > 0,
+                        ChatMessage.data_result.isnot(None),
+                    ),
                 )
                 .scalar()
             ) or 0

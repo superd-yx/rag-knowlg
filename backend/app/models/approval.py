@@ -66,6 +66,8 @@ class ApprovalRequest(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
     # 流程完成时间（approved/rejected 终态时间，用于统计平均耗时/今日/本周已审）
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 催单次数（提交人对当前审批人的催办提醒次数）
+    remind_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
     # 当前处理人关系（与 submitter_id 的隐式关系区分开，需显式指定 foreign_keys）
     current_assignee: Mapped[Optional["User"]] = relationship(

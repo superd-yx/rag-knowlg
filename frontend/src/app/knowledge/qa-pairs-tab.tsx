@@ -1,9 +1,10 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { Card, Button, Input, Modal, Form, Select, Tag, Space, message, Upload, Popconfirm, Spin, Tooltip } from 'antd';
-import { PlusOutlined, SearchOutlined, ThunderboltOutlined, UploadOutlined, EditOutlined, DeleteOutlined, DownloadOutlined, CheckOutlined, CloseOutlined, ReloadOutlined } from '@ant-design/icons';
-import { knowledgeApi } from '@/services/api';
+import { Card, Button, Input, Modal, Form, Select, Tag, Space, message, Upload, Popconfirm, Spin, Tooltip, Alert } from 'antd';
+import { PlusOutlined, SearchOutlined, ThunderboltOutlined, UploadOutlined, EditOutlined, DeleteOutlined, DownloadOutlined, CloseOutlined, ReloadOutlined, ExportOutlined } from '@ant-design/icons';
+import { useRouter } from 'next/navigation';
+import { knowledgeApi, governanceApi } from '@/services/api';
 import type { QAPair, KnowledgeItem, KnowledgeBase, PipelineRun } from '@/types';
 
 const QA_TYPE_LABEL: Record<string, string> = { manual: '手动', auto: '自动', factual: '事实型', reasoning: '推理型', procedural: '流程型', graph_confirm: '图谱确认' };
@@ -11,8 +12,9 @@ const QA_STATUS_LABEL: Record<string, string> = { pending_review: '待审核', a
 const PIPELINE_STATUS_LABEL: Record<string, string> = { pending: '排队中', running: '执行中', success: '已完成', failed: '失败' };
 const PIPELINE_STEP_LABEL: Record<string, string> = { parse: '解析', clean: '清洗', extract: '抽取', generate_qa: 'QA生成', validate: '校验', build_graph: '图谱构建', done: '完成' };
 
-// 低置信判定阈值（quality_score < 阈值 → 需人工确认）
-const LOW_CONF_THRESHOLD = 0.7;
+// 低置信判定阈值默认值（挂载时以 governanceApi.getThresholds().low_confidence_threshold 覆盖；
+// 读取失败时降级为本值，并在界面提示，不静默）
+const LOW_CONF_THRESHOLD_FALLBACK = 0.7;
 
 const qualityColor = (score?: number | null) => {
   if (score == null) return '#8C8C8C';
@@ -60,6 +62,10 @@ export default function QAPairsTab() {
   const [generating, setGenerating] = useState(false);
   // 主从布局：右侧详情当前选中的问答对
   const [selectedQA, setSelectedQA] = useState<QAPair | null>(null);
+  // 低置信判定阈值：来源治理阈值配置（governanceApi.getThresholds），读取失败降级默认值并提示
+  const [lowConfThreshold, setLowConfThreshold] = useState<number>(LOW_CONF_THRESHOLD_FALLBACK);
+  const [thresholdWarning, setThresholdWarning] = useState('');
+  const router = useRouter();
 
   // 列表刷新后：若当前选中项已不在列表，则默认选中第一条
   useEffect(() => {
@@ -74,10 +80,32 @@ export default function QAPairsTab() {
     loadBases();
   }, []);
 
-  // 筛选条件变化时重新加载问答对
+  // 阈值来源统一为治理阈值配置：low_confidence_threshold（读取失败降级默认值并提示，不静默）
+  useEffect(() => {
+    let active = true;
+    governanceApi.getThresholds()
+      .then((res) => {
+        if (!active) return;
+        const v = res.data?.data?.values?.low_confidence_threshold;
+        if (typeof v === 'number') {
+          setLowConfThreshold(v);
+        } else {
+          setLowConfThreshold(LOW_CONF_THRESHOLD_FALLBACK);
+          setThresholdWarning(`阈值读取失败，已用默认值 ${LOW_CONF_THRESHOLD_FALLBACK}`);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setLowConfThreshold(LOW_CONF_THRESHOLD_FALLBACK);
+        setThresholdWarning(`阈值读取失败，已用默认值 ${LOW_CONF_THRESHOLD_FALLBACK}`);
+      });
+    return () => { active = false; };
+  }, []);
+
+  // 筛选条件变化时重新加载问答对（阈值解析后同步刷新，确保低置信过滤口径一致）
   useEffect(() => {
     loadQAPairs();
-  }, [selectedBaseId, selectedItemId, statusFilter, qaTypeFilter, lowConfidenceOnly, currentPage, pageSize]);
+  }, [selectedBaseId, selectedItemId, statusFilter, qaTypeFilter, lowConfidenceOnly, currentPage, pageSize, lowConfThreshold]);
 
   const loadQAPairs = async (searchKeyword?: string) => {
     setLoading(true);
@@ -86,7 +114,7 @@ export default function QAPairsTab() {
       // 低置信工作台：pending_review + 质量分 < 阈值，按置信度升序（最需人工确认的排前面）
       if (lowConfidenceOnly) {
         baseParams.status = 'pending_review';
-        baseParams.max_quality_score = LOW_CONF_THRESHOLD;
+        baseParams.max_quality_score = lowConfThreshold;
         baseParams.sort = 'quality_score_asc';
       }
       if (statusFilter) baseParams.status = statusFilter;
@@ -153,29 +181,10 @@ export default function QAPairsTab() {
     loadPipelineRuns();
   }, []);
 
-  // ==================== P1-06 确认 / 驳回（调用现有 QAPair API，确认后后端触发向量化） ====================
-  const handleApproveQA = async (qa: QAPair) => {
-    try {
-      await knowledgeApi.approveQAPair(qa.id);
-      message.success('已确认通过，将触发该问答对向量化');
-      setSelectedRowKeys((prev) => prev.filter((k) => k !== qa.id));
-      loadQAPairs(keyword);
-      loadPipelineRuns();
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '确认失败');
-    }
-  };
-
-  const handleRejectQA = async (qa: QAPair) => {
-    try {
-      await knowledgeApi.rejectQAPair(qa.id);
-      message.success('已驳回');
-      setSelectedRowKeys((prev) => prev.filter((k) => k !== qa.id));
-      loadQAPairs(keyword);
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '驳回失败');
-    }
-  };
+  // ==================== 本页签收敛为只读列表 ====================
+  // 确认 / 驳回等处置动作统一引导到治理域「加工确认」（/governance/processing-review），
+  // 避免同一处置在多处入口分散维护。
+  const goToGovernanceReview = () => router.push('/governance/processing-review');
 
   const handleCreateNewItem = async () => {
     try {
@@ -431,6 +440,19 @@ export default function QAPairsTab() {
 
   return (
     <div style={{ overscrollBehavior: 'contain' }}>
+      {/* 页签顶部：收敛为只读列表 + 快捷跳转，确认/驳回引导至治理域 */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+        <span style={{ fontSize: 'var(--text-base)', color: 'var(--text-secondary)' }}>
+          本页签为只读列表 + 快捷跳转；确认 / 驳回等处置动作请前往治理域的「加工确认」统一处理。
+        </span>
+        <Button type="primary" icon={<ExportOutlined />} onClick={() => router.push('/governance/processing-review')}>
+          前往治理确认
+        </Button>
+      </div>
+      {thresholdWarning && (
+        <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={thresholdWarning} />
+      )}
+
       {/* P1-06 知识加工流水线进度（PipelineRun 状态） */}
       <Card style={{ marginBottom: 16 }} size="small">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: pipelineRuns.length ? 8 : 0 }}>
@@ -486,7 +508,7 @@ export default function QAPairsTab() {
             type={lowConfidenceOnly ? 'primary' : 'default'}
             icon={<CloseOutlined />}
             onClick={() => { setLowConfidenceOnly(!lowConfidenceOnly); setCurrentPage(1); }}
-            title={`低置信度（quality_score < ${LOW_CONF_THRESHOLD}）且待审核`}
+            title={`低置信度（quality_score < ${lowConfThreshold}）且待审核`}
           >
             低置信度待确认
           </Button>
@@ -583,7 +605,7 @@ export default function QAPairsTab() {
                     <Tag style={{ marginInlineEnd: 0 }} color={qualityColor(qa.quality_score)} title="质量分/置信度">
                       置信度 {scoreText(qa.quality_score)}
                     </Tag>
-                    {(qa.qa_type === 'graph_confirm' || (qa.quality_score != null && qa.quality_score < LOW_CONF_THRESHOLD)) && (
+                    {(qa.qa_type === 'graph_confirm' || (qa.quality_score != null && qa.quality_score < lowConfThreshold)) && (
                       <Tag style={{ marginInlineEnd: 0, marginLeft: 'auto' }} color="#B91C1C">需确认</Tag>
                     )}
                   </div>
@@ -632,22 +654,22 @@ export default function QAPairsTab() {
                     <Tag style={{ marginInlineEnd: 0 }} color={qualityColor(selectedQA.quality_score)}>
                       {scoreText(selectedQA.quality_score)} / 1.0
                     </Tag>
-                    {selectedQA.quality_score != null && selectedQA.quality_score < LOW_CONF_THRESHOLD && (
-                      <Tag style={{ marginInlineEnd: 0 }} color="#B91C1C">低置信度，需人工确认</Tag>
+                    {selectedQA.quality_score != null && selectedQA.quality_score < lowConfThreshold && (
+                      <Tag style={{ marginInlineEnd: 0 }} color="#B91C1C">低置信度（&lt; {lowConfThreshold}），需人工确认</Tag>
                     )}
                     {selectedQA.qa_type === 'graph_confirm' && (
                       <Tag style={{ marginInlineEnd: 0 }} color="#B7791F">图谱确认项（确认后写入知识图谱）</Tag>
                     )}
                   </div>
                 </div>
-                <div style={{ marginTop: 'auto', display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                <div style={{ marginTop: 'auto', display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap', alignItems: 'center' }}>
                   {selectedQA.status === 'pending_review' && (
                     <>
-                      <Button type="primary" icon={<CheckOutlined />} onClick={() => handleApproveQA(selectedQA)}>
-                        确认通过
-                      </Button>
-                      <Button danger icon={<CloseOutlined />} onClick={() => handleRejectQA(selectedQA)}>
-                        驳回
+                      <span style={{ fontSize: 'var(--text-sm)', color: 'var(--text-tertiary)', marginRight: 'auto' }}>
+                        确认 / 驳回请前往治理域处理
+                      </span>
+                      <Button type="primary" icon={<ExportOutlined />} onClick={goToGovernanceReview}>
+                        前往治理确认
                       </Button>
                     </>
                   )}

@@ -24,6 +24,7 @@ celery_app = Celery(
         "app.workers.expiry_task",
         "app.workers.pipeline_tasks",
         "app.workers.governance_tasks",
+        "app.workers.doc_governance_tasks",
     ],
 )
 
@@ -89,6 +90,10 @@ celery_app.conf.update(
         "pipeline.publish": {"queue": "document"},
         "connector.sync": {"queue": "document"},
         "connector.schedule_check": {"queue": "analytics"},
+        # P1-13: 文档级质量评估 / 生命周期治理（Task 1.4 / 1.5）
+        "doc_quality.evaluate": {"queue": "document"},
+        "doc_lifecycle.sweep_review": {"queue": "analytics"},
+        "doc_lifecycle.sweep_expired": {"queue": "analytics"},
     },
     # celery-beat 定时任务（Asia/Shanghai 时区）
     beat_schedule={
@@ -185,6 +190,18 @@ celery_app.conf.update(
         "connector-schedule-check": {
             "task": "connector.schedule_check",
             "schedule": crontab(minute="*"),
+            "options": {"queue": "analytics"},
+        },
+        # === P1-13: 文档复核到期扫描（每日 06:00，避开 05:00 的 m8 任务） ===
+        "doc-lifecycle-sweep-review": {
+            "task": "doc_lifecycle.sweep_review",
+            "schedule": crontab(hour=6, minute=0),  # 每日 06:00
+            "options": {"queue": "analytics"},
+        },
+        # === P1-13: 文档过期流转扫描（每日 06:30，与复核扫描错峰） ===
+        "doc-lifecycle-sweep-expired": {
+            "task": "doc_lifecycle.sweep_expired",
+            "schedule": crontab(hour=6, minute=30),  # 每日 06:30
             "options": {"queue": "analytics"},
         },
     },

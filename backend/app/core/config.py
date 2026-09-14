@@ -253,7 +253,9 @@ class Settings(BaseSettings):
 
     # 文件上传
     MAX_UPLOAD_SIZE: int = 50 * 1024 * 1024  # 50MB
-    ALLOWED_EXTENSIONS: list = ["pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "txt", "csv", "png", "jpg", "jpeg"]
+    # md/json 与 txt/csv 一样按 UTF-8 纯文本解析（见 knowledge.parse_document_content），
+    # 前端多个上传入口的 accept 也允许选择 .md/.json；此处补齐避免「选得中但传不上」被静默拒绝
+    ALLOWED_EXTENSIONS: list = ["pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "txt", "csv", "md", "json", "png", "jpg", "jpeg"]
 
     # Ops Console（运维管控平台）
     # GitHub Actions API 集成（需 PAT with actions:read + actions:write scope）
@@ -301,8 +303,20 @@ class Settings(BaseSettings):
     GOVERNANCE_CONFIRM_TRIGGER_QA_EMBED: bool = True
     # 质量分低于该阈值视为低质量，publish 时自动进入审批复核
     GOVERNANCE_LOW_QUALITY_THRESHOLD: float = 0.6
+    # 治理工作台：高风险项（高密级/低置信/跨文档冲突）自动创建 ApprovalRequest 审批兜底
+    GOVERNANCE_RISK_FALLBACK_ENABLED: bool = True
+    # 加工流水线：步骤级自动重试次数与退避基数（秒，指数退避 base*2^(n-1)）
+    PIPELINE_STEP_MAX_RETRIES: int = 2
+    PIPELINE_STEP_RETRY_BACKOFF_SECONDS: int = 5
+    # 加工流水线：LLM 增强（关系抽取/冲突结论标注）——默认关闭的可配置开关
+    PIPELINE_LLM_RELATIONS_ENABLED: bool = False
+    PIPELINE_LLM_CONFLICT_ANNOTATION_ENABLED: bool = False
     # 连接器定时同步扫描间隔（分钟，Celery beat 触发）
     CONNECTOR_SCHEDULE_CHECK_MINUTES: int = 1
+    # P0-P3: 统一连接器能力抽象——凭证保险库主密钥（缺省回退 ENCRYPTION_KEY）
+    CONNECTOR_VAULT_KEY: str | None = None
+    # P3: 统一 Connector 管理入口开关（缺省关闭，不物理合并表）
+    CONNECTOR_UNIFIED_ENTRY_ENABLE: bool = False
 
     # ===== M8: 权限申请扩展 + 维护责任人 =====
     # owner 组成员默认具备该条目编辑权（False 时仅 kb_editor/kb_admin 可编辑）
