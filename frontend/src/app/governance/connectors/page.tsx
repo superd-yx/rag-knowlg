@@ -1,24 +1,25 @@
 'use client';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Button, Drawer, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tabs, Tooltip, message,
+  Button, Drawer, Form, Input, InputNumber, Modal, Popconfirm, Select, Space, Switch, Table, Tabs, message,
 } from 'antd';
 import {
-  ApiOutlined, CloudUploadOutlined, PlayCircleOutlined, PlusOutlined,
-  ReloadOutlined, ThunderboltOutlined, HistoryOutlined, ExperimentOutlined, ClusterOutlined, RedoOutlined,
+  ApiOutlined, CloudUploadOutlined, PlusOutlined,
+  ReloadOutlined, HistoryOutlined, ExperimentOutlined, ClusterOutlined,
 } from '@ant-design/icons';
+import { useRouter } from 'next/navigation';
 import { governanceApi, knowledgeApi } from '@/services/api';
 import type {
-  ConnectorCapability, ConnectorSample, ConnectorSyncRecord, GovernanceConnector, GovernancePipelineRun,
-  GovernanceRegistryItem, PipelineResumeResult,
+  ConnectorCapability, ConnectorSample, ConnectorSyncRecord, GovernanceConnector,
+  GovernanceRegistryItem,
 } from '@/types';
 import { fmtTime } from '@/lib/time';
 
 /**
- * 数据源接入页（治理工作台 Task 2.6.x）：
+ * 数据源接入页（治理工作台 Task 2.6.x / 信息架构重构 C2）：
  * - 连接器：GET/POST /governance/connectors、POST /test、PUT /schedule、POST /sync、GET /syncs
  * - 统一能力视图：GET /governance/registry（按 capability 分组，标注来源载体）
- * - 加工批次：POST /governance/pipelines、GET /governance/pipelines、GET /{run_id}、POST /{run_id}/resume
+ * - 加工批次已收敛至「加工流水线」页（/governance/pipeline?tab=runs），此处保留快捷入口
  */
 
 const CONNECTOR_TYPE_LABELS: Record<string, string> = {
@@ -59,24 +60,6 @@ const SYNC_STATUS_META: Record<string, { label: string; tone: string }> = {
   pending: { label: '排队中', tone: 'muted' },
 };
 
-const PIPELINE_STATUS_META: Record<string, { label: string; tone: string }> = {
-  pending: { label: '排队中', tone: 'muted' },
-  running: { label: '执行中', tone: 'running' },
-  success: { label: '已完成', tone: 'success' },
-  failed: { label: '失败', tone: 'failed' },
-  awaiting_review: { label: '待人工确认', tone: 'warning' },
-  publishing: { label: '发布中', tone: 'running' },
-};
-
-const PIPELINE_STEP_LABELS: Record<string, string> = {
-  parse: '解析', clean: '清洗', extract: '抽取', generate_qa: 'QA生成',
-  validate: '校验', build_graph: '图谱构建', done: '完成',
-};
-
-const STEP_STATE_CLASS: Record<string, string> = {
-  success: 'done', failed: 'failed', running: 'current', pending: 'pending', skipped: 'pending',
-};
-
 /** 敏感凭证探测：键名命中敏感词且值非 vault:// 引用（命中即提示将被后端自动加密，不阻断提交） */
 const SENSITIVE_KEY_RE = /(pass(word|wd)?|pwd|secret|token|api[_-]?key|access[_-]?key|credential|private[_-]?key|dsn|connection[_-]?string|conn[_-]?str|sasl_password)/i;
 const findPlaintextCredentialKeys = (config: Record<string, unknown>, prefix = ''): string[] => {
@@ -110,6 +93,7 @@ const StatusTag: React.FC<{ meta?: { label: string; tone: string }; fallback?: s
 );
 
 export default function ConnectorsPage() {
+  const router = useRouter();
   const [tab, setTab] = useState('connectors');
 
   // ===== 连接器 =====
@@ -148,17 +132,6 @@ export default function ConnectorsPage() {
   const [registryLoading, setRegistryLoading] = useState(false);
   const [registryError, setRegistryError] = useState<string | null>(null);
   const [registryCap, setRegistryCap] = useState<ConnectorCapability | undefined>(undefined);
-
-  // ===== 加工批次 =====
-  const [runs, setRuns] = useState<GovernancePipelineRun[]>([]);
-  const [runsLoading, setRunsLoading] = useState(false);
-  const [items, setItems] = useState<Array<{ id: string; title: string }>>([]);
-  const [createRunOpen, setCreateRunOpen] = useState(false);
-  const [creatingRun, setCreatingRun] = useState(false);
-  const [runForm] = Form.useForm();
-  const [resumingId, setResumingId] = useState<string | null>(null);
-  const [runDetails, setRunDetails] = useState<Record<string, GovernancePipelineRun>>({});
-  const [expandedKeys, setExpandedKeys] = useState<string[]>([]);
 
   // ==================== 加载 ====================
   const loadConnectors = useCallback(async () => {
@@ -206,31 +179,7 @@ export default function ConnectorsPage() {
     }
   }, []);
 
-  const loadRuns = useCallback(async () => {
-    setRunsLoading(true);
-    try {
-      const res = await governanceApi.listPipelineRuns({ page: 1, page_size: 20 });
-      setRuns(res.data?.data?.items || []);
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '加工批次列表加载失败');
-      setRuns([]);
-    } finally {
-      setRunsLoading(false);
-    }
-  }, []);
-
-  const loadItems = useCallback(async () => {
-    try {
-      const res = await knowledgeApi.listItems({ page_size: 100, status: 'approved' });
-      setItems(res.data?.data?.items || []);
-    } catch {
-      // 知识条目下拉为辅助输入，失败不阻塞页面
-      setItems([]);
-    }
-  }, []);
-
   useEffect(() => { loadConnectors(); }, [loadConnectors]);
-  useEffect(() => { loadItems(); }, [loadItems]);
   useEffect(() => { loadSamples(); }, [loadSamples]);
 
   // ==================== 注册连接器 ====================
@@ -385,94 +334,6 @@ export default function ConnectorsPage() {
     } finally {
       setSyncLoading(false);
     }
-  };
-
-  // ==================== 加工批次 ====================
-  const handleCreateRun = async () => {
-    let values: any;
-    try {
-      values = await runForm.validateFields();
-    } catch {
-      return;
-    }
-    setCreatingRun(true);
-    try {
-      const res = await governanceApi.createPipeline({
-        source_id: values.source_id,
-        source_type: values.source_type || 'document',
-      });
-      const data = res.data?.data;
-      message.success(`加工批次已创建，run_id=${data?.run_id || '-'}（状态 ${data?.status || 'pending'}）`);
-      setCreateRunOpen(false);
-      runForm.resetFields();
-      loadRuns();
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '加工批次创建失败');
-    } finally {
-      setCreatingRun(false);
-    }
-  };
-
-  const handleResume = async (run: GovernancePipelineRun) => {
-    setResumingId(run.run_id);
-    try {
-      const res = await governanceApi.resumePipeline(run.run_id);
-      const data: PipelineResumeResult | undefined = res.data?.data;
-      const msg: string = res.data?.message || '';
-      if (data?.status === 'success') {
-        message.info(msg || '批次已完成，无需续跑');
-      } else if (data?.status === 'awaiting_review' || data?.status === 'publishing') {
-        message.warning(msg || '批次处于待确认/发布阶段，不支持步骤续跑');
-      } else if (data?.resumed && data?.dispatched) {
-        message.success(msg || '已派发续跑任务');
-      } else {
-        message.info(msg || `未派发续跑（resumed=${data?.resumed} / dispatched=${data?.dispatched}）`);
-      }
-      loadRuns();
-      if (runDetails[run.run_id]) loadRunDetail(run.run_id);
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '续跑失败');
-    } finally {
-      setResumingId(null);
-    }
-  };
-
-  const loadRunDetail = useCallback(async (runId: string) => {
-    try {
-      const res = await governanceApi.getPipelineRun(runId);
-      setRunDetails((cur) => ({ ...cur, [runId]: res.data?.data }));
-    } catch (err: any) {
-      message.error(err.response?.data?.detail || '批次详情加载失败');
-    }
-  }, []);
-
-  const onExpand = (expanded: boolean, record: GovernancePipelineRun) => {
-    setExpandedKeys((cur) => (expanded ? [...cur, record.run_id] : cur.filter((k) => k !== record.run_id)));
-    if (expanded && !runDetails[record.run_id]) loadRunDetail(record.run_id);
-  };
-
-  const renderStepTrack = (detail?: GovernancePipelineRun) => {
-    const steps = detail?.steps || [];
-    if (!steps.length) {
-      return <div className="pagination-info">该批次暂无步骤明细（可能仍在排队或尚未落 CleanTask 记录）。</div>;
-    }
-    return (
-      <div className="step-track">
-        {steps.map((s, i) => {
-          const state = STEP_STATE_CLASS[s.status] || 'pending';
-          return (
-            <div key={`${s.task_type}-${i}`} className={`step-track-node ${state}`}>
-              <span className="step-dot">{state === 'done' ? '✓' : state === 'failed' ? '!' : i + 1}</span>
-              <span className="step-node-label">
-                {PIPELINE_STEP_LABELS[s.task_type] || s.task_type}
-                {s.duration_ms != null ? ` · ${s.duration_ms}ms` : ''}
-              </span>
-              {i < steps.length - 1 && <span className="step-connector" />}
-            </div>
-          );
-        })}
-      </div>
-    );
   };
 
   // ==================== 分组 ====================
@@ -654,97 +515,21 @@ export default function ConnectorsPage() {
     </div>
   );
 
-  const renderPipelineTab = () => (
-    <div className="config-stack">
-      <div className="card-toolbar">
-        <span className="page-subtitle">加工批次：触发一次加工 → 查看步骤明细 → 失败批次可从失败步骤续跑（保持同一 run_id）</span>
-        <Space>
-          <Button icon={<ReloadOutlined />} onClick={loadRuns} loading={runsLoading}>刷新</Button>
-          <Button type="primary" icon={<PlayCircleOutlined />} onClick={() => { runForm.resetFields(); runForm.setFieldsValue({ source_type: 'document' }); setCreateRunOpen(true); }}>
-            触发加工批次
-          </Button>
-        </Space>
-      </div>
-
-      <div className="section-card">
-        <div className="section-card-header">
-          <div className="section-card-title"><ThunderboltOutlined /> 加工批次列表</div>
-          <span className="page-subtitle">共 {runs.length} 条</span>
-        </div>
-        <div className="section-card-body">
-          <Table
-            rowKey="run_id"
-            loading={runsLoading}
-            dataSource={runs}
-            pagination={false}
-            size="small"
-            scroll={{ x: 'max-content' }}
-            expandable={{ expandedRowKeys: expandedKeys, onExpand: onExpand, expandedRowRender: (record: GovernancePipelineRun) => renderStepTrack(runDetails[record.run_id]) }}
-            locale={{ emptyText: <div className="empty-state-v2"><div className="empty-desc">暂无加工批次，点击右上「触发加工批次」创建</div></div> }}
-            columns={[
-              { title: 'Run ID', dataIndex: 'run_id', key: 'run_id', render: (v: string) => <span className="font-mono text-sm">{v}</span> },
-              { title: '来源', key: 'source', render: (_: any, row: GovernancePipelineRun) => <span>{row.source_title || row.source_id}</span> },
-              { title: '来源类型', dataIndex: 'source_type', key: 'source_type', width: 110, render: (v: string) => <span className="tag-pill default">{v || '-'}</span> },
-              {
-                title: '状态', dataIndex: 'status', key: 'status', width: 130,
-                render: (v: string) => <StatusTag meta={PIPELINE_STATUS_META[v]} fallback={v} />,
-              },
-              {
-                title: '步骤汇总', key: 'step_summary', width: 180,
-                render: (_: any, row: GovernancePipelineRun) => {
-                  const s = row.step_summary;
-                  if (!s) return <span className="muted">-</span>;
-                  return <span className="text-sm">成功 {s.success} · 失败 {s.failed} · 跳过 {s.skipped} · 待执行 {s.pending}</span>;
-                },
-              },
-              { title: '创建时间', dataIndex: 'created_at', key: 'created_at', width: 160, render: (v: string) => <span className="text-sm muted">{fmtTime(v, 'MM-DD HH:mm:ss')}</span> },
-              {
-                title: '操作', key: 'actions', width: 150,
-                render: (_: any, row: GovernancePipelineRun) => (
-                  <Tooltip
-                    title={
-                      row.status === 'success' ? '批次已完成，无需续跑'
-                        : row.status === 'awaiting_review' ? '批次处于待人工确认阶段，不支持步骤续跑'
-                          : row.status === 'publishing' ? '批次处于发布阶段，不支持步骤续跑'
-                            : row.status === 'failed' ? '从失败步骤续跑（保持同一 run_id）'
-                              : '批次进行中/排队中，续跑将按后端返回结果处理'
-                    }
-                  >
-                    <Button
-                      size="small"
-                      type={row.status === 'failed' ? 'primary' : 'default'}
-                      icon={<RedoOutlined />}
-                      loading={resumingId === row.run_id}
-                      onClick={() => handleResume(row)}
-                    >
-                      续跑
-                    </Button>
-                  </Tooltip>
-                ),
-              },
-            ]}
-          />
-        </div>
-      </div>
-    </div>
-  );
-
   return (
     <div>
       <div className="settings-page-header">
         <div>
           <h1 className="page-title">数据源接入</h1>
-          <div className="page-subtitle">连接器注册与调度 · 统一能力视图 · 加工批次与续跑（敏感凭证明文提交后自动加密存入凭证保险库，查询时脱敏回显）</div>
+          <div className="page-subtitle">连接器注册与调度 · 统一能力视图（敏感凭证明文提交后自动加密存入凭证保险库，查询时脱敏回显）</div>
         </div>
       </div>
 
       <Tabs
         activeKey={tab}
-        onChange={(k) => { setTab(k); if (k === 'registry') loadRegistry(registryCap); if (k === 'pipeline') loadRuns(); }}
+        onChange={(k) => { setTab(k); if (k === 'registry') loadRegistry(registryCap); }}
         items={[
           { key: 'connectors', label: '连接器', children: renderConnectorTab() },
           { key: 'registry', label: '统一能力视图', children: renderRegistryTab() },
-          { key: 'pipeline', label: '加工批次', children: renderPipelineTab() },
         ]}
       />
 
@@ -875,29 +660,6 @@ export default function ConnectorsPage() {
           />
         )}
       </Drawer>
-
-      {/* 触发加工批次 */}
-      <Modal title="触发加工批次" open={createRunOpen} onOk={handleCreateRun} confirmLoading={creatingRun} onCancel={() => setCreateRunOpen(false)} okText="触发" width={560}>
-        <Form form={runForm} layout="vertical">
-          <Form.Item label="知识条目 / 来源" name="source_id" rules={[{ required: true, message: '请选择知识条目' }]}>
-            <Select
-              showSearch
-              optionFilterProp="label"
-              placeholder="选择要加工的已审核知识条目"
-              options={items.map((i) => ({ label: i.title, value: i.id }))}
-              notFoundContent={items.length ? undefined : <span className="muted">暂无已审核知识条目</span>}
-            />
-          </Form.Item>
-          <Form.Item label="来源类型" name="source_type" initialValue="document">
-            <Select options={[
-              { label: '文件（document）', value: 'document' },
-              { label: '同步记录（sync）', value: 'sync' },
-              { label: '接口（api）', value: 'api' },
-            ]} />
-          </Form.Item>
-          <div className="info-panel">提交后立即返回 run_id，加工在后台异步执行；可在「加工批次」列表查看步骤明细并对失败批次续跑。</div>
-        </Form>
-      </Modal>
     </div>
   );
 }

@@ -31,9 +31,10 @@ from app.models.chat import ChatAttachment, ChatFeedback, ChatMessage, ChatSessi
 from app.models.knowledge import QueryCache
 from app.models.skill import Skill
 from app.models.user import User
+from app.rag.attr_normalizer import normalize_attribute
 from app.rag.embedding import embedding_manager
 from app.rag.generator import generator
-from app.rag.retriever import HybridRetriever
+from app.rag.retriever import HybridRetriever, detect_device_models, should_use_multi_query
 from app.rag.skill_engine import SkillProgressEvent, skill_engine
 # M10: 端到端血缘组装（QARecord.source_chain）
 from app.services.evidence import build_database_evidence
@@ -2175,7 +2176,8 @@ async def _execute_data_query_branch(
             for d in retrieved_docs[:settings.RAG_FINAL_TOP_K]:
                 sources_for_client.append({
                     "title": d.get("title") or "未知文档",
-                    "chunk_id": d.get("chunk_id"),
+                    # 同主链路：行级表格子切片的合成 chunk_id 归一化为父切片 UUID，避免非 UUID 流向 analytics
+                    "chunk_id": d.get("parent_chunk_id") or d.get("chunk_id"),
                     "content": (d.get("content") or "")[:500],
                     "chunk_index": d.get("chunk_index"),
                     "relevance_score": d.get("relevance_score", d.get("score", 0.0)),
@@ -3211,6 +3213,30 @@ async def send_message(
         await trace.record("query_rewrite", "skipped",
                            metadata={"reason": "first_turn_or_non_knowledge_qa"})
 
+    # ===== SubTask 12.1: 查询属性归一（设备规格 / 工艺参数）=====
+    # 只在"关键词检索 + 图谱实体抽取"所用的检索查询文本上追加属性同义扩展词，
+    # 严格遵守既有设计：embedding 仍由原 query 计算，归一结果不参与 embedding。
+    # 不改动 search_query 本身（下游 check_answer_grounding 仍按改写后的问题抽取实体）。
+    attr_info = normalize_attribute(search_query)
+    retrieval_query = search_query
+    if attr_info["attribute"]:
+        logger.info(
+            f"[12.1] 属性归一: attribute={attr_info['attribute']}, matched={attr_info['matched_terms']}"
+        )
+        expansion = " ".join(t for t in attr_info["expansion_terms"] if t not in search_query)
+        if expansion:
+            if query_embedding is None:
+                # retrieve() 在未传 embedding 时会用传入的 query 兜底计算 embedding；
+                # 若直接增强 query 会导致 embedding 基于增强文本计算，故先按原问题补算 embedding
+                # （与 retriever 内部兜底同量级的一次 embedding，不额外增加总耗时）
+                try:
+                    query_embedding = await embedding_manager.embed_query(data.content)
+                except Exception as e:
+                    logger.warning(f"[12.1] 属性归一增强跳过（embedding 计算失败）: {e}")
+            if query_embedding is not None:
+                retrieval_query = f"{search_query} {expansion}"
+                logger.info(f"[12.1] 检索查询追加属性扩展词: {expansion}")
+
     # RAG 检索：向量 + 关键词混合检索（RRF 融合）
     # 注：embedding 用原 query 计算（保持语义缓存一致性），改写仅影响关键词检索与图谱实体抽取
     # 有附件时（直接上传或引用继承）跳过 RAG 检索：
@@ -3236,7 +3262,20 @@ async def send_message(
                            metadata={"reason": "attachment_scenario", "retrieved_count": 0})
     else:
         try:
-            retrieved_docs = await retriever_inst.retrieve(search_query, top_k=10, query_embedding=query_embedding, user_context=user_context)
+            # SubTask 12.2: 仅"含设备型号的短查询"在 RAG_ENABLE_MULTI_QUERY=true 时走 multi-query，
+            # 其余查询保持原检索路径不变（开关默认 false，默认行为与改动前完全一致）
+            if should_use_multi_query(retrieval_query):
+                # retrieve_multi_query 返回结构与 retrieve 一致（list[dict]），但无 top_k 形参
+                logger.info(
+                    f"[12.2] 命中 multi-query 门槛，设备型号={detect_device_models(retrieval_query)}"
+                )
+                retrieved_docs = await retriever_inst.retrieve_multi_query(
+                    retrieval_query, query_embedding=query_embedding, user_context=user_context,
+                )
+            else:
+                retrieved_docs = await retriever_inst.retrieve(
+                    retrieval_query, top_k=10, query_embedding=query_embedding, user_context=user_context,
+                )
             rag_status = "success" if retrieved_docs else "success"  # 召回为空不算失败
             # M7: RAG 检索埋点（retrieve，按 AUDIT_RETRIEVE_SAMPLE_RATE 采样；失败静默）
             try:
@@ -3430,10 +3469,17 @@ async def send_message(
             continue
         seen_content_keys.add(content_key)
         seen_title_chunk_keys.add(title_chunk_key)
+        # 归一化对外暴露的 chunk_id：行级表格子切片的 chunk_id 是合成 ID（{父UUID}#r{n}），
+        # 并非真实 UUID 主键，直接透出会让下游 analytics 的 uuid.UUID(chunk_id) 转换抛异常、
+        # 使"热门知识排行"退化为按 chunk 统计。对外统一暴露父切片 UUID（content 仍是该行文本），
+        # 并透传 source_type / parent_chunk_id 供前端与审计识别"行级来源"及排查。
+        # 注意：仅归一化此处对外字段，retriever 内部结果字典仍保留合成 ID 用于去重/幂等。
+        raw_chunk_id = d.get("chunk_id") or d.get("id")
+        parent_chunk_id = d.get("parent_chunk_id")
         sources.append(
             {
                 "title": title,
-                "chunk_id": d.get("chunk_id") or d.get("id"),
+                "chunk_id": parent_chunk_id or raw_chunk_id,
                 "content": content_str,
                 "chunk_index": chunk_idx,
                 "relevance_score": d.get("relevance_score", d.get("score", 0.0)),
@@ -3448,6 +3494,12 @@ async def send_message(
                 "item_id": d.get("item_id"),
                 "version": d.get("version"),
                 "classification": d.get("classification"),
+                # 来源元信息：注入 LLM prompt 时标注"来源文档/章节/切片类型"，
+                # 优先取检索结果顶层字段，缺失时回落 chunk_meta（retriever 已回查补齐）
+                "section_path": d.get("section_path") or (d.get("chunk_meta") or {}).get("section_path"),
+                "source_type": d.get("source_type") or (d.get("chunk_meta") or {}).get("source_type"),
+                # 行级命中时回指父切片 UUID（非行级命中为 None），便于排查与审计识别
+                "parent_chunk_id": parent_chunk_id,
             }
         )
     if dedup_removed > 0:
@@ -3552,10 +3604,14 @@ async def send_message(
         llm_failed = False
         llm_error = None
         # history_dicts 已在 intent_recognition 节点查询并构造（闭包复用）
+        # [Task 7] 本请求独立的 context 统计（局部 dict，由 generator 回填，
+        # 避免写到全局单例 generator 的实例属性上造成并发竞态）
+        ctx_stats: dict = {}
 
         try:
             async for token_chunk in generator.generate_stream(
-                query, sources, history_dicts, attachments=attachment_texts, intent=intent_label
+                query, sources, history_dicts, attachments=attachment_texts,
+                intent=intent_label, stats=ctx_stats,
             ):
                 if first_token_time is None:
                     first_token_time = time.time()
@@ -3757,6 +3813,19 @@ async def send_message(
         except Exception as e:
             logger.warning(f"埋点上报失败: {e}")
 
+        # [运行时] 答案来源一致性校验：数值是否可追溯到"与问题实体一致的切片"
+        # 仅透出到 SSE done 事件，不回溯已流式输出的正文，也不落库；
+        # 以检索用的 search_query 抽取问题实体，与 sources（实际送入生成的 context）比对。
+        grounding = None
+        grounding_warning = False
+        try:
+            grounding = generator.check_answer_grounding(full_response, search_query, sources)
+            grounding_warning = grounding.get("grounded") is False
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[grounding] 答案来源一致性校验失败（忽略，不影响正常回答）: {e}")
+            grounding = None
+            grounding_warning = False
+
         done_payload = {
             "message_id": assistant_msg_id,
             "sources": sources_for_client,
@@ -3766,6 +3835,11 @@ async def send_message(
             "rag_ms": rag_ms,
             # P0-03: 检索/推理链（前端"原文快照+推理链可视化"直接使用）
             "chain_trace": chain_trace,
+            # [运行时] 答案来源一致性校验结果（仅透出，不落库）
+            "grounding": grounding,
+            "grounding_warning": grounding_warning,
+            # [Task 7] context 注入统计（注入数/裁剪数/估算 token），空 dict 透出 None
+            "context_stats": ctx_stats or None,
         }
         yield f"event: done\ndata: {json.dumps(done_payload)}\n\n"
 

@@ -30,7 +30,7 @@ export default function QualityLineageCard({ itemId, title }: { itemId: string; 
     setForbidden(false);
     setError('');
     try {
-      const resp = await governanceApi.getLineage(itemId);
+      const resp = await governanceApi.getLineage({ asset_id: itemId });
       setData(resp.data?.data || null);
     } catch (err: any) {
       if (err.response?.status === 403 || err.response?.status === 401) {

@@ -1,6 +1,7 @@
 'use client';
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { Card, Row, Col, Spin, Tabs, DatePicker, Table, Empty, Tooltip, Button, Tag, Space, Typography, message, Skeleton, Modal, Switch, Drawer, Checkbox, Progress, Pagination, Alert } from 'antd';
 const { Text } = Typography;
 import {
@@ -14,6 +15,7 @@ import { useMetrics } from '@/hooks/useMetrics';
 import dayjs, { Dayjs } from 'dayjs';
 import { fmtTime, nowBeijing } from '@/lib/time';
 import CustomDashboardTab from '@/components/analytics/CustomDashboardTab';
+import DemoCenterTab from '@/components/analytics/DemoCenterTab';
 import { useAuthStore } from '@/stores';
 import { getMetric, isMetricVisible, canAccess } from '@/constants/metricsRegistry';
 
@@ -1769,7 +1771,9 @@ const UserAnalysisTab: React.FC<{ timeRange: TimeRange; refreshKey: number; manu
 };
 
 // ==================== 主页面 ====================
-export default function AnalyticsPage() {
+// 数据看板（运营中心 hub 内嵌 Tab）：既有的多维度分析看板整体迁为「数据看板」槽，
+// 保留全部深链 `?tab=knowledge|chat|quality|user|custom` 兼容（见 AnalyticsHub 外层 ?tab=demo）。
+function AnalyticsDashboard() {
   const authUser = useAuthStore((s) => s.user);
   // 非超管且无租户：后端 analytics 查询返回空集，给出明确提示而非"静默无数据"
   const noTenantScope = !!authUser && authUser.role !== 'super_admin' && !authUser.tenant_id;
@@ -2402,5 +2406,44 @@ export default function AnalyticsPage() {
         </Space>
       </Drawer>
     </div>
+  );
+}
+
+// ==================== 运营中心 hub ====================
+// 信息架构重构（C4.5）：/analytics 作为「运营中心」外层 hub，承载 数据看板 + 演示中心 两槽。
+// - 数据看板：既有 AnalyticsDashboard（多维度分析看板），其内部 `?tab=knowledge|chat|quality|user|custom` 深链保留；
+// - 演示中心：DemoCenterTab（自 /governance/demo-center 迁入），支持 `?tab=demo` 兼容旧深链，`&dtab=` 直达具体演示槽。
+const HUB_TAB_KEYS = ['dashboard', 'demo'] as const;
+type HubTabKey = typeof HUB_TAB_KEYS[number];
+
+export default function AnalyticsHubPage() {
+  const router = useRouter();
+
+  const [hubTab, setHubTab] = useState<HubTabKey>(() => {
+    if (typeof window !== 'undefined') {
+      const t = new URLSearchParams(window.location.search).get('tab');
+      if (t === 'demo') return 'demo';
+    }
+    return 'dashboard';
+  });
+
+  const handleHubChange = (key: string) => {
+    setHubTab(key as HubTabKey);
+    const params = new URLSearchParams(window.location.search);
+    if (key === 'demo') params.set('tab', 'demo');
+    else params.delete('tab');
+    router.replace(`/analytics${params.toString() ? '?' + params.toString() : ''}`);
+  };
+
+  return (
+    <Tabs
+      activeKey={hubTab}
+      onChange={handleHubChange}
+      tabBarStyle={{ marginBottom: 16 }}
+      items={[
+        { key: 'dashboard', label: '数据看板', children: <AnalyticsDashboard /> },
+        { key: 'demo', label: '演示中心', children: <DemoCenterTab /> },
+      ]}
+    />
   );
 }

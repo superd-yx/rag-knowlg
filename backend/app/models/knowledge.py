@@ -168,9 +168,29 @@ class QAPair(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     # 治理工作台：来源加工批次（PipelineRun.run_id），流水线产出 QA/图谱确认时回填
     source_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    # 治理整改 Task 5：QA 质量评估元数据（qa_quality 规则产出的分档/问题项）
+    extra_meta: Mapped[dict] = mapped_column(JSON, default=dict)
     # Phase D: 反向外键，关联到一条 ApprovalRequest（同一知识条目下多 QA 对合并为一条审批流）
     approval_request_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("approval_requests.id"), nullable=True
+    )
+    # ===== 治理整改 Task 9：QA 时效与生命周期 =====
+    # 生效时间/失效时间（UTC 可空），值域与 knowledge_items 一致：无 expire_at 视为长期有效。
+    # 有效期由 celery 任务（expire_qa_pairs）扫描：expire_at < now → lifecycle_stage=expired，
+    # 同时删除该 QA 对对应的向量切片（不再被召回）。续期（renew）后恢复并按需重新向量化。
+    effective_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    expire_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    # QA 复核周期（天，可空）与下次复核时间
+    review_interval_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    next_review_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    # 生命周期阶段，取值与 document_lifecycle 权威值一致：
+    # admission(准入) → processing(加工) → published(发布) → reviewing(复核) → expired(过期) → retired(淘汰)
+    lifecycle_stage: Mapped[str] = mapped_column(
+        String(20), default="admission", nullable=False, index=True
+    )
+    # 复核状态 none(未排期) / pending(待复核) / overdue(逾期) / done(已完成)
+    review_status: Mapped[str] = mapped_column(
+        String(20), default="none", nullable=False, index=True
     )
 
     knowledge_item: Mapped["KnowledgeItem"] = relationship(back_populates="qa_pairs")

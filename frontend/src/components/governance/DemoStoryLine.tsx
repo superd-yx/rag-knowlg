@@ -24,8 +24,8 @@ export interface DemoStoryStep {
  * 原 demo-cockpit / governance-demo / demo-center 三处 STORY_STEPS 已合并到此处。
  */
 export const STORY_STEPS: DemoStoryStep[] = [
-  { key: 'cockpit', label: '演示驾驶舱', desc: '全局运营态势一屏览', icon: <DashboardOutlined />, path: '/governance/demo-center?tab=cockpit' },
-  { key: 'pipeline', label: '治理链路', desc: '加工链路三视图可视化', icon: <ApartmentOutlined />, path: '/governance/demo-center?tab=pipeline' },
+  { key: 'cockpit', label: '演示驾驶舱', desc: '全局运营态势一屏览', icon: <DashboardOutlined />, path: '/analytics?tab=demo&dtab=cockpit' },
+  { key: 'pipeline', label: '治理链路', desc: '加工链路三视图可视化', icon: <ApartmentOutlined />, path: '/analytics?tab=demo&dtab=pipeline' },
   { key: 'sandbox', label: '权限沙盘', desc: '密级隔离对比演示', icon: <ExperimentOutlined />, path: '/governance/compliance-sandbox' },
   { key: 'livedata', label: '智能问数', desc: '自然语言问业务库 → 表格/图表', icon: <DatabaseOutlined />, path: '/governance/live-data' },
   { key: 'evidence', label: '证据链', desc: '检索/推理全链路追溯', icon: <FileSearchOutlined />, path: '/governance/evidence' },
@@ -85,7 +85,11 @@ export function DemoStoryLine({ activeKey }: { activeKey?: string }) {
       <Alert
         type="info"
         showIcon
-        style={{ marginTop: 'var(--space-3)' }}
+        style={{
+          marginTop: 'var(--space-3)',
+          background: 'rgb(232, 234, 240)',
+          borderColor: 'rgb(214, 218, 228)',
+        }}
         message="演示脚本建议（6 分钟）"
         description="① 演示驾驶舱展示运营态势（30s）→ ② 治理链路讲加工链路三视图与血缘（60s）→ ③ 权限沙盘用同一问题演示密级隔离（60s）→ ④ 智能问数直出表格/图表（60s）→ ⑤ 证据链展示检索/推理全链路（60s）→ ⑥ ROI 对比量化效益（60s）+ 互动问答（30s）。"
       />

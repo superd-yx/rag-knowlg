@@ -114,6 +114,48 @@ jobs:
           ANNOTATE_MISSING_LINES: true
           COVERAGE_PATH: backend
 
+  # RAG 评测门禁（Task 14/15）：离线 / replay 模式，确定性，不依赖 Milvus/ES/Neo4j/Ollama
+  rag-eval:
+    runs-on: ubuntu-latest
+    env:
+      # 门禁阈值（可在此或脚本命令行参数覆盖；脚本命令行 > 环境变量 > 内置默认值）
+      EVAL_MIN_HIT_RATE: '0.9'
+      EVAL_MIN_NUMERIC_MATCH_RATE: '0.9'
+      EVAL_MIN_SOURCE_ACCURACY: '0.8'
+      EVAL_MAX_FORBIDDEN_HITS: '0'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: backend/requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          pip install -r backend/requirements.txt
+          pip install -r backend/requirements-dev.txt
+
+      # 用已录制的检索/回答 fixture 计算指标；低于门禁阈值时脚本退出码非 0 → 本 job 失败
+      - name: Run RAG eval (offline replay)
+        working-directory: backend
+        run: |
+          python scripts/eval_accuracy.py \
+            --cases-file .ci/eval/dmu50_cases.jsonl \
+            --replay-file .ci/eval/dmu50_replay_pass.jsonl \
+            --out rag-eval-report.json
+
+      - name: Upload RAG eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rag-eval-report
+          path: backend/rag-eval-report.json
+          retention-days: 14
+
   frontend-test:
     runs-on: ubuntu-latest
 

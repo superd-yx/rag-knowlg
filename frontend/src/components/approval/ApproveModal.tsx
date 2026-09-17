@@ -4,6 +4,7 @@ import { Modal, Input, Steps, Spin, Table, Tag, Typography, Button, Divider, mes
 import { SwapOutlined } from '@ant-design/icons';
 import { ApprovalRequest, VersionDiff, QAPair, ApprovalRecordItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, KnowledgeClassification } from '@/types';
 import { useAuthStore } from '@/stores';
+import { useRouter } from 'next/navigation';
 import VersionDiffViewer from '@/components/knowledge/VersionDiffViewer';
 import dynamic from 'next/dynamic';
 // react-pdf 在 SSG 时会加载 canvas 原生模块导致构建失败，用 ssr:false 动态导入
@@ -137,6 +138,7 @@ export default function ApproveModal({
 }: ApproveModalProps) {
   // 当前登录用户（用于文件预览水印）
   const currentUser = useAuthStore((s) => s.user);
+  const router = useRouter();
   const watermarkContent = currentUser
     ? `${currentUser.display_name || currentUser.username}（${currentUser.employee_no || currentUser.username}）`
     : '';
@@ -312,6 +314,20 @@ export default function ApproveModal({
               return <Tag className={`history-status-tag ${meta.color}`} bordered={false}>{meta.text}</Tag>;
             })()}
           </div>
+        </div>
+      )}
+
+      {/* 驳回详情：引导跳转到该知识条目重新上传入口 */}
+      {readOnly && request?.status === 'rejected' && !isDocumentAccess && request?.knowledge_id && (
+        <div style={{ marginBottom: 16 }}>
+          <Button
+            type="primary"
+            onClick={() =>
+              router.push(`/knowledge?tab=${encodeURIComponent('知识条目')}&id=${encodeURIComponent(request.knowledge_id)}`)
+            }
+          >
+            前往该知识条目重新上传
+          </Button>
         </div>
       )}
 

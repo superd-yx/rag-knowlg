@@ -33,6 +33,7 @@ from app.models.knowledge import (
     KnowledgeBaseMember,
     KnowledgeGroupMember,
     KnowledgeItem,
+    QAPair,
 )
 from app.rag.es_client import delete_chunks_from_es
 from app.rag.milvus_client import delete_chunks_from_milvus
@@ -159,6 +160,86 @@ def expire_knowledge_items():
         f"[P0-02] 生命周期检查完成: 过期清理 {expired_count} 条, 生效补索引 {reembed_count} 条"
     )
     return {"expired_count": expired_count, "reembedded_count": reembed_count}
+
+
+# ==================== 治理整改 Task 9：QA 过期扫描 ====================
+
+@celery_app.task(name="expire_qa_pairs")
+def expire_qa_pairs():
+    """QA 对过期清理（治理整改 Task 9）
+
+    扫描 qa_pairs.expire_at < now 且 lifecycle_stage != 'expired' 的记录：
+    - 删除该 QA 对对应的向量切片（DocumentChunk，chunk_meta.source_type='qa' 且匹配 qa_id）
+      从 Milvus/ES 中删除（按所属知识条目密级路由），并删除该 QA 切片行 → 检索层不再召回；
+    - 置 lifecycle_stage='expired'（幂等：已 expired 跳过）；
+    - 写审计（action=qa_expired，含 before/after 快照）。
+    续期路径（PUT /qa-pairs/{qa_id}/renew）会把 expire_at 改回未来并清「向量已删」标记，
+    本任务下一次触发时因 expire_at 未过期不会重复执行；续期后需重新调用 embed_qa_pairs 恢复向量。
+    """
+    from sqlalchemy import select as sa_select
+
+    logger.info("[Task9] 开始 QA 对过期清理")
+    now = datetime.utcnow()
+    expired_count = 0
+
+    with sync_session_scope() as db:
+        qas = db.query(QAPair).filter(
+            QAPair.expire_at.isnot(None),
+            QAPair.expire_at < now,
+            QAPair.lifecycle_stage != "expired",
+        ).all()
+        for qa in qas:
+            try:
+                # 所属知识条目密级 → 向量删除路由
+                item = db.query(KnowledgeItem).filter(
+                    KnowledgeItem.id == qa.knowledge_id
+                ).first()
+                classification = (item.classification if item else None) or "internal"
+                # 删除该 QA 对对应切片（向量 + 行）
+                chunk_rows = db.query(DocumentChunk).filter(
+                    DocumentChunk.knowledge_id == qa.knowledge_id,
+                    DocumentChunk.chunk_meta.op("->>")("source_type") == "qa",
+                ).all()
+                qa_id_str = str(qa.id)
+                targets = [c for c in chunk_rows if (c.chunk_meta or {}).get("qa_id") == qa_id_str]
+                chunk_ids = [str(c.id) for c in targets]
+                if chunk_ids:
+                    secret_collection, secret_index = _secret_index_route(classification)
+                    delete_chunks_from_milvus(chunk_ids, collection=secret_collection)
+                    delete_chunks_from_es(chunk_ids, index=secret_index)
+                    for c in targets:
+                        db.delete(c)
+                # 审计：action=qa_expired，含 before/after 快照
+                kb = db.get(KnowledgeBase, item.kb_id) if item else None
+                before_val = {
+                    "status": qa.status,
+                    "lifecycle_stage": qa.lifecycle_stage,
+                    "expire_at": qa.expire_at.isoformat() if qa.expire_at else None,
+                    "chroma_chunks": len(chunk_ids),
+                }
+                db.add(AuditLog(
+                    user_id=None,
+                    tenant_id=kb.tenant_id if kb else None,
+                    action="qa_expired",
+                    resource_type="qa_pair",
+                    resource_id=qa.id,
+                    detail={
+                        "reason": "expire_at_passed",
+                        "expired_at": now.isoformat(),
+                        "knowledge_id": str(qa.knowledge_id),
+                        "chunk_count": len(chunk_ids),
+                    },
+                    before_value=before_val,
+                    after_value={**before_val, "lifecycle_stage": "expired", "expired_at": now.isoformat()},
+                ))
+                qa.lifecycle_stage = "expired"
+                expired_count += 1
+                logger.info(f"[Task9] QA 过期清理: qa={qa.id}, chunks={len(chunk_ids)}")
+            except Exception as e:
+                logger.error(f"[Task9] QA 过期清理失败 qa={qa.id}: {e}")
+
+    logger.info(f"[Task9] QA 过期清理完成: {expired_count} 条")
+    return {"expired_qa_count": expired_count}
 
 
 # ==================== M8：编辑授权到期回收 + 复核到期标记 ====================

@@ -5,6 +5,7 @@ import {
   Alert,
   Button,
   Checkbox,
+  DatePicker,
   Input,
   Modal,
   Popconfirm,
@@ -22,6 +23,7 @@ import {
   WarningOutlined,
 } from '@ant-design/icons';
 import { governanceApi, knowledgeApi } from '@/services/api';
+import dayjs from 'dayjs';
 import type {
   DocumentActionResponse,
   DocumentActionType,
@@ -172,6 +174,11 @@ export default function DocumentGovernancePage() {
   const [appliedKeyword, setAppliedKeyword] = useState('');
   const [bases, setBases] = useState<KnowledgeBase[]>([]);
 
+  // ===== 两级筛选：知识条目（Task7：选中知识库后加载该库条目） =====
+  const [itemId, setItemId] = useState('');
+  const [itemOptions, setItemOptions] = useState<Array<{ id: string; title: string; kb_name?: string }>>([]);
+  const [itemLoading, setItemLoading] = useState(false);
+
   // ===== 阈值（合格线 / 复核提醒，均取自后端，不硬编码） =====
   const [passThreshold, setPassThreshold] = useState<number | null>(null);
   const [remindDays, setRemindDays] = useState<number | null>(null);
@@ -196,6 +203,12 @@ export default function DocumentGovernancePage() {
   const [actionNote, setActionNote] = useState('');
   const [acting, setActing] = useState(false);
   const [actionResult, setActionResult] = useState<DocumentActionResponse | null>(null);
+  // 治理整改 Task 11：文档续期弹窗（单条目）
+  const [renewOpen, setRenewOpen] = useState(false);
+  const [renewTargetId, setRenewTargetId] = useState<string | null>(null);
+  const [renewExpireAt, setRenewExpireAt] = useState<dayjs.Dayjs | null>(null);
+  const [renewReason, setRenewReason] = useState('');
+  const [renewSaving, setRenewSaving] = useState(false);
 
   const handleApiError = useCallback((err: unknown, fallback: string) => {
     const info = describeError(err, fallback);
@@ -254,6 +267,27 @@ export default function DocumentGovernancePage() {
     }
   }, []);
 
+  // ===== 知识条目下拉（Task7：二级依赖知识库，选中 kbId 后加载该库条目） =====
+  const loadItemOptions = useCallback(async (kb: string) => {
+    if (!kb) { setItemOptions([]); return; }
+    setItemLoading(true);
+    try {
+      const res = await knowledgeApi.listItems({ kb_id: kb, page_size: 200 });
+      const data = res.data?.data as { items?: Array<{ id: string; title: string; kb_name?: string }> } | null;
+      setItemOptions(data?.items || []);
+    } catch {
+      setItemOptions([]);
+    } finally {
+      setItemLoading(false);
+    }
+  }, []);
+
+  // kbId 变化 → 重载该库条目并清空二级选择
+  useEffect(() => {
+    setItemId('');
+    loadItemOptions(kbId);
+  }, [kbId, loadItemOptions]);
+
   // ===== 列表 =====
   const loadList = useCallback(async () => {
     setListLoading(true);
@@ -266,6 +300,7 @@ export default function DocumentGovernancePage() {
         review_status: reviewStatus || undefined,
         grade: grade || undefined,
         kb_id: kbId || undefined,
+        item_id: itemId || undefined,
         only_failed: onlyFailed || undefined,
         keyword: appliedKeyword || undefined,
       });
@@ -288,7 +323,7 @@ export default function DocumentGovernancePage() {
     } finally {
       setListLoading(false);
     }
-  }, [page, pageSize, stage, reviewStatus, grade, kbId, onlyFailed, appliedKeyword]);
+  }, [page, pageSize, stage, reviewStatus, grade, kbId, itemId, onlyFailed, appliedKeyword]);
 
   // ===== 详情 =====
   const fetchDetail = useCallback(
@@ -347,13 +382,15 @@ export default function DocumentGovernancePage() {
     setGrade('');
     setOnlyFailed(false);
     setKbId('');
+    setItemId('');
+    setItemOptions([]);
     setKeyword('');
     setAppliedKeyword('');
     resetPage();
   };
 
   const filtersActive = Boolean(
-    stage || reviewStatus || grade || onlyFailed || kbId || appliedKeyword,
+    stage || reviewStatus || grade || onlyFailed || kbId || itemId || appliedKeyword,
   );
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -432,7 +469,33 @@ export default function DocumentGovernancePage() {
     }
   };
 
-  // 当前处置目标（详情操作区为单选；批量操作区为多选）
+  // 治理整改 Task 11：文档续期（单条目）
+  const openDocRenew = (ids: string[]) => {
+    if (readOnly || ids.length !== 1) return;
+    setRenewTargetId(ids[0]);
+    setRenewExpireAt(null);
+    setRenewReason('');
+    setRenewOpen(true);
+  };
+  const handleDocRenewSave = async () => {
+    if (!renewTargetId) return;
+    if (!renewExpireAt) { message.warning('请选择新的失效时间'); return; }
+    if (!renewReason.trim()) { message.warning('请填写续期原因'); return; }
+    setRenewSaving(true);
+    try {
+      await knowledgeApi.renewItem(renewTargetId, {
+        new_expire_at: renewExpireAt.toISOString(),
+        reason: renewReason.trim(),
+      });
+      message.success('文档续期成功');
+      setRenewOpen(false);
+      await Promise.all([loadList(), loadStats(), selectedId ? fetchDetail(selectedId) : Promise.resolve()]);
+    } catch (err) {
+      handleApiError(err, '续期失败');
+    } finally {
+      setRenewSaving(false);
+    }
+  };
   const detailActionIds = selectedId ? [selectedId] : [];
 
   const renderActionButtons = (ids: string[]) => {
@@ -475,6 +538,15 @@ export default function DocumentGovernancePage() {
             {DOCUMENT_ACTION_LABELS.archive}
           </Button>
         </Popconfirm>
+        {/* 治理整改 Task 11：续期（仅单条目标；续期走独立 /knowledge/items/{id}/renew） */}
+        <Button
+          size="small"
+          icon={<ReloadOutlined />}
+          disabled={readOnly || ids.length !== 1}
+          onClick={() => openDocRenew(ids)}
+        >
+          续期
+        </Button>
       </>
     );
   };
@@ -783,6 +855,23 @@ export default function DocumentGovernancePage() {
                 resetPage();
               }}
               options={bases.map((b) => ({ label: b.name, value: b.id }))}
+            />
+            {/* 两级筛选：知识条目（Task7：依赖知识库，选中后按 item_id 过滤文档） */}
+            <Select
+              placeholder="选择知识条目"
+              allowClear
+              loading={itemLoading}
+              disabled={!kbId}
+              optionFilterProp="label"
+              showSearch
+              style={{ width: 220 }}
+              value={itemId || undefined}
+              onChange={(v) => {
+                setItemId(v || '');
+                resetPage();
+              }}
+              options={itemOptions.map((it) => ({ label: it.title, value: it.id }))}
+              notFoundContent={!kbId ? '请先选择知识库' : itemOptions.length === 0 ? '该库暂无条目' : '未找到匹配条目'}
             />
             <div className="search-box">
               <SearchOutlined />
@@ -1205,6 +1294,45 @@ export default function DocumentGovernancePage() {
           onChange={(e) => setActionNote(e.target.value)}
           placeholder="填写处置原因 / 说明"
         />
+      </Modal>
+
+      {/* 治理整改 Task 11：文档续期弹窗 */}
+      <Modal
+        open={renewOpen}
+        title="文档续期"
+        onOk={handleDocRenewSave}
+        confirmLoading={renewSaving}
+        onCancel={() => setRenewOpen(false)}
+        okText="确认续期"
+        cancelText="取消"
+        width={520}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
+          <div>
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-tertiary)', marginBottom: 'var(--space-1)' }}>
+              新的失效时间
+            </div>
+            <DatePicker
+              showTime
+              style={{ width: '100%' }}
+              value={renewExpireAt}
+              onChange={(v) => setRenewExpireAt(v)}
+              disabledDate={(d) => d && d.isBefore(dayjs(), 'day')}
+            />
+          </div>
+          <div>
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-tertiary)', marginBottom: 'var(--space-1)' }}>
+              续期原因（必填，将计入审计留痕）
+            </div>
+            <Input.TextArea
+              rows={3}
+              value={renewReason}
+              maxLength={500}
+              onChange={(e) => setRenewReason(e.target.value)}
+              placeholder="填写续期原因"
+            />
+          </div>
+        </div>
       </Modal>
     </div>
   );

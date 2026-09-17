@@ -155,16 +155,23 @@ export default function DocumentLifecycleTrack({
     ? { color: tone === 'error' ? 'var(--status-error)' : 'var(--status-warning)' }
     : undefined;
 
+  // 已达成集合：发布（及其前置阶段）在条目已进入发布及之后阶段时视为已达成（done），
+  // 保证已发布文档的「发布」节点呈 绿底白勾 + 绿字，而非蓝色 current。
+  const publishedReached = ['published', 'reviewing', 'expired', 'retired'].includes(stage);
+  const isDoneFor = (s: string, i: number) =>
+    i < currentIndex || (s === 'published' && publishedReached);
+
   return (
     <div>
       <div className="step-track">
         {LIFECYCLE_STAGE_ORDER.map((s, i) => {
-          const isCurrent = i === currentIndex;
-          const cls = isCurrent ? 'current' : i < currentIndex ? 'done' : 'pending';
+          const done = isDoneFor(s, i);
+          const isCurrent = i === currentIndex && !done;
+          const cls = isCurrent ? 'current' : done ? 'done' : 'pending';
           return (
             <div key={s} className={`step-track-node ${cls}`}>
               <span className="step-dot" style={isCurrent && tone ? dotStyle : undefined}>
-                {i < currentIndex ? '✓' : ''}
+                {done || isCurrent ? '✓' : ''}
               </span>
               <span className="step-node-label" style={isCurrent && tone ? labelStyle : undefined}>
                 {LIFECYCLE_STAGE_LABELS[s]}

@@ -14,16 +14,68 @@ import math
 import re
 import time
 from datetime import datetime
+import uuid
 from typing import Any
 
 from app.core.classification import cls_ge
 from app.core.config import settings
 from app.core.logging import logger
+from app.rag.attr_normalizer import TABLE_ATTR_KEYWORDS
 from app.rag.reranker import reranker
+from app.rag.table_utils import parse_table_row_id, split_table_rows
 
 # 每个 chunk 估算每行字符数（用于动态计算文档位置行号）
 # 语义边界对齐后 chunk 长度不均，改为按 token_count / 32 动态估算
 _CHARS_PER_LINE = 32
+
+# 参数类问题的属性词：query 命中时对行级表格切片（source_type=table_row）在 RRF 融合中额外加权。
+# 单一事实源在 app.rag.attr_normalizer.TABLE_ATTR_KEYWORDS——与"属性归一"共用同一份词典，避免两套词表漂移。
+_TABLE_ATTR_KEYWORDS: tuple[str, ...] = TABLE_ATTR_KEYWORDS
+
+# [12.2] 设备型号串：字母段 + 数字段（可含空格/连字符分隔）
+# - 全大写字母段（可带分隔符）：DMU 50 / TNC 640 / SK40 / FANUC 0i / CK6140 / VMC850
+# - 字母紧贴数字（无分隔符，允许小写）：dmu50 / sk40
+# 前后用 alnum 否定环视锁定 token 边界，避免在更长的字母数字串（哈希/编号）中误匹配子串
+_DEVICE_MODEL_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?:"
+    r"[A-Z]{2,10}[-\s]?\d{1,5}[A-Za-z]?"
+    r"|"
+    r"[A-Za-z]{2,10}\d{1,5}"
+    r")"
+    r"(?![A-Za-z0-9])"
+)
+
+
+def detect_device_models(query: str) -> list[str]:
+    """[12.2] 从查询中识别"字母+数字"形态的设备型号串（去重，保持出现顺序）"""
+    if not query:
+        return []
+    seen: set[str] = set()
+    models: list[str] = []
+    for m in _DEVICE_MODEL_RE.finditer(query):
+        token = m.group(0).strip()
+        if token and token not in seen:
+            seen.add(token)
+            models.append(token)
+    return models
+
+
+def should_use_multi_query(query: str) -> bool:
+    """[12.2] 是否对该查询走 multi-query 检索（含总开关判定，唯一门控入口）
+
+    仅"含设备型号的短查询"在总开关开启时才走 multi-query：
+    - RAG_ENABLE_MULTI_QUERY=False（默认）时任何查询都不走，保证默认行为与改动前一致；
+    - RAG_MULTI_QUERY_MAX_QUERY_CHARS <= 0 表示不做长度限制（只要求含设备型号）。
+    """
+    if not settings.RAG_ENABLE_MULTI_QUERY:
+        return False
+    if not query or not detect_device_models(query):
+        return False
+    max_chars = settings.RAG_MULTI_QUERY_MAX_QUERY_CHARS
+    if max_chars > 0 and len(query) > max_chars:
+        return False
+    return True
 
 # M9: 脱敏披露正则（_build_masked_summary 用，纯函数无状态）
 # 身份证（17 数字 + 校验位）/ 手机号 / 邮箱 → 优先整体打码
@@ -547,6 +599,57 @@ class HybridRetriever:
             )
         return kept
 
+    async def _filter_expired_qa(self, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """治理整改 Task9：QA 时效过滤（DB 级即时兜底）
+
+        QA 对拥有独立的 expire_at（可能不同于所属知识条目）。对 QA 切片
+        （chunk_meta.source_type=='qa'），若其 qa_id 对应 QAPair 已过期则丢弃，
+        保证过期 QA 不再被召回（即便源头向量删除滞后）。
+        """
+        from sqlalchemy import select
+
+        from app.core.database import async_session_factory
+        from app.models.knowledge import QAPair
+
+        # 只关心 QA 切片
+        candidates = [
+            r for r in results
+            if (r.get("chunk_meta") or {}).get("source_type") == "qa"
+            and (r.get("chunk_meta") or {}).get("qa_id")
+        ]
+        if not candidates:
+            return results
+        now = datetime.utcnow()
+        qa_id_strs = {str((c.get("chunk_meta") or {}).get("qa_id")) for c in candidates}
+        expired_qa_ids: set[str] = set()
+        try:
+            async with async_session_factory() as session:
+                rows = await session.execute(
+                    select(QAPair.id).where(
+                        QAPair.id.in_([uuid.UUID(v) for v in qa_id_strs]),
+                        QAPair.expire_at.isnot(None),
+                        QAPair.expire_at < now,
+                    )
+                )
+                expired_qa_ids = {str(r[0]) for r in rows.all()}
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Task9 QA 时效过滤查询失败（跳过过滤）: {e}")
+            return results
+        if not expired_qa_ids:
+            return results
+        kept = [
+            r for r in results
+            if not (
+                (r.get("chunk_meta") or {}).get("source_type") == "qa"
+                and str((r.get("chunk_meta") or {}).get("qa_id")) in expired_qa_ids
+            )
+        ]
+        dropped = len(results) - len(kept)
+        if dropped > 0:
+            self.lifecycle_filtered_count += dropped
+            logger.info(f"Task9 QA 时效过滤：{dropped} 条过期 QA 切片被丢弃")
+        return kept
+
     def _build_chain_trace(self, query: str, rerank_count: int | None = None) -> dict[str, Any]:
         """P0-03: 从 last_trace 汇总构建推理链/检索链结构
 
@@ -791,6 +894,8 @@ class HybridRetriever:
         # P0-02: 生命周期过滤（DB 级即时兜底）：源头索引可能滞后，
         # 基于回查的 effective_at/expire_at 过滤已过期/未生效条目，保证 100% 不召回
         results = self._filter_by_lifecycle(results)
+        # Task9: QA 时效过滤（DB 级即时兜底，过期 QA 不再被召回）
+        results = await self._filter_expired_qa(results)
 
         # A4: enrichment 后按 KB 成员资格过滤 confidential/secret（P0-01 起源头已预过滤，此处兜底）
         if user_context:
@@ -802,8 +907,8 @@ class HybridRetriever:
         # P0-01: 源头拦截计数：非阻塞读取后台计数结果（已完成则覆盖后置兜底计数）
         self._consume_permission_count(permission_count_task)
 
-        # RRF 融合排序
-        merged = self._rrf_fusion(results)
+        # RRF 融合排序（query 透传用于参数类问题的行级表格切片加权）
+        merged = self._rrf_fusion(results, query=query)
 
         # [P2] 记录实体匹配的 chunk_id（Reranker 前），用于后续补回
         query_entities = self._extract_query_entities(query)
@@ -817,15 +922,25 @@ class HybridRetriever:
 
         # ===== 子步骤 4: Reranker 重排 =====
         rerank_count = 0  # P0-03: 重排后保留数（未执行/失败为 0），供检索链 rerank.count 使用
+        merged_all = merged  # Task 10: 保留完整候选引用，实体匹配补回逻辑仍在全量候选上工作
         if settings.RAG_ENABLE_RERANKER and len(merged) > 0:
             rr_start = time.time()
+            # Task 10: 限制送入重排的候选数量（RRF 融合后最多 25 条，全量重排显著增加 CPU 延迟）
+            rerank_candidates = merged_all
+            rerank_limit = settings.RAG_RERANK_CANDIDATE_LIMIT
+            if 0 < rerank_limit < len(merged_all):
+                rerank_candidates = merged_all[:rerank_limit]
+                logger.info(
+                    f"[P2] 重排候选截断: {len(merged_all)} → {len(rerank_candidates)} 条 "
+                    f"(RAG_RERANK_CANDIDATE_LIMIT={rerank_limit})"
+                )
             try:
-                reranked = await reranker.rerank(query, merged, top_k=settings.RAG_RERANK_TOP_K)
-                # [P2] 补回被 Reranker top_k 截断的实体匹配 chunk
+                reranked = await reranker.rerank(query, rerank_candidates, top_k=settings.RAG_RERANK_TOP_K)
+                # [P2] 补回被 Reranker top_k 截断的实体匹配 chunk（在完整候选 merged_all 上匹配）
                 if entity_matched_ids:
                     reranked_ids = {str(r.get("chunk_id") or r.get("id") or "") for r in reranked}
                     dropped_entity_hits = [
-                        r for r in merged
+                        r for r in merged_all
                         if str(r.get("chunk_id") or r.get("id") or "") in entity_matched_ids
                         and str(r.get("chunk_id") or r.get("id") or "") not in reranked_ids
                     ]
@@ -854,6 +969,35 @@ class HybridRetriever:
                 "duration_ms": None,
                 "error": None,
             }
+
+        # Task 9: 重排模型原始分阈值过滤（作用于 rerank_score，必须在归一化之前）
+        # RAG_RERANK_MIN_SCORE <= 0 时完全跳过，保证默认行为不变（便于灰度）
+        rerank_min_score = settings.RAG_RERANK_MIN_SCORE
+        if rerank_min_score > 0 and merged:
+            def _rerank_raw(r: dict[str, Any]) -> float | None:
+                v = r.get("rerank_score")
+                return float(v) if v is not None else None
+
+            before_rr_filter = len(merged)
+            # 无 rerank_score 的候选（重排被截断后补回的实体命中/重排未生效）不受重排阈值约束，予以保留
+            kept = [
+                r for r in merged
+                if (raw := _rerank_raw(r)) is None or raw >= rerank_min_score
+            ]
+            dropped_rr = before_rr_filter - len(kept)
+            if not kept:
+                # 兜底：全部低于阈值时保留原始分最高的一条，避免整条链路空转返回空结果
+                best = max(merged, key=lambda r: _rerank_raw(r) if _rerank_raw(r) is not None else float("-inf"))
+                kept = [best]
+                logger.warning(
+                    f"重排原始分阈值过滤：{before_rr_filter} 条全部低于 {rerank_min_score}，"
+                    f"兜底保留最高分 1 条（避免空结果）"
+                )
+            elif dropped_rr > 0:
+                logger.info(
+                    f"重排原始分阈值过滤：丢弃 {dropped_rr} 条低于 {rerank_min_score} 的结果"
+                )
+            merged = kept
 
         # 分数归一化
         merged = self._normalize_scores(merged)
@@ -975,12 +1119,16 @@ class HybridRetriever:
         核心逻辑：
         - 提取 query 中的关键实体（设备名/工艺名/标准名等）
         - 对每个 chunk 检查是否包含至少一个 query 实体（或其同义词）
+        - 命中实体的 chunk → 相关性分数乘以 1.15（纯乘法加权，最高截断到 1.0）
+          ⚠️ 不得强制提升到固定下限（如 0.75）：实体命中仅代表"关键词重合"，
+          低相关切片一旦被保底抬高，会绕过 RAG_MIN_RELEVANCE_SCORE 阈值过滤被"保送"进生成阶段
         - 不包含任何 query 实体的 chunk → 相关性分数乘以 0.4（大幅降权）
         - 例如："SMT贴片机维护" 的实体为 {smt, 贴片机, 表面贴装技术}
           CNC 维护文档不包含这些实体 → 被降权 → 不会排在前面
 
-        安全机制：如果 ALL 结果都不匹配实体（说明检索本身可能偏差或实体提取不足），
-        则不执行惩罚，保留原始检索结果供 LLM 参考，避免返回空结果。
+        可用性兜底：如果 ALL 结果都不匹配实体（说明实体抽取可能失败或检索整体偏差），
+        则跳过惩罚、返回原结果，避免全部被过滤为空；但此时 RAG_MIN_RELEVANCE_SCORE
+        的阈值拦截可能失效，故以 warning 级别记录，并在 trace 中标记跳过原因。
 
         仅当 query 有至少 1 个可区分实体时才执行过滤。
         """
@@ -1003,23 +1151,29 @@ class HybridRetriever:
             if has_entity:
                 matched_indices.add(i)
 
-        # 安全机制：如果没有任何结果匹配实体，不执行惩罚
+        # 可用性兜底：如果没有任何结果匹配实体，不执行惩罚
         # 避免检索偏差或实体提取不全导致所有结果被过滤为空
         if not matched_indices:
-            logger.info(
+            logger.warning(
                 f"[P2] 实体感知过滤: query 实体={query_entities}, "
-                f"0/{len(results)} 条匹配，跳过惩罚（避免空结果）"
+                f"0/{len(results)} 条匹配，实体抽取可能失败或检索整体偏差，已跳过实体惩罚，"
+                f"注意 RAG_MIN_RELEVANCE_SCORE 阈值拦截可能失效"
             )
+            self.last_trace["entity_penalty"] = {
+                "status": "skipped",
+                "reason": "no_entity_matched",
+                "entities": sorted(query_entities),
+            }
             return results
 
-        # 对匹配实体的结果加分（最低0.75确保通过阈值），对不匹配的结果降权（0.4倍）
+        # 对匹配实体的结果加权(纯乘法,最高截断1.0)对不匹配的结果降权(0.4倍)
         penalty_applied = 0
         boost_applied = 0
         for i, r in enumerate(results):
             if i in matched_indices:
-                # 实体匹配加分：最高1.15倍，且最低0.75（确保通过0.65阈值）
+                # 实体匹配加分：纯乘法加权，最高1.15倍并截断到1.0；不设固定下限，避免绕过阈值过滤
                 old_score = r.get("relevance_score", 0.5)
-                r["relevance_score"] = max(min(old_score * 1.15, 1.0), 0.75)
+                r["relevance_score"] = min(old_score * 1.15, 1.0)
                 r["_entity_matched"] = True
                 boost_applied += 1
             else:
@@ -1027,6 +1181,12 @@ class HybridRetriever:
                 r["relevance_score"] = old_score * 0.4
                 r["_entity_mismatch"] = True
                 penalty_applied += 1
+
+        self.last_trace["entity_penalty"] = {
+            "status": "success",
+            "matched": boost_applied,
+            "penalized": penalty_applied,
+        }
 
         if penalty_applied > 0 or boost_applied > 0:
             logger.info(
@@ -1220,8 +1380,8 @@ class HybridRetriever:
             }
             return []
 
-        # RRF 融合去重
-        merged = self._rrf_fusion(all_results)
+        # RRF 融合去重（query 透传用于参数类问题的行级表格切片加权）
+        merged = self._rrf_fusion(all_results, query=query)
         self.chain_trace = {
             "question": query,
             "route": "multi_query",
@@ -1318,10 +1478,16 @@ class HybridRetriever:
 
             # 1. 抽取实体
             entities = entity_extractor.extract(query)
-            if not entities:
-                return []
 
             entity_names = [e.name for e in entities]
+            # [13.3] 设备型号补充：图谱中的设备节点可能以「品牌+型号」命名（如「德马吉 DMU 50」，
+            # 由设备参数表结构化抽取写入），而 entity_extractor 按分词只切出型号前缀（"DMU"）。
+            # 这里在同一路 graph_search 内补充完整型号串做实体名匹配，不新增检索分支。
+            for model in detect_device_models(query):
+                if model not in entity_names:
+                    entity_names.append(model)
+            if not entity_names:
+                return []
 
             # 2. 查询 Neo4j
             results = await graph_client.search_by_entities(entity_names, top_k=top_k)
@@ -1364,18 +1530,28 @@ class HybridRetriever:
 
         # 分离两类：chunk_id（向量/关键词）和 knowledge_id（图谱）
         # P0-03: 结果缺少 version（知识项版本，前端/审计需要）也纳入回查
+        # 行级表格子切片的 chunk_id 是合成 ID（{父UUID}#r{n}），无对应 document_chunks
+        # 记录，需改为回查其父切片，再用行切分函数重建第 n 行文本
         chunk_ids_missing = []
         knowledge_ids_missing = []
+        table_row_requests: dict[str, tuple[str, int]] = {}
         for r in results:
             if r.get("content") is None or r.get("title") is None or r.get("version") is None:
-                if r.get("source") == "graph" and r.get("chunk_id") is not None:
-                    knowledge_ids_missing.append(r["chunk_id"])
-                elif r.get("chunk_id") is not None:
-                    chunk_ids_missing.append(r["chunk_id"])
+                cid = r.get("chunk_id")
+                if r.get("source") == "graph" and cid is not None:
+                    knowledge_ids_missing.append(cid)
+                elif cid is not None:
+                    parsed_row = parse_table_row_id(str(cid))
+                    if parsed_row is not None:
+                        table_row_requests[str(cid)] = parsed_row
+                        chunk_ids_missing.append(parsed_row[0])
+                    else:
+                        chunk_ids_missing.append(cid)
 
         if not chunk_ids_missing and not knowledge_ids_missing:
             return results
 
+        content_map: dict[str, dict[str, Any]] = {}
         try:
             import uuid
 
@@ -1399,7 +1575,6 @@ class HybridRetriever:
                             .join(KnowledgeItem, DocumentChunk.knowledge_id == KnowledgeItem.id)
                             .where(DocumentChunk.id.in_(uuid_ids))
                         )
-                        content_map: dict[str, dict[str, Any]] = {}
                         for chunk, item in rows.all():
                             content_map[str(chunk.id)] = {
                             "content": chunk.content,
@@ -1453,6 +1628,51 @@ class HybridRetriever:
                                 r["version"] = info.get("version")
                             if r.get("item_id") is None:
                                 r["item_id"] = info.get("item_id")
+
+            # 1.5 行级表格子切片：合成 ID（{父UUID}#r{n}）无对应 document_chunks 记录，
+            #     以父表格切片内容为准，用同一套行切分函数重建第 n 行文本（确定性）
+            if table_row_requests:
+                for r in results:
+                    cid = str(r.get("chunk_id")) if r.get("chunk_id") is not None else None
+                    parsed_row = table_row_requests.get(cid) if cid else None
+                    if parsed_row is None:
+                        continue
+                    parent_id, row_index = parsed_row
+                    info = content_map.get(parent_id)
+                    rows = split_table_rows(info.get("content") or "") if info else []
+                    if not info or row_index > len(rows):
+                        # 父切片缺失（条目已删除/重新解析）或行号越界（内容变短）→ 无法重建，丢弃
+                        r["_unresolved_table_row"] = True
+                        continue
+                    r["content"] = rows[row_index - 1]
+                    # 携带可区分信息：来源标注 + 父切片回指（供 RRF 行级加权与审计追溯）
+                    r["parent_chunk_id"] = parent_id
+                    r["source_type"] = "table_row"
+                    r["row_index"] = row_index
+                    if not r.get("title"):
+                        r["title"] = info.get("title")
+                    if r.get("chunk_index") is None:
+                        r["chunk_index"] = info.get("chunk_index")
+                    if r.get("token_count") is None:
+                        r["token_count"] = info.get("token_count")
+                    # chunk_meta 改写为行级标记（父切片 chunk_meta 保留原 source_type 不动）
+                    chunk_meta = dict(info.get("chunk_meta") or {})
+                    chunk_meta["source_type"] = "table_row"
+                    r["chunk_meta"] = chunk_meta
+                    if not r.get("classification"):
+                        r["classification"] = info.get("classification")
+                    if not r.get("knowledge_base_id"):
+                        r["knowledge_base_id"] = info.get("knowledge_base_id")
+                    if r.get("effective_at") is None:
+                        r["effective_at"] = info.get("effective_at")
+                    if r.get("expire_at") is None:
+                        r["expire_at"] = info.get("expire_at")
+                    if r.get("needs_review") is None:
+                        r["needs_review"] = info.get("needs_review")
+                    if r.get("version") is None:
+                        r["version"] = info.get("version")
+                    if r.get("item_id") is None:
+                        r["item_id"] = info.get("item_id")
 
             # 2. 回查 knowledge_id（图谱检索），取每个知识项的第一个 chunk
             if knowledge_ids_missing:
@@ -1535,9 +1755,10 @@ class HybridRetriever:
         except Exception as e:
             logger.warning(f"回查 content/title 失败: {e}")
 
-        return results
+        # 无法重建的行级表格子切片（父切片缺失/行号越界）剔除，避免空内容污染生成与引用
+        return [r for r in results if not r.pop("_unresolved_table_row", False)]
 
-    def _rrf_fusion(self, results: list[dict], k: int = 60) -> list[dict]:
+    def _rrf_fusion(self, results: list[dict], k: int = 60, query: str = "") -> list[dict]:
         """RRF (Reciprocal Rank Fusion) 融合排序
 
         Phase A 改动：不再原地改写 item["score"]，改为新增 rrf_score 字段，
@@ -1545,11 +1766,17 @@ class HybridRetriever:
 
         Phase B 改动：QA chunk（chunk_meta.source_type='qa'）在 RRF 融合中获得 boost 加权，
         因 QA 切片精度更高（精炼问答对），boost 系数由 RAG_QA_BOOST 配置（默认 1.3，1.0=关闭）。
+
+        表格行级加权：query 命中参数类属性词（_TABLE_ATTR_KEYWORDS）时，对行级表格切片
+        （source_type='table_row'）额外乘 RAG_TABLE_ROW_BOOST（默认 1.2，1.0=关闭）。
         """
         if not results:
             return []
 
         qa_boost = settings.RAG_QA_BOOST
+        table_row_boost = settings.RAG_TABLE_ROW_BOOST
+        # 仅当 query 命中参数类属性词时才对行级表格切片加权
+        query_has_table_attr = bool(query) and any(kw in query for kw in _TABLE_ATTR_KEYWORDS)
         scored = {}
         for rank, item in enumerate(results):
             doc_id = item.get("chunk_id") or item.get("id") or str(rank)
@@ -1557,10 +1784,15 @@ class HybridRetriever:
             if key not in scored:
                 # 浅拷贝避免污染上游
                 scored[key] = {"item": dict(item), "score": 0.0}
-            # QA chunk 加权：source_type='qa' 的 chunk 乘 boost 系数
+            # QA chunk / 行级表格 chunk 加权：按 source_type 乘 boost 系数（1.0=不加权）
             chunk_meta = item.get("chunk_meta") or {}
-            is_qa = chunk_meta.get("source_type") == "qa"
-            boost = qa_boost if is_qa else 1.0
+            source_type = chunk_meta.get("source_type") or item.get("source_type")
+            if source_type == "qa":
+                boost = qa_boost
+            elif source_type == "table_row" and query_has_table_attr:
+                boost = table_row_boost
+            else:
+                boost = 1.0
             scored[key]["score"] += boost / (k + rank + 1)
             scored[key]["item"]["rrf_score"] = scored[key]["score"]
 

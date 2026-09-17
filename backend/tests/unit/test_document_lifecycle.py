@@ -17,6 +17,7 @@ from sqlalchemy import select
 from app.services.document_lifecycle import (
     InvalidStageTransition,
     LIFECYCLE_STAGES,
+    advance_lifecycle_to,
     REVIEW_DUE,
     REVIEW_NONE,
     REVIEW_OK,
@@ -391,3 +392,49 @@ async def test_document_lifecycle_stats_normalizes_review(test_db):
     assert stats["review_overdue"] == 1
     # 归一无重复：三桶计数之和等于总数
     assert sum(stats["review_distribution"].values()) == stats["total"]
+
+
+# ==================== 多跳推进（advance_lifecycle_to） ====================
+
+def test_advance_lifecycle_to_multi_hop(monkeypatch):
+    """admission → processing → published 多跳推进，最终 published，transitioned=True"""
+    monkeypatch.setattr("app.services.document_lifecycle._write_lifecycle_audit",
+                        lambda *a, **k: None)
+    it = _item(lifecycle_stage=STAGE_ONBOARDING)
+    out = advance_lifecycle_to(it, STAGE_PUBLISHED)
+    assert out["transitioned"] is True
+    assert out["before"] == STAGE_ONBOARDING
+    assert out["after"] == STAGE_PUBLISHED
+    assert it.lifecycle_stage == STAGE_PUBLISHED
+
+
+def test_advance_lifecycle_to_idempotent(monkeypatch):
+    """幂等：已是 published 再推进 published → transitioned=False，阶段不变"""
+    monkeypatch.setattr("app.services.document_lifecycle._write_lifecycle_audit",
+                        lambda *a, **k: None)
+    it = _item(lifecycle_stage=STAGE_PUBLISHED)
+    out = advance_lifecycle_to(it, STAGE_PUBLISHED)
+    assert out["transitioned"] is False
+    assert out["before"] == out["after"] == STAGE_PUBLISHED
+    assert it.lifecycle_stage == STAGE_PUBLISHED
+
+
+def test_advance_lifecycle_to_invalid_path_no_raise(monkeypatch):
+    """非法目标（终态 retired 已无任何出边，无路径可达 published）：不抛出，transitioned=False"""
+    monkeypatch.setattr("app.services.document_lifecycle._write_lifecycle_audit",
+                        lambda *a, **k: None)
+    it = _item(lifecycle_stage=STAGE_ARCHIVED)
+    out = advance_lifecycle_to(it, STAGE_PUBLISHED)
+    assert out["transitioned"] is False
+    assert it.lifecycle_stage == STAGE_ARCHIVED
+
+
+def test_advance_lifecycle_to_unknown_target_no_raise(monkeypatch):
+    """未知目标阶段：不抛出，transitioned=False，阶段保持不变"""
+    monkeypatch.setattr("app.services.document_lifecycle._write_lifecycle_audit",
+                        lambda *a, **k: None)
+    it = _item(lifecycle_stage=STAGE_ONBOARDING)
+    out = advance_lifecycle_to(it, "nope")
+    assert out["transitioned"] is False
+    assert out["before"] == out["after"] == STAGE_ONBOARDING
+    assert it.lifecycle_stage == STAGE_ONBOARDING

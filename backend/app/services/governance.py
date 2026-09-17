@@ -224,6 +224,18 @@ def _chunk_text(item, text: str, db) -> list[str]:
         return [text]
 
 
+def _approval_required(classification: str, quality: float | None) -> bool:
+    """是否需走审批（高密级 confidential/secret 或低质量）——与 _ensure_approval 判定一致
+
+    治理整改：需审批的条目「审批通过后才向量化/发布」，故 publish 在审批未通过时
+    延迟派发向量化（由审批通过分支通过 embed_chunks_task 触发）。
+    """
+    from app.core.config import settings
+    if classification in ("confidential", "secret"):
+        return True
+    return quality is not None and quality < settings.GOVERNANCE_LOW_QUALITY_THRESHOLD
+
+
 def publish(asset_id, run_id: str | None = None, classification: str | None = None,
             effective_at=None, expire_at=None, quality: float | None = None,
             actor_id=None, source_id=None, source_type: str = "document",
@@ -283,12 +295,18 @@ def publish(asset_id, run_id: str | None = None, classification: str | None = No
         text, _ = _extract_item_content(item)
         chunks = _chunk_text(item, text, db) if text else []
         if chunks:
+            # 复用回滚路径（document_parser）的元数据推导：source_type / section_path /
+            # table_headers 等，保证治理链路与 P0 parse→embed 链路产出的切片元数据一致
+            from app.api.v1.knowledge import extract_chunk_meta
             db.query(DocumentChunk).filter(DocumentChunk.knowledge_id == item.id).delete()
             for idx, ct in enumerate(chunks):
+                chunk_meta = extract_chunk_meta(ct, idx, text)
+                # 保留治理发布来源标记（额外键，供消费方区分入库链路）
+                chunk_meta["source"] = "governance_publish"
                 db.add(DocumentChunk(
                     knowledge_id=item.id, chunk_index=idx, content=ct,
                     token_count=len(ct),
-                    chunk_meta={"source": "governance_publish"},
+                    chunk_meta=chunk_meta,
                 ))
         if text:
             item.content = text
@@ -315,6 +333,13 @@ def publish(asset_id, run_id: str | None = None, classification: str | None = No
             except Exception as e:
                 logger.warning("[governance.publish] 状态推进跳过 : {}", e)
 
+        # 阶段推进：发布完成 → published（防御性，失败仅 warning 不阻断发布）
+        try:
+            from app.services.document_lifecycle import advance_lifecycle_to, STAGE_PUBLISHED
+            advance_lifecycle_to(item, STAGE_PUBLISHED, actor_id=actor_uuid, db=db)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[governance.publish] 阶段置 published 失败（继续）: {}", e)
+
         final_meta = {
             "asset_id": str(item.id),
             "version": item.version,
@@ -324,9 +349,13 @@ def publish(asset_id, run_id: str | None = None, classification: str | None = No
             "content_hash": content_hash_v,
         }
 
+    # 治理整改（审批后发布）：需审批的条目在审批通过前不派发向量化，
+    # 由「审批通过」分支（approval._trigger_chunks_vectorization）触发 embed_chunks_task。
+    needs_approval = _approval_required(final_meta["classification"], quality)
+
     # ---- 4. 向量（异步） ----
     steps["embed"] = {"dispatched": False}
-    if dispatch:
+    if dispatch and not needs_approval:
         try:
             from app.workers.embedding_task import embed_chunks_task
             embed_chunks_task.delay(str(asset_uuid))
@@ -347,7 +376,8 @@ def publish(asset_id, run_id: str | None = None, classification: str | None = No
             steps["graph"]["error"] = str(e)
 
     # ---- 6. 审批（后审批：高密级/低质量自动提交） ----
-    approval = _ensure_approval(asset_uuid, final_meta["classification"], quality, actor_id)
+    approval = _ensure_approval(asset_uuid, final_meta["classification"], quality, actor_id,
+                                needs_approval=needs_approval)
     steps["approval"] = approval
 
     # ---- 7. 血缘 + 审计 ----
@@ -446,14 +476,20 @@ def _record_audit(asset_id, action: str, detail: dict | None = None, actor_id=No
         logger.warning("[governance] 审计落库失败 : {}", e)
 
 
-def _ensure_approval(asset_id, classification: str, quality: float | None, actor_id) -> dict:
-    """高密级（confidential/secret）或低质量（< GOVERNANCE_LOW_QUALITY_THRESHOLD）→ 自动提交审批"""
+def _ensure_approval(asset_id, classification: str, quality: float | None, actor_id,
+                     needs_approval: bool | None = None) -> dict:
+    """高密级（confidential/secret）或低质量（< GOVERNANCE_LOW_QUALITY_THRESHOLD）→ 自动提交审批
+
+    needs_approval 可显式传入（由 publish 已计算）；为空时据此再判一次（向后兼容）。
+    """
     from app.core.config import settings
     from app.models.approval import ApprovalRequest, ApprovalWorkflow
 
     low_quality = quality is not None and quality < settings.GOVERNANCE_LOW_QUALITY_THRESHOLD
     high_class = classification in ("confidential", "secret")
-    if not high_class and not low_quality:
+    if needs_approval is None:
+        needs_approval = bool(high_class or low_quality)
+    if not needs_approval:
         return {"submitted": False, "reason": "无需审批"}
     try:
         with sync_session_scope() as db:
@@ -507,32 +543,20 @@ def _ensure_approval(asset_id, classification: str, quality: float | None, actor
 
 # ==================== API 派发（异步入口） ====================
 
-async def dispatch_pipeline_publish(db, source_id, source_type: str = "document",
-                                    config: dict | None = None, classification: str | None = None,
-                                    effective_at=None, expire_at=None, actor_id=None) -> str:
-    """创建 PipelineRun 并触发 pipeline.publish 任务，返回 run_id
+# .delay() 首次失败后退避重试的等待时长（秒）；测试可临时置 0 加速
+DISPATCH_RETRY_DELAY = 1.0
 
-    供 knowledge.py 上传/建库入口（GOVERNANCE_ENABLE=true）使用。
+
+async def _dispatch_publish_task_with_retry(
+    source_id, source_type, config, run_id, classification, effective_at, expire_at, actor_id
+) -> str | None:
+    """触发 pipeline_publish_task.delay；首次失败退避重试一次。
+
+    成功返回 None；重试仍失败返回错误消息（非空即投递失败）。
     """
-    from app.models.pipeline import PipelineRun
-    run_id = f"pl-{uuid.uuid4().hex[:16]}"
-    db.add(PipelineRun(
-        run_id=run_id,
-        source_id=_to_uuid(source_id),
-        source_type=source_type,
-        status="pending",
-        total_steps=7,  # 6 流水线步骤 + publish
-    ))
-    await db.flush()
-    # 先提交再入队：Celery worker 是独立连接，若在调用方事务提交前消费该任务，
-    # 会出现「KnowledgeItem 不存在 / PipelineRun 不存在」→ 流水线失败且 run 永远停在
-    # pending、条目 content 永远为空（表现为审批预览无正文）。此处提交使 worker 可见。
-    try:
-        await db.commit()
-    except Exception as e:  # noqa: BLE001
-        logger.warning("[governance] 提交 PipelineRun 失败 run_id={} : {}", run_id, e)
-    try:
-        from app.workers.governance_tasks import pipeline_publish_task
+    from app.workers.governance_tasks import pipeline_publish_task
+
+    def _send():
         pipeline_publish_task.delay(
             str(source_id),
             source_type=source_type,
@@ -543,6 +567,160 @@ async def dispatch_pipeline_publish(db, source_id, source_type: str = "document"
             expire_at=expire_at.isoformat() if expire_at else None,
             actor_id=str(actor_id) if actor_id else None,
         )
-    except Exception as e:
-        logger.warning("[governance] 触发 pipeline.publish 失败 run_id={} : {}", run_id, e)
-    return run_id
+
+    try:
+        _send()
+        return None
+    except Exception as e:  # noqa: BLE001
+        first_err = e
+    # 首次失败：小退避后重发一次，仍失败才落错
+    try:
+        await asyncio.sleep(DISPATCH_RETRY_DELAY)
+        _send()
+        return None
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[governance] 触发 pipeline.publish 重试仍失败 run_id={} : {}", run_id, e)
+        return str(first_err) or str(e)
+
+
+def _mark_dispatch_failed(run_id: str, error: str) -> None:
+    """投递彻底失败：把停滞的 PipelineRun 置 failed 并回填 error（跳过状态机校验）。"""
+    try:
+        from app.workers.pipeline_tasks import set_run_status
+        set_run_status(run_id, "failed", force=True, error=str(error)[:2000], failed_at=datetime.utcnow())
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[governance] 置 run failed 失败 run_id={} : {}", run_id, e)
+
+
+def _write_dispatch_error_meta(item, error: str) -> None:
+    """给来源条目 extra_meta 写入投递失败标记 dispatch_error（JSON 结构）。"""
+    meta = dict(item.extra_meta or {})
+    meta["dispatch_error"] = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "error": str(error)[:500],
+    }
+    item.extra_meta = meta
+
+
+async def dispatch_pipeline_publish(db, source_id, source_type: str = "document",
+                                    config: dict | None = None, classification: str | None = None,
+                                    effective_at=None, expire_at=None, actor_id=None) -> dict:
+    """创建 PipelineRun 并触发 pipeline.publish 任务，返回 dict
+
+    返回: {"run_id": str, "status": "pending"|"failed", "error": str|None}
+    - 投递失败自动退避重试一次；仍失败 → run 置 failed + 来源条目 extra_meta['dispatch_error']
+      标记 + 返回 dict 携带 error（不再静默吞掉，杜绝「解析中卡住」）。
+
+    供 knowledge.py 上传/建库入口（GOVERNANCE_ENABLE=true）使用。
+    """
+    # 阶段推进：派发流水线 → 加工中（生命周期多跳推进，异常仅 warning）
+    item = None
+    try:
+        from app.models.knowledge import KnowledgeItem
+        from app.services.document_lifecycle import advance_lifecycle_to
+        kid_uuid = _to_uuid(source_id)
+        item = await db.get(KnowledgeItem, kid_uuid) if kid_uuid is not None else None
+        if item is not None:
+            advance_lifecycle_to(item, "processing", actor_id=actor_id, db=db)
+            await db.flush()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[governance] 派发阶段置 processing 失败（继续）: {}", e)
+
+    from app.models.pipeline import PipelineRun
+    from app.workers.pipeline_tasks import PIPELINE_TEMPLATES, resolve_pipeline_template
+    template_key = resolve_pipeline_template(source_type)
+    run_id = f"pl-{uuid.uuid4().hex[:16]}"
+    db.add(PipelineRun(
+        run_id=run_id,
+        source_id=_to_uuid(source_id),
+        source_type=source_type,
+        pipeline_template=template_key,
+        status="pending",
+        total_steps=len(PIPELINE_TEMPLATES[template_key]),  # 模板步骤（含 publish 派生节点）
+    ))
+    await db.flush()
+    # 先提交再入队：Celery worker 是独立连接，若在调用方事务提交前消费该任务，
+    # 会出现「KnowledgeItem 不存在 / PipelineRun 不存在」→ 流水线失败且 run 永远停在
+    # pending、条目 content 永远为空（表现为审批预览无正文）。此处提交使 worker 可见。
+    try:
+        await db.commit()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[governance] 提交 PipelineRun 失败 run_id={} : {}", run_id, e)
+
+    error = await _dispatch_publish_task_with_retry(
+        source_id, source_type, config, run_id, classification, effective_at, expire_at, actor_id
+    )
+    if error:
+        # 投递彻底失败：run 置 failed + 错误回填 + 来源条目标记 + 返回携带 error
+        _mark_dispatch_failed(run_id, error)
+        if item is not None:
+            try:
+                _write_dispatch_error_meta(item, error)
+                await db.merge(item)
+                try:
+                    await db.commit()
+                except Exception:  # noqa: BLE001
+                    pass
+            except Exception as e:  # noqa: BLE001
+                logger.warning("[governance] 回填 dispatch_error 标记失败 run_id={} : {}", run_id, e)
+        return {"run_id": run_id, "status": "failed", "error": error}
+    return {"run_id": run_id, "status": "pending", "error": None}
+
+
+async def force_re_dispatch(item_id, current_user=None, db=None, via_api=False) -> dict:
+    """对停滞（或需强制重派）的 KnowledgeItem 重新派发 pipeline.publish。
+
+    优先惰性复用 knowledge.py 的 _dispatch_governance_or_legacy（reprocess 派发逻辑），
+    避免循环依赖；无法复用或复用失败时回退为自包含重派（直接 .delay）。
+    返回其 dict 结构（{"mode","run_id","task_id", 可带 "error"}）。
+    """
+    from sqlalchemy import select
+    from app.models.knowledge import KnowledgeItem
+
+    async def _run(db_session) -> dict:
+        try:
+            item_result = await db_session.execute(
+                select(KnowledgeItem).where(KnowledgeItem.id == item_id)
+            )
+            item = item_result.scalar_one_or_none()
+        except Exception:  # noqa: BLE001
+            item = await db_session.get(KnowledgeItem, item_id)
+        if item is None:
+            return {"mode": "error", "run_id": None, "task_id": None, "error": "知识条目不存在"}
+        if not item.file_path:
+            return {"mode": "error", "run_id": None, "task_id": None, "error": "该条目无原文件路径，无法重新派发"}
+        ext = item.file_type or (item.file_path.rsplit(".", 1)[-1].lower() if "." in item.file_path else "")
+        actor_id = None
+        if current_user and isinstance(current_user, dict):
+            actor_id = str(current_user.get("user_id") or current_user.get("id") or "")
+        try:
+            from app.api.v1.knowledge import _dispatch_governance_or_legacy
+            return await _dispatch_governance_or_legacy(
+                db_session, item.id, item.file_path, ext,
+                classification=getattr(item, "classification", None),
+                actor_id=actor_id,
+            )
+        except Exception:  # noqa: BLE001
+            return await _dispatch_publish_self_contained(
+                db_session, item, ext, actor_id
+            )
+
+    if db is not None:
+        return await _run(db)
+    from app.workers.db import sync_session_scope
+    with sync_session_scope() as s:
+        return await _run(s)
+
+
+async def _dispatch_publish_self_contained(db, item, ext: str, actor_id: str | None) -> dict:
+    """回退自包含重派：复用 dispatch_pipeline_publish 的投递+重试+失败落错逻辑。"""
+    try:
+        return await dispatch_pipeline_publish(
+            db, item.id, source_type="document",
+            config={"rules_source": "db"},
+            classification=getattr(item, "classification", None),
+            actor_id=actor_id,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("[governance] 自包含重派失败 item_id={} : {}", item.id, e)
+        return {"mode": "error", "run_id": None, "task_id": None, "error": str(e)[:500]}

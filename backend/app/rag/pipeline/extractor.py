@@ -7,12 +7,23 @@
 3. 实体抽取复用 app.rag.entity_extractor（规则优先，CPU 跑），
    按命中特征给出置信度（含数值/出现在键值字段→更高，纯缩写→较低）
 4. 关系抽取：同步走规则（参数-取值模式），异步可选 LLM 三元组（复用 extract_relations）
+5. [13.1/13.2] 设备参数表结构化抽取：从表格切片抽 (设备, 参数项, 数值, 单位)，
+   产出实体/关系复用既有图谱构建链路落库（见 app.rag.device_spec_extractor）
 """
 import re
 
 from app.core.logging import logger
-from app.rag.entity_extractor import entity_extractor
+from app.rag.device_spec_extractor import (
+    device_name_aliases,
+    extract_device_spec_triples,
+)
+from app.rag.entity_extractor import ENTITY_DEVICE, entity_extractor
 from app.rag.pipeline.types import Entities, EntityMention, ParsedDoc, RelationTriple
+
+# [13.1] 设备参数表结构化抽取的置信度：规则明确（表头 + 行标签双命中），
+# 高于图谱直写阈值（默认 0.8），故经 build_graph_semi_auto 直写 Neo4j；
+# 若租户把阈值调高，则会自动落入既有人工确认队列（复用既有分流逻辑）
+DEVICE_SPEC_CONFIDENCE = 0.9
 
 # 键值对模式："字段名：值"（行首，字段名 2-20 字符）
 KV_PATTERN = re.compile(
@@ -135,8 +146,59 @@ def _rule_relations(content: str, entity_names: set[str]) -> list[RelationTriple
     return relations[:20]
 
 
+def _device_spec_entities_and_relations(
+    doc: ParsedDoc,
+) -> tuple[list[EntityMention], list[RelationTriple]]:
+    """[13.1/13.2] 从文档的「设备参数表」切片抽取 (设备, 参数项, 数值, 单位) → 实体 + 关系三元组
+
+    挂在既有 extract 环节上（不新增管线阶段），产出交给既有图谱构建链路落库：
+
+    - 关系：``subject=设备, predicate=参数项, object="数值 单位"``，经
+      ``build_graph_semi_auto`` → ``entity_extractor.write_relations_to_neo4j`` 落库；
+      写入用 ``MERGE``，同一文档重复构建不会产生重复三元组；
+    - 实体：设备名（type=device），经 ``graph_client.upsert_knowledge_item`` 建立
+      ``(Entity)-[:MENTIONS]->(KnowledgeItem)``，使 ``graph_search`` 的实体查询能命中该知识条目；
+      同时补「仅型号」别名（``德马吉 DMU 50`` → ``DMU 50``），因查询侧分词只切出型号前缀。
+
+    输入切片优先取 ``doc.chunks``（DocumentChunk.content），无切片时退化为 ``doc.content``；
+    非「设备参数表」切片或无法确定设备名时返回空（见 device_spec_extractor 的规则与跳过情形）。
+    """
+    chunks = doc.chunks or ([doc.content] if doc.content else [])
+    devices: list[str] = []
+    relations: list[RelationTriple] = []
+    seen_rel: set[tuple[str, str, str]] = set()
+    for device, param, value, unit in extract_device_spec_triples(chunks, item_title=doc.title):
+        obj = f"{value} {unit}".strip() if unit else value
+        key = (device, param, obj)
+        if key in seen_rel:
+            continue
+        seen_rel.add(key)
+        relations.append(RelationTriple(
+            subject=device,
+            predicate=param,
+            object=obj,
+            confidence=DEVICE_SPEC_CONFIDENCE,
+            context="device_spec",
+        ))
+        if device not in devices:
+            devices.append(device)
+
+    entities: list[EntityMention] = []
+    seen_name: set[str] = set()
+    for device in devices:
+        for name in device_name_aliases(device):
+            if name and name not in seen_name:
+                seen_name.add(name)
+                entities.append(EntityMention(
+                    name=name,
+                    type=ENTITY_DEVICE,
+                    confidence=DEVICE_SPEC_CONFIDENCE,
+                ))
+    return entities, relations
+
+
 def extract_entities(doc: ParsedDoc) -> Entities:
-    """同步结构化抽取：表格 + 键值对 + 规则实体/关系"""
+    """同步结构化抽取：表格 + 键值对 + 规则实体/关系 + 设备参数表结构化记录"""
     content = doc.content or "\n".join(doc.chunks or [])
     tables = _detect_tables(content)
     key_values = _extract_key_values(content)
@@ -146,6 +208,18 @@ def extract_entities(doc: ParsedDoc) -> Entities:
     entities = _rule_entities(f"{doc.title} {content[:3000]} {kv_text}")
     entity_names = {e.name for e in entities}
     relations = _rule_relations(content, entity_names)
+
+    # [13.1/13.2] 设备参数表 → 结构化 (设备, 参数项, 数值, 单位)，与规则抽取结果合并（去重）
+    spec_entities, spec_relations = _device_spec_entities_and_relations(doc)
+    if spec_entities:
+        known_entities = {e.name for e in entities}
+        entities.extend(e for e in spec_entities if e.name not in known_entities)
+    if spec_relations:
+        known_relations = {(r.subject, r.predicate, r.object) for r in relations}
+        relations.extend(
+            r for r in spec_relations
+            if (r.subject, r.predicate, r.object) not in known_relations
+        )
 
     return Entities(
         entities=entities,

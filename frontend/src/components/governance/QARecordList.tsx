@@ -1,10 +1,11 @@
 'use client';
 import React, { useCallback, useEffect, useState } from 'react';
-import { Card, Table, Input, Button, Space, Tag, Typography, Spin, Empty, Tooltip, DatePicker, Alert, message } from 'antd';
+import { Card, Table, Input, Button, Space, Tag, Typography, Spin, Empty, Tooltip, DatePicker, message } from 'antd';
 import { SearchOutlined, ReloadOutlined, FileSearchOutlined, PartitionOutlined, SafetyCertificateOutlined } from '@ant-design/icons';
 import type { ColumnsType } from 'antd/es/table';
 import dayjs from 'dayjs';
 import { analyticsApi } from '@/services/api';
+import GovernanceInfoBanner from '@/components/governance/GovernanceInfoBanner';
 import type { QARecord } from '@/types';
 import { fmtTime } from '@/lib/time';
 import QARecordDetailDrawer, { QA_INTENT_COLORS, renderQARetentionTag } from './QARecordDetailDrawer';
@@ -183,7 +184,8 @@ export default function QARecordList({
         {
           title: '问题',
           key: 'question',
-          width: 320,
+          width: 240,
+          ellipsis: true,
           render: (_: unknown, r: QARecord) => (
             <Text style={{ fontSize: 'var(--text-base)' }} ellipsis={{ tooltip: r.question }}>{r.question || '-'}</Text>
           ),
@@ -257,11 +259,9 @@ export default function QARecordList({
       </div>
 
       {scopeNotice && (
-        <Alert
-          type="info"
-          showIcon
-          icon={<SafetyCertificateOutlined />}
+        <GovernanceInfoBanner
           message={scopeNotice}
+          icon={<SafetyCertificateOutlined />}
           style={{ marginBottom: 'var(--space-3)' }}
         />
       )}
@@ -302,7 +302,7 @@ export default function QARecordList({
           columns={columns}
           dataSource={data}
           loading={loading}
-          scroll={{ x: 'max-content' }}
+          scroll={{ x: 860 }}
           onRow={(record) => {
             const clickable = !requireChainToOpen || hasChain(record);
             return {

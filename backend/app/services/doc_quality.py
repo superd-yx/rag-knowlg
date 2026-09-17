@@ -446,16 +446,14 @@ def compute_document_quality(
         _add("retrievability", "high", "无切片（未生成 DocumentChunk）", 1.0,
              location="document_chunks", rule="chunk_count")
     else:
-        no_emb = [
-            i for i, c in enumerate(chunk_list)
-            if not str(_attr(c, "embedding_id", "") or "").strip()
-        ]
-        if no_emb:
+        # 条目级判定：已向量化（is_vectorized）即视为可检索，不再逐切片按
+        # embedding_id 判空统计，消除 embedding_id 写入时序导致的误报。
+        from app.services.document_lifecycle import is_vectorized
+        if not is_vectorized(item):
             _add(
                 "retrievability", "medium",
-                f"{len(no_emb)} 个切片未向量化（embedding_id 为空）",
-                0.5, location="embedding_id", paragraph_index=no_emb[0],
-                rule="embedding_id",
+                "条目未向量化（未发布向量嵌入）",
+                0.5, location="item", rule="vectorized",
             )
         min_chunk_chars = int(rules.get("min_chunk_chars", 20))
         short = [

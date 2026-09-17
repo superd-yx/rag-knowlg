@@ -40,13 +40,17 @@ class ApprovalRequest(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     workflow_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("approval_workflows.id"), nullable=True)
-    knowledge_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("knowledge_items.id"), nullable=False)
+    # kb_deletion 类型请求无 knowledge_id（知识库级删除），使用 kb_id 定位知识库
+    knowledge_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, ForeignKey("knowledge_items.id"), nullable=True)
+    kb_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("knowledge_bases.id"), nullable=True
+    )
     submitter_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="pending")
     current_step: Mapped[int] = mapped_column(Integer, default=0)
     auto_check_result: Mapped[dict] = mapped_column(JSON, default=dict)
     # Phase D: 审批请求类型，区分"知识条目审批"与"QA 对批量审批"与"文档访问审批"
-    # knowledge_item | qa_pairs | qa_deletion | document_access | batch_upload | knowledge_deletion
+    # knowledge_item | qa_pairs | qa_deletion | document_access | batch_upload | knowledge_deletion | kb_deletion
     request_type: Mapped[str] = mapped_column(String(20), default="knowledge_item")
     # 批量上传分组：同一批上传的多个审批请求共享同一 batch_group
     batch_group: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)

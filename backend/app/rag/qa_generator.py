@@ -48,6 +48,7 @@ class QAGenerator:
 
         title = metadata.get("title", "")
         section = metadata.get("section", "")
+        chunk_id = metadata.get("chunk_id", "")
         qa_pairs: list[dict[str, Any]] = []
 
         # ===== 阶段 A（重构）：LLM 主路径生成 =====
@@ -67,12 +68,42 @@ class QAGenerator:
                 if len(qa_pairs) >= 6:
                     break
 
-        # ===== 阶段 C（重构）：语义去重 + 多维打分 =====
+        # ===== 阶段 C（重构）：语义去重 + faithfulness 硬门禁 + 多维打分 =====
         unique = self._semantic_dedup(qa_pairs, max_per_chunk=8)
+        kept: list[dict[str, Any]] = []
         for qa in unique:
-            qa["quality_score"] = self._score_enhanced(qa, chunk)
+            a = qa["answer"]
+            faith = self._faithfulness_score(a, chunk)
+            qa["faithfulness"] = round(faith, 4)
 
-        return unique
+            # 硬门禁：低忠实度直接丢弃（防幻觉）
+            if faith < 0.4:
+                logger.warning(
+                    f"[qa_gen] 低忠实度丢弃 chunk={chunk_id} "
+                    f"question={qa['question'][:40]} faithfulness={faith:.2f}"
+                )
+                continue
+
+            # 中度忠实度：压分 + 强制待确认
+            if faith < 0.7:
+                cur = float(qa.get("quality_score") or 0.3)
+                qa["quality_score"] = min(cur, 0.3)
+                qa["pending_review"] = True
+                qa["faithfulness_flag"] = "pending_review"
+            else:
+                qa["quality_score"] = self._score_enhanced(qa, chunk)
+
+            # 兜底来源标注：答案未带「依据：《」且以标题存在时确定性追加
+            if "依据：《" not in a and title:
+                suffix = f"（依据：《{title}》"
+                if section:
+                    suffix += f"，{section}"
+                suffix += "）"
+                qa["answer"] = a + suffix
+                qa["source_annotated"] = True
+            kept.append(qa)
+
+        return kept
 
     def _split_sentences(self, text: str) -> list:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -163,7 +194,11 @@ class QAGenerator:
    - 事实型：什么是XXX / XXX的参数是多少
    - 步骤型：如何操作XXX / XXX的具体步骤
    - 原因型：为什么需要XXX / XXX的目的是什么
-2. **答案要求**：基于文档内容，简洁完整，不能编造；答案需包含足够上下文，可独立理解
+2. **答案要求**（严禁幻觉，必须严格遵守）：
+   - 答案只能使用片段原文内容，**禁止引入外部知识、常识或经验进行补充**；
+   - 片段未提及的信息，答案须写明「文档中未提及」，**不得编造**；
+   - 答案中的数值、型号、参数、术语必须与原文**逐字一致**，不得改写或近似；
+   - 答案末尾必须标注来源，格式为 `（依据：《{title or "标题未标注"}》，{section or "章节未标注"}）`。
 3. **问题自然**：避免模板化句式，使用自然疑问句，用词贴近制造业从业者
 4. 如果文档片段内容不足，可以少生成，但至少保证质量
 
@@ -177,9 +212,9 @@ class QAGenerator:
 ## 输出示例
 ```json
 [
-  {{"question": "热处理工艺的淬火温度是多少度？", "answer": "根据文档，淬火温度为 850±10℃，保温时间不少于 30 分钟。", "qa_type": "factual"}},
-  {{"question": "如何进行设备的日常维护？", "answer": "日常维护包括：1) 检查润滑系统油位；2) 确认各紧固件无松动；3) 清理过滤网。", "qa_type": "procedural"}},
-  {{"question": "为什么需要定期更换液压油？", "answer": "定期更换液压油可以防止油液氧化变质导致系统堵塞和磨损，保证液压系统稳定运行。", "qa_type": "reasoning"}}
+  {{"question": "热处理工艺的淬火温度是多少度？", "answer": "根据文档，淬火温度为 850±10℃，保温时间不少于 30 分钟。（依据：《热处理工艺规范》，淬火工序）", "qa_type": "factual"}},
+  {{"question": "如何进行设备的日常维护？", "answer": "日常维护包括：1) 检查润滑系统油位；2) 确认各紧固件无松动；3) 清理过滤网。（依据：《设备维护手册》，日常维护）", "qa_type": "procedural"}},
+  {{"question": "为什么需要定期更换液压油？", "answer": "定期更换液压油可以防止油液氧化变质导致系统堵塞和磨损，保证液压系统稳定运行。（依据：《液压系统维护规程》，液压油管理）", "qa_type": "reasoning"}}
 ]
 ```
 
@@ -229,21 +264,70 @@ class QAGenerator:
 
     # ==================== 增强打分（含 faithfulness 检查） ====================
 
+    def _char_bigrams(self, text: str) -> set:
+        """提取文本的字符 bigram 集合（仅中英文/数字，去除标点空格与单字噪音）"""
+        merged = "".join(re.findall(r'[\u4e00-\u9fa5a-zA-Z0-9]+', text))
+        return {merged[i:i + 2] for i in range(len(merged) - 1)}
+
+    def _faithfulness_score(self, answer: str, chunk: str) -> float:
+        """忠实度评分（0~1）：数值覆盖 + 术语覆盖 + 字符重合三维加权
+
+        - 数值覆盖：答案中的数字必须 ⊆ 片段数字集合（答案无数值时跳过该子项给中性分）
+        - 术语覆盖：jieba posseg 抽取答案中 flag ∈ {m,q,n,nz,vn} 且 len>=2 的词，计算命中片段比例
+        - 字符重合：答案去停用词后的字符 bigram 与片段的重合率
+        加权：0.4 数值 + 0.3 术语 + 0.3 重合；无数值时数值权重折半分配给另两项。
+        """
+        # 1. 数值覆盖
+        nums_a = set(re.findall(r'\d+\.?\d*', answer))
+        nums_c = set(re.findall(r'\d+\.?\d*', chunk))
+        num_score = len(nums_a & nums_c) / len(nums_a) if nums_a else None
+
+        # 2. 术语覆盖（依赖 jieba，不可用时中立跳过）
+        term_score = None
+        if _JIEBA_AVAILABLE:
+            flags = ("m", "q", "n", "nz", "vn")
+            terms = [w.word for w in pseg.cut(answer) if w.flag in flags and len(w.word) >= 2]
+            if terms:
+                term_score = sum(1 for t in terms if t in chunk) / len(terms)
+
+        # 3. 字符重合（bigram 覆盖率）
+        bigrams_a = self._char_bigrams(answer)
+        bigrams_c = self._char_bigrams(chunk)
+        overlap_score = len(bigrams_a & bigrams_c) / len(bigrams_a) if bigrams_a else 0.0
+
+        num_w, term_w, overlap_w = 0.4, 0.3, 0.3
+        if num_score is None:
+            # 无数值：数值权重折半分配给另两项（等价于仅对有效项做归一）
+            denom = 0.0
+            total = 0.0
+            if term_score is not None:
+                total += term_score * (term_w + num_w / 2)
+                denom += term_w + num_w / 2
+            total += overlap_score * (overlap_w + num_w / 2)
+            denom += overlap_w + num_w / 2
+            return max(0.0, min(1.0, total / denom)) if denom else 0.5
+
+        total = num_score * num_w
+        denom = num_w
+        if term_score is not None:
+            total += term_score * term_w
+            denom += term_w
+        total += overlap_score * overlap_w
+        denom += overlap_w
+        return max(0.0, min(1.0, total / denom))
+
     def _score_enhanced(self, qa: dict, original_chunk: str) -> float:
-        """多维质量评分：基础分 + 答案支撑度 + 问题质量 + 信息密度 + 来源加权"""
+        """多维质量评分：faithfulness 为核心 + 问题质量 + 信息密度 + 来源加权"""
         source = qa.get("source", "rule")
         q = qa["question"]
         a = qa["answer"]
         score = 0.5  # 基础分
 
-        # 1. 答案可溯源性（faithfulness）：答案中的数字是否在原文中出现
-        numbers_in_answer = set(re.findall(r'\d+\.?\d*', a))
-        numbers_in_chunk = set(re.findall(r'\d+\.?\d*', original_chunk))
-        if numbers_in_answer:
-            coverage = len(numbers_in_answer & numbers_in_chunk) / len(numbers_in_answer)
-            score += coverage * 0.2  # 数值覆盖率，最高 0.2
-        else:
-            score += 0.05  # 无数值的答案给基础分
+        # 1. 忠实度（faithfulness）核心：0~0.35 权重 + 来源标注加分
+        faith = self._faithfulness_score(a, original_chunk)
+        score += faith * 0.35  # 忠实度，最高 0.35
+        if "依据：《" in a:
+            score += 0.05  # 答案含来源标注额外加分
 
         # 2. 问题质量
         has_question_word = any(kw in q for kw in ["什么", "如何", "为什么", "哪些", "哪个", "多少", "怎样", "是否"])

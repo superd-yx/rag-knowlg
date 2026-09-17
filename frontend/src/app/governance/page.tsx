@@ -5,28 +5,29 @@ import { Alert, Typography } from 'antd';
 import { useRouter } from 'next/navigation';
 import {
   AimOutlined, FileDoneOutlined, FileTextOutlined, ControlOutlined, ApiOutlined,
-  ApartmentOutlined, NodeIndexOutlined, FileProtectOutlined, RiseOutlined,
+  NodeIndexOutlined, FileProtectOutlined, RiseOutlined,
   PlayCircleOutlined, RightOutlined, ReloadOutlined, ClockCircleOutlined, AlertOutlined,
+  QuestionCircleOutlined, ApartmentOutlined,
 } from '@ant-design/icons';
 import { governanceApi } from '@/services/api';
 import type {
   ReviewQueueResponse, DocumentLifecycleStats, GovernanceMetricsResponse, GovernancePipelineRun,
 } from '@/types';
 import { fmtTime } from '@/lib/time';
+import LifecycleArchitectureDiagram from '@/components/governance/LifecycleArchitectureDiagram';
 
 const { Text } = Typography;
 
-/** 治理域快捷入口（与侧边栏「数据与治理」组一致，便于总览页下钻） */
+/** 治理域快捷入口（与侧边栏「数据治理」组对齐；治理总览为当前页故不重复，演示中心已迁运营中心） */
 const QUICK_ENTRIES: Array<{ path: string; name: string; desc: string; icon: React.ReactNode }> = [
-  { path: '/governance/processing-review', name: '加工确认', desc: '统一确认队列（QA/图谱/文档问题项）', icon: <FileDoneOutlined /> },
   { path: '/governance/documents', name: '文档治理', desc: '质量分档 · 生命周期 · 复核处置', icon: <FileTextOutlined /> },
+  { path: '/governance/qa', name: 'QA治理', desc: '问答对统计 · 筛选 · 详情与批量处置', icon: <FileDoneOutlined /> },
+  { path: '/governance/pipeline', name: '加工流水线', desc: '加工批次 · 加工确认 · 治理链路追踪', icon: <PlayCircleOutlined /> },
   { path: '/governance/rules', name: '质量与规则', desc: '清洗/去重/校验/质量阈值', icon: <ControlOutlined /> },
   { path: '/governance/connectors', name: '数据源接入', desc: '连接器与统一注册表', icon: <ApiOutlined /> },
-  { path: '/governance/graph-explore', name: '图谱探查', desc: '实体邻域 · 多跳路径 · 聚类', icon: <ApartmentOutlined /> },
-  { path: '/governance/lineage-trace', name: '血缘追溯', desc: '加工链路三视图与节点下钻', icon: <NodeIndexOutlined /> },
+  { path: '/governance/lineage-trace', name: '图谱与血缘', desc: '资产血缘与图谱探查双视图', icon: <NodeIndexOutlined /> },
   { path: '/governance/audit', name: '审计追溯', desc: '治理处置留痕与操作审计', icon: <FileProtectOutlined /> },
   { path: '/governance/effectiveness', name: '成效度量', desc: '8 项治理成效指标与目标对比', icon: <RiseOutlined /> },
-  { path: '/governance/demo-center', name: '演示中心', desc: '演示总览与行业演示动线', icon: <PlayCircleOutlined /> },
 ];
 
 /** 加工步骤中文标签（与 PipelineFlowDiagram STAGES 对齐） */
@@ -163,10 +164,22 @@ export default function GovernanceOverviewPage() {
               unit="项"
               hint={cardHint(
                 !!review,
-                `知识问答 ${reviewCounts.qa} · 图谱确认 ${reviewCounts.graph} · 文档问题 ${reviewCounts.docissue}`,
+                `图谱确认 ${reviewCounts.graph} · 文档问题 ${reviewCounts.docissue}（点击进入加工确认队列）`,
                 '确认队列数据暂不可用',
               )}
-              onClick={() => router.push('/governance/processing-review')}
+              onClick={() => router.push('/governance/pipeline?tab=review')}
+            />
+            <StatCard
+              icon={<QuestionCircleOutlined />}
+              label="QA待确认"
+              value={reviewCounts.qa}
+              unit="项"
+              hint={cardHint(
+                !!review,
+                '待审核问答对（点击进入 QA 治理）',
+                '确认队列数据暂不可用',
+              )}
+              onClick={() => router.push('/governance/qa')}
             />
             <StatCard
               icon={<AimOutlined />}
@@ -209,7 +222,7 @@ export default function GovernanceOverviewPage() {
           <div className="section-card" style={{ marginTop: 'var(--space-4)' }}>
             <div className="section-card-header">
               <div className="section-card-title">最近加工批次</div>
-              <button className="btn-text" type="button" onClick={() => router.push('/governance/lineage-trace')}>
+              <button className="btn-text" type="button" onClick={() => router.push('/governance/pipeline?tab=runs')}>
                 查看全部 <RightOutlined style={{ fontSize: 10 }} />
               </button>
             </div>
@@ -280,6 +293,9 @@ export default function GovernanceOverviewPage() {
             ))}
           </div>
         </aside>
+
+        {/* 数据全生命周期架构图（双泳道：知识文档线 + QA 线 + 治理贯穿） */}
+        <LifecycleArchitectureDiagram />
       </div>
     </div>
   );

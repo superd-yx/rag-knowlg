@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { Card, Row, Col, Spin, Space, Typography, Tag, Empty, Button, Select, Input, Timeline, message } from 'antd';
+import { Card, Row, Col, Spin, Space, Typography, Tag, Empty, Button, Select, Input, Timeline, message, Segmented } from 'antd';
 import { Pie, Column } from '@ant-design/charts';
 import {
   ApartmentOutlined, FundOutlined, SafetyCertificateOutlined, AimOutlined,
@@ -9,9 +9,9 @@ import {
 } from '@ant-design/icons';
 import { useRouter } from 'next/navigation';
 import { governanceApi } from '@/services/api';
-import type { GovernancePipelineRun, LineageData, QualityDashboard } from '@/types';
+import type { GovernancePipelineRun, LineageData, PipelineTemplate, QualityDashboard } from '@/types';
 import { fmtTime } from '@/lib/time';
-import PipelineFlowDiagram from './PipelineFlowDiagram';
+import PipelineFlowDiagram, { FALLBACK_TEMPLATES } from './PipelineFlowDiagram';
 import { DemoStoryLine } from './DemoStoryLine';
 import { useThemeTokens } from './useThemeTokens';
 
@@ -58,6 +58,20 @@ export default function DemoPipelineTab() {
   const [lineageLoading, setLineageLoading] = useState(false);
   const [assetKeyword, setAssetKeyword] = useState('');
 
+  // 信息架构重构 3.1：链路模板动态化（demo 按数据类型预览模板；有真实批次按实际步骤渲染）
+  const [templates, setTemplates] = useState<PipelineTemplate[]>(FALLBACK_TEMPLATES);
+  const [templateKey, setTemplateKey] = useState<string>('document');
+
+  const fetchTemplates = useCallback(async () => {
+    try {
+      const res = await governanceApi.getPipelineTemplates();
+      const list = res.data?.data?.templates;
+      if (Array.isArray(list) && list.length > 0) setTemplates(list);
+    } catch { /* 接口不可用 → 回退内置常量 */ }
+  }, []);
+
+  useEffect(() => { fetchTemplates(); }, [fetchTemplates]);
+
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
@@ -81,7 +95,7 @@ export default function DemoPipelineTab() {
   const fetchLineage = useCallback(async (assetId: string) => {
     setLineageLoading(true);
     try {
-      const resp = await governanceApi.getLineage(assetId);
+      const resp = await governanceApi.getLineage({ asset_id: assetId });
       setLineage(resp.data?.data || null);
     } catch (err: any) {
       message.error(err.response?.data?.detail || '加载血缘故事线失败');
@@ -112,6 +126,18 @@ export default function DemoPipelineTab() {
     批次: b.count,
     平均分: b.avg_quality_score != null ? Math.round(b.avg_quality_score * 100) : 0,
   }));
+
+  /** 当前数据类型对应的模板（前端唯一数据源，接口不可用回退内置常量） */
+  const selectedTemplate = templates.find((t) => t.key === templateKey) || FALLBACK_TEMPLATES.find((t) => t.key === templateKey) || null;
+
+  /** 有真实批次被选中 → 按该批次 source_type/实际步骤渲染（PipelineFlowDiagram 内部按 run.pipeline_template 推导） */
+  const previewTemplate = selectedRunId ? undefined : selectedTemplate;
+
+  const handleSelectRun = (v: string) => {
+    setSelectedRunId(v);
+    const hit = runs.find((r) => r.run_id === v);
+    if (hit) setTemplateKey(hit.pipeline_template || (hit.source_type === 'qa' || hit.source_type === 'qa_generate' ? 'qa_generate' : hit.source_type === 'qa_import' ? 'qa_import' : 'document'));
+  };
 
   return (
     <div>
@@ -151,28 +177,36 @@ export default function DemoPipelineTab() {
             </Col>
           </Row>
 
-          {/* 链路图 + 批次选择 */}
+          {/* 链路图 + 批次选择（按数据类型动态模板） */}
           <Card
             size="small"
             title={<Space><ApartmentOutlined />治理链路图（三视图共用 PipelineRun 数据）</Space>}
             style={{ marginTop: 16 }}
             extra={
-              <Space>
+              <Space wrap>
+                <Segmented
+                  size="small"
+                  value={templateKey}
+                  onChange={(v) => { setTemplateKey(String(v)); setSelectedRunId(null); }}
+                  options={templates.length ? templates.map((t) => ({ label: t.label, value: t.key })) : undefined}
+                />
                 <Select
-                  placeholder="选择批次"
-                  style={{ width: 260 }}
+                  placeholder="选择真实批次"
+                  style={{ width: 240 }}
                   value={selectedRunId ?? undefined}
-                  onChange={(v) => setSelectedRunId(v)}
+                  onChange={handleSelectRun}
                   options={runs.map((r) => ({ value: r.run_id, label: `${r.source_title || r.run_id}（${r.run_id.slice(0, 8)}）` }))}
                   showSearch
                   optionFilterProp="label"
                 />
-                <Button size="small" onClick={() => router.push('/governance/lineage-trace')}>进入运维视图 →</Button>
+                <Button size="small" onClick={() => router.push('/governance/pipeline?tab=trace')}>加工流水线 →</Button>
               </Space>
             }
           >
             {selectedRunId ? (
               <PipelineFlowDiagram runId={selectedRunId} filterMode="all" compact />
+            ) : previewTemplate ? (
+              <PipelineFlowDiagram template={previewTemplate} compact />
             ) : (
               <Empty description="暂无治理批次数据" />
             )}

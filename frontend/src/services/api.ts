@@ -134,6 +134,8 @@ export const knowledgeApi = {
   getBase: (id: string) => api.get(`/knowledge/bases/${id}`),
   updateBase: (id: string, data: any) => api.put(`/knowledge/bases/${id}`, data),
   deleteBase: (id: string) => api.delete(`/knowledge/bases/${id}`),
+  // 治理整改 Task 6：轻量部门下拉（免 user:manage 高权限，知识管理员可用）
+  listDepartments: () => api.get('/knowledge/departments'),
   uploadDocument: (kbId: string, file: File, classification?: string, lifecycle?: { effective_at?: string | null; expire_at?: string | null }, ownerGroupId?: string, changeReason?: string) => {
     const formData = new FormData();
     formData.append('file', file);
@@ -173,6 +175,11 @@ export const knowledgeApi = {
   createItem: (data: any) => api.post('/knowledge/items', data),
   getItem: (id: string) => api.get(`/knowledge/items/${id}`),
   updateItem: (id: string, data: any) => api.put(`/knowledge/items/${id}`, data),
+  // 治理整改 Task 11：文档/QA 续期（双线共用入参：new_expire_at + reason 必填）
+  renewItem: (id: string, data: { new_expire_at: string; reason: string; effective_at?: string | null; review_interval_days?: number | null }) =>
+    api.put(`/knowledge/items/${id}/renew`, data),
+  renewQAPair: (id: string, data: { new_expire_at: string; reason: string; effective_at?: string | null; review_interval_days?: number | null }) =>
+    api.put(`/knowledge/qa-pairs/${id}/renew`, data),
   deleteItem: (id: string) => api.delete(`/knowledge/items/${id}`),
   // B12: 驳回后重新上传文档
   reuploadItem: (itemId: string, file: File, classification?: string) => {
@@ -308,6 +315,9 @@ export const approvalApi = {
   getRecords: (requestId: string) => api.get(`/approval/${requestId}/records`),
   withdraw: (requestId: string, comment?: string) =>
     api.post(`/approval/${requestId}/withdraw`, { comment }),
+  // 重新提交被驳回的审批电子流（复用同一请求，重置回待审批）
+  resubmit: (requestId: string, comment?: string) =>
+    api.post(`/approval/${requestId}/resubmit`, { comment }),
   // 新增：统计
   getStats: () => api.get('/approval/stats'),
   // 新增：统计增强（月度总量+环比、通过率/驳回率、近 N 天趋势、类型分布）——对齐设计稿独立统计 Tab
@@ -564,10 +574,15 @@ export const governanceApi = {
   // 低置信度项（人工确认队列）
   getLowConfidence: (runId: string, params?: { qa_type?: string }) =>
     api.get(`/governance/jobs/${runId}/low-confidence`, { params }),
-  // 资产血缘链（源→版本→段落→质量分）
-  getLineage: (assetId: string) => api.get('/governance/lineage', { params: { asset_id: assetId } }),
+  // 资产血缘链（源→版本→段落→质量分）；支持 asset_id / run_id / title 三种查询键互斥
+  getLineage: (params: { asset_id?: string; run_id?: string; title?: string }) =>
+    api.get('/governance/lineage', { params }),
   // 质量分聚合看板
   getQuality: () => api.get('/governance/quality'),
+  // 链路模板定义（document / qa_generate / qa_import，前端唯一数据源）
+  getPipelineTemplates: () => api.get('/governance/pipeline-templates'),
+  // QA 治理统计（总数/待确认/低置信/已通过/来源分布）
+  getQaStats: () => api.get('/governance/qa/stats'),
   // 创建加工批次（预建 PipelineRun 并派发）
   createPipeline: (data: { source_id: string; source_type?: string; config?: Record<string, any> }) =>
     api.post('/governance/pipelines', data),
@@ -609,6 +624,8 @@ export const governanceApi = {
     review_status?: string;
     grade?: string;
     kb_id?: string;
+    item_id?: string;
+    item_keyword?: string;
     only_failed?: boolean;
     keyword?: string;
     page?: number;

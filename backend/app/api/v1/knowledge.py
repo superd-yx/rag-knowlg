@@ -57,6 +57,7 @@ from app.schemas import (
     QAPairCreate,
     QAPairResponse,
     QAPairUpdate,
+    RenewRequest,
     to_utc_iso,
 )
 
@@ -162,6 +163,31 @@ async def _check_kb_member(
         )
     )
     return member_result.scalar_one_or_none()
+
+
+def _write_delete_audit(
+    db: AsyncSession,
+    *,
+    user_id,
+    tenant_id,
+    action: str,
+    resource_type: str,
+    resource_id,
+    detail: dict | None = None,
+) -> None:
+    """删除/处置类操作审计（复用 AuditLog；写入失败静默，不阻塞业务）"""
+    try:
+        from app.models.analytics import AuditLog
+        db.add(AuditLog(
+            user_id=uuid.UUID(user_id),
+            tenant_id=tenant_id,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            detail=detail or {},
+        ))
+    except Exception as e:
+        logger.warning(f"[audit] {action} 审计写入失败（不阻塞）: {e}")
 
 
 async def _get_active_access_token(
@@ -621,6 +647,34 @@ async def _resolve_department_id(db: AsyncSession, value) -> uuid.UUID | None:
     return dept_id
 
 
+@router.get("/departments", response_model=ApiResponse)
+async def list_knowledge_departments(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """治理整改 Task 6：轻量部门列表（知识管理员下拉用，免 user:manage 高权限）
+
+    返回当前用户可用的部门（id/name/sort_order），供知识库「所属部门」下拉与筛选。
+    部门组织为全局共享（department 表无租户归属，见 admin.list_departments），
+    此处不依赖 `user:manage`/`tenant:user:manage` 权限，仅需登录即可。
+    返回格式与前端已兼容：{ items: [{id, name, sort_order}] }（另含 parent_id/leader_id 便于回退展示）。
+    """
+    rows = (await db.execute(
+        select(Department).order_by(Department.sort_order, Department.name)
+    )).scalars().all()
+    items = [
+        {
+            "id": str(d.id),
+            "name": d.name,
+            "sort_order": d.sort_order,
+            "parent_id": str(d.parent_id) if d.parent_id else None,
+            "leader_id": str(d.leader_id) if d.leader_id else None,
+        }
+        for d in rows
+    ]
+    return ApiResponse(data={"items": items, "tenant_scoped": False})
+
+
 @router.get("/bases", response_model=ApiResponse)
 async def list_knowledge_bases(
     page: int = Query(1, ge=1),
@@ -780,15 +834,14 @@ async def update_knowledge_base(
     kb = result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="知识库不存在")
-    # S-5: 租户归属校验
-    _check_tenant_access(kb.tenant_id, current_user)
+    # 模块 A：所有更新均需 KB 管理员权限（权限收紧：不再仅限策略字段，普通成员/editor 一律 403）
+    await _check_kb_admin(db, kb_id, current_user)
 
     update_data = data.model_dump(exclude_unset=True)
     # 所属部门：显式传 null 表示清空，传非空值须校验部门存在
     if "department_id" in update_data:
         update_data["department_id"] = await _resolve_department_id(db, update_data["department_id"])
-    # 模块 A：密级策略字段仅 kb_admin / super_admin / admin 可修改
-    # M2: 审批策略字段（approver_source / approver_group_id / secret_required_approvals）同样仅管理员可改
+    # 密级策略字段与审批策略字段：管理员校验已上移为全量更新前置，此处仅保留缓存失效/审计
     _POLICY_FIELDS = {
         "default_classification",
         "max_classification",
@@ -802,9 +855,6 @@ async def update_knowledge_base(
         # M8: 库级复核周期覆盖（仅管理员可改）
         "review_interval_days",
     }
-    if update_data.keys() & _POLICY_FIELDS:
-        # 需 KB 管理员权限
-        await _check_kb_admin(db, kb_id, current_user)
 
     # M2: 审批策略取值校验
     if "approver_source" in update_data and update_data["approver_source"] not in (
@@ -869,15 +919,186 @@ async def delete_knowledge_base(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """删除知识库"""
-    result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))
-    kb = result.scalar_one_or_none()
-    if not kb:
-        raise HTTPException(status_code=404, detail="知识库不存在")
-    # S-5: 租户归属校验
-    _check_tenant_access(kb.tenant_id, current_user)
-    await db.delete(kb)
+    """删除知识库（权限收紧 + 高密级删除审批）
+
+    - 权限：仅 KB 管理员（kb_admin）或全局 admin/super_admin 可删除（原为租户可见即可删）。
+    - 高密级 KB（max_classification 为 confidential/secret，或开启 allow_secret_preview/download）
+      删除需走 kb_deletion 审批流：创建 ApprovalRequest 并将 KB 置为 pending_deletion，
+      审批通过后由 approval 模块物理删除。
+    - 非高密级 KB 直接物理删除（含条目/QA/切片/向量/审批/成员等关联数据）。
+    """
+    kb = await _check_kb_admin(db, kb_id, current_user)
+
+    # 高密级 KB：创建 kb_deletion 审批请求（参照 knowledge_deletion 创建模式）
+    high_classification = (
+        (kb.max_classification or "internal") in ("confidential", "secret")
+        or bool(kb.allow_secret_preview)
+        or bool(kb.allow_secret_download)
+    )
+    if high_classification:
+        # 检查是否已存在 pending 的 kb_deletion 审批请求
+        existing_req = await db.execute(
+            select(ApprovalRequest).where(
+                ApprovalRequest.kb_id == kb_id,
+                ApprovalRequest.request_type == "kb_deletion",
+                ApprovalRequest.status == "pending",
+            ).limit(1)
+        )
+        deletion_req = existing_req.scalar_one_or_none()
+        if deletion_req is None:
+            wf_result = await db.execute(
+                select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
+            )
+            workflow = wf_result.scalar_one_or_none()
+            deletion_req = ApprovalRequest(
+                workflow_id=workflow.id if workflow else None,
+                kb_id=kb_id,
+                knowledge_id=None,  # 知识库级删除，无具体条目关联
+                submitter_id=uuid.UUID(current_user["user_id"]),
+                status="pending",
+                current_step=0,
+                request_type="kb_deletion",
+                auto_check_result={"passed": True, "issues": [], "kb_id": str(kb_id), "kb_name": kb.name},
+            )
+            db.add(deletion_req)
+            await db.flush()
+
+        kb.status = "pending_deletion"
+        _write_delete_audit(
+            db,
+            user_id=current_user.get("user_id"),
+            tenant_id=kb.tenant_id,
+            action="knowledge_base.deletion_requested",
+            resource_type="knowledge_base",
+            resource_id=kb.id,
+            detail={"kb_id": str(kb.id), "kb_name": kb.name, "approval_request_id": str(deletion_req.id)},
+        )
+        await db.flush()
+        return ApiResponse(
+            message="该知识库密级较高，删除请求已提交审批",
+            data={"approval_request_id": str(deletion_req.id), "needs_approval": True},
+        )
+
+    # 非高密级：直接物理删除（清理条目/QA/切片/向量/审批/成员等关联数据）
+    await _physically_delete_knowledge_base(db, kb_id)
+    _write_delete_audit(
+        db,
+        user_id=current_user.get("user_id"),
+        tenant_id=kb.tenant_id,
+        action="knowledge_base.deleted",
+        resource_type="knowledge_base",
+        resource_id=kb_id,
+        detail={"kb_id": str(kb_id), "kb_name": kb.name},
+    )
+    await db.flush()
     return ApiResponse(message="知识库已删除")
+
+
+async def _physically_delete_item(db: AsyncSession, item: KnowledgeItem) -> None:
+    """物理删除单个知识条目及其全部关联数据（QA/切片/向量/审批请求/图谱节点）
+
+    供 delete_knowledge_item 直接删除与知识库物理删除（_physically_delete_knowledge_base）复用。
+    关联清理顺序：先删 QA 对（关联 document_chunks）→ 切片并异步清理 Milvus/ES 向量 →
+    审批请求及其子表（ApprovalRecord/ApprovalAssignee/ApprovalNotification）→ 条目本身。
+    """
+    item_id_str = str(item.id)
+    item_id_uuid = item.id
+
+    # 1) 删除关联的 QA 对（QAPair 关联 document_chunks，必须先删）
+    qa_result = await db.execute(
+        select(QAPair.id).where(QAPair.knowledge_id == item_id_uuid)
+    )
+    qa_ids = [row[0] for row in qa_result.all()]
+    if qa_ids:
+        await db.execute(delete(QAPair).where(QAPair.knowledge_id == item_id_uuid))
+
+    # 2) 删除关联的 DocumentChunk 并清理 Milvus/ES 向量
+    chunk_result = await db.execute(
+        select(DocumentChunk.id).where(DocumentChunk.knowledge_id == item_id_uuid)
+    )
+    chunk_ids = [str(row[0]) for row in chunk_result.all()]
+    if chunk_ids:
+        await db.execute(delete(DocumentChunk).where(DocumentChunk.knowledge_id == item_id_uuid))
+        # 异步清理 Milvus/ES 向量（失败不阻塞）
+        try:
+            from app.core.config import settings as _del_settings
+            from app.rag.es_client import delete_chunks_from_es
+            from app.rag.milvus_client import delete_chunks_from_milvus
+            # M3: 按条目密级路由删除（secret + 物理隔离开启 → secret collection/index）
+            if _del_settings.SECRET_PHYSICAL_ISOLATION and (item.classification or "") == "secret":
+                delete_chunks_from_milvus(chunk_ids, collection=_del_settings.MILVUS_COLLECTION_SECRET)
+                delete_chunks_from_es(chunk_ids, index=_del_settings.ES_INDEX_SECRET)
+            else:
+                delete_chunks_from_milvus(chunk_ids)
+                delete_chunks_from_es(chunk_ids)
+        except Exception as e:
+            logger.warning(f"清理 Milvus/ES 向量失败（不阻塞）: {e}")
+
+    # 3) 取消关联的审批请求（需先清理子表记录避免外键冲突）
+    req_result = await db.execute(
+        select(ApprovalRequest.id).where(ApprovalRequest.knowledge_id == item_id_uuid)
+    )
+    req_ids = [row[0] for row in req_result.all()]
+    if req_ids:
+        # 3a) 清理 ApprovalRecord（FK -> approval_requests.id）
+        from app.models.approval import ApprovalAssignee, ApprovalNotification, ApprovalRecord
+        await db.execute(
+            delete(ApprovalRecord).where(ApprovalRecord.request_id.in_(req_ids))
+        )
+        # 3b) 清理 ApprovalAssignee（FK -> approval_requests.id）
+        await db.execute(
+            delete(ApprovalAssignee).where(ApprovalAssignee.request_id.in_(req_ids))
+        )
+        # 3c) 清理 ApprovalNotification（FK -> approval_requests.id）
+        await db.execute(
+            delete(ApprovalNotification).where(ApprovalNotification.request_id.in_(req_ids))
+        )
+        # 3d) 删除 ApprovalRequest 自身
+        await db.execute(delete(ApprovalRequest).where(ApprovalRequest.knowledge_id == item_id_uuid))
+
+    # 4) 删除知识条目（KnowledgeVersion 有 cascade，SQLAlchemy 自动处理）
+    await db.delete(item)
+
+    # 5) 异步清理 Neo4j 知识图谱节点（失败不阻塞删除）
+    try:
+        from app.workers.graph_builder import delete_graph_task
+        delete_graph_task.delay(item_id_str)
+    except Exception as e:
+        logger.warning(f"触发图谱节点删除失败（不阻塞）: {e}")
+
+
+async def _physically_delete_knowledge_base(db: AsyncSession, kb_id: uuid.UUID) -> None:
+    """物理删除知识库及其全部关联数据（条目/QA/切片/向量/审批请求/成员/组绑定）
+
+    供 delete_knowledge_base 直接删除与 kb_deletion 审批通过分支（approval.py）调用。
+    先逐条目清理（_physically_delete_item），再清理 KB 级审批请求（kb_deletion）及其子表，
+    最后删除成员/组绑定与知识库本身。
+    """
+    # 1) 逐条目物理删除（含各自 QA/切片/向量/审批请求清理）
+    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.kb_id == kb_id))
+    for item in item_result.scalars().all():
+        await _physically_delete_item(db, item)
+
+    # 2) 删除 KB 级审批请求（kb_deletion）及其子表记录（FK -> approval_requests.id）
+    kb_req_result = await db.execute(
+        select(ApprovalRequest.id).where(ApprovalRequest.kb_id == kb_id)
+    )
+    kb_req_ids = [row[0] for row in kb_req_result.all()]
+    if kb_req_ids:
+        from app.models.approval import ApprovalAssignee, ApprovalNotification, ApprovalRecord
+        await db.execute(delete(ApprovalRecord).where(ApprovalRecord.request_id.in_(kb_req_ids)))
+        await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id.in_(kb_req_ids)))
+        await db.execute(delete(ApprovalNotification).where(ApprovalNotification.request_id.in_(kb_req_ids)))
+        await db.execute(delete(ApprovalRequest).where(ApprovalRequest.kb_id == kb_id))
+
+    # 3) 成员/部门-责任岗组绑定（DB 层 ondelete=CASCADE 兜底，显式删除兼容 SQLite 测试环境）
+    await db.execute(delete(KnowledgeBaseMember).where(KnowledgeBaseMember.kb_id == kb_id))
+    await db.execute(delete(KnowledgeGroupBase).where(KnowledgeGroupBase.kb_id == kb_id))
+
+    # 4) 删除知识库本体
+    kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == kb_id))).scalar_one_or_none()
+    if kb is not None:
+        await db.delete(kb)
 
 
 # ==================== 知识条目 CRUD ====================
@@ -1377,6 +1598,147 @@ async def update_knowledge_item(
     )
 
 
+@router.put("/items/{item_id}/renew", response_model=ApiResponse)
+async def renew_knowledge_item(
+    item_id: uuid.UUID,
+    body: RenewRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """治理整改 Task 11：知识条目续期（双线共用语义之文档线）
+
+    - 校验 new_expire_at > now，否则 400；
+    - 受 doc_lifecycle 规则 max_valid_days / max_review_interval_days 上限约束（无规则不强制）；
+    - 机密/绝密（confidential/secret）条目续期须已有通过的审批（先审批再续期）；
+    - 已归档/下线（lifecycle_stage=retired）不可直接续期，提示先取消下线/撤档；
+    - 写回 effective_at/expire_at + next_review_at，清 lifecycle_expired/lifecycle_skip_reason，
+      置 vector_hash=None（中断向量态，触发生效补索引），并写审计 lifecycle_renew（含 before/after/reason）。
+    """
+    result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == item_id))
+    item = result.scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+    kb = kb_result.scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="知识条目不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+
+    if not body.reason or not body.reason.strip():
+        raise HTTPException(status_code=400, detail="续期原因必填")
+    new_expire_at = _normalize_utc_naive(body.new_expire_at)
+    now = datetime.utcnow()
+    if new_expire_at <= now:
+        raise HTTPException(status_code=400, detail="新的失效时间必须晚于当前时间")
+
+    # 归档/下线态不可直接续期
+    if (item.lifecycle_stage or "admission").strip().lower() in ("retired", "archived"):
+        raise HTTPException(status_code=400, detail="已归档/下线条目不可直接续期，请先取消下线/撤档")
+
+    # 机密/绝密：须先有已通过审批
+    cls = item.classification or "internal"
+    if cls in ("confidential", "secret"):
+        approved_count = (await db.execute(
+            select(func.count()).select_from(ApprovalRequest).where(
+                ApprovalRequest.knowledge_id == item.id,
+                ApprovalRequest.status == "approved",
+            )
+        )).scalar()
+        if not approved_count:
+            raise HTTPException(
+                status_code=400,
+                detail="机密/绝密条目续期需先完成审批，请先发起并完成审批后再续期",
+            )
+
+    # effective_at 回填（缺省沿用当前）
+    new_effective = _normalize_utc_naive(body.effective_at) if body.effective_at is not None else (
+        item.effective_at
+    )
+    if new_effective is not None and new_effective >= new_expire_at:
+        raise HTTPException(status_code=400, detail="生效时间必须早于新的失效时间")
+
+    # doc_lifecycle 规则上限约束（无规则不强制）
+    from app.services.document_lifecycle import load_doc_lifecycle_rules
+    rules = load_doc_lifecycle_rules(db, kb.tenant_id)
+    # 模拟校验对象
+    from types import SimpleNamespace
+    sim = SimpleNamespace(
+        id=item.id, title=item.title, content_type=item.content_type, tags=item.tags,
+        effective_at=new_effective, expire_at=new_expire_at,
+        review_interval_days=body.review_interval_days, lifecycle_stage=item.lifecycle_stage,
+    )
+    from app.services.document_lifecycle import check_lifecycle_rule_violations
+    violations = check_lifecycle_rule_violations([sim], rules)
+    if violations:
+        raise HTTPException(status_code=400, detail=violations[0]["reason"])
+
+    before_val = {
+        "effective_at": item.effective_at.isoformat() if item.effective_at else None,
+        "expire_at": item.expire_at.isoformat() if item.expire_at else None,
+        "next_review_at": item.next_review_at.isoformat() if item.next_review_at else None,
+        "lifecycle_stage": item.lifecycle_stage,
+    }
+
+    item.effective_at = new_effective
+    item.expire_at = new_expire_at
+    # 重置复核周期：提供则刷新 next_review_at；否则清空（续期后重新排期）
+    if body.review_interval_days:
+        if body.review_interval_days > (kb.review_interval_days or body.review_interval_days):
+            pass  # 域名允许自定义（KB 级为缺省值，不作为硬性上限）
+        item.review_interval_days = body.review_interval_days
+        item.next_review_at = now + timedelta(days=max(1, body.review_interval_days))
+    else:
+        item.next_review_at = None
+    # 清过期/跳过标记 + 中断向量态（vector_hash=None → 生效补索引重新向量化）
+    meta = dict(item.extra_meta or {})
+    meta.pop("lifecycle_expired", None)
+    meta.pop("lifecycle_expired_at", None)
+    meta.pop("lifecycle_skip_reason", None)
+    item.extra_meta = meta
+    item.vector_hash = None
+    # 生命周期阶段：过期的恢复到发布态；其余保持不变（仅当过期时流转）
+    current_stage = (item.lifecycle_stage or "admission").strip().lower()
+    if current_stage in ("expired", "archived"):
+        from app.services.document_lifecycle import transition_stage, STAGE_PUBLISHED
+        try:
+            transition_stage(item, STAGE_PUBLISHED, actor_id=current_user.get("user_id"), db=db)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[renew] 续期后阶段流转失败（保留原阶段）item={item.id}: {e}")
+    item.updated_by = uuid.UUID(current_user["user_id"])
+
+    # 审计 lifecycle_renew（含 before/after/reason）
+    from app.models.analytics import AuditLog
+    db.add(AuditLog(
+        user_id=uuid.UUID(current_user["user_id"]),
+        tenant_id=kb.tenant_id,
+        action="lifecycle_renew",
+        resource_type="knowledge_item",
+        resource_id=item.id,
+        detail={
+            "reason": body.reason,
+            "kb_id": str(item.kb_id),
+            "renewed_at": now.isoformat(),
+        },
+        before_value={**before_val, "lifecycle_stage": item.lifecycle_stage},
+        after_value={
+            "effective_at": new_effective.isoformat() if new_effective else None,
+            "expire_at": new_expire_at.isoformat(),
+            "next_review_at": item.next_review_at.isoformat() if item.next_review_at else None,
+            "lifecycle_stage": item.lifecycle_stage,
+        },
+    ))
+    await db.commit()
+    return ApiResponse(
+        message="续期成功",
+        data={
+            "id": str(item.id),
+            "effective_at": new_effective.isoformat() if new_effective else None,
+            "expire_at": new_expire_at.isoformat(),
+            "lifecycle_stage": item.lifecycle_stage,
+        },
+    )
+
+
 @router.delete("/items/{item_id}", response_model=ApiResponse)
 async def delete_knowledge_item(
     item_id: uuid.UUID,
@@ -1385,8 +1747,8 @@ async def delete_knowledge_item(
 ):
     """删除知识条目
 
-    已审批通过的知识条目需走审批流程（knowledge_deletion 类型），
-    其他状态可直接删除。
+    已审批/已发布/索引态/激活态条目，或 confidential/secret 密级条目需走审批流程
+    （knowledge_deletion 类型），其余状态可直接删除。
     """
     result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == item_id))
     item = result.scalar_one_or_none()
@@ -1404,8 +1766,10 @@ async def delete_knowledge_item(
     if member is None or member.role != "kb_admin":
         raise HTTPException(status_code=403, detail="需要知识库管理员权限才能删除")
 
-    # 已审批通过的知识条目删除需走审批流程
-    if item.status == "approved":
+    # 已审批/已发布/索引态/激活态，或高密级条目删除需走审批流程
+    if item.status in ("approved", "indexed", "published", "active") or (
+        item.classification or ""
+    ).lower() in ("confidential", "secret"):
         # 检查是否已存在 pending 的 knowledge_deletion 审批请求
         existing_req = await db.execute(
             select(ApprovalRequest).where(
@@ -1433,76 +1797,31 @@ async def delete_knowledge_item(
             await db.flush()
 
         item.status = "pending_deletion"
+        _write_delete_audit(
+            db,
+            user_id=current_user.get("user_id"),
+            tenant_id=kb.tenant_id,
+            action="knowledge_item.deletion_requested",
+            resource_type="knowledge_item",
+            resource_id=item.id,
+            detail={"kb_id": str(item.kb_id), "title": item.title, "approval_request_id": str(deletion_req.id)},
+        )
         return ApiResponse(
-            message="该知识条目已审批通过，删除请求已提交审批",
+            message="该知识条目已审批通过或密级较高，删除请求已提交审批",
             data={"approval_request_id": str(deletion_req.id), "needs_approval": True},
         )
 
-    # 非已审批状态直接删除（需先清理关联数据，避免外键约束冲突）
-    item_id_str = str(item.id)
-    item_id_uuid = item.id
-
-    # 1) 删除关联的 QA 对（QAPair 关联 document_chunks，必须先删）
-    qa_result = await db.execute(
-        select(QAPair.id).where(QAPair.knowledge_id == item_id_uuid)
+    # 其他状态直接删除（复用物理删除：先清理关联 QA/切片/向量/审批请求，避免外键冲突）
+    await _physically_delete_item(db, item)
+    _write_delete_audit(
+        db,
+        user_id=current_user.get("user_id"),
+        tenant_id=kb.tenant_id,
+        action="knowledge_item.deleted",
+        resource_type="knowledge_item",
+        resource_id=item.id,
+        detail={"kb_id": str(item.kb_id), "title": item.title},
     )
-    qa_ids = [row[0] for row in qa_result.all()]
-    if qa_ids:
-        await db.execute(delete(QAPair).where(QAPair.knowledge_id == item_id_uuid))
-
-    # 2) 删除关联的 DocumentChunk 并清理 Milvus/ES 向量
-    chunk_result = await db.execute(
-        select(DocumentChunk.id).where(DocumentChunk.knowledge_id == item_id_uuid)
-    )
-    chunk_ids = [str(row[0]) for row in chunk_result.all()]
-    if chunk_ids:
-        await db.execute(delete(DocumentChunk).where(DocumentChunk.knowledge_id == item_id_uuid))
-        # 异步清理 Milvus/ES 向量（失败不阻塞）
-        try:
-            from app.core.config import settings as _del_settings
-            from app.rag.es_client import delete_chunks_from_es
-            from app.rag.milvus_client import delete_chunks_from_milvus
-            # M3: 按条目密级路由删除（secret + 物理隔离开启 → secret collection/index）
-            if _del_settings.SECRET_PHYSICAL_ISOLATION and (item.classification or "") == "secret":
-                delete_chunks_from_milvus(chunk_ids, collection=_del_settings.MILVUS_COLLECTION_SECRET)
-                delete_chunks_from_es(chunk_ids, index=_del_settings.ES_INDEX_SECRET)
-            else:
-                delete_chunks_from_milvus(chunk_ids)
-                delete_chunks_from_es(chunk_ids)
-        except Exception as e:
-            logger.warning(f"清理 Milvus/ES 向量失败（不阻塞）: {e}")
-
-    # 3) 取消关联的审批请求（需先清理子表记录避免外键冲突）
-    req_result = await db.execute(
-        select(ApprovalRequest.id).where(ApprovalRequest.knowledge_id == item_id_uuid)
-    )
-    req_ids = [row[0] for row in req_result.all()]
-    if req_ids:
-        # 3a) 清理 ApprovalRecord（FK -> approval_requests.id）
-        from app.models.approval import ApprovalAssignee, ApprovalNotification, ApprovalRecord
-        await db.execute(
-            delete(ApprovalRecord).where(ApprovalRecord.request_id.in_(req_ids))
-        )
-        # 3b) 清理 ApprovalAssignee（FK -> approval_requests.id）
-        await db.execute(
-            delete(ApprovalAssignee).where(ApprovalAssignee.request_id.in_(req_ids))
-        )
-        # 3c) 清理 ApprovalNotification（FK -> approval_requests.id）
-        await db.execute(
-            delete(ApprovalNotification).where(ApprovalNotification.request_id.in_(req_ids))
-        )
-        # 3d) 删除 ApprovalRequest 自身
-        await db.execute(delete(ApprovalRequest).where(ApprovalRequest.knowledge_id == item_id_uuid))
-
-    # 4) 删除知识条目（KnowledgeVersion 有 cascade，SQLAlchemy 自动处理）
-    await db.delete(item)
-
-    # 5) 异步清理 Neo4j 知识图谱节点（失败不阻塞删除）
-    try:
-        from app.workers.graph_builder import delete_graph_task
-        delete_graph_task.delay(item_id_str)
-    except Exception as e:
-        logger.warning(f"触发图谱节点删除失败（不阻塞）: {e}")
     return ApiResponse(message="知识条目已删除")
 
 
@@ -1923,12 +2242,13 @@ async def _dispatch_governance_or_legacy(
     - GOVERNANCE_ENABLE=true（默认）：run_pipeline → publish（版本/效期/密级/向量/图谱/审批联动）
     - GOVERNANCE_ENABLE=false：回退旧路径 parse_document_task → embed_chunks_task（可回滚）
 
-    Returns: {"mode": "governance"|"legacy", "run_id": str|None, "task_id": str|None}
+    Returns: {"mode": "governance"|"legacy", "run_id": str|None, "task_id": str|None,
+              "error": str|None}
     """
     from app.core.config import settings
     if settings.GOVERNANCE_ENABLE:
         from app.services.governance import dispatch_pipeline_publish
-        run_id = await dispatch_pipeline_publish(
+        dispatch = await dispatch_pipeline_publish(
             db, item_id, source_type="document",
             config={"rules_source": "db"},
             classification=classification,
@@ -1936,7 +2256,26 @@ async def _dispatch_governance_or_legacy(
             expire_at=expire_at,
             actor_id=actor_id,
         )
-        return {"mode": "governance", "run_id": run_id, "task_id": run_id}
+        run_id = dispatch.get("run_id")
+        error = dispatch.get("error")
+        result = {"mode": "governance", "run_id": run_id, "task_id": run_id}
+        # 投递彻底失败：透出 error；并确保来源条目 extra_meta 带 dispatch_error 标记
+        # （governance.dispatch_pipeline_publish 已写则此处幂等补充，未写时兜底同步）。
+        if error:
+            try:
+                item = await db.get(KnowledgeItem, item_id)
+                if item is not None:
+                    from app.services.governance import _write_dispatch_error_meta
+                    _write_dispatch_error_meta(item, error)
+                    await db.merge(item)
+                    try:
+                        await db.commit()
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception as e:  # noqa: BLE001
+                logger.warning("[governance] 透出 dispatch_error 标记失败 item_id={} : {}", item_id, e)
+            result["error"] = error
+        return result
     # deprecated 旧路径（Task 9 Step2 起标注 deprecated，仅 GOVERNANCE_ENABLE=false 回滚使用）
     from app.workers.document_parser import parse_document_task
     task = parse_document_task.delay(str(item_id), file_path, ext)
@@ -2033,6 +2372,30 @@ async def upload_document(
     if len(content_bytes) > upload_limit:
         raise HTTPException(status_code=400, detail=f"文件大小超过限制({upload_limit // (1024 * 1024)}MB)")
 
+    # Task 9: 内容安全前置扫描——文本类文件可解码时扫描，命中敏感项即拒绝（二进制跳过）
+    try:
+        from app.services.content_scanner import scan_content
+
+        _text_preview = None
+        try:
+            _text_preview = content_bytes.decode("utf-8")
+        except (UnicodeDecodeError, AttributeError):
+            _text_preview = None
+        if _text_preview:
+            _scan = scan_content(_text_preview)
+            if _scan["rejected"]:
+                logger.warning(
+                    f"[knowledge.upload] 命中内容安全规则，拒绝上传: title='{file.filename}', hits={_scan['hits']}"
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"内容命中安全扫描项，已拒绝上传：{'、'.join(_scan['hits'])}",
+                )
+    except HTTPException:
+        raise
+    except Exception as _e:  # noqa: BLE001 扫描异常不回抛，放行（仅记 warning）
+        logger.warning(f"[knowledge.upload] 内容扫描异常，放行: {_e}")
+
     # [P3] 文档去重：检查内容哈希是否已存在
     content_hash = hashlib.sha256(content_bytes).hexdigest()
     dup_result = await db.execute(
@@ -2121,6 +2484,8 @@ async def upload_document(
         existing_req = existing_req_result.scalar_one_or_none()
         # 模块 A：机密/绝密文档 stricter 审批：标记需要安全审查
         _security_flag = _classification in ("confidential", "secret")
+        # 治理整改：指派初始化目标（修复「待审批不可见」——current_assignee_id 未回填）
+        _init_target = None
         if existing_req:
             existing_req.current_step = 1
             existing_req.submitter_id = uuid.UUID(current_user["user_id"])
@@ -2130,6 +2495,7 @@ async def upload_document(
                 _acr["requires_security_review"] = True
                 _acr["classification"] = _classification
                 existing_req.auto_check_result = _acr
+            _init_target = existing_req
         else:
             wf_result = await db.execute(select(ApprovalWorkflow).limit(1))
             workflow = wf_result.scalar_one_or_none()
@@ -2138,7 +2504,7 @@ async def upload_document(
                 if _security_flag:
                     _auto_check["requires_security_review"] = True
                     _auto_check["classification"] = _classification
-                db.add(ApprovalRequest(
+                _req = ApprovalRequest(
                     workflow_id=workflow.id,
                     knowledge_id=existing_item.id,
                     submitter_id=uuid.UUID(current_user["user_id"]),
@@ -2146,9 +2512,15 @@ async def upload_document(
                     current_step=1,
                     request_type="knowledge_item",
                     auto_check_result=_auto_check,
-                ))
+                )
+                db.add(_req)
+                _init_target = _req
 
         await db.flush()
+        # 治理整改：创建/重置审批后回填 current_assignee_id + approval_assignees
+        if _init_target is not None:
+            from app.api.v1.approval import init_request_assignees
+            await init_request_assignees(db, _init_target, kb.tenant_id)
         item_id = existing_item.id
         # 不增加 kb.doc_count（条目未新增）
 
@@ -2230,6 +2602,7 @@ async def upload_document(
     _security_flag = _classification in ("confidential", "secret")
     wf_result = await db.execute(select(ApprovalWorkflow).limit(1))
     workflow = wf_result.scalar_one_or_none()
+    approval_req = None
     if workflow:
         _auto_check = {"passed": True, "issues": []}
         if _security_flag:
@@ -2253,6 +2626,11 @@ async def upload_document(
         .values(doc_count=func.coalesce(KnowledgeBase.doc_count, 0) + 1)
     )
     await db.flush()
+
+    # 治理整改：建审批后回填 current_assignee_id + approval_assignees（修复「待审批不可见」）
+    if approval_req is not None:
+        from app.api.v1.approval import init_request_assignees
+        await init_request_assignees(db, approval_req, kb.tenant_id)
 
     # 触发异步加工链路（P1-13 治理中台：run_pipeline → publish；GOVERNANCE_ENABLE=false 回退旧路径）
     _dispatch = await _dispatch_governance_or_legacy(
@@ -2610,6 +2988,30 @@ async def upload_documents_batch(
             })
             continue
 
+        # Task 9: 内容安全前置扫描——文本类文件可解码时扫描，命中敏感项即拒绝（二进制跳过）
+        try:
+            from app.services.content_scanner import scan_content
+
+            _text_preview = None
+            try:
+                _text_preview = content_bytes.decode("utf-8")
+            except (UnicodeDecodeError, AttributeError):
+                _text_preview = None
+            if _text_preview:
+                _scan = scan_content(_text_preview)
+                if _scan["rejected"]:
+                    logger.warning(
+                        f"[knowledge.upload_batch] 命中内容安全规则，拒绝上传: title='{file.filename}', hits={_scan['hits']}"
+                    )
+                    results.append({
+                        "filename": file.filename,
+                        "status": "error",
+                        "error": f"内容命中安全扫描项，已拒绝上传：{'、'.join(_scan['hits'])}",
+                    })
+                    continue
+        except Exception as _e:  # noqa: BLE001 扫描异常不回抛，放行（仅记 warning）
+            logger.warning(f"[knowledge.upload_batch] 内容扫描异常，放行: {_e}")
+
         existing_item = existing_items_map.get(file.filename)
 
         if existing_item:
@@ -2905,15 +3307,39 @@ async def _can_modify_qa_pair(
         return True
     # submitter 对 pending 状态自有 QA：审批流未结束前可自行修正/撤回
     if qa.status == "pending_review" and qa.approval_request_id is not None:
-        req_result = await db.execute(
-            select(ApprovalRequest.id).where(
-                ApprovalRequest.id == qa.approval_request_id,
-                ApprovalRequest.status == "pending",
-                ApprovalRequest.submitter_id == uuid.UUID(current_user["user_id"]),
-            ).limit(1)
-        )
-        return req_result.scalar_one_or_none() is not None
+        return await _is_pending_submitter_qa(db, qa, current_user)
     return False
+
+
+async def _is_pending_submitter_qa(db: AsyncSession, qa: QAPair, current_user: dict) -> bool:
+    """submitter 对 pending 审批流中自有 QA 的撤回判断（供编辑/删除权限与审批路由共用）"""
+    if qa.status != "pending_review" or qa.approval_request_id is None:
+        return False
+    req_result = await db.execute(
+        select(ApprovalRequest.id).where(
+            ApprovalRequest.id == qa.approval_request_id,
+            ApprovalRequest.status == "pending",
+            ApprovalRequest.submitter_id == uuid.UUID(current_user["user_id"]),
+        ).limit(1)
+    )
+    return req_result.scalar_one_or_none() is not None
+
+
+async def _can_delete_qa_pair(
+    db: AsyncSession, qa: QAPair, item: KnowledgeItem, current_user: dict
+) -> bool:
+    """QA 对删除权限（权限收紧）
+
+    - 全局 admin / super_admin 放行
+    - KB 成员 kb_admin 放行（kb_editor 不再具备删除权）
+    - submitter 对 pending 审批流自有 QA 的撤回放行（复用 _can_modify_qa_pair 中该分支）
+    """
+    if current_user.get("role") in _GLOBAL_ADMIN_ROLES:
+        return True
+    member = await _check_kb_member(db, item.kb_id, current_user)
+    if member is not None and member.role == "kb_admin":
+        return True
+    return await _is_pending_submitter_qa(db, qa, current_user)
 
 
 @router.get("/qa-pairs", response_model=ApiResponse)
@@ -2940,6 +3366,7 @@ async def list_qa_pairs(
     query = select(
         QAPair,
         KnowledgeItem.kb_id.label("item_kb_id"),
+        KnowledgeItem.title.label("item_title"),
         KnowledgeItem.classification.label("item_classification"),
         KnowledgeBase.allow_confidential_preview.label("kb_allow_confidential_preview"),
         KnowledgeBase.allow_secret_preview.label("kb_allow_secret_preview"),
@@ -2995,8 +3422,11 @@ async def list_qa_pairs(
     # 权限隔离强化：confidential/secret 条目的 QA 对内容仅对具备权限的用户可见，
     # 无权限用户 question/answer 置空 + permission_denied=True（admin/super_admin 全量可见）
     items = []
-    for qa, item_kb_id, item_cls, kb_allow_conf, kb_allow_sec in rows:
+    for qa, item_kb_id, item_title, item_cls, kb_allow_conf, kb_allow_sec in rows:
         d = QAPairResponse.model_validate(qa).model_dump(mode="json")
+        d["knowledge_title"] = item_title
+        d["kb_id"] = str(item_kb_id)
+        d["source_run_id"] = qa.source_run_id
         if not await _can_view_item_content(
             db,
             item_kb_id,
@@ -3047,6 +3477,10 @@ async def generate_qa_pairs(
 
     if not item.content:
         raise HTTPException(status_code=400, detail="知识条目内容为空")
+
+    # 审批门禁：仅已审批（approved）知识条目可生成问答对
+    if item.status != "approved":
+        raise HTTPException(status_code=400, detail="仅已审批（approved）知识条目可生成问答对")
 
     # 防重复生成：检查该知识条目是否已有自动生成的问答对
     existing_count_result = await db.execute(
@@ -3387,6 +3821,29 @@ async def batch_upload_qa_pairs(
         logger.warning(f"[QA Excel导入] 未解析到有效问答对: filename='{filename}'")
         raise HTTPException(status_code=400, detail="未解析到有效的问答对，请检查文件内容")
 
+    # Task 9: 内容安全前置扫描——命中敏感/乱码/超短项即整体拒绝导入
+    try:
+        from app.services.content_scanner import scan_content
+
+        rejected_hits: list[str] = []
+        for _p in pairs:
+            _res = scan_content(f"{_p['question']}\n{_p['answer']}")
+            if _res["rejected"]:
+                rejected_hits.extend(_res["hits"])
+        if rejected_hits:
+            _unique = list(dict.fromkeys(rejected_hits))
+            logger.warning(
+                f"[QA Excel导入] 命中内容安全规则，已拒绝导入: hits={_unique}, filename='{filename}'"
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=f"导入内容命中安全扫描项，已拒绝导入：{'、'.join(_unique)}",
+            )
+    except HTTPException:
+        raise
+    except Exception as _e:  # noqa: BLE001 扫描异常不回抛，放行（仅记 warning）
+        logger.warning(f"[QA Excel导入] 内容扫描异常，放行: {_e}")
+
     # 打印前3条和后1条作为示例
     sample_log = " | ".join([f"[{p['qa_type']}] Q:{p['question'][:30]}..." for p in pairs[:3]])
     logger.info(f"[QA Excel导入] 解析到 {len(pairs)} 条问答对, 前3条示例: {sample_log}")
@@ -3578,6 +4035,9 @@ async def update_qa_pair(
         qa.qa_type = data.qa_type
     if data.status is not None:
         qa.status = data.status
+    # 治理整改 Task 9/10：status 变化时同步 QA 生命周期阶段（approved→published、rejected→retired）
+    from app.services.document_lifecycle import qa_stage_from_status
+    qa.lifecycle_stage = qa_stage_from_status(qa.status)
 
     await db.commit()
 
@@ -3586,6 +4046,112 @@ async def update_qa_pair(
     if qa.status == "approved":
         _trigger_qa_vectorization_on_approve(qa)
     return ApiResponse(message="问答对更新成功")
+
+
+@router.put("/qa-pairs/{qa_id}/renew", response_model=ApiResponse)
+async def renew_qa_pair(
+    qa_id: uuid.UUID,
+    body: RenewRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """治理整改 Task 11：QA 对续期（双线共用语义之 QA 线）
+
+    语义同文档续期（无密级审批）：
+    - new_expire_at > now 否则拒绝；reason 必填；
+    - 写回 effective_at/expire_at + next_review_at，清「已过期」状态；
+    - 已归档/下线（lifecycle_stage=retired）不可直接续期；
+    - 若此前过期（expire_qa_pairs 已删向量）且 status=approved → 重新派发向量化恢复召回；
+    - 审计 lifecycle_renew（qa_pair 资源）。
+    """
+    qa = (await db.execute(select(QAPair).where(QAPair.id == qa_id))).scalar_one_or_none()
+    if not qa:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    item = (await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == qa.knowledge_id))).scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    kb = (await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))).scalar_one_or_none()
+    if not kb:
+        raise HTTPException(status_code=404, detail="问答对不存在")
+    _check_tenant_access(kb.tenant_id, current_user)
+    if not await _can_modify_qa_pair(db, qa, item, current_user):
+        raise HTTPException(status_code=403, detail="无权限续期该问答对")
+
+    if not body.reason or not body.reason.strip():
+        raise HTTPException(status_code=400, detail="续期原因必填")
+    new_expire_at = _normalize_utc_naive(body.new_expire_at)
+    now = datetime.utcnow()
+    if new_expire_at <= now:
+        raise HTTPException(status_code=400, detail="新的失效时间必须晚于当前时间")
+    if (qa.lifecycle_stage or "admission").strip().lower() in ("retired", "archived"):
+        raise HTTPException(status_code=400, detail="已归档/下线 QA 不可直接续期，请先取消下线/撤档")
+
+    new_effective = _normalize_utc_naive(body.effective_at) if body.effective_at is not None else (
+        qa.effective_at
+    )
+    if new_effective is not None and new_effective >= new_expire_at:
+        raise HTTPException(status_code=400, detail="生效时间必须早于新的失效时间")
+
+    before_val = {
+        "effective_at": qa.effective_at.isoformat() if qa.effective_at else None,
+        "expire_at": qa.expire_at.isoformat() if qa.expire_at else None,
+        "next_review_at": qa.next_review_at.isoformat() if qa.next_review_at else None,
+        "lifecycle_stage": qa.lifecycle_stage,
+    }
+    was_expired = (qa.lifecycle_stage or "").strip().lower() == "expired"
+
+    qa.effective_at = new_effective
+    qa.expire_at = new_expire_at
+    if body.review_interval_days:
+        qa.review_interval_days = body.review_interval_days
+        qa.next_review_at = now + timedelta(days=max(1, body.review_interval_days))
+    else:
+        qa.next_review_at = None
+    if was_expired:
+        from app.services.document_lifecycle import qa_transition_stage, STAGE_PUBLISHED
+        try:
+            qa_transition_stage(qa, STAGE_PUBLISHED, actor_id=current_user.get("user_id"), db=db)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[renew] QA 续期后阶段流转失败（保留原阶段）qa={qa.id}: {e}")
+        # 此前过期向量已删，重新派发向量化恢复召回（仅对已通过 QA）
+        if qa.status == "approved":
+            try:
+                from app.workers.embedding_task import embed_qa_pairs_task
+                embed_qa_pairs_task.delay(str(qa.knowledge_id), [str(qa.id)])
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[renew] QA 续期后重新向量化派发失败（不阻塞）qa={qa.id}: {e}")
+
+    # 审计 lifecycle_renew（qa_pair）
+    from app.models.analytics import AuditLog
+    db.add(AuditLog(
+        user_id=uuid.UUID(current_user["user_id"]),
+        tenant_id=kb.tenant_id,
+        action="lifecycle_renew",
+        resource_type="qa_pair",
+        resource_id=qa.id,
+        detail={
+            "reason": body.reason,
+            "knowledge_id": str(qa.knowledge_id),
+            "renewed_at": now.isoformat(),
+        },
+        before_value=before_val,
+        after_value={
+            "effective_at": new_effective.isoformat() if new_effective else None,
+            "expire_at": new_expire_at.isoformat(),
+            "next_review_at": qa.next_review_at.isoformat() if qa.next_review_at else None,
+            "lifecycle_stage": qa.lifecycle_stage,
+        },
+    ))
+    await db.commit()
+    return ApiResponse(
+        message="QA 续期成功",
+        data={
+            "id": str(qa.id),
+            "effective_at": new_effective.isoformat() if new_effective else None,
+            "expire_at": new_expire_at.isoformat(),
+            "lifecycle_stage": qa.lifecycle_stage,
+        },
+    )
 
 
 def _trigger_qa_vectorization_on_approve(qa: QAPair) -> None:
@@ -3604,7 +4170,7 @@ async def delete_qa_pair(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """删除问答对"""
+    """删除问答对（权限收紧：仅 kb_admin / 全局 admin，或 submitter 撤回自有 pending 审批流 QA）"""
     result = await db.execute(select(QAPair).where(QAPair.id == qa_id))
     qa = result.scalar_one_or_none()
     if not qa:
@@ -3620,24 +4186,46 @@ async def delete_qa_pair(
         raise HTTPException(status_code=404, detail="问答对不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
-    # 权限隔离强化：删除问答对需 KB kb_editor/kb_admin，或 submitter 对 pending 审批流中的自有 QA
-    if not await _can_modify_qa_pair(db, qa, item, current_user):
+    # 权限收紧：删除问答对需 KB kb_admin / 全局 admin，或 submitter 对 pending 审批流中的自有 QA
+    if not await _can_delete_qa_pair(db, qa, item, current_user):
         raise HTTPException(status_code=403, detail="无权限删除该问答对")
 
-    # 已审批通过的 QA 对删除需走审批流程（仅删除 QA 对本身，不删除关联知识条目）
-    if qa.status == "approved":
+    # 已审批/已发布 QA 对，或高密级条目（confidential/secret）下的 QA 对删除需走审批流程
+    # （仅删除 QA 对本身，不删除关联知识条目）；submitter 撤回自有 pending 审批流 QA 直接删除
+    needs_approval = qa.status in ("approved", "published") or (
+        item.classification or ""
+    ).lower() in ("confidential", "secret")
+    if needs_approval and not await _is_pending_submitter_qa(db, qa, current_user):
         # 同一知识条目下若已有 pending 的 qa_deletion 审批请求则复用，否则创建新的
         deletion_req = await _get_or_create_qa_deletion_request(qa.knowledge_id, current_user, db)
         # 回填 approval_request_id，便于撤回/拒绝时通过该字段查询并恢复状态
         qa.approval_request_id = deletion_req.id
         qa.status = "pending_deletion"
         await _update_qa_deletion_count(deletion_req, db)
+        _write_delete_audit(
+            db,
+            user_id=current_user.get("user_id"),
+            tenant_id=kb.tenant_id,
+            action="qa_pair.deletion_requested",
+            resource_type="qa_pair",
+            resource_id=qa.id,
+            detail={"kb_id": str(item.kb_id), "knowledge_id": str(qa.knowledge_id), "approval_request_id": str(deletion_req.id)},
+        )
         return ApiResponse(
-            message="该问答对已审批通过，删除请求已提交审批（仅删除问答对，不影响知识条目）",
+            message="该问答对已审批通过或密级较高，删除请求已提交审批（仅删除问答对，不影响知识条目）",
             data={"approval_request_id": str(deletion_req.id), "needs_approval": True},
         )
 
     await db.delete(qa)
+    _write_delete_audit(
+        db,
+        user_id=current_user.get("user_id"),
+        tenant_id=kb.tenant_id,
+        action="qa_pair.deleted",
+        resource_type="qa_pair",
+        resource_id=qa.id,
+        detail={"kb_id": str(item.kb_id), "knowledge_id": str(qa.knowledge_id)},
+    )
     await db.commit()
     return ApiResponse(message="问答对删除成功")
 
@@ -3668,22 +4256,29 @@ async def batch_delete_qa_pairs(
     pairs = result.scalars().all()
     deleted_count = 0
     pending_deletion_count = 0
-    # 权限隔离强化：批量删除仅对具备编辑/删除权限的 QA 对生效（KB kb_editor/kb_admin 或 pending 自有）
+    # 权限收紧：批量删除仅对具备删除权限的 QA 对生效（KB kb_admin / 全局 admin 或 pending 自有撤回）
     authorized_pairs = []
     for p in pairs:
         p_item = (await db.execute(
             select(KnowledgeItem).where(KnowledgeItem.id == p.knowledge_id)
         )).scalar_one_or_none()
-        if p_item is not None and await _can_modify_qa_pair(db, p, p_item, current_user):
-            authorized_pairs.append(p)
-    pairs = authorized_pairs
-    # 已审批通过的 QA 对删除需走审批流程；非已审批的直接删除
-    # 仅删除 QA 对本身，不删除关联的知识条目
-    approved_pairs = [p for p in pairs if p.status == "approved"]
-    non_approved_pairs = [p for p in pairs if p.status != "approved"]
+        if p_item is not None and await _can_delete_qa_pair(db, p, p_item, current_user):
+            authorized_pairs.append((p, p_item))
+    # 已审批/已发布 QA 对或高密级条目（confidential/secret）下的 QA 对删除需走审批流程；
+    # 其余直接删除（仅删除 QA 对本身，不删除关联的知识条目）
+    approval_pairs = []
+    direct_pairs = []
+    for p, p_item in authorized_pairs:
+        needs_approval = p.status in ("approved", "published") or (
+            p_item.classification or ""
+        ).lower() in ("confidential", "secret")
+        if needs_approval and not await _is_pending_submitter_qa(db, p, current_user):
+            approval_pairs.append(p)
+        else:
+            direct_pairs.append(p)
     # 按知识条目分组：同一知识条目下的多个 QA 对合并为一条 qa_deletion 审批请求
     approval_req_map: dict = {}
-    for qa in approved_pairs:
+    for qa in approval_pairs:
         if qa.knowledge_id not in approval_req_map:
             approval_req_map[qa.knowledge_id] = await _get_or_create_qa_deletion_request(
                 qa.knowledge_id, current_user, db
@@ -3696,7 +4291,7 @@ async def batch_delete_qa_pairs(
     # 更新各审批请求关联的 QA 对数量
     for deletion_req in approval_req_map.values():
         await _update_qa_deletion_count(deletion_req, db)
-    for qa in non_approved_pairs:
+    for qa in direct_pairs:
         await db.delete(qa)
         deleted_count += 1
     await db.flush()
@@ -3726,7 +4321,14 @@ async def search_qa_pairs(
         f"min_quality_score={min_quality_score}, max_quality_score={max_quality_score}, "
         f"sort={sort}, page={page}, page_size={page_size}, user={current_user.get('user_id')}"
     )
-    query = select(QAPair).where(
+    query = select(
+        QAPair,
+        KnowledgeItem.kb_id.label("item_kb_id"),
+        KnowledgeItem.title.label("item_title"),
+        KnowledgeItem.classification.label("item_classification"),
+        KnowledgeBase.allow_confidential_preview.label("kb_allow_confidential_preview"),
+        KnowledgeBase.allow_secret_preview.label("kb_allow_secret_preview"),
+    ).where(
         (QAPair.question.ilike(f"%{keyword}%")) | (QAPair.answer.ilike(f"%{keyword}%"))
     ).join(
         KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id
@@ -3775,8 +4377,11 @@ async def search_qa_pairs(
 
     # 权限隔离强化：confidential/secret 条目的 QA 对内容仅对具备权限的用户可见（与列表语义一致）
     items = []
-    for qa, item_kb_id, item_cls, kb_allow_conf, kb_allow_sec in rows:
+    for qa, item_kb_id, item_title, item_cls, kb_allow_conf, kb_allow_sec in rows:
         d = QAPairResponse.model_validate(qa).model_dump(mode="json")
+        d["knowledge_title"] = item_title
+        d["kb_id"] = str(item_kb_id)
+        d["source_run_id"] = qa.source_run_id
         if not await _can_view_item_content(
             db,
             item_kb_id,
@@ -4793,6 +5398,83 @@ async def review_knowledge_item(
 
 # ==================== 辅助函数 ====================
 
+def _is_markdown_separator(line: str) -> bool:
+    """判断一行是否为 markdown 表格分隔行（如 |---|---| / |:---:|---:|）。"""
+    import re as _re
+    s = line.strip()
+    if not s:
+        return False
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    cells = [c.strip() for c in s.split("|")]
+    if not cells:
+        return False
+    return all(_re.fullmatch(r":?-+:?", c) for c in cells)
+
+
+def _split_markdown_table_row(line: str) -> list:
+    """把 markdown 表格行拆成单元格列表（保留空单元格）。
+
+    仅按「未被反斜杠转义」的竖线切分；单元格内的 ``\\|`` 保持转义形态不还原，
+    避免单元格内出现裸竖线 ``|`` 干扰下游按 `` | `` 的列解析。
+    """
+    import re as _re
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    cells = _re.split(r"(?<!\\)\|", s)
+    return [c.strip() for c in cells]
+
+
+def _markdown_tables_to_marked(text: str) -> str:
+    """把 markdown 文本中的表格行块包成 ``[表格]`` ... ``[/表格]``。
+
+    判定：连续「以 | 起始且以 | 结束」的行块，且块内第 2 行为 markdown 分隔行。
+    输出：块内每行按单元格以 ``" | ".join(...)`` 连接，与 pdf/docx 分支文本形态一致，
+    保证下游 ``table_utils.split_table_rows`` 与 ``extract_chunk_meta`` 按 `` | `` 解析。
+    分隔行丢弃（避免下游把它当成一行数据）；各数据行列数对齐到表头列数
+    （不足补空单元格、超出截断）。非表格文本逐字保留。
+    """
+    lines = text.split("\n")
+    out = []
+    i = 0
+    total = len(lines)
+    while i < total:
+        stripped = lines[i].strip()
+        if len(stripped) >= 2 and stripped.startswith("|") and stripped.endswith("|"):
+            j = i
+            block = []
+            while j < total:
+                s = lines[j].strip()
+                if len(s) >= 2 and s.startswith("|") and s.endswith("|"):
+                    block.append(lines[j])
+                    j += 1
+                else:
+                    break
+            if len(block) >= 2 and _is_markdown_separator(block[1]):
+                header_cells = _split_markdown_table_row(block[0])
+                col_count = len(header_cells)
+                out.append("[表格]")
+                out.append(" | ".join(header_cells))
+                for row in block[2:]:
+                    cells = _split_markdown_table_row(row)
+                    if len(cells) < col_count:
+                        cells = cells + [""] * (col_count - len(cells))
+                    elif len(cells) > col_count:
+                        cells = cells[:col_count]
+                    out.append(" | ".join(cells))
+                out.append("[/表格]")
+                i = j
+                continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out)
+
+
 async def parse_document_content(content_bytes: bytes, ext: str, filename: str) -> str:
     """解析文档内容为文本（增强版：表格提取 + 结构保留）"""
     import io
@@ -4857,8 +5539,10 @@ async def parse_document_content(content_bytes: bytes, ext: str, filename: str) 
                 # 合并单元格信息
                 if sheet.merged_cells.ranges:
                     texts.append(f"[合并单元格区域: {len(sheet.merged_cells.ranges)} 处]")
+                texts.append("[表格]")
                 for row in sheet.iter_rows(values_only=True):
                     texts.append(" | ".join([str(c) if c is not None else "" for c in row]))
+                texts.append("[/表格]")
             return "\n".join(texts)
         elif ext in ("pptx", "ppt"):
             from pptx import Presentation
@@ -4879,7 +5563,11 @@ async def parse_document_content(content_bytes: bytes, ext: str, filename: str) 
                             texts.append(" | ".join(cell.text.strip() for cell in row.cells))
                         texts.append("[/表格]\n")
             return "\n".join(texts)
-        elif ext in ("txt", "csv", "json", "md"):
+        elif ext == "md":
+            # markdown：识别表格行块并包 [表格] 标记，其余文本逐字保留
+            md_text = content_bytes.decode("utf-8", errors="ignore")
+            return _markdown_tables_to_marked(md_text)
+        elif ext in ("txt", "csv", "json"):
             return content_bytes.decode("utf-8", errors="ignore")
         else:
             return f"[二进制文件: {filename}]"

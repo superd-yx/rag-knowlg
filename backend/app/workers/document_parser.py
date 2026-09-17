@@ -96,6 +96,18 @@ def parse_document_task(document_id: str, file_path: str, file_type: str):
             # 内容哈希：基于切片内容拼接计算，与向量化粒度一致；
             # vector_hash 保持不变（不相等）→ 下次 embed 必然执行
             item.content_hash = hashlib.sha256("\n".join(chunks_text).encode("utf-8")).hexdigest()
+            # 阶段推进 + 质量评估（旧链路兜底；防御性，异常仅 warning 不阻断）
+            try:
+                from app.services.doc_quality import evaluate_document_quality_sync
+                from app.services.document_lifecycle import advance_lifecycle_to
+                advance_lifecycle_to(item, "processing")
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[deprecated] parse 阶段置 processing 失败（静默）: {e}")
+            try:
+                from app.services.doc_quality import evaluate_document_quality_sync
+                evaluate_document_quality_sync(item_id)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[deprecated] parse 质量评估失败（静默）: {e}")
 
         logger.info(f"文档解析完成: {document_id}, 切片数: {len(chunks_text)}")
 

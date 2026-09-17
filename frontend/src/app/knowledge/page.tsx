@@ -113,10 +113,18 @@ export default function KnowledgePage() {
   }, []);
 
   // 部门列表（用于「所属部门」表单选项与列表按部门筛选）
+  // 治理整改 Task 6：优先调轻量接口 /knowledge/departments（免 user:manage 高权限），
+  // 失败回退 admin 接口；兼容 data 为数组或 {items} 两种返回；部门为空时下拉提示先建部门。
   useEffect(() => {
-    adminApi.listDepartments()
-      .then((res) => setDepartments(res.data.data?.items || []))
-      .catch(() => { /* 部门加载失败不影响知识库主流程 */ });
+    const parseDepts = (data: any) => (Array.isArray(data) ? data : (data?.items || []));
+    const loadFromAdmin = () =>
+      adminApi.listDepartments()
+        .then((res) => setDepartments(parseDepts(res.data?.data)))
+        .catch(() => { /* 部门加载失败不影响知识库主流程 */ });
+    knowledgeApi.listDepartments()
+      .then((res) => setDepartments(parseDepts(res.data?.data)))
+      .catch(loadFromAdmin);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // 实时统计：知识条目新增/删除后（items 变化）或知识库列表变化后，刷新左侧树的总数与每库条目数。
@@ -609,7 +617,25 @@ export default function KnowledgePage() {
     }
   };
 
-  // 直接重新提交审批（不修改内容）
+  // Task6: 解析停滞时重新触发解析
+  const handleReprocess = (record: KnowledgeItem) => {
+    Modal.confirm({
+      title: '重新解析',
+      content: `确定对「${record.title}」重新触发解析吗？`,
+      okText: '确认',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await knowledgeApi.reprocessItem(record.id);
+          message.success('已重新提交解析');
+          loadItems();
+        } catch (err: any) {
+          message.error(err.response?.data?.detail || '重新解析失败');
+        }
+      },
+    });
+  };
+
   const handleResubmit = async (record: KnowledgeItem) => {
     Modal.confirm({
       title: '重新提交审批',
@@ -829,6 +855,7 @@ export default function KnowledgePage() {
                 onResubmit={handleResubmit}
                 onReupload={openReuploadModal}
                 onRequestEdit={handleRequestEdit}
+                onReprocess={handleReprocess}
               />
             </div>
           </div>
@@ -849,6 +876,7 @@ export default function KnowledgePage() {
                 value={deptFilter}
                 onChange={(v) => { setDeptFilter(v); loadBases(v); }}
                 options={deptFilterOptions}
+                placeholder={departments.length ? '按部门筛选' : '暂无部门，请先在系统管理创建'}
                 style={{ width: 180 }}
               />
               {/* 右侧工具区：新建知识库紧邻责任岗配置，整体右侧靠齐 */}
@@ -960,8 +988,8 @@ export default function KnowledgePage() {
             <Select options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))} />
           </Form.Item>
           {/* 所属部门：可留空表示未分配 */}
-          <Form.Item name="department_id" label="所属部门" tooltip="留空表示未分配部门">
-            <Select allowClear placeholder="选择所属部门" options={departments.map((d) => ({ label: d.name, value: d.id }))} />
+          <Form.Item name="department_id" label="所属部门" tooltip={departments.length ? "留空表示未分配部门" : "请先在系统管理创建部门"}>
+            <Select allowClear placeholder={departments.length ? "选择所属部门" : "暂无部门，请先在系统管理创建"} options={departments.map((d) => ({ label: d.name, value: d.id }))} />
           </Form.Item>
         </Form>
       </Modal>
@@ -995,8 +1023,8 @@ export default function KnowledgePage() {
             <Select options={Object.entries(CLASSIFICATION_LABELS).map(([v, label]) => ({ value: v, label }))} />
           </Form.Item>
           {/* 所属部门：可留空表示未分配 */}
-          <Form.Item name="department_id" label="所属部门" tooltip="留空表示未分配部门">
-            <Select allowClear placeholder="选择所属部门" options={departments.map((d) => ({ label: d.name, value: d.id }))} />
+          <Form.Item name="department_id" label="所属部门" tooltip={departments.length ? "留空表示未分配部门" : "请先在系统管理创建部门"}>
+            <Select allowClear placeholder={departments.length ? "选择所属部门" : "暂无部门，请先在系统管理创建"} options={departments.map((d) => ({ label: d.name, value: d.id }))} />
           </Form.Item>
         </Form>
       </Modal>

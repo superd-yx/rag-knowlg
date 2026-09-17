@@ -1,8 +1,12 @@
 """
-知识加工流水线 Celery 任务编排（P1-06 / 可恢复化）
+知识加工流水线 Celery 任务编排（P1-06 / 可恢复化 / 信息架构重构·链路模板）
 
-任务链：run_pipeline_task(source_id, doc_type, config)
-    parse → clean → extract → generate_qa → validate → build_graph
+任务链（阶段 A 起按链路模板执行，见 PIPELINE_TEMPLATES）：
+    document   : parse → clean → chunk → embed → publish
+    qa_generate: parse → clean → extract → generate_qa → validate → embed → publish
+    qa_import  : import → validate → embed → publish
+    旧批次（pipeline_template 为空）沿用旧 6 步：parse → clean → extract →
+                generate_qa → validate → build_graph（续跑行为不回归）
 
 PipelineRun 状态跟踪（见 app/rag/pipeline/run_state.py）：
     pending → running → awaiting_review → publishing → success
@@ -24,8 +28,9 @@ PipelineRun 状态跟踪（见 app/rag/pipeline/run_state.py）：
 6. 收尾：待确认项 >0 → awaiting_review（不自动发布）；=0 → publishing（沿用既有发布路径，
    发布完成后由 mark_run_published 置 success）
 7. 文档质量评估钩子（validate 之后）：防御性调用 app.services.doc_quality，异常不影响主流程
-8. config 支持：rules_source（清洗规则来源）、semantic_dedup（是否用 embedding 语义去重）、
-   conflict_check（是否做冲突检测）、validate_rules（校验规则）
+8. config 支持：rules_source（清洗规则来源，默认 db，与 services.governance 一致）、
+   semantic_dedup（是否用 embedding 语义去重）、conflict_check（是否做冲突检测）、
+   validate_rules（校验规则）、qa_pairs（qa_import 模板导入数据）
 """
 import asyncio
 import os
@@ -56,7 +61,40 @@ from app.rag.pipeline.validate import validate
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
 
+# 链路模板（信息架构重构 3.1：3 种数据类型链路；节点 key 与 CleanTask.task_type 兼容，
+# chunk / embed / import 为新增轻量节点）
+PIPELINE_TEMPLATES: dict[str, list[str]] = {
+    "document": ["parse", "clean", "chunk", "embed", "publish"],
+    "qa_generate": ["parse", "clean", "extract", "generate_qa", "validate", "embed", "publish"],
+    "qa_import": ["import", "validate", "embed", "publish"],
+}
+
+# 模板展示元数据（创建表单/链路图共用，前端唯一数据源由 API /governance/pipeline-templates 下发）
+PIPELINE_TEMPLATE_META: dict[str, dict] = {
+    "document": {"label": "文档全文切片向量化"},
+    "qa_generate": {"label": "智能QA对生成"},
+    "qa_import": {"label": "手动QA对导入"},
+}
+
+# 节点明细（key → (label, group)），见设计方案 3.1 节点明细表
+PIPELINE_NODE_META: dict[str, tuple[str, str]] = {
+    "parse": ("解析", "加工"),
+    "clean": ("清洗", "加工"),
+    "chunk": ("切片", "加工"),
+    "extract": ("抽取", "加工"),
+    "generate_qa": ("QA生成", "质检"),
+    "validate": ("校验", "质检"),
+    "import": ("导入", "加工"),
+    "embed": ("向量化", "发布"),
+    "publish": ("发布", "发布"),
+}
+
+# 旧 6 步固定序列（legacy）：旧批次（pipeline_template 为空）执行/续跑沿用，
+# 保证行为不回归（向后兼容别名 PIPELINE_STEPS）
 PIPELINE_STEPS = ["parse", "clean", "extract", "generate_qa", "validate", "build_graph"]
+_LEGACY_STEPS = PIPELINE_STEPS
+# legacy 特有步骤：其 CleanTask 成功记录可作为旧批次判定依据
+_LEGACY_ONLY_STEPS = {"extract", "generate_qa", "build_graph"}
 
 
 def _to_uuid(value) -> uuid.UUID:
@@ -81,6 +119,42 @@ def _new_run_id() -> str:
     return f"pl-{uuid.uuid4().hex[:16]}"
 
 
+def resolve_pipeline_template(source_type: str | None) -> str:
+    """按 source_type 推导链路模板 key（创建批次回填 / API 读取侧兼容旧数据共用）
+
+    - qa_generate / qa 等 → "qa_generate"
+    - qa_import / import / manual 等 → "qa_import"
+    - 其他（document / 空）→ "document"
+    """
+    s = (source_type or "").strip().lower()
+    if s in ("qa_generate", "qa", "qa_gen", "qa_generation"):
+        return "qa_generate"
+    if s in ("qa_import", "import", "manual", "qa_manual", "excel_import"):
+        return "qa_import"
+    return "document"
+
+
+def _resolve_steps_spec(run_id: str, source_type: str | None = None) -> tuple[str, list[str]]:
+    """解析本次执行的模板 key + 步骤序列
+
+    优先级：
+    1. run.pipeline_template 已回填（新批次）→ 对应模板步骤
+    2. 旧批次（字段为空）→ 沿用旧 6 步序列（legacy），保证执行/续跑行为不回归
+    3. 读库失败/查无 run → 按 source_type 尽力推导（默认 legacy）
+    """
+    try:
+        with sync_session_scope() as db:
+            run = db.query(PipelineRun).filter(PipelineRun.run_id == run_id).first()
+            if run is not None and run.pipeline_template in PIPELINE_TEMPLATES:
+                return run.pipeline_template, PIPELINE_TEMPLATES[run.pipeline_template]
+    except Exception as e:
+        logger.warning(f"[pipeline] 读取 PipelineRun 模板失败 run_id={run_id}: {e}")
+    key = resolve_pipeline_template(source_type)
+    if key in PIPELINE_TEMPLATES:
+        return key, PIPELINE_TEMPLATES[key]
+    return "legacy", _LEGACY_STEPS
+
+
 def _doc_chunks(doc: ParsedDoc | None):
     if doc is None:
         return None
@@ -96,16 +170,21 @@ def _doc_text(doc: ParsedDoc | None):
 # ==================== PipelineRun 状态跟踪 ====================
 
 def create_pipeline_run(source_id, source_type: str = "document", config: dict | None = None) -> str:
-    """新建 PipelineRun，返回 run_id"""
+    """新建 PipelineRun，返回 run_id
+
+    按 source_type 解析链路模板并回填 pipeline_template，total_steps 取模板长度。
+    """
+    template_key = resolve_pipeline_template(source_type)
     run_id = _new_run_id()
     with sync_session_scope() as db:
         db.add(PipelineRun(
             run_id=run_id,
             source_id=_to_uuid(source_id),
             source_type=source_type,
+            pipeline_template=template_key,
             status="pending",
             current_step=None,
-            total_steps=len(PIPELINE_STEPS),
+            total_steps=len(PIPELINE_TEMPLATES[template_key]),
         ))
     return run_id
 
@@ -189,11 +268,18 @@ def _step_parse(source_id: str) -> ParsedDoc:
 
 
 def _parse_file(file_path: str, file_type: str) -> str:
-    """轻量文件解析（txt/csv/md 直读；其余复用 parse_document_content）"""
+    """轻量文件解析（txt/csv/log 直读；md 识别表格后直读；其余复用 parse_document_content）"""
     ext = (file_type or os.path.splitext(file_path)[1]).lower().lstrip(".")
-    if ext in ("txt", "csv", "md", "log"):
+    if ext in ("txt", "csv", "log"):
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             return f.read()
+    if ext == "md":
+        # md 需识别 markdown 表格并包 [表格] 标记，否则下游 extract_chunk_meta
+        # 无法判定 source_type='table'，导致表格行级索引/表格压缩在治理链路上失效。
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            md_text = f.read()
+        from app.api.v1.knowledge import _markdown_tables_to_marked
+        return _markdown_tables_to_marked(md_text)
     try:
         from app.api.v1.knowledge import parse_document_content
         with open(file_path, "rb") as f:
@@ -205,10 +291,26 @@ def _parse_file(file_path: str, file_type: str) -> str:
 
 
 def _step_clean(run_id: str, doc: ParsedDoc, config: dict):
-    """clean：清洗 + 去重（config.semantic_dedup=True 时启用 embedding 语义去重）"""
-    # P1-13：config["rules"] 支持直接注入治理中台配置的规则（优先级最高）；
-    # 否则按 rules_source（default / db / JSON 文件）加载
-    rules = config.get("rules") or load_rules(config.get("rules_source", "default"))
+    """clean：清洗 + 去重（config.semantic_dedup=True 时启用 embedding 语义去重）
+
+    P1-13：config["rules"] 支持直接注入治理中台配置的规则（优先级最高）；
+    否则按 rules_source（default / db / JSON 文件）加载，默认 "db"（与 services.governance
+    默认一致，使规则页配置的清洗/术语规则生效，见 3.9.2 修复）；
+    DB 规则不可用（表未建/异常）时静默回退内置默认规则，不阻断加工。
+    """
+    rules = config.get("rules")
+    if rules is None:
+        source = config.get("rules_source", "db")
+        if source == "db":
+            # 复用治理服务同一加载入口（governance_rules 表，含 DEFAULT_RULES 深合并）
+            try:
+                from app.services.governance import load_rules_from_db
+                rules = load_rules_from_db()
+            except Exception as e:
+                logger.warning(f"[pipeline] 治理规则表加载失败，回退内置默认: {e}")
+                rules = load_rules("default")
+        else:
+            rules = load_rules(source)
     if config.get("semantic_dedup"):
         from app.rag.embedding import embedding_manager
         cleaner = PipelineCleaner(embed_fn=embedding_manager.embed_texts, rules=rules)
@@ -313,6 +415,15 @@ def _step_generate_qa(run_id: str, doc: ParsedDoc, config: dict) -> int:
     """generate_qa：批量生成 QA 并写 QAPair（pending_review，回填 source_run_id）"""
     chunks = doc.chunks or [doc.content]
     qa_rows = generate_qa(chunks, metadata={"title": doc.title})
+    # 治理整改 Task 5：QA 生成后按启用的 qa_quality 规则重算 quality_score
+    # 并决策 pending_review（不达标进待确认）。异常不阻断主流程。
+    try:
+        from app.services.qa_quality import apply_qa_quality_rules, load_qa_quality_rules
+        qa_cfg = load_qa_quality_rules()
+        if qa_cfg:
+            apply_qa_quality_rules(qa_rows, config=qa_cfg, chunks=chunks)
+    except Exception as e:
+        logger.warning("[pipeline] QA 质量规则评估失败（跳过，不影响主流程）: {}", e)
     with sync_session_scope() as db:
         count = persist_qa_pairs(
             db, _to_uuid(doc.source_id), qa_rows, source_run_id=run_id
@@ -321,10 +432,114 @@ def _step_generate_qa(run_id: str, doc: ParsedDoc, config: dict) -> int:
     return count
 
 
-def _step_validate(run_id: str, doc: ParsedDoc, config: dict):
-    """validate：唯一性/完整性/规则校验与质量打分"""
-    items = [CleanItem(text=t) for t in (doc.chunks or [doc.content])]
-    return validate(items, config.get("validate_rules"))
+def _qa_texts_for(source_id, run_id: str | None = None) -> list:
+    """该知识条目下、指定 run 产出的 QA 对文本（qa_import 模板 validate 用）"""
+    texts: list = []
+    try:
+        from app.models.knowledge import QAPair
+        with sync_session_scope() as db:
+            q = db.query(QAPair).filter(QAPair.knowledge_id == _to_uuid_soft(str(source_id)))
+            if run_id:
+                q = q.filter(QAPair.source_run_id == run_id)
+            rows = q.all()
+        for r in rows:
+            t = f"{r.question} {r.answer}".strip()
+            if t:
+                texts.append(t)
+    except Exception as e:
+        logger.warning(f"[pipeline] 读取 QA 文本失败 source_id={source_id}: {e}")
+    return texts
+
+
+def _step_validate(run_id: str, doc: ParsedDoc | None, config: dict):
+    """validate：唯一性/完整性/规则校验与质量打分
+
+    - document / qa_generate 模板：校验清洗后的切片文本
+    - qa_import 模板（doc 为 None）：校验已导入的 QA 对文本（question + answer 拼接）
+    P1-13：config.validate_rules 优先；缺省从治理规则表加载 validate 类型规则
+    （复用 services.governance.load_validate_rules_from_db 同一入口，见 3.9.2 修复）；
+    DB 规则不可用时静默回退内置默认规则。
+    """
+    if doc is not None:
+        items = [CleanItem(text=t) for t in (doc.chunks or [doc.content])]
+    else:
+        items = [CleanItem(text=t) for t in _qa_texts_for(config.get("source_id"), run_id)]
+    rules = config.get("validate_rules")
+    if rules is None:
+        try:
+            from app.services.governance import load_validate_rules_from_db
+            rules = load_validate_rules_from_db()
+        except Exception as e:
+            logger.warning(f"[pipeline] 校验规则表加载失败，回退内置默认: {e}")
+            rules = None
+    return validate(items, rules)
+
+
+def _step_chunk(run_id: str, doc: ParsedDoc | None, config: dict) -> dict:
+    """chunk：确认 DocumentChunk 切片产出（轻量节点）
+
+    切片已在 parse 步骤从 document_chunks 读取（无切片时整篇作为单切片），
+    此处仅校验非空并返回切片统计，供步骤轨道展示；不重复造轮子。
+    """
+    chunks = _doc_chunks(doc) or []
+    return {"chunk_count": len(chunks), "source": "parse_产物"}
+
+
+def _step_embed(run_id: str, doc: ParsedDoc | None, config: dict,
+                template_key: str = "document") -> dict:
+    """embed：QA 向量化 / 文档切片向量化（发布期轻量节点）
+
+    - qa_generate / qa_import 模板：向量化该知识条目下的 QA 对（embed_qa_pairs_task，
+      qa_ids 为空 = 向量全部已通过 QA）；复用确认队列的向量化入口
+    - document 模板：向量化文档切片（embed_chunks_task）
+    派发失败仅告警并返回 dispatched=False，不阻断流水线（与 publish 步骤既有容错一致）。
+    """
+    source_id = doc.source_id if doc is not None else config.get("source_id")
+    if not source_id:
+        return {"dispatched": False, "error": "缺少 source_id"}
+    try:
+        if template_key in ("qa_generate", "qa_import"):
+            from app.workers.embedding_task import embed_qa_pairs_task
+            embed_qa_pairs_task.delay(str(source_id), [])
+            return {"dispatched": True, "target": "qa_pairs"}
+        from app.workers.embedding_task import embed_chunks_task
+        embed_chunks_task.delay(str(source_id))
+        return {"dispatched": True, "target": "document_chunks"}
+    except Exception as e:
+        logger.warning(f"[pipeline] embed 派发失败 run_id={run_id}: {e}")
+        return {"dispatched": False, "target": template_key, "error": str(e)[:500]}
+
+
+def _step_import(run_id: str, doc: ParsedDoc | None, config: dict) -> int:
+    """import：手动/Excel QA 对导入（qa_import 模板专用轻量节点）
+
+    config["qa_pairs"]: [{"question", "answer", "qa_type", "quality_score"}]
+    复用 persist_qa_pairs 幂等写库（同 question 跳过）；无待导入数据时返回 0（不报错）。
+    """
+    rows = config.get("qa_pairs") or []
+    if not rows:
+        return 0
+    source_id = doc.source_id if doc is not None else config.get("source_id")
+    if not source_id:
+        return 0
+    norm = []
+    for r in rows:
+        q = (r.get("question") or "").strip()
+        a = (r.get("answer") or "").strip()
+        if not q or not a:
+            continue
+        norm.append({
+            "question": q,
+            "answer": a,
+            "qa_type": r.get("qa_type") or "manual",
+            "confidence": r.get("quality_score") or r.get("confidence") or 0.8,
+        })
+    if not norm:
+        return 0
+    with sync_session_scope() as db:
+        count = persist_qa_pairs(db, _to_uuid(source_id), norm, source_run_id=run_id)
+    logger.info(f"[pipeline] QA 导入完成: {source_id} 导入{len(norm)} 新写{count}")
+    return count
 
 
 def _step_build_graph(run_id: str, doc: ParsedDoc, entities: Entities, config: dict) -> dict:
@@ -626,10 +841,22 @@ def _build_result(status, run_id, source_id, qa_count, clean_result, entities,
 # ==================== 流水线执行核心（run / resume 共用） ====================
 
 def _run_pipeline_core(run_id: str, source_id: str, config: dict, *,
-                       completed: set[str], prior: dict) -> dict:
-    """按步骤顺序执行；已完成步骤仅重建下游所需产物（不重复落记录/副作用）"""
+                       completed: set[str], prior: dict,
+                       source_type: str | None = None) -> dict:
+    """按链路模板步骤顺序执行；已完成步骤仅重建下游所需产物（不重复落记录/副作用）
+
+    - 模板来源：run.pipeline_template（新批次）；旧批次（字段为空）沿用旧 6 步序列
+      （legacy，含 build_graph），保证执行/续跑行为不回归（见 _resolve_steps_spec）
+    - publish 为派生节点：不参与步骤循环，收尾统一置 publishing / awaiting_review
+    - 轻量节点：chunk（校验切片产出，纯计算）、embed（派发向量化，失败仅告警）、
+      import（批量写入导入 QA 对，qa_import 模板；无 parse 产物时读取 config.source_id）
+    """
+    config = dict(config or {})
+    # 轻量节点（import/embed/validate）在无 parse 产物时读取 source_id，统一注入避免逐 handler 传参
+    config.setdefault("source_id", str(source_id))
     completed = set(completed or ())
     prior = dict(prior or {})
+    template_key, steps = _resolve_steps_spec(run_id, source_type)
     durations: dict[str, int] = dict(prior.get("step_durations") or {})
     t0 = time.monotonic()
 
@@ -643,7 +870,10 @@ def _run_pipeline_core(run_id: str, source_id: str, config: dict, *,
     quality_total = prior.get("quality_score")
 
     try:
-        for step in PIPELINE_STEPS:
+        for step in steps:
+            if step == "publish":
+                # 派生节点：由收尾逻辑统一处理（待确认 → awaiting_review；否则 → publishing）
+                continue
             if step in completed:
                 # 续跑：已完成步骤跳过执行与落记录，仅重建下游产物（纯计算/读库）
                 if step == "parse":
@@ -660,6 +890,7 @@ def _run_pipeline_core(run_id: str, source_id: str, config: dict, *,
                     _q = getattr(quality, "total", None)
                     if _q is not None:
                         quality_total = _q
+                # chunk / embed / import：轻量节点，续跑跳过（embed 不重复派发向量化）
                 continue
 
             update_pipeline_run(run_id, current_step=step)
@@ -674,6 +905,13 @@ def _run_pipeline_core(run_id: str, source_id: str, config: dict, *,
                     run_id, "clean", lambda: _step_clean(run_id, doc, config),
                     input_hash=_h(_doc_text(doc)),
                     output_hash_fn=lambda r: _h(json_dump(r.items)),
+                    durations=durations,
+                )
+            elif step == "chunk":
+                run_step_with_retry(
+                    run_id, "chunk", lambda: _step_chunk(run_id, doc, config),
+                    input_hash=_h(_doc_text(doc)),
+                    output_hash_fn=lambda r: _h(r),
                     durations=durations,
                 )
             elif step == "extract":
@@ -703,6 +941,19 @@ def _run_pipeline_core(run_id: str, source_id: str, config: dict, *,
                     quality_total = _q
                 # validate 之后紧邻：文档级质量评估钩子（防御性，失败不影响主流程）
                 _evaluate_doc_quality(source_id, run_id)
+            elif step == "import":
+                qa_count = run_step_with_retry(
+                    run_id, "import", lambda: _step_import(run_id, doc, config),
+                    output_hash_fn=lambda r: _h({"qa_count": r}),
+                    durations=durations,
+                )
+            elif step == "embed":
+                run_step_with_retry(
+                    run_id, "embed",
+                    lambda: _step_embed(run_id, doc, config, template_key),
+                    output_hash_fn=lambda r: _h(r),
+                    durations=durations,
+                )
             elif step == "build_graph":
                 graph_result = run_step_with_retry(
                     run_id, "build_graph", lambda: _step_build_graph(run_id, doc, entities, config),
@@ -718,6 +969,9 @@ def _run_pipeline_core(run_id: str, source_id: str, config: dict, *,
             # 有低置信/待确认项：置 awaiting_review，不自动发布（由 review_queue 清空后推进 publishing）
             # 审批兜底接线：高风险待确认项自动转审批（开关关闭/异常均不影响主流程）
             _maybe_create_risk_approval(run_id, source_id, conflicts)
+            # 治理整改：在批次步骤明细中落一条「人工确认」待办节点，使展开批次能看到
+            # manual_confirm 步骤并可点击跳转加工确认（前端按 task_type=manual_confirm 渲染+跳转）。
+            _record_clean_task(run_id, "manual_confirm", status="pending")
             set_run_status(run_id, AWAITING_REVIEW, current_step="awaiting_review",
                            result_summary=summary)
             logger.info(f"[pipeline] 产出待确认项 {pending} 项，转 awaiting_review run_id={run_id}")
@@ -748,12 +1002,12 @@ def _run_pipeline_core(run_id: str, source_id: str, config: dict, *,
 @celery_app.task(name="pipeline.run")
 def run_pipeline_task(source_id: str, source_type: str = "document", config: dict | None = None,
                       run_id: str | None = None):
-    """知识加工流水线：parse → clean → extract → generate_qa → validate → build_graph
+    """知识加工流水线（按链路模板执行，见 PIPELINE_TEMPLATES；旧批次沿用 legacy 6 步）
 
     Args:
         source_id: 知识条目 ID（KnowledgeItem.id）
-        source_type: 来源类型（document）
-        config: 流水线配置（rules_source / rules / semantic_dedup / conflict_check / validate_rules）
+        source_type: 来源类型（document / qa_generate / qa_import）
+        config: 流水线配置（rules_source / rules / semantic_dedup / conflict_check / validate_rules / qa_pairs）
         run_id: 可选，外部预建的 PipelineRun.run_id（P1-13 治理中台在 API 层预建以便
                 立即返回 run_id）；为空时内部新建（向后兼容 Task 8 行为）
     """
@@ -761,7 +1015,8 @@ def run_pipeline_task(source_id: str, source_type: str = "document", config: dic
     run_id = run_id or create_pipeline_run(source_id, source_type, config)
     logger.info(f"[pipeline] 开始流水线 run_id={run_id} source_id={source_id}")
     update_pipeline_run(run_id, status=RUNNING, current_step="parse")
-    return _run_pipeline_core(run_id, source_id, config, completed=set(), prior={})
+    return _run_pipeline_core(run_id, source_id, config, completed=set(), prior={},
+                              source_type=source_type)
 
 
 @celery_app.task(name="pipeline.resume")
@@ -791,6 +1046,7 @@ def resume_pipeline_run(run_id: str, actor_id: str | None = None) -> dict:
         if run is None:
             return {"status": "error", "run_id": run_id, "error": f"PipelineRun 不存在: {run_id}"}
         source_id = str(run.source_id)
+        source_type = run.source_type
         current = run.status
         prior = dict(run.result_summary or {})
 
@@ -809,12 +1065,17 @@ def resume_pipeline_run(run_id: str, actor_id: str | None = None) -> dict:
         logger.warning(f"[pipeline] 续跑前置状态更新失败 run_id={run_id}: {e}")
     logger.info(f"[pipeline] 续跑 run_id={run_id} source_id={source_id} "
                 f"已完成步骤={sorted(completed)} actor={actor_id}")
-    return _run_pipeline_core(run_id, source_id, {}, completed=completed, prior=prior)
+    return _run_pipeline_core(run_id, source_id, {}, completed=completed, prior=prior,
+                              source_type=source_type)
 
 
 __all__ = [
     "PIPELINE_STEPS",
+    "PIPELINE_TEMPLATES",
+    "PIPELINE_TEMPLATE_META",
+    "PIPELINE_NODE_META",
     "create_pipeline_run",
+    "resolve_pipeline_template",
     "update_pipeline_run",
     "set_run_status",
     "mark_run_published",

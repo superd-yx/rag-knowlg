@@ -20,3 +20,21 @@ test('质量看板 /ops/pipeline 可加载（含 DORA 指标区）', async ({ pa
   await page.waitForLoadState('networkidle');
   await expect(page.locator('body')).not.toBeEmpty();
 });
+
+test('治理总览可加载：生命周长架构图 + 对话链路分析入口（治理整改）', async ({ page }) => {
+  await page.goto('/login');
+  await page.getByPlaceholder(/用户名|账号/).first().fill('admin');
+  await page.getByPlaceholder(/密码/).first().fill('admin123');
+  await page.getByRole('button', { name: /登 ?录/ }).first().click();
+  await page.waitForTimeout(3000);
+
+  await page.goto('/governance');
+  await page.waitForLoadState('networkidle');
+  await page.waitForTimeout(2000);
+  // 数据全生命周期架构图区块（双泳道 + 对话链路分析入口）
+  await expect(page.locator('text=数据全生命周期架构图').first()).toBeVisible({ timeout: 12_000 });
+  await expect(page.locator('text=知识文档线').first()).toBeVisible();
+  await expect(page.locator('text=QA 线').first()).toBeVisible();
+  await expect(page.locator('text=治理贯穿').first()).toBeVisible();
+  await expect(page.locator('text=对话链路分析').first()).toBeVisible();
+});

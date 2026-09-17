@@ -31,7 +31,7 @@ services:
   # ============================================================
   redis:
     image: redis:7-alpine
-    command: ["redis-server", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    command: ["redis-server", "--maxmemory", "512mb", "--maxmemory-policy", "volatile-lru"]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -144,6 +144,9 @@ services:
       - OLLAMA_NUM_PARALLEL=3          # 允许 3 并发 stream（意图分类 + 主生成 + 多文档技能并行）
       - OLLAMA_MAX_LOADED_MODELS=1     # 仅 Qwen2.5-1.5B 常驻
       - OLLAMA_KEEP_ALIVE=24h          # 模型常驻显存，避免冷启动
+      # Ollama 超 num_ctx 时从 prompt 开头截断、保留尾部，会丢弃 RAG 参考文档
+      # 提到 8192（KV cache ~28KB/token，4096→8192 约 +235MB，×3 并行约 705MB，4GB 显存可容纳）
+      - OLLAMA_CONTEXT_LENGTH=8192
     volumes:
       - ollama_data:/root/.ollama
     mem_limit: 4g
@@ -188,6 +191,7 @@ services:
       - DATABASE_URL=postgresql+asyncpg://rag_user:${DB_PASSWORD}@postgres:5432/rag_knowlg
       - DB_PASSWORD=${DB_PASSWORD}
       - REDIS_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
       - MILVUS_HOST=milvus
       - MILVUS_PORT=19530
       - MINIO_ENDPOINT=minio:9000
@@ -268,6 +272,7 @@ services:
       - DATABASE_URL=postgresql+asyncpg://rag_user:${DB_PASSWORD}@postgres:5432/rag_knowlg
       - DB_PASSWORD=${DB_PASSWORD}
       - REDIS_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
       - MILVUS_HOST=milvus
       - MINIO_ENDPOINT=minio:9000
       - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY}
@@ -312,6 +317,7 @@ services:
       - DATABASE_URL=postgresql+asyncpg://rag_user:${DB_PASSWORD}@postgres:5432/rag_knowlg
       - DB_PASSWORD=${DB_PASSWORD}
       - REDIS_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
       - MILVUS_HOST=milvus
       - MINIO_ENDPOINT=minio:9000
       - MINIO_ACCESS_KEY=${MINIO_ACCESS_KEY}
@@ -333,7 +339,8 @@ services:
     volumes:
       - hf_cache:/data/hf_cache
     # BGE-M3 CPU 推理 + Milvus/ES 双写，单并发避免 OOM
-    mem_limit: 2g
+    # fp32→fp16 转换期间峰值约 2.6GB，故限制放宽到 3g（纯 fp32 2g 会被 SIGKILL）
+    mem_limit: 3g
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "celery -A app.workers.celery_app inspect ping --timeout=5 2>&1 | grep -q pong || exit 1"]
@@ -354,6 +361,7 @@ services:
       - DATABASE_URL=postgresql+asyncpg://rag_user:${DB_PASSWORD}@postgres:5432/rag_knowlg
       - DB_PASSWORD=${DB_PASSWORD}
       - REDIS_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
       - JWT_SECRET_KEY=${JWT_SECRET_KEY}
       - ENCRYPTION_KEY=${ENCRYPTION_KEY}
       - HF_ENDPOINT=https://hf-mirror.com
@@ -391,6 +399,7 @@ services:
       - .env
     environment:
       - REDIS_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/1
       - JWT_SECRET_KEY=${JWT_SECRET_KEY}
       - ENCRYPTION_KEY=${ENCRYPTION_KEY}
     depends_on:

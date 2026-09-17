@@ -177,12 +177,15 @@ async def apply_oa_approval(
         raise ValueError(f"该审批已处理（当前状态: {req.status}）")
     if result not in ("approved", "rejected"):
         raise ValueError("result 必须为 approved 或 rejected")
+    # kb_deletion（知识库删除）需走 approval.py 单条审批完成物理删除，OA 回调不处理该类型
+    if req.request_type == "kb_deletion":
+        raise ValueError("知识库删除审批不支持 OA 回调处理")
 
     approver_id = await _resolve_approver_user_id(db, approver)
     ticket_id = _generate_ticket_id(str(req.id), req.created_at)
     type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除",
                   "document_access": "文档访问", "batch_upload": "批量上传",
-                  "knowledge_deletion": "知识删除"}.get(req.request_type, req.request_type)
+                  "knowledge_deletion": "知识删除", "kb_deletion": "知识库删除"}.get(req.request_type, req.request_type)
 
     if result == "approved":
         req.status = "approved"

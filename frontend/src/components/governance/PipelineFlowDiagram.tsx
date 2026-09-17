@@ -3,41 +3,45 @@ import React, { useEffect, useState, useMemo, useCallback } from 'react';
 import { Spin, Empty, Tag, Space, Typography, Button, message, Tooltip, Segmented } from 'antd';
 import { ReloadOutlined, ApartmentOutlined, RobotOutlined, CheckCircleOutlined } from '@ant-design/icons';
 import { governanceApi } from '@/services/api';
-import type { GovernancePipelineRun, GovernancePipelineStep, LowConfidenceItem } from '@/types';
+import type {
+  GovernancePipelineRun,
+  GovernancePipelineStep,
+  LowConfidenceItem,
+  PipelineTemplate,
+  PipelineTemplateStep,
+} from '@/types';
 import { fmtTime } from '@/lib/time';
 
 const { Text } = Typography;
 
-/**
- * 治理链路流程图（P1-16 Task 12.1）
- *
- * 渲染 PipelineRun 节点流：解析 → 清洗 → 抽取 → QA 生成 → 校验 → 图谱 → 发布。
- * 状态色编码：成功绿 / 跳过灰 / 失败红 / 人工确认橙 / 进行中蓝；
- * 节点过多（compact）时按阶段分组折叠；支持「仅显示失败/低质量」过滤。
- *
- * 数据源：GET /governance/pipelines/{run_id}（CleanTask 逐步骤）+ jobs/{run_id}/low-confidence，
- * 三视图（运维/演示/信任）共用同一底层 PipelineRun 数据，不重复开发。
- */
-export interface PipelineFlowDiagramProps {
-  /** 传入则自动加载 run 详情；为空展示空态 */
-  runId?: string | null;
-  /** 已预载的 run 数据（父组件已有数据时复用，避免重复请求） */
-  run?: GovernancePipelineRun | null;
-  /** 已预载的低置信项（人工确认队列） */
-  lowConfidence?: LowConfidenceItem[] | null;
-  /** 点击节点（下钻：原始→清洗后对比 / 质量分 / 错误诊断） */
-  onNodeClick?: (step: GovernancePipelineStep, stageKey: string) => void;
-  /** 节点过多按阶段分组折叠（默认 false 平铺展示 7 节点） */
-  compact?: boolean;
-  /** 过滤模式：all 全部 / issues 仅失败与人工确认 / low-quality 仅低质量与人工确认 */
-  filterMode?: 'all' | 'issues' | 'low-quality';
-  /** 显示步骤明细表（耗时分解） */
-  showTable?: boolean;
-  reloadKey?: number;
-}
+/** 模板不可用时的内置回退常量（与后端 PIPELINE_NODE_META / PIPELINE_TEMPLATES 对齐） */
+export const FALLBACK_TEMPLATES: PipelineTemplate[] = [
+  { key: 'document', label: '文档全文切片向量化', steps: [
+    { key: 'parse', label: '解析', group: '加工' },
+    { key: 'clean', label: '清洗', group: '加工' },
+    { key: 'chunk', label: '切片', group: '加工' },
+    { key: 'embed', label: '向量化', group: '发布' },
+    { key: 'publish', label: '发布', group: '发布' },
+  ]},
+  { key: 'qa_generate', label: '智能QA对生成', steps: [
+    { key: 'parse', label: '解析', group: '加工' },
+    { key: 'clean', label: '清洗', group: '加工' },
+    { key: 'extract', label: '抽取', group: '加工' },
+    { key: 'generate_qa', label: 'QA生成', group: '质检' },
+    { key: 'validate', label: '校验', group: '质检' },
+    { key: 'embed', label: '向量化', group: '发布' },
+    { key: 'publish', label: '发布', group: '发布' },
+  ]},
+  { key: 'qa_import', label: '手动QA对导入', steps: [
+    { key: 'import', label: '导入', group: '加工' },
+    { key: 'validate', label: '校验', group: '质检' },
+    { key: 'embed', label: '向量化', group: '发布' },
+    { key: 'publish', label: '发布', group: '发布' },
+  ]},
+];
 
-/** 流水线阶段定义（与后端 PIPELINE_STEPS + publish 对齐） */
-const STAGES: Array<{ key: string; label: string; group: string }> = [
+/** 按模板 key 取回退模板对应的步骤序列（旧 6 步不走模板时的兼容兜底） */
+const LEGACY_STEPS: PipelineTemplateStep[] = [
   { key: 'parse', label: '解析', group: '加工' },
   { key: 'clean', label: '清洗', group: '加工' },
   { key: 'extract', label: '抽取', group: '加工' },
@@ -47,7 +51,50 @@ const STAGES: Array<{ key: string; label: string; group: string }> = [
   { key: 'publish', label: '发布', group: '发布' },
 ];
 
-const GROUP_LABELS = ['加工', '质检', '发布'];
+/** 低置信项 key → 对应模板节点 key（用于人工确认状态推导） */
+const CONFIRM_TARGET: Record<string, string> = {
+  graph_confirm: 'build_graph',
+};
+
+function fallbackBySource(sourceType?: string | null): PipelineTemplate {
+  const s = (sourceType || '').trim().toLowerCase();
+  if (s === 'qa_generate' || s === 'qa') return FALLBACK_TEMPLATES[1];
+  if (s === 'qa_import' || s === 'import' || s === 'manual') return FALLBACK_TEMPLATES[2];
+  return FALLBACK_TEMPLATES[0];
+}
+
+/**
+ * 治理链路流程图（信息架构重构 3.1）
+ *
+ * 按链路模板动态渲染节点流（不再硬编码 7 节点 / 三阶段）：
+ * - document   : parse → clean → chunk → embed → publish
+ * - qa_generate: parse → clean → extract → generate_qa → validate → embed → publish
+ * - qa_import  : import → validate → embed → publish
+ * 模板作为唯一数据源；未显式注入 template 时优先取 run.pipeline_template 对应模板，
+ * 其次按 source_type 推导，最后回退接口（不可用时回退内置常量）。
+ *
+ * 状态色编码：成功绿 / 跳过灰 / 失败红 / 人工确认橙 / 进行中蓝；模板中出现、
+ * 实际未执行的节点显示「跳过/待执行」。
+ */
+export interface PipelineFlowDiagramProps {
+  /** 传入则自动加载 run 详情；为空展示空态 */
+  runId?: string | null;
+  /** 已预载的 run 数据（父组件已有数据时复用，避免重复请求） */
+  run?: GovernancePipelineRun | null;
+  /** 已预载的低置信项（人工确认队列） */
+  lowConfidence?: LowConfidenceItem[] | null;
+  /** 显式指定链路模板（演示预览 / 按类型渲染）；为空时按 run.pipeline_template / source_type 推导 */
+  template?: PipelineTemplate | null;
+  /** 点击节点（下钻：原始→清洗后对比 / 质量分 / 错误诊断） */
+  onNodeClick?: (step: GovernancePipelineStep, stageKey: string) => void;
+  /** 节点过多按阶段分组折叠（默认 false 平铺展示） */
+  compact?: boolean;
+  /** 过滤模式：all 全部 / issues 仅失败与人工确认 / low-quality 仅低质量与人工确认 */
+  filterMode?: 'all' | 'issues' | 'low-quality';
+  /** 显示步骤明细表（耗时分解） */
+  showTable?: boolean;
+  reloadKey?: number;
+}
 
 export type PipelineNodeState = 'success' | 'failed' | 'skipped' | 'confirm' | 'running' | 'pending';
 
@@ -102,6 +149,7 @@ export default function PipelineFlowDiagram({
   runId,
   run: runProp,
   lowConfidence: lowConfProp,
+  template: templateProp,
   onNodeClick,
   compact = false,
   filterMode = 'all',
@@ -114,15 +162,44 @@ export default function PipelineFlowDiagram({
   const [lowConfidence, setLowConfidence] = useState<LowConfidenceItem[]>(lowConfProp || []);
   const [displayMode, setDisplayMode] = useState<'all' | 'issues' | 'low-quality'>(filterMode);
 
+  // 模板池：优先接口获取，失败回退内置常量（单一数据源的容错路径）
+  const [templates, setTemplates] = useState<PipelineTemplate[]>(FALLBACK_TEMPLATES);
+
   const activeFilter = filterMode === 'all' ? displayMode : filterMode;
 
-  // 同步外部预载数据（父组件已持有 run / lowConfidence 时直接复用）
   useEffect(() => {
     if (runProp) setRun(runProp);
   }, [runProp]);
   useEffect(() => {
     if (lowConfProp) setLowConfidence(lowConfProp);
   }, [lowConfProp]);
+
+  // 拉取链路模板（全链路图共用；接口不可用时保留内置回退常量）
+  useEffect(() => {
+    let alive = true;
+    governanceApi
+      .getPipelineTemplates()
+      .then((res) => {
+        const list = res.data?.data?.templates;
+        if (alive && Array.isArray(list) && list.length > 0) setTemplates(list);
+      })
+      .catch(() => { /* 接口不可用 → 保留内置常量 */ });
+    return () => { alive = false; };
+  }, []);
+
+  /** 当前节点序列：显式 template > run.pipeline_template 对应模板 > source_type 推导 > legacy */
+  const stepsList: PipelineTemplateStep[] = useMemo(() => {
+    if (templateProp) return templateProp.steps;
+    if (run?.pipeline_template) {
+      const t = templates.find((x) => x.key === run.pipeline_template);
+      if (t) return t.steps;
+    }
+    const fallback = fallbackBySource(run?.source_type);
+    if (!run || run.pipeline_template === 'legacy' || !run.source_type) return LEGACY_STEPS;
+    return fallback.steps;
+  }, [templateProp, run, templates]);
+
+  const groupLabels = useMemo(() => Array.from(new Set(stepsList.map((s) => s.group))), [stepsList]);
 
   const load = useCallback(async () => {
     if (!runId) return;
@@ -147,21 +224,19 @@ export default function PipelineFlowDiagram({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runId, reloadKey]);
 
-  /** 各阶段状态推导：CleanTask 步骤 + 低置信项（人工确认）+ publish 派生 */
+  /** 各节点状态推导：CleanTask 步骤 + 低置信项（人工确认）+ publish 派生 */
   const stageNodes = useMemo(() => {
     if (!run) return [];
     const steps = run.steps || [];
     const byType = new Map(steps.map((s) => [s.task_type, s]));
     const confirmByType = new Map<string, number>();
     for (const it of lowConfidence) {
-      const key = it.qa_type === 'graph_confirm' ? 'build_graph' : 'generate_qa';
+      const key = CONFIRM_TARGET[it.qa_type] || 'generate_qa';
       confirmByType.set(key, (confirmByType.get(key) || 0) + 1);
     }
-    const total = run.total_steps || 6;
-    const hasPublish = total >= 7 || run.published === true;
     const runDone = run.status === 'success' || run.status === 'failed';
 
-    return STAGES.filter((st) => st.key !== 'publish' || hasPublish).map((st) => {
+    return stepsList.map((st) => {
       const step = byType.get(st.key) || null;
       let state: PipelineNodeState;
       if (st.key === 'publish') {
@@ -170,7 +245,8 @@ export default function PipelineFlowDiagram({
         else if (run.status === 'success') state = 'success';
         else state = 'running';
       } else if (!step) {
-        state = run.status === 'failed' ? 'skipped' : runDone ? 'skipped' : 'pending';
+        // 模板中出现、实际未执行的节点：失败批次/已完成 → 跳过；运行中 → 待执行
+        state = runDone ? 'skipped' : 'pending';
       } else if (step.status === 'success') {
         state = 'success';
       } else if (step.status === 'failed') {
@@ -186,7 +262,7 @@ export default function PipelineFlowDiagram({
       }
       return { ...st, step, state, confirmCount: confirmByType.get(st.key) || 0 };
     });
-  }, [run, lowConfidence]);
+  }, [run, lowConfidence, stepsList]);
 
   const stats = useMemo(() => {
     const s = { success: 0, failed: 0, skipped: 0, confirm: 0, running: 0, pending: 0 };
@@ -216,7 +292,7 @@ export default function PipelineFlowDiagram({
           <span className="tag tag-default">暂无批次数据</span>
         </div>
         <div className="section-card-body">
-          <Empty description="从下方列表选择一个 PipelineRun 批次后自动展示链路状态" />
+          <Empty description={templateProp ? `模板「${templateProp.label}」链路预览（全部待执行）` : '从下方列表选择一个 PipelineRun 批次后自动展示链路状态'} />
         </div>
       </div>
     );
@@ -236,6 +312,11 @@ export default function PipelineFlowDiagram({
               <>
                 <span className="tag tag-primary">{run.source_title || run.run_id.slice(0, 8)}…</span>
                 <span className="tag tag-default">Run: {run.run_id}</span>
+                <span className="tag tag-default">
+                  {templates.find((t) => t.key === (templateProp?.key || run.pipeline_template))?.label ||
+                    templates.find((t) => t.key === fallbackBySource(run.source_type)?.key)?.label ||
+                    '链路'}
+                </span>
                 {run.published && <Tag color="green" style={{ margin: 0 }}>已发布</Tag>}
                 {run.status === 'failed' && <Tag color="error" style={{ margin: 0 }}>批次失败</Tag>}
               </>
@@ -282,9 +363,9 @@ export default function PipelineFlowDiagram({
             <Empty description="暂无链路节点数据" />
           </div>
         ) : compact ? (
-          /* 分组折叠：按阶段组聚合为「组徽章」，展开后平铺该组节点 */
+          /* 分组折叠：按模板阶段组聚合为「组徽章」，展开后平铺该组节点 */
           <div style={{ padding: 16, display: 'flex', gap: 12, flexWrap: 'wrap' }}>
-            {GROUP_LABELS.map((g) => {
+            {groupLabels.map((g) => {
               const groupNodes = filteredNodes.filter((n) => n.group === g);
               const groupVisible = groupNodes.filter((n) => !n.dimmed);
               if (groupVisible.length === 0) return null;
@@ -365,7 +446,7 @@ export default function PipelineFlowDiagram({
                       ) : n.state === 'failed' ? (
                         <RobotOutlined style={{ fontSize: 14 }} />
                       ) : (
-                        STAGES.findIndex((s) => s.key === n.key) + 1
+                        stepsList.findIndex((s) => s.key === n.key) + 1
                       )}
                     </div>
                     <span className="trace-node-name">

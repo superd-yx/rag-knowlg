@@ -976,10 +976,36 @@ export interface GovernancePipelineStep {
 /** PipelineRun 详情（governance /pipelines/{run_id}，三视图共用底层数据） */
 export interface GovernancePipelineRun extends PipelineRun {
   source_title?: string | null;
+  /** 链路模板 key：document / qa_generate / qa_import（旧批次为 NULL，读取侧按 source_type 推导） */
+  pipeline_template?: string | null;
   steps?: GovernancePipelineStep[];
   step_summary?: { success: number; failed: number; skipped: number; pending: number; total_ms: number };
   /** 该 run 是否已发布（存在血缘记录） */
   published?: boolean;
+}
+
+/** 链路模板单步骤定义（GET /governance/pipeline-templates 返回） */
+export interface PipelineTemplateStep {
+  key: string;        // parse / clean / chunk / extract / generate_qa / validate / import / embed / publish / build_graph
+  label: string;
+  group: string;      // 加工 / 质检 / 发布
+}
+
+/** 链路模板定义（document / qa_generate / qa_import） */
+export interface PipelineTemplate {
+  key: string;
+  label: string;
+  steps: PipelineTemplateStep[];
+}
+
+/** QA 治理统计（GET /governance/qa/stats 返回 data） */
+export interface QaStats {
+  total: number;
+  pending_review: number;
+  low_confidence: number;
+  approved: number;
+  low_confidence_threshold: number;
+  by_source: { auto: number; manual: number; graph: number };
 }
 
 /** 低置信度项（jobs/{run_id}/low-confidence） */
@@ -1317,7 +1343,16 @@ export interface DocumentGovernanceDetail {
   violations: DocumentLifecycleViolation[];
   lineage: LineageChainItem[];
   actions: DocumentActionRecord[];
+  /** 加工方式：fulltext_chunking(全文切片向量化) / qa_generation(智能QA生成)；仅有产物的项 */
+  process_methods?: DocumentProcessMethod[];
+  /** 普通切片数（source_type!='qa'） */
+  chunk_count?: number;
+  /** 智能QA对数 */
+  qa_pair_count?: number;
 }
+
+/** 文档加工方式类型 */
+export type DocumentProcessMethod = 'fulltext_chunking' | 'qa_generation';
 
 /** 文档治理统计（GET /governance/documents/stats） */
 export interface DocumentLifecycleStats {
@@ -1612,7 +1647,7 @@ export interface GovernanceRegistryResponse {
 // ========== 治理规则（GET/PUT /governance/rules） ==========
 
 /** 治理规则类型 */
-export type GovernanceRuleType = 'clean' | 'dedup' | 'term' | 'validate' | 'doc_lifecycle' | 'doc_quality';
+export type GovernanceRuleType = 'clean' | 'dedup' | 'term' | 'validate' | 'doc_lifecycle' | 'doc_quality' | 'qa_quality';
 
 /** 治理规则（列表项） */
 export interface GovernanceRule {
@@ -1712,6 +1747,11 @@ export const DOCUMENT_ACTION_LABELS: Record<DocumentActionType, string> = {
   archive: '归档淘汰',
 };
 
+export const DOCUMENT_PROCESS_METHOD_LABELS: Record<DocumentProcessMethod, string> = {
+  fulltext_chunking: '全文切片向量化',
+  qa_generation: '智能QA生成',
+};
+
 export const GOVERNANCE_RULE_TYPE_LABELS: Record<GovernanceRuleType, string> = {
   clean: '清洗',
   dedup: '去重',
@@ -1719,4 +1759,5 @@ export const GOVERNANCE_RULE_TYPE_LABELS: Record<GovernanceRuleType, string> = {
   validate: '校验',
   doc_lifecycle: '文档生命周期',
   doc_quality: '文档质量',
+  qa_quality: 'QA质量',
 };

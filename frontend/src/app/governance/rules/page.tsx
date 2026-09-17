@@ -1,7 +1,7 @@
 'use client';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Button, Form, Input, InputNumber, Modal, Select, Space, Switch, Tabs, Tooltip, message } from 'antd';
-import { PlusOutlined, ReloadOutlined, EditOutlined, SaveOutlined } from '@ant-design/icons';
+import { PlusOutlined, ReloadOutlined, EditOutlined, SaveOutlined, QuestionCircleOutlined } from '@ant-design/icons';
 import { governanceApi } from '@/services/api';
 import type {
   GovernanceRule,
@@ -71,6 +71,103 @@ const THRESHOLD_FIELDS: ThresholdFieldDef[] = [
   },
 ];
 
+// ========== 规则配置样例与字段说明（Task3/5：供「规则配置说明」弹窗与 qa_quality 表单） ==========
+interface RuleFieldDef { key: string; label: string; desc: string; type: 'float' | 'int' | 'bool' | 'string' | 'list'; }
+interface RuleSampleDef {
+  type: GovernanceRuleType;
+  sample: string;
+  fields: RuleFieldDef[];
+}
+const RULE_CONFIG_EXAMPLES: Record<GovernanceRuleType, RuleSampleDef> = {
+  clean: {
+    type: 'clean', sample: '{\n  "rules": [\n    { "mode": "regex", "pattern": "\\\\s+", "replacement": " " },\n    { "mode": "replace", "pattern": "℃", "replacement": "°C" },\n    { "mode": "remove", "pattern": "\\u6ce8\\u91ca\\uff1a.*" }\n  ]\n}',
+    fields: [{ key: 'rules', label: '清洗规则列表', desc: '每条含 mode(正则/替换/删除)、pattern 与 replacement。', type: 'list' }],
+  },
+  dedup: {
+    type: 'dedup', sample: '{\n  "enabled": { "exact": true, "semantic": false },\n  "semantic_threshold": 0.92\n}',
+    fields: [
+      { key: 'enabled', label: '去重开关', desc: 'exact=完全重复去重；semantic=语义近似去重。', type: 'bool' },
+      { key: 'semantic_threshold', label: '语义去重阈值', desc: '相似度 ≥ 此值视为重复（0~1）。', type: 'float' },
+    ],
+  },
+  term: {
+    type: 'term', sample: '{\n  "term_rules": [\n    { "mode": "replace", "pattern": "\\u7535\\u8111", "replacement": "\\u8ba1\\u7b97\\u673a", "note": "\\u4e13\\u4e1a\\u672f\\u8bed" }\n  ]\n}',
+    fields: [{ key: 'term_rules', label: '术语统一规则', desc: '每条含 pattern / replacement（统一为替换词）与可选说明 note。', type: 'list' }],
+  },
+  validate: {
+    type: 'validate', sample: '{\n  "pass_threshold": 0.7,\n  "min_length": 20,\n  "forbidden": [ "\\u5f85\\u8865\\u5145" ]\n}',
+    fields: [
+      { key: 'pass_threshold', label: '通过阈值', desc: '质量分 ≥ 此值判定合格（0~1）。', type: 'float' },
+      { key: 'forbidden', label: '禁用词', desc: '命中任一即判不合规。', type: 'list' },
+    ],
+  },
+  doc_lifecycle: {
+    type: 'doc_lifecycle', sample: '{\n  "category": "\\u6cd5\\u5f8b\\u6cd5\\u89c4",\n  "max_review_interval_days": 180,\n  "max_valid_days": 3650,\n  "require_review_interval": true\n}',
+    fields: [
+      { key: 'category', label: '适用分类', desc: '规则命中的文档分类（可为空=全部）。', type: 'string' },
+      { key: 'max_review_interval_days', label: '复核周期上限（天）', desc: '复核周期超过即标记违规；null=不限制。', type: 'int' },
+      { key: 'max_valid_days', label: '有效期限上限（天）', desc: '生效→失效跨度上限；null=不限制。', type: 'int' },
+      { key: 'require_review_interval', label: '必须配置复核周期', desc: '未配置复核周期也算违规。', type: 'bool' },
+    ],
+  },
+  doc_quality: {
+    type: 'doc_quality', sample: '{\n  "weights": {\n    "completeness": 0.25, "standardness": 0.2, "timeliness": 0.2,\n    "consistency": 0.15, "retrievability": 0.2\n  },\n  "require_classification": true,\n  "require_effective_at": true,\n  "min_content_chars": 100\n}',
+    fields: [
+      { key: 'weights', label: '五维权重', desc: '完整性/规范性/时效性/一致性/可检索性的加权系数，需归一。', type: 'string' },
+      { key: 'require_classification', label: '密级必填', desc: '未标注密级扣规范性分。', type: 'bool' },
+      { key: 'min_content_chars', label: '正文字数下限', desc: '低于判定完整性不足。', type: 'int' },
+      { key: 'min_chunk_chars', label: '单切片字数下限', desc: '过短切片扣可检索性分。', type: 'int' },
+    ],
+  },
+  qa_quality: {
+    type: 'qa_quality', sample: '{\n  "low_confidence_threshold": 0.6,\n  "accept_threshold": 0.7,\n  "answer_min_len": 5,\n  "question_max_len": 200,\n  "dedup_key": "question",\n  "must_contain_chunk": true,\n  "category": ["factual", "reasoning", "procedural"]\n}',
+    fields: [
+      { key: 'low_confidence_threshold', label: '低置信阈值', desc: '基础置信度低于此视为低置信（扣分）。', type: 'float' },
+      { key: 'accept_threshold', label: '接受阈值（必需）', desc: '质量分 ≥ 此阈值视为达标，达标才随审批发布；否则进入待确认。', type: 'float' },
+      { key: 'answer_min_len', label: '答案最小长度', desc: '答案过短扣分。', type: 'int' },
+      { key: 'question_max_len', label: '问题最大长度', desc: '问题过长扣分。', type: 'int' },
+      { key: 'dedup_key', label: '去重归一键', desc: '按该字段（如 question）判重，批内同值多条判重复并进待确认。', type: 'string' },
+      { key: 'must_contain_chunk', label: '答案须含来源片段', desc: '答案须包含来源切片片段，否则判不合格（有据可循）。', type: 'bool' },
+      { key: 'category', label: '分类命中过滤', desc: 'qa_type 不在允许集合内则判不合格；空=全部允许。', type: 'list' },
+    ],
+  },
+};
+
+const RuleConfigHelpModal: React.FC<{ open: boolean; onClose: () => void }> = ({ open, onClose }) => (
+  <Modal open={open} onCancel={onClose} footer={null} width={760} title="规则配置说明（JSON 样例与字段含义）">
+    <Tabs
+      tabPosition="left"
+      items={Object.keys(RULE_CONFIG_EXAMPLES).map((k) => {
+        const def = RULE_CONFIG_EXAMPLES[k as GovernanceRuleType];
+        return {
+          key: k,
+          label: GOVERNANCE_RULE_TYPE_LABELS[k as GovernanceRuleType],
+          children: (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-3)' }}>
+              <pre style={{ margin: 0, background: 'var(--bg-subtle)', border: '1px solid var(--border-default)', borderRadius: 'var(--radius-md)', padding: 'var(--space-3)', fontSize: 'var(--text-xs)', whiteSpace: 'pre-wrap', fontFamily: 'var(--font-mono, monospace)' }}>
+                {def.sample}
+              </pre>
+              <table className="data-table">
+                <thead>
+                  <tr><th>字段</th><th>含义</th></tr>
+                </thead>
+                <tbody>
+                  {def.fields.map((f) => (
+                    <tr key={f.key}>
+                      <td className="font-mono">{f.key}</td>
+                      <td className="text-sm text-secondary">{f.desc}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ),
+        };
+      })}
+    />
+  </Modal>
+);
+
 const RuleConfigModal: React.FC<{
   open: boolean;
   rule: GovernanceRule | null;
@@ -79,14 +176,25 @@ const RuleConfigModal: React.FC<{
 }> = ({ open, rule, onClose, onSaved }) => {
   const [form] = Form.useForm();
   const [submitting, setSubmitting] = useState(false);
+  const [watchType, setWatchType] = useState<string>('clean');
 
   useEffect(() => {
     if (!open) return;
+    const t = rule?.rule_type || 'clean';
+    setWatchType(t);
     form.setFieldsValue({
       name: rule?.name || '',
-      rule_type: rule?.rule_type || 'clean',
+      rule_type: t,
       enabled: rule ? rule.enabled : true,
       config_json: JSON.stringify(rule?.config ?? {}, null, 2),
+      // qa_quality 结构化字段初值（仅当类型为 qa_quality 时生效）
+      qa_low_confidence: rule?.config?.low_confidence_threshold ?? 0.6,
+      qa_accept: rule?.config?.accept_threshold ?? 0.7,
+      qa_answer_min_len: rule?.config?.answer_min_len ?? 5,
+      qa_question_max_len: rule?.config?.question_max_len ?? 200,
+      qa_dedup_key: rule?.config?.dedup_key ?? 'question',
+      qa_must_contain_chunk: rule?.config?.must_contain_chunk ?? true,
+      qa_category: Array.isArray(rule?.config?.category) ? (rule.config!.category as Array<unknown>).map(String) : [],
     });
   }, [open, rule, form]);
 
@@ -112,6 +220,19 @@ const RuleConfigModal: React.FC<{
         return;
       }
     }
+    // qa_quality：以结构化表单字段为准（覆盖 raw JSON 中的同名键）
+    if (values.rule_type === 'qa_quality') {
+      config = {
+        ...config,
+        low_confidence_threshold: values.qa_low_confidence,
+        accept_threshold: values.qa_accept,
+        answer_min_len: values.qa_answer_min_len,
+        question_max_len: values.qa_question_max_len,
+        dedup_key: values.qa_dedup_key || 'question',
+        must_contain_chunk: values.qa_must_contain_chunk,
+        category: (values.qa_category || []) as string[],
+      };
+    }
     setSubmitting(true);
     try {
       const res = await governanceApi.upsertRule({
@@ -134,6 +255,7 @@ const RuleConfigModal: React.FC<{
     }
   };
 
+  const isQa = watchType === 'qa_quality';
   return (
     <Modal
       title={rule ? `编辑治理规则：${rule.name}` : '新增治理规则'}
@@ -142,9 +264,11 @@ const RuleConfigModal: React.FC<{
       confirmLoading={submitting}
       onCancel={onClose}
       okText="保存"
-      width={620}
+      width={680}
     >
-      <Form form={form} layout="vertical">
+      <Form form={form} layout="vertical" onValuesChange={(ch) => {
+        if (ch && typeof ch.rule_type === 'string') setWatchType(ch.rule_type);
+      }}>
         <Form.Item label="规则名称" name="name" rules={[{ required: true, message: '请输入规则名称' }]}>
           <Input placeholder="如：正文清洗规则 / 术语统一表" maxLength={100} />
         </Form.Item>
@@ -156,6 +280,57 @@ const RuleConfigModal: React.FC<{
             }))}
           />
         </Form.Item>
+        {isQa && (
+          <>
+            <Form.Item label="QA质量评估参数（qa_quality）">
+              <div className="config-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
+                <div className="config-field">
+                  <span className="config-label">低置信阈值</span>
+                  <Form.Item name="qa_low_confidence" style={{ marginBottom: 0 }}>
+                    <InputNumber min={0} max={1} step={0.05} style={{ width: '100%' }} />
+                  </Form.Item>
+                </div>
+                <div className="config-field">
+                  <span className="config-label">接受阈值（必需）</span>
+                  <Form.Item name="qa_accept" style={{ marginBottom: 0 }}>
+                    <InputNumber min={0} max={1} step={0.05} style={{ width: '100%' }} />
+                  </Form.Item>
+                </div>
+                <div className="config-field">
+                  <span className="config-label">答案最小长度</span>
+                  <Form.Item name="qa_answer_min_len" style={{ marginBottom: 0 }}>
+                    <InputNumber min={0} style={{ width: '100%' }} />
+                  </Form.Item>
+                </div>
+                <div className="config-field">
+                  <span className="config-label">问题最大长度</span>
+                  <Form.Item name="qa_question_max_len" style={{ marginBottom: 0 }}>
+                    <InputNumber min={0} style={{ width: '100%' }} />
+                  </Form.Item>
+                </div>
+                <div className="config-field">
+                  <span className="config-label">去重归一键</span>
+                  <Form.Item name="qa_dedup_key" style={{ marginBottom: 0 }}>
+                    <Select options={[{ label: 'question', value: 'question' }, { label: 'answer', value: 'answer' }]} />
+                  </Form.Item>
+                </div>
+                <div className="config-field">
+                  <span className="config-label">答案须含来源片段</span>
+                  <Form.Item name="qa_must_contain_chunk" valuePropName="checked" style={{ marginBottom: 0 }}>
+                    <Switch />
+                  </Form.Item>
+                </div>
+                <div className="config-field" style={{ gridColumn: '1 / -1' }}>
+                  <span className="config-label">分类命中过滤（qa_type，空=全部）</span>
+                  <Form.Item name="qa_category" style={{ marginBottom: 0 }}>
+                    <Select mode="multiple" allowClear placeholder="如 factual / reasoning / procedural / manual / auto / graph_confirm"
+                      options={['factual', 'reasoning', 'procedural', 'manual', 'auto', 'graph_confirm'].map((v) => ({ label: v, value: v }))} />
+                  </Form.Item>
+                </div>
+              </div>
+            </Form.Item>
+          </>
+        )}
         <Form.Item
           label="配置 JSON"
           name="config_json"
@@ -170,13 +345,14 @@ const RuleConfigModal: React.FC<{
             }
           } }]}
         >
-          <Input.TextArea rows={7} spellCheck={false} placeholder={'{\n  "rules": []\n}'} />
+          <Input.TextArea rows={7} spellCheck={false} placeholder={isQa ? '{\n  "low_confidence_threshold": 0.6,\n  "accept_threshold": 0.7\n}' : '{\n  "rules": []\n}'} />
         </Form.Item>
         <Form.Item label="启用" name="enabled" valuePropName="checked">
           <Switch />
         </Form.Item>
         <div className="info-panel">
           同名 + 同类型规则再次保存时，若配置内容发生变化，版本号将自动 <b>+1</b>；配置未变化则仅刷新启用状态，版本保持不变。
+          {isQa && <div className="page-subtitle" style={{ marginTop: 'var(--space-2)' }}>缺键说明：接受阈值（accept_threshold）为必需键，缺失后端将拒绝保存。</div>}
         </div>
       </Form>
     </Modal>
@@ -200,6 +376,7 @@ export default function GovernanceRulesPage() {
   const [ruleTypeFilter, setRuleTypeFilter] = useState<GovernanceRuleType | undefined>(undefined);
   const [ruleModalOpen, setRuleModalOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<GovernanceRule | null>(null);
+  const [helpOpen, setHelpOpen] = useState(false);
 
   // ===== 质量分看板 =====
   const [quality, setQuality] = useState<QualityDashboard | null>(null);
@@ -417,6 +594,7 @@ export default function GovernanceRulesPage() {
         </div>
         <Space>
           <Button icon={<ReloadOutlined />} onClick={() => loadRules(ruleTypeFilter)} loading={rulesLoading}>刷新</Button>
+          <Button icon={<QuestionCircleOutlined />} onClick={() => setHelpOpen(true)}>配置说明</Button>
           <Button type="primary" icon={<PlusOutlined />} onClick={() => { setEditingRule(null); setRuleModalOpen(true); }}>
             新增规则
           </Button>
@@ -434,7 +612,7 @@ export default function GovernanceRulesPage() {
           ) : rules.length === 0 ? (
             <div className="empty-state-v2">
               <div className="empty-title">暂无治理规则</div>
-              <div className="empty-desc">可新增清洗 / 去重 / 术语统一 / 校验 / 文档生命周期 / 文档质量规则。</div>
+              <div className="empty-desc">可新增清洗 / 去重 / 术语统一 / 校验 / 文档生命周期 / 文档质量 / QA质量规则。</div>
             </div>
           ) : (
             <table className="data-table">
@@ -615,6 +793,7 @@ export default function GovernanceRulesPage() {
         onClose={() => { setRuleModalOpen(false); setEditingRule(null); }}
         onSaved={() => loadRules(ruleTypeFilter)}
       />
+      <RuleConfigHelpModal open={helpOpen} onClose={() => setHelpOpen(false)} />
     </div>
   );
 }

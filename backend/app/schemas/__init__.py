@@ -330,6 +330,17 @@ class QAPairResponse(UTCSchema):
     ask_count: int = 0
     approval_request_id: UUID | None = None
     created_at: datetime
+    # 治理整改 Task 9：QA 时效与生命周期（可空，迁移 0075 后存在）
+    effective_at: datetime | None = None
+    expire_at: datetime | None = None
+    review_interval_days: int | None = None
+    next_review_at: datetime | None = None
+    lifecycle_stage: str | None = None
+    review_status: str | None = None
+    # 治理整改 Task 7：QA 来源补名称（关联知识条目标题/知识库/来源批次）
+    knowledge_title: str | None = None
+    kb_id: UUID | None = None
+    source_run_id: str | None = None
 
 
 class QAPairCreate(BaseModel):
@@ -349,6 +360,21 @@ class QAPairUpdate(BaseModel):
     answer: str | None = None
     qa_type: str | None = None
     status: str | None = None
+
+
+# ========== 治理整改 Task 11：续期（双线共用入参） ==========
+class RenewRequest(BaseModel):
+    """续期入参（文档 PUT /knowledge/items/{item_id}/renew 与 QA PUT /qa-pairs/{qa_id}/renew 共用）
+
+    - new_expire_at: 新的失效时间（必填，须晚于当前时间，否则拒绝）
+    - reason: 续期原因（必填，写审计 lifecycle_renew 含 before/after/reason）
+    - effective_at: 可选生效时间；缺省沿用当前 effective_at
+    - review_interval_days: 可选重置复核周期；提供则按 KB 规则/默认刷新 next_review_at
+    """
+    new_expire_at: datetime
+    reason: str = Field(default="", max_length=500)
+    effective_at: datetime | None = None
+    review_interval_days: int | None = Field(default=None, ge=1, le=3650)
 
 
 # ========== 对话 ==========

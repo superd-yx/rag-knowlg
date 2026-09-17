@@ -76,12 +76,16 @@ PROMPT_DEFINITIONS = {
 # 语义与改造前硬编码 prompt 保持一致；仅把 {var} 替换为 {{ var }}
 DEFAULT_PROMPTS: dict[str, str] = {
     # 1. RAG 主回答（提取自 generator.py 原 _build_prompt）
+    # 注意：块顺序与 Ollama 的截断方向强相关。
+    # Ollama 在 prompt 超出 num_ctx 时从**开头**截断、保留尾部，
+    # 因此低价值内容（历史对话）放在前面，把参考文档、附件、用户问题、
+    # 回答指令依次推向尾部，确保高价值内容最后被丢弃。勿随意调整顺序。
     "rag_main": """你是企业知识库助手，请基于以下资料回答用户问题。
-{{ attachment_section }}
+{{ history_section }}
 参考文档：
 {{ context_text }}
+{{ attachment_section }}
 {{ entity_mismatch_warning }}
-{{ history_section }}
 用户【新问题】：{{ query }}
 
 {{ instruction }}""",

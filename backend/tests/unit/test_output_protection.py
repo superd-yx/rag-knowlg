@@ -156,9 +156,41 @@ def test_annotate_context_with_classification():
         {"content": "绝密内容", "classification": "secret", "relevance_score": 0.7},
     ]
     text = op.annotate_context_with_classification(docs, top_k=3, char_limit=1000)
-    assert "[参考文档 1 (相关度: 90%)][密级:public]: 公开内容" in text
-    assert "[参考文档 2][密级:internal]: 内部内容" in text
-    assert "[参考文档 3 (相关度: 70%)][密级:secret]: 绝密内容" in text
+    assert "[参考文档 1 ｜ 类型:正文 ｜ 相关度:90%][密级:public]: 公开内容" in text
+    assert "[参考文档 2 ｜ 类型:正文][密级:internal]: 内部内容" in text
+    assert "[参考文档 3 ｜ 类型:正文 ｜ 相关度:70%][密级:secret]: 绝密内容" in text
+
+
+def test_annotate_context_includes_source_metadata():
+    """来源元信息写入标签：标题/章节/类型；缺失字段整段省略；类型按 source_type 映射"""
+    docs = [
+        {
+            "title": "设备参数表.xlsx",
+            "section_path": "第3章 > 3.2 主轴参数",
+            "source_type": "table",
+            "content": "表格内容",
+            "classification": "internal",
+            "relevance_score": 0.81,
+        },
+        {
+            "title": "工艺卡.docx",
+            "source_type": "qa",
+            "content": "问答内容",
+            "classification": "public",
+        },
+        {"content": "无元信息内容", "classification": "public"},
+    ]
+    text = op.annotate_context_with_classification(docs, top_k=3, char_limit=1000)
+    # 来源 + 章节 + 类型（表格）+ 相关度均标注
+    assert (
+        "[参考文档 1 ｜ 来源:设备参数表.xlsx ｜ 章节:第3章 > 3.2 主轴参数 ｜ 类型:表格 ｜ 相关度:81%]"
+        "[密级:internal]: 表格内容"
+    ) in text
+    # 无 section_path：章节字段整段省略（不输出 None / 空占位）
+    assert "[参考文档 2 ｜ 来源:工艺卡.docx ｜ 类型:问答对][密级:public]: 问答内容" in text
+    # 元信息全缺失：仅保留编号 + 类型兜底"正文"
+    assert "[参考文档 3 ｜ 类型:正文][密级:public]: 无元信息内容" in text
+
 
 
 def test_annotate_context_respects_top_k():

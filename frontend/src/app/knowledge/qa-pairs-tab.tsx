@@ -1,16 +1,14 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { Card, Button, Input, Modal, Form, Select, Tag, Space, message, Upload, Popconfirm, Spin, Tooltip, Alert } from 'antd';
-import { PlusOutlined, SearchOutlined, ThunderboltOutlined, UploadOutlined, EditOutlined, DeleteOutlined, DownloadOutlined, CloseOutlined, ReloadOutlined, ExportOutlined } from '@ant-design/icons';
+import { Card, Button, Input, Modal, Form, Select, Tag, Space, message, Upload, Popconfirm, Spin, Alert } from 'antd';
+import { PlusOutlined, SearchOutlined, ThunderboltOutlined, UploadOutlined, EditOutlined, DeleteOutlined, DownloadOutlined, CloseOutlined, ExportOutlined } from '@ant-design/icons';
 import { useRouter } from 'next/navigation';
 import { knowledgeApi, governanceApi } from '@/services/api';
-import type { QAPair, KnowledgeItem, KnowledgeBase, PipelineRun } from '@/types';
+import type { QAPair, KnowledgeItem, KnowledgeBase } from '@/types';
 
 const QA_TYPE_LABEL: Record<string, string> = { manual: '手动', auto: '自动', factual: '事实型', reasoning: '推理型', procedural: '流程型', graph_confirm: '图谱确认' };
 const QA_STATUS_LABEL: Record<string, string> = { pending_review: '待审核', approved: '已审核', rejected: '已驳回', pending_deletion: '待删除' };
-const PIPELINE_STATUS_LABEL: Record<string, string> = { pending: '排队中', running: '执行中', success: '已完成', failed: '失败' };
-const PIPELINE_STEP_LABEL: Record<string, string> = { parse: '解析', clean: '清洗', extract: '抽取', generate_qa: 'QA生成', validate: '校验', build_graph: '图谱构建', done: '完成' };
 
 // 低置信判定阈值默认值（挂载时以 governanceApi.getThresholds().low_confidence_threshold 覆盖；
 // 读取失败时降级为本值，并在界面提示，不静默）
@@ -45,10 +43,7 @@ export default function QAPairsTab() {
   const [qaTypeFilter, setQaTypeFilter] = useState<string | undefined>(undefined);
   // P1-06 知识加工确认工作台：低置信度 QA 快捷过滤（pending_review + quality_score < 阈值）
   const [lowConfidenceOnly, setLowConfidenceOnly] = useState(false);
-  // P1-06 流水线进度（PipelineRun，接口未就绪时占位）
-  const [pipelineRuns, setPipelineRuns] = useState<PipelineRun[]>([]);
-  const [pipelineLoading, setPipelineLoading] = useState(false);
-  const [pipelineApiReady, setPipelineApiReady] = useState<boolean | null>(null);
+  // 注：P1-06 流水线进度已收敛至治理域「加工流水线」页（/governance/pipeline），本页签不再承载。
   const [form] = Form.useForm();
   const [editForm] = Form.useForm();
   const [newItemForm] = Form.useForm();
@@ -160,31 +155,9 @@ export default function QAPairsTab() {
     }
   };
 
-  // ==================== P1-06 流水线进度（PipelineRun） ====================
-  const loadPipelineRuns = async () => {
-    setPipelineLoading(true);
-    try {
-      const res = await knowledgeApi.listPipelineRuns({ page: 1, page_size: 10 });
-      setPipelineRuns(res.data.data.items || []);
-      setPipelineApiReady(true);
-    } catch (err) {
-      console.error('[流水线进度] 接口未就绪或加载失败:', err);
-      // 接口未就绪时占位显示（不阻断 QA 工作台主功能）
-      setPipelineApiReady(false);
-      setPipelineRuns([]);
-    } finally {
-      setPipelineLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    loadPipelineRuns();
-  }, []);
-
   // ==================== 本页签收敛为只读列表 ====================
-  // 确认 / 驳回等处置动作统一引导到治理域「加工确认」（/governance/processing-review），
-  // 避免同一处置在多处入口分散维护。
-  const goToGovernanceReview = () => router.push('/governance/processing-review');
+  // 确认 / 驳回等处置动作统一引导到治理域（QA 治理 + 加工确认），避免同一处置在多处入口分散维护。
+  const goToGovernanceReview = () => router.push('/governance/pipeline?tab=review');
 
   const handleCreateNewItem = async () => {
     try {
@@ -443,63 +416,20 @@ export default function QAPairsTab() {
       {/* 页签顶部：收敛为只读列表 + 快捷跳转，确认/驳回引导至治理域 */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
         <span style={{ fontSize: 'var(--text-base)', color: 'var(--text-secondary)' }}>
-          本页签为只读列表 + 快捷跳转；确认 / 驳回等处置动作请前往治理域的「加工确认」统一处理。
+          本页签为只读列表 + 快捷跳转；批量统计与处置请前往治理域的「QA 治理」，确认 / 驳回引导至「加工确认」。
         </span>
-        <Button type="primary" icon={<ExportOutlined />} onClick={() => router.push('/governance/processing-review')}>
-          前往治理确认
-        </Button>
+        <Space wrap>
+          <Button icon={<EditOutlined />} onClick={() => router.push('/governance/qa')}>
+            前往 QA 治理
+          </Button>
+          <Button type="primary" icon={<ExportOutlined />} onClick={() => router.push('/governance/pipeline?tab=review')}>
+            前往加工确认
+          </Button>
+        </Space>
       </div>
       {thresholdWarning && (
         <Alert type="warning" showIcon style={{ marginBottom: 12 }} message={thresholdWarning} />
       )}
-
-      {/* P1-06 知识加工流水线进度（PipelineRun 状态） */}
-      <Card style={{ marginBottom: 16 }} size="small">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: pipelineRuns.length ? 8 : 0 }}>
-          <Space>
-            <span style={{ fontSize: 13, fontWeight: 600 }}>知识加工流水线进度</span>
-            <Tag color="#2D6A4F" style={{ marginInlineEnd: 0 }}>清洗 → 去重 → QA 生成 → 图谱构建</Tag>
-          </Space>
-          <Button size="small" icon={<ReloadOutlined />} loading={pipelineLoading} onClick={loadPipelineRuns}>刷新</Button>
-        </div>
-        {pipelineApiReady === false ? (
-          <div style={{ padding: '6px 0', color: 'var(--text-tertiary)', fontSize: 12 }}>
-            流水线接口暂未就绪（占位）。接入后可在此查看 PipelineRun 的解析/清洗/抽取/QA生成/校验/图谱构建进度。
-          </div>
-        ) : pipelineLoading && pipelineRuns.length === 0 ? (
-          <div style={{ padding: '6px 0' }}><Spin size="small" /> 加载中…</div>
-        ) : pipelineRuns.length === 0 ? (
-          <div style={{ padding: '6px 0', color: 'var(--text-tertiary)', fontSize: 12 }}>
-            暂无流水线运行记录。可在知识条目上传后触发 run_pipeline_task 生成加工记录。
-          </div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            {pipelineRuns.map((run) => (
-              <div key={run.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '4px 0', borderBottom: '1px solid var(--border-default)', fontSize: 12 }}>
-                <Tag style={{ marginInlineEnd: 0, minWidth: 46, textAlign: 'center' }}
-                  color={run.status === 'success' ? '#2D6A4F' : run.status === 'failed' ? '#B91C1C' : run.status === 'running' ? '#1D4ED8' : '#8C8C8C'}>
-                  {PIPELINE_STATUS_LABEL[run.status] || run.status}
-                </Tag>
-                <span style={{ color: 'var(--text-primary)', fontFamily: 'monospace' }}>{run.run_id}</span>
-                <span style={{ color: 'var(--text-secondary)' }}>
-                  步骤 {PIPELINE_STEP_LABEL[run.current_step || ''] || run.current_step || '-'} / {run.total_steps}
-                </span>
-                {run.status === 'running' && (
-                  <span style={{ color: '#1D4ED8' }}>
-                    {PIPELINE_STEP_LABEL[run.current_step || ''] || run.current_step || '排队中'}…
-                  </span>
-                )}
-                {run.status === 'failed' && run.error && (
-                  <Tooltip title={run.error}><span style={{ color: '#B91C1C', maxWidth: 300, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{run.error}</span></Tooltip>
-                )}
-                <span style={{ marginLeft: 'auto', color: 'var(--text-tertiary)' }}>
-                  {run.finished_at ? new Date(run.finished_at).toLocaleString('zh-CN', { hour12: false }) : (run.created_at ? new Date(run.created_at).toLocaleString('zh-CN', { hour12: false }) : '')}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </Card>
 
       <Card>
         <Space style={{ marginBottom: 12 }} wrap>
@@ -669,7 +599,7 @@ export default function QAPairsTab() {
                         确认 / 驳回请前往治理域处理
                       </span>
                       <Button type="primary" icon={<ExportOutlined />} onClick={goToGovernanceReview}>
-                        前往治理确认
+                        前往加工确认
                       </Button>
                     </>
                   )}

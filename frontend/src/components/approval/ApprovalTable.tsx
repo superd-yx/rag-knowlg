@@ -1,7 +1,7 @@
 'use client';
 import React from 'react';
 import { Table, Tag, Button, Space, Tooltip } from 'antd';
-import { CheckOutlined, CloseOutlined, EyeOutlined, UndoOutlined, AppstoreOutlined, DeleteOutlined, FileProtectOutlined, KeyOutlined, BellOutlined, ReloadOutlined } from '@ant-design/icons';
+import { CheckOutlined, CloseOutlined, EyeOutlined, UndoOutlined, AppstoreOutlined, DeleteOutlined, FileProtectOutlined, KeyOutlined, BellOutlined, ReloadOutlined, RedoOutlined } from '@ant-design/icons';
 import { ApprovalRequest } from '@/types';
 import { useAuthStore } from '@/stores';
 import { fmtTime } from '@/lib/time';
@@ -34,14 +34,22 @@ const deriveStatusMeta = (record: ApprovalRequest): { text: string; color: strin
   const fallback = STATUS_META[record.status] || { text: record.status || '-', color: 'default' };
   if (record.request_type !== 'knowledge_item') return fallback;
   const itemStatus = record.item_status;
+  // Task6: 解析停滞阈值——待解析的条目长时间未推进（超 30 分钟）判定为停滞
+  const PARSE_STALL_THRESHOLD_MS = 30 * 60 * 1000;
+  const stalled = (() => {
+    const t = record.created_at || record.updated_at;
+    if (!t) return false;
+    return Date.now() - new Date(t).getTime() > PARSE_STALL_THRESHOLD_MS;
+  })();
+  const parsing = stalled ? { text: '解析停滞', color: 'error' } : { text: '解析中', color: 'running' };
   if (record.status === 'approved') {
     if (itemStatus === 'indexed' || itemStatus === 'approved') return { text: '已通过', color: 'success' };
-    if (itemStatus === 'pending' || itemStatus === 'parsed') return { text: '解析中', color: 'running' };
+    if (itemStatus === 'pending' || itemStatus === 'parsed') return parsing;
     if (itemStatus === 'failed') return { text: '解析失败', color: 'failed' };
   }
   if (record.status === 'pending' || record.status === 'in_review') {
     if (itemStatus === 'indexed') return { text: '已索引', color: 'info' };
-    if (itemStatus === 'pending' || itemStatus === 'parsed') return { text: '解析中', color: 'running' };
+    if (itemStatus === 'pending' || itemStatus === 'parsed') return parsing;
   }
   return fallback;
 };
@@ -77,6 +85,8 @@ export interface ApprovalTableProps {
   onRowClick?: (record: ApprovalRequest) => void;
   // 重试解析：知识条目审批通过但向量化解析失败时的重新派发入口
   onRetry?: (record: ApprovalRequest) => void;
+  // 重新提交：被驳回的审批电子流由提交人重提（修改后直接提交，复用同一请求）
+  onResubmit?: (record: ApprovalRequest) => void;
 }
 
 /**
@@ -86,7 +96,7 @@ export interface ApprovalTableProps {
  * - 预览文件按钮：始终显示（只要传入 onPreview）
  * - 通过/驳回按钮：仅当当前登录用户是该请求的当前处理人时显示
  */
-export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview, onDetail, onWithdraw, onRemind, onRowClick, onRetry }: ApprovalTableProps) {
+export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview, onDetail, onWithdraw, onRemind, onRowClick, onRetry, onResubmit }: ApprovalTableProps) {
   // 处理人显示：彩色字母头像 + 姓名（对齐设计稿 .applicant-cell）
   const renderSubmitter = (name?: string) => {
     if (!name) return '-';
@@ -242,6 +252,16 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
             onClick={(e) => { e.stopPropagation?.(); onRetry(record); }}
           >
             重试解析
+          </Button>
+        )}
+        {onResubmit && record.status === 'rejected' && isSubmitter(record) && (
+          <Button
+            size="small"
+            className="op-btn-withdraw"
+            icon={<RedoOutlined />}
+            onClick={(e) => { e.stopPropagation?.(); onResubmit(record); }}
+          >
+            重新提交
           </Button>
         )}
       </Space>

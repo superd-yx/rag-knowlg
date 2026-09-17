@@ -400,3 +400,76 @@ async def test_item_md_fallback_reparse(client, test_db, fake_session_factory, t
     content = resp.json()["data"]["content"]
     assert content
     assert "兜底解析内容" in content
+
+
+# ==================== 5. 被驳回电子流重新提交（治理整改） ====================
+
+async def _seed_rejected(test_db):
+    """seed 一个被驳回的 knowledge_item 审批请求 + rejected 条目 + 单人审批流"""
+    test_db.add(_u(SUBMITTER))
+    test_db.add(_u(APPROVER_A, role="approver", display_name="审批甲"))
+    wf = ApprovalWorkflow(
+        tenant_id=TENANT_ID,
+        name="默认审批流",
+        steps=[{"name": "初审", "type": "manual", "approver_ids": [str(APPROVER_A)]}],
+        auto_rules={},
+        status="active",
+    )
+    test_db.add(wf)
+    kb = KnowledgeBase(
+        tenant_id=TENANT_ID, name=f"kb-{uuid.uuid4().hex[:8]}",
+        default_classification="internal", max_classification="internal",
+    )
+    test_db.add(kb)
+    await test_db.flush()
+    item = KnowledgeItem(kb_id=kb.id, title="文档", content="内容", status="rejected")
+    test_db.add(item)
+    await test_db.flush()
+    req = ApprovalRequest(
+        workflow_id=wf.id,
+        knowledge_id=item.id,
+        submitter_id=SUBMITTER,
+        status="rejected",
+        current_step=0,
+        current_assignee_id=None,
+        request_type="knowledge_item",
+    )
+    test_db.add(req)
+    await test_db.flush()
+    return wf, kb, item, req
+
+
+async def test_resubmit_rejected_flows_back_to_pending(client, test_db, fake_session_factory):
+    """提交人重提被驳回电子流 → 请求回 pending、条目回 pending_review、重指派当前处理人"""
+    wf, kb, item, req = await _seed_rejected(test_db)
+
+    resp = await _post(client, f"/api/v1/approval/{req.id}/resubmit", {"comment": "已修正重提"}, _ctx(SUBMITTER))
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["status"] == "pending"
+    assert data["current_assignee_id"] == str(APPROVER_A)
+
+    await test_db.refresh(req)
+    await test_db.refresh(item)
+    assert req.status == "pending"
+    assert req.current_step == 0
+    assert req.completed_at is None
+    # knowledge_item 重提 → 条目回 pending_review
+    assert item.status == "pending_review"
+
+
+async def test_resubmit_forbidden_for_non_submitter(client, test_db, fake_session_factory):
+    """非提交人重提 → 403"""
+    wf, kb, item, req = await _seed_rejected(test_db)
+    other = uuid.UUID("50000000-0000-0000-0000-000000000001")
+    resp = await _post(client, f"/api/v1/approval/{req.id}/resubmit", {"comment": "x"}, _ctx(other))
+    assert resp.status_code == 403
+
+
+async def test_resubmit_rejects_non_rejected(client, test_db, fake_session_factory):
+    """非 rejected 状态的请求重提 → 400"""
+    wf, kb, item, req = await _seed_rejected(test_db)
+    req.status = "pending"
+    await test_db.flush()
+    resp = await _post(client, f"/api/v1/approval/{req.id}/resubmit", {"comment": "x"}, _ctx(SUBMITTER))
+    assert resp.status_code == 400

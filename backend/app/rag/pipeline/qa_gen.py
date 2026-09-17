@@ -39,7 +39,10 @@ async def agenerate_qa(
             if not q or not a:
                 continue
             conf = float(p.get("quality_score") or 0.5)
-            results.append({
+            # 兜底来源标注：答案未携带来源标注且元数据含标题时追加
+            if "依据：《" not in a and meta.get("title"):
+                a = a + f"（依据：《{meta.get('title')}》）"
+            result = {
                 "question": q,
                 "answer": a,
                 "qa_type": p.get("qa_type") or "factual",
@@ -47,7 +50,11 @@ async def agenerate_qa(
                 "quality_score": round(conf, 4),
                 "source_chunk_index": idx,
                 "source": p.get("source") or "auto",
-            })
+            }
+            # 逐行待确认标记透传（faithfulness 硬门禁产出的 pending_review）
+            if p.get("pending_review") is True:
+                result["pending_review"] = True
+            results.append(result)
     return results
 
 
@@ -93,6 +100,15 @@ def persist_qa_pairs(
         if not q or q in existing:
             continue
         existing.add(q)
+        # 逐行待确认：qa_quality 规则评估后按行决策（缺省回退参数默认值与旧行为一致）
+        row_pending = row.get("pending_review", pending_review)
+        extra_meta = dict(row.get("extra_meta") or {})
+        if row.get("qa_quality_meta"):
+            extra_meta["qa_quality"] = row["qa_quality_meta"]
+        # Task 9: 自动发布标记——达标 QA（pending_review=False）直接落 approved 时打标，
+        # 供后续抽检/治理追踪自动发布链路
+        if not row_pending:
+            extra_meta["auto_published"] = True
         db.add(QAPair(
             knowledge_id=knowledge_id,
             question=q,
@@ -100,8 +116,9 @@ def persist_qa_pairs(
             qa_type=row.get("qa_type") or "auto",
             quality_score=row.get("confidence") or row.get("quality_score"),
             source_chunk_id=row.get("source_chunk_id"),
-            status="pending_review" if pending_review else "approved",
+            status="pending_review" if row_pending else "approved",
             source_run_id=source_run_id,
+            extra_meta=extra_meta,
         ))
         count += 1
     return count

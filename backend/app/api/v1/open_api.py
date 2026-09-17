@@ -101,9 +101,13 @@ async def create_api_key(
     name: str = Query(..., min_length=1, max_length=100, description="凭证名称"),
     quota_per_day: int = Query(DEFAULT_QUOTA_PER_DAY, ge=100, le=1000000, description="每日请求配额"),
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(PermissionChecker(["chat:use"])),
+    current_user: dict = Depends(PermissionChecker(["integration:manage"])),
 ):
-    """创建 API Key：返回明文仅此一次（sk- 前缀），请立即保存"""
+    """创建 API Key：返回明文仅此一次（sk- 前缀），请立即保存
+
+    权限收紧：ROLE_PERMISSIONS 中仅 super_admin / admin 具备 integration:manage
+    （tenant_admin / editor / viewer 均无），因此凭证创建仅限全局管理员角色。
+    """
     user_id = uuid.UUID(current_user["user_id"])
     tenant_id = uuid.UUID(current_user["tenant_id"]) if current_user.get("tenant_id") else None
     raw_key = KEY_PREFIX + secrets.token_hex(16)  # sk- + 32 hex
@@ -178,9 +182,12 @@ async def list_api_keys(
 async def revoke_api_key(
     key_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(PermissionChecker(["chat:use"])),
+    current_user: dict = Depends(PermissionChecker(["integration:manage"])),
 ):
-    """吊销 API Key（幂等）"""
+    """吊销 API Key（幂等）
+
+    权限收紧：与凭证创建一致，仅 super_admin / admin（integration:manage）可吊销。
+    """
     user_id = uuid.UUID(current_user["user_id"])
     row = (
         await db.execute(

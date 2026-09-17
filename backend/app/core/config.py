@@ -83,6 +83,10 @@ class Settings(BaseSettings):
     # Redis
     REDIS_URL: str = "redis://localhost:6379/0"
 
+    # Celery result 结果库（独立 db，broker 仍用 REDIS_URL db0）。
+    # 缺省 db1，便于 Docker 环境变量覆盖，避免结果键与 broker 队列互相挤占内存。
+    CELERY_RESULT_BACKEND: str = "redis://localhost:6379/1"
+
     # Milvus（向量库）
     MILVUS_HOST: str = "localhost"
     MILVUS_PORT: int = 19530
@@ -161,11 +165,31 @@ class Settings(BaseSettings):
     RAG_CONTEXT_CHAR_LIMIT: int = 2000    # 送入 LLM prompt 的每条 chunk 最大字符数（chunk 实际 800 字符，原 300 截断过激进）
     RAG_ENABLE_RERANKER: bool = True      # 是否启用 BGE-Reranker
     RAG_MIN_RELEVANCE_SCORE: float = 0.65  # 最低相关度阈值，低于此值的检索结果过滤掉（避免 LLM 基于低相关度 context 幻觉；0.65 确保闲聊问题被过滤走兜底）
+    # 重排模型原始分最低阈值（0.0 = 不启用，便于灰度）；作用于 rerank_score，在归一化之前过滤
+    RAG_RERANK_MIN_SCORE: float = 0.0
+    # 送入重排模型的候选上限（RRF 融合后可能多达 25 条，全量重排会显著增加 CPU 延迟）
+    RAG_RERANK_CANDIDATE_LIMIT: int = 15
     RAG_QA_BOOST: float = 1.3  # QA chunk 在 RRF 融合中的 boost 系数（1.0=关闭，QA 切片因精度更高获得加权）
+    # 行级表格子切片（表头+单行）在 RRF 融合中的 boost 系数：仅当 query 命中参数类属性词时生效（1.0=关闭）
+    RAG_TABLE_ROW_BOOST: float = 1.2
+    # LLM 上下文窗口（与 docker-compose.yml 的 OLLAMA_CONTEXT_LENGTH 保持一致）
+    LLM_CONTEXT_WINDOW: int = 8192
+    # 送入 LLM 的参考文档 token 预算（默认取窗口的 70%，留出余量）
+    RAG_CONTEXT_TOKEN_BUDGET: int = 5734
+    # 为「用户问题 + 回答指令 + 历史对话」预留的 token（不参与参考文档预算）
+    RAG_RESERVED_TOKEN_FOR_QUERY: int = 1024
     # 知识图谱检索（Neo4j）
     RAG_ENABLE_GRAPH: bool = True         # 是否启用知识图谱检索（False 时降级两路检索）
     RAG_GRAPH_TOP_K: int = 5              # 知识图谱检索召回数
     RAG_ENABLE_MULTI_QUERY: bool = False  # [P2] 是否启用 Multi-query 检索（查询扩展+多路RRF融合，召回率+15-25%，但增加延迟）
+    # [12.2] multi-query 门槛：仅"含设备型号（如 DMU 50/SK40）且长度<=该字符数"的短查询才走 multi-query；
+    # <=0 表示不做长度限制（只要求含设备型号）。默认 32，保证开关关闭时默认行为完全不变。
+    RAG_MULTI_QUERY_MAX_QUERY_CHARS: int = 32
+    # [串答修复] 生成前属性冲突剔除：问题属性（device_spec/process_param）与切片来源属性明确冲突时，
+    # 将该切片从注入 prompt 的 context 中剔除（仍保留在 sources 展示），避免 LLM 套用其他章节的数值。
+    # 仅剔除"两侧属性均已明确识别且相互冲突"的切片；属性不确定则保留，绝不误伤正确切片。
+    # 默认开启；灰度需回滚时置 False 即可完全恢复改动前行为。
+    RAG_ATTR_CONFLICT_FILTER_ENABLED: bool = True
 
     # ===== M3: 绝密逻辑隔离（secret 级独立索引）=====
     # 开启后 classification=="secret" 的条目写入独立 secret collection/index，

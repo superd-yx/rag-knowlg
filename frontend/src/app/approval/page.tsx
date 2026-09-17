@@ -24,6 +24,9 @@ export default function ApprovalPage() {
   const [pending, setPending] = useState<ApprovalRequest[]>([]);
   const [history, setHistory] = useState<ApprovalRequest[]>([]);
   const [mySubmissions, setMySubmissions] = useState<ApprovalRequest[]>([]);
+  // 真实总数（取消“按当前页 .length 固定显示”的口径，徽标/统计卡改读 total）
+  const [pendingTotal, setPendingTotal] = useState(0);
+  const [mySubmissionsTotal, setMySubmissionsTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [comment, setComment] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
@@ -136,6 +139,7 @@ export default function ApprovalPage() {
     try {
       const res = await approvalApi.listPending(filterParams);
       setPending(res.data.data.items || []);
+      setPendingTotal(res.data.data.total ?? res.data.data.items?.length ?? 0);
     } catch {} finally { if (!silent) setLoading(false); }
   };
 
@@ -152,6 +156,7 @@ export default function ApprovalPage() {
     try {
       const res = await approvalApi.listPending({ ...filterParams, scope: 'my_submissions' });
       setMySubmissions(res.data.data.items || []);
+      setMySubmissionsTotal(res.data.data.total ?? res.data.data.items?.length ?? 0);
     } catch {} finally { if (!silent) setLoading(false); }
   };
 
@@ -389,6 +394,28 @@ export default function ApprovalPage() {
     }
   };
 
+  // ===== 被驳回电子流重新提交 =====
+  // 复用同一审批请求，重置回待审批重新走审批；如需修改内容，提交人可先到知识页面修改后再点「重新提交」
+  const handleResubmit = (record: ApprovalRequest) => {
+    Modal.confirm({
+      title: '重新提交审批',
+      content: `确定要重新提交被驳回的电子流 ${record.ticket_id || record.id} 吗？将重置回待审批并再次进入审批流程。如需修改内容，请先在知识页面完成修改后再重新提交。`,
+      okText: '直接提交',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await approvalApi.resubmit(record.id);
+          message.success('审批已重新提交');
+          loadPending();
+          loadHistory();
+          loadMySubmissions();
+        } catch (err: any) {
+          message.error(err.response?.data?.detail || '重新提交失败');
+        }
+      },
+    });
+  };
+
   // ===== 解析中条目静默轮询 =====
   // 当前激活 tab 的列表是否存在「等待向量化推进」的知识条目（解析中）
   const hasWaitingItem = useMemo(() => {
@@ -586,7 +613,7 @@ export default function ApprovalPage() {
     setReqSubmitting(true);
     try {
       await knowledgeApi.uploadDocument(reqKbId, uploadFile, reqClassification, undefined, reqOwnerGroup || undefined, reqNote.trim() || undefined);
-      message.success('审批单已提交，可在「我的提交」中查看进度');
+      message.success('审批单已提交，可在「我的申请」中查看进度');
       setCreateReqOpen(false);
       loadPending();
       loadHistory();
@@ -785,7 +812,7 @@ export default function ApprovalPage() {
 
   // 高保真 stat-compact 指标卡片
   const statCards = [
-    { label: '待审批', value: pending.length, unit: '件', color: 'var(--status-info, #1677ff)', icon: <ClockCircleOutlined /> },
+    { label: '我的待办', value: pendingTotal, unit: '件', color: 'var(--status-info, #1677ff)', icon: <ClockCircleOutlined /> },
     { label: '今日已审', value: reviewStats.today, unit: '件', color: 'var(--status-success, #52c41a)', icon: <CheckCircleOutlined /> },
     { label: '本周已审', value: reviewStats.week, unit: '件', color: 'var(--status-warning, #13c2c2)', icon: <CalendarOutlined /> },
     { label: '平均耗时', value: stats?.avg_processing_hours != null ? `${stats.avg_processing_hours}` : '—', unit: stats?.avg_processing_hours != null ? 'h' : '', color: 'var(--status-error, #722ed1)', icon: <FieldTimeOutlined /> },
@@ -944,17 +971,17 @@ export default function ApprovalPage() {
         <Button type="primary" icon={<PlusOutlined />} onClick={openCreateRequestModal}>新建审批单</Button>
       </div>
       <Tabs activeKey={activeTab} onChange={setActiveTab}>
-        <Tabs.TabPane tab={<span>待审批{pending.length > 0 && <span className="tab-badge">{pending.length}</span>}</span>} key="pending">
+        <Tabs.TabPane tab={<span>我的待办{pendingTotal > 0 && <span className="tab-badge">{pendingTotal}</span>}</span>} key="pending">
           <Card>
             {inlineStats}
             {filterBar}
             <ApprovalTable dataSource={pending} loading={loading} showActions onAction={handleAction} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} onRetry={handleRetryReprocess} />
           </Card>
         </Tabs.TabPane>
-        <Tabs.TabPane tab={<span>我的提交{mySubmissions.length > 0 && <span className="tab-badge">{mySubmissions.length}</span>}</span>} key="my_submissions">
+        <Tabs.TabPane tab={<span>我的申请{mySubmissionsTotal > 0 && <span className="tab-badge">{mySubmissionsTotal}</span>}</span>} key="my_submissions">
           <Card>
             {filterBar}
-            <ApprovalTable dataSource={mySubmissions} loading={loading} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} onRemind={handleRemind} onRetry={handleRetryReprocess} />
+            <ApprovalTable dataSource={mySubmissions} loading={loading} onPreview={handlePreviewFile} onWithdraw={handleWithdraw} onRemind={handleRemind} onRetry={handleRetryReprocess} onResubmit={handleResubmit} />
           </Card>
         </Tabs.TabPane>
         <Tabs.TabPane tab="审批历史" key="history">

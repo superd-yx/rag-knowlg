@@ -262,6 +262,53 @@ def test_resume_success_run_is_noop(env):
     assert res["status"] == "success" and res["resumed"] is False
 
 
+def test_resume_template_run_skips_completed(env, monkeypatch):
+    """qa_generate 模板批次续跑：按模板跳过已完成步骤，legacy 独有的 build_graph 不执行"""
+    source_id = str(uuid.uuid4())
+    run_id = "pl-tpl-resume-0001"
+    env.add(PipelineRun(
+        run_id=run_id, source_id=uuid.UUID(source_id), source_type="qa_generate",
+        pipeline_template="qa_generate", status="failed", total_steps=7,
+        error="校验失败", result_summary={"qa_count": 4, "quality_score": 0.6},
+    ))
+    env.add(CleanTask(run_id=run_id, task_type="parse", status="success"))
+    env.add(CleanTask(run_id=run_id, task_type="clean", status="success"))
+    env.add(CleanTask(run_id=run_id, task_type="extract", status="success"))
+
+    calls = {"extract": 0, "qa": 0, "validate": 0, "embed": 0, "graph": 0}
+    doc = ParsedDoc(source_id=source_id, title="t", content="内容", chunks=["段落A"])
+    monkeypatch.setattr(pt, "_step_parse", lambda sid: doc)
+    monkeypatch.setattr(pt, "_step_clean", lambda rid, d, c: CleanResult(original_count=1, final_count=1))
+    monkeypatch.setattr(
+        pt, "_step_extract",
+        lambda rid, d, c: calls.__setitem__("extract", calls["extract"] + 1) or (Entities(), []),
+    )
+    monkeypatch.setattr(pt, "_step_generate_qa", lambda rid, d, c: calls.__setitem__("qa", calls["qa"] + 1) or 3)
+    monkeypatch.setattr(pt, "_step_validate",
+                        lambda rid, d, c: calls.__setitem__("validate", calls["validate"] + 1) or MagicMock(total=0.9))
+    monkeypatch.setattr(pt, "_step_embed",
+                        lambda rid, d, c, template_key="qa_generate": calls.__setitem__("embed", calls["embed"] + 1)
+                        or {"dispatched": True, "target": "qa_pairs"})
+    monkeypatch.setattr(
+        pt, "_step_build_graph",
+        lambda rid, d, e, c: calls.__setitem__("graph", calls["graph"] + 1) or {},
+    )
+    monkeypatch.setattr(pt, "_count_pending_confirms", lambda sid: 0)
+
+    result = pt.resume_pipeline_run(run_id)
+
+    assert result["status"] == "success"
+    # 已完成（parse/clean/extract）跳过执行；qa_generate 模板无 build_graph
+    assert calls == {"extract": 0, "qa": 1, "validate": 1, "embed": 1, "graph": 0}
+    run = next(o for o in env.objects if isinstance(o, PipelineRun))
+    assert run.pipeline_template == "qa_generate"
+    # 续跑按模板落 CleanTask 成功记录（无 legacy 的 build_graph）
+    success_types = {o.task_type for o in env.objects
+                     if isinstance(o, CleanTask) and o.status == "success"}
+    assert success_types == {"parse", "clean", "extract", "generate_qa", "validate", "embed"}
+    assert result["result_summary"]["qa_count"] == 3
+
+
 def test_resume_awaiting_review_not_step_resumable(env):
     source_id = str(uuid.uuid4())
     run_id = "pl-await-0001"

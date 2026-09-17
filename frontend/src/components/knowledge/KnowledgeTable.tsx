@@ -1,7 +1,7 @@
 'use client';
 import React, { useState } from 'react';
 import { Card, Table, Button, Input, Select, Tag, Space, Modal, Typography, Spin, message, Dropdown, Alert } from 'antd';
-import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined, CheckCircleOutlined, RedoOutlined, EyeOutlined } from '@ant-design/icons';
+import { UploadOutlined, SearchOutlined, EditOutlined, HistoryOutlined, DeleteOutlined, DownloadOutlined, CheckCircleOutlined, RedoOutlined, EyeOutlined, ReloadOutlined } from '@ant-design/icons';
 import { KnowledgeBase, KnowledgeItem, CLASSIFICATION_LABELS, CLASSIFICATION_COLORS, CLASSIFICATION_CARD_COLORS, KnowledgeClassification } from '@/types';
 import { knowledgeApi } from '@/services/api';
 import QualityLineageCard from '@/components/knowledge/QualityLineageCard';
@@ -35,6 +35,8 @@ export interface KnowledgeTableProps {
   onReupload: (record: KnowledgeItem) => void;
   /** M8: 申请编辑授权（edit 访问审批入口） */
   onRequestEdit?: (record: KnowledgeItem) => void;
+  /** Task6: 解析停滞时触发重新解析（回调内调用 reprocess 并刷新列表） */
+  onReprocess?: (record: KnowledgeItem) => void;
   /** 已有左侧知识库树面板时隐藏顶部"知识库"下拉，避免重复 */
   hideBaseFilter?: boolean;
 }
@@ -61,8 +63,17 @@ export default function KnowledgeTable({
   onResubmit,
   onReupload,
   onRequestEdit,
+  onReprocess,
   hideBaseFilter = false,
 }: KnowledgeTableProps) {
+
+  // Task6: 解析停滞阈值——pending/parsed 超过该时长仍未推进则判定为停滞（30 分钟）
+  const PARSE_STALL_THRESHOLD_MS = 30 * 60 * 1000;
+  const isParseStalled = (record: KnowledgeItem): boolean => {
+    const t = record.updated_at || record.created_at;
+    if (!t) return false;
+    return Date.now() - new Date(t).getTime() > PARSE_STALL_THRESHOLD_MS;
+  };
 
   // 文件类型识别配置（对齐设计稿 .file-type-icon / .type-badge）
   const FILE_TYPE_CONFIG: Record<string, { label: string; color: string; bg: string; soft: string }> = {
@@ -172,6 +183,27 @@ export default function KnowledgeTable({
         return t ? new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).format(new Date(t)) : '-';
       },
     },
+    // 整改项8: 状态列（五态：驳回/解析中/已发布/上传失败/待审）——置于「到期」列左侧
+    // Task6: pending/parsed 判定「解析中」，超过停滞阈值渲染「解析停滞」
+    { title: '状态', key: 'status', width: 100,
+      render: (_: any, record: KnowledgeItem) => {
+        const s = record.status || '';
+        if (s === 'pending' || s === 'parsed') {
+          const stalled = isParseStalled(record);
+          return <Tag color={stalled ? 'warning' : 'processing'} style={{ margin: 0 }}>{stalled ? '解析停滞' : '解析中'}</Tag>;
+        }
+        const meta: Record<string, { text: string; color: string }> = {
+          rejected: { text: '驳回', color: 'red' },
+          indexed: { text: '已发布', color: '#2D6A4F' },
+          approved: { text: '已发布', color: '#2D6A4F' },
+          published: { text: '已发布', color: '#2D6A4F' },
+          active: { text: '已发布', color: '#2D6A4F' },
+          upload_failed: { text: '上传失败', color: 'orange' },
+        };
+        const m = meta[s] || { text: '待审', color: 'default' };
+        return <Tag color={m.color} style={{ margin: 0 }}>{m.text}</Tag>;
+      },
+    },
     // P0-02: 到期状态列（未过期/临期/已过期，按 expire_at 判断）
     { title: '到期', key: 'expire_at', width: 110,
       render: (_: string, record: KnowledgeItem) => {
@@ -215,6 +247,12 @@ export default function KnowledgeTable({
           <Button type="text" size="small" icon={<DownloadOutlined />} aria-label="下载" title={record.file_type ? '下载' : '无原文件可下载'} disabled={!record.file_type} onClick={() => onDownload(record)} />
           <Button type="text" size="small" icon={<EditOutlined />} aria-label="编辑" onClick={() => onEdit(record)} />
           <Button type="text" size="small" icon={<HistoryOutlined />} aria-label="版本历史" onClick={() => onViewVersions(record)} />
+          {/* Task6: 解析停滞时提供「重新解析」入口 */}
+          {(record.status === 'pending' || record.status === 'parsed') && isParseStalled(record) && (
+            <Button type="text" size="small" icon={<ReloadOutlined />} aria-label="重新解析" title="解析停滞，重新触发解析" style={{ color: 'var(--status-warning, #faad14)' }} onClick={() => onReprocess?.(record)}>
+              重新解析
+            </Button>
+          )}
           {/* M8: 编辑授权申请入口（机密/绝密条目） */}
           {(record.classification === 'confidential' || record.classification === 'secret') && onRequestEdit && (
             <Button type="text" size="small" icon={<EditOutlined />} aria-label="申请编辑权限" title="申请编辑权限（需审批）" style={{ color: '#722ed1' }} onClick={() => onRequestEdit(record)}>
@@ -293,6 +331,8 @@ export default function KnowledgeTable({
             { label: '已归档', value: 'archived' },
             { label: '已解析', value: 'parsed' },
             { label: '已索引', value: 'indexed' },
+            { label: '已发布', value: 'published' },
+            { label: '上传失败', value: 'upload_failed' },
             { label: '失败', value: 'failed' },
           ]}
         />

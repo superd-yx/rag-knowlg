@@ -104,3 +104,28 @@ def test_persist_qa_pairs_idempotent(mock_qa_generator):
 def test_persist_qa_pairs_empty():
     db = FakeSession()
     assert persist_qa_pairs(db, KNOWLEDGE_ID, []) == 0
+
+
+@pytest.mark.asyncio
+async def test_agenerate_qa_passes_pending_review_and_source(monkeypatch):
+    """faithfulness 硬门禁产出的 pending_review 需透传；答案无来源标注时兜底追加"""
+    from app.rag.pipeline import qa_gen
+
+    async def fake_generate(chunk, metadata=None):
+        return [
+            {"question": "待确认问题？", "answer": "淬火温度为 850 度。", "qa_type": "factual",
+             "quality_score": 0.25, "pending_review": True, "source": "llm"},
+            {"question": "正常问题？", "answer": "淬火温度为 850 度。（依据：《X》，淬火）", "qa_type": "factual",
+             "quality_score": 0.9, "source": "llm"},
+        ]
+
+    monkeypatch.setattr(qa_gen.qa_generator, "generate_qa_pairs", fake_generate)
+    rows = await agenerate_qa(["淬火温度为 850 度，保温 30 分钟。"], metadata={"title": "热处理规范"})
+    by_q = {r["question"]: r for r in rows}
+    assert by_q["待确认问题？"]["pending_review"] is True
+    assert by_q["待确认问题？"]["confidence"] < 0.4
+    # 未带来源标注的答案在 pipeline 层兜底追加 title
+    assert "（依据：《热处理规范》）" in by_q["待确认问题？"]["answer"]
+    # 已带来源标注的答案不被重复追加
+    assert by_q["正常问题？"]["answer"].count("依据：《") == 1
+    assert "pending_review" not in by_q["正常问题？"]

@@ -3,6 +3,7 @@
 
 REST 接口（prefix /api/v1/governance）：
 - POST   /pipelines                       创建治理管线任务（调 run_pipeline_task）
+- GET    /pipeline-templates              链路模板定义（document/qa_generate/qa_import，前端唯一数据源）
 - POST   /pipelines/{run_id}/resume        从失败步骤续跑（调 pipeline.resume）
 - GET    /pipelines/{run_id}              管线状态/进度
 - GET    /review-queue                    统一加工确认队列（QA/图谱/文档问题项聚合）
@@ -22,7 +23,8 @@ REST 接口（prefix /api/v1/governance）：
 - POST   /connectors/{id}/sync            手动触发同步（建 PipelineRun 跑离线入库）
 - GET    /connectors/{id}/syncs           同步历史/状态/健康度
 - GET    /connectors                      连接器列表
-- GET    /lineage?asset_id=               血缘（文件/同步记录→版本→段落→质量分）
+- GET    /qa/stats                        QA 治理统计（总数/待确认/低置信/已通过/来源分布）
+- GET    /lineage?asset_id=               血缘（文件/同步记录→版本→段落→质量分；支持 run_id/title 查询键）
 - GET    /quality                         质量分看板聚合
 
 图谱探查（graph_router，prefix /api/v1/knowledge/graph，供前端图谱探查页）：
@@ -36,6 +38,7 @@ REST 接口（prefix /api/v1/governance）：
 """
 import asyncio
 import uuid
+from copy import deepcopy
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -61,7 +64,46 @@ router = APIRouter()
 graph_router = APIRouter()
 
 _GOVERNANCE_ROLES = {"super_admin", "admin", "tenant_admin"}
-_RULE_TYPES = {"clean", "dedup", "term", "validate", "doc_lifecycle", "doc_quality"}
+_RULE_TYPES = {"clean", "dedup", "term", "validate", "doc_lifecycle", "doc_quality", "qa_quality"}
+
+
+# 明确必需的键（缺省会拒绝）。宽容策略：仅校验「真正必需」的键；其余有默认值可缺省。
+_RULE_REQUIRED_KEYS: dict[str, list[str]] = {
+    # qa_quality 兜底接受阈值（决定是否进入待确认）——本规则的核心阈值，视为必需
+    "qa_quality": ["accept_threshold"],
+}
+# 至少提供其一的上限键（每组为「可替代」的键集合；任给一个即算满足）
+_RULE_AT_LEAST_ONE: dict[str, list[list[str]]] = {
+    # doc_lifecycle 复核周期/效期上限键（均可为 None=不限制）
+    "doc_lifecycle": [["max_review_interval_days", "max_valid_days"]],
+}
+_RULE_TYPE_NAME: dict[str, str] = {
+    "clean": "清洗", "dedup": "去重", "term": "术语统一", "validate": "校验",
+    "doc_lifecycle": "文档生命周期", "doc_quality": "文档质量", "qa_quality": "QA质量",
+}
+
+
+def _validate_rule_config(rule_type: str, config: dict) -> None:
+    """对规则 config 做最小 schema 校验，缺必需键抛 ValueError（含缺失键名）。
+
+    - 仅校验「明确必需的键」结构存在；数值/布尔等容错校验留给消费方（有默认覆盖）。
+    - doc_quality.weights 须为维度权重对象；doc_lifecycle / qa_quality 校验必须键存在。
+    """
+    if not isinstance(config, dict):
+        raise ValueError(_RULE_TYPE_NAME.get(rule_type, rule_type) + " 规则的 config 必须为对象")
+    for required in _RULE_REQUIRED_KEYS.get(rule_type, []):
+        if required not in config:
+            raise ValueError(
+                f"{_RULE_TYPE_NAME.get(rule_type, rule_type)} 规则缺少必需键: {required}"
+            )
+    for group in _RULE_AT_LEAST_ONE.get(rule_type, []):
+        if not any(k in config for k in group):
+            raise ValueError(
+                f"{_RULE_TYPE_NAME.get(rule_type, rule_type)} 规则需至少提供 {group} 之一"
+            )
+    if rule_type == "doc_quality" and config.get("weights") is not None:
+        if not isinstance(config["weights"], dict):
+            raise ValueError("文档质量规则的 weights 必须为维度权重对象")
 
 
 def _to_uuid(value) -> uuid.UUID | None:
@@ -155,7 +197,7 @@ class PipelineCreateRequest(BaseModel):
 
 class RuleUpsertRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
-    rule_type: str = Field(..., pattern="^(clean|dedup|term|validate|doc_lifecycle|doc_quality)$")
+    rule_type: str = Field(..., pattern="^(clean|dedup|term|validate|doc_lifecycle|doc_quality|qa_quality)$")
     config: dict = Field(default_factory=dict)
     enabled: bool = True
 
@@ -207,14 +249,20 @@ async def create_pipeline(
         scope = _tenant_scope(current_user)
         if not _tenant_visible(kb.tenant_id, scope):
             raise HTTPException(status_code=404, detail="知识条目不存在")
+    # 审批门禁：仅已审批（approved）知识条目可触发加工/QA 生成
+    if item.status != "approved":
+        raise HTTPException(status_code=400, detail="仅已审批（approved）知识条目可触发加工/QA 生成")
 
+    from app.workers.pipeline_tasks import PIPELINE_TEMPLATES, resolve_pipeline_template
+    template_key = resolve_pipeline_template(data.source_type)
     run_id = f"pl-{uuid.uuid4().hex[:16]}"
     db.add(PipelineRun(
         run_id=run_id,
         source_id=source_uuid,
         source_type=data.source_type,
+        pipeline_template=template_key,
         status="pending",
-        total_steps=6,
+        total_steps=len(PIPELINE_TEMPLATES[template_key]),
     ))
     await db.flush()
     try:
@@ -226,16 +274,53 @@ async def create_pipeline(
     return {"success": True, "message": "治理管线任务已创建", "data": {"run_id": run_id, "status": "pending"}}
 
 
+@router.get("/pipeline-templates", response_model=dict)
+async def list_pipeline_templates(
+    current_user: dict = Depends(get_current_user),
+):
+    """链路模板定义（信息架构重构 3.1）：前端链路图 / 演示中心 / 创建表单唯一数据源
+
+    返回 3 种数据类型模板：key / label / steps[{key,label,group}]；
+    接口不可用时前端回退内置常量。
+    """
+    _require_governance_role(current_user)
+    from app.workers.pipeline_tasks import (
+        PIPELINE_NODE_META,
+        PIPELINE_TEMPLATES,
+        PIPELINE_TEMPLATE_META,
+    )
+
+    templates = []
+    for key, steps in PIPELINE_TEMPLATES.items():
+        meta = PIPELINE_TEMPLATE_META.get(key, {})
+        templates.append({
+            "key": key,
+            "label": meta.get("label", key),
+            "steps": [{
+                "key": s,
+                "label": PIPELINE_NODE_META.get(s, (s, "加工"))[0],
+                "group": PIPELINE_NODE_META.get(s, (s, "加工"))[1],
+            } for s in steps],
+        })
+    return {"success": True, "data": {"templates": templates}}
+
+
 def _serialize_pipeline_run(run, source_title: str | None = None,
                             steps: list | None = None,
                             step_summary: dict | None = None,
                             published: bool = False) -> dict:
-    """PipelineRun → API dict（列表/详情共用，保持字段稳定）"""
+    """PipelineRun → API dict（列表/详情共用，保持字段稳定）
+
+    pipeline_template：新批次已回填；旧数据（NULL）在读取侧按 source_type 推导
+    （resolve_pipeline_template），保证前端链路图/创建表单拿到一致模板。
+    """
+    from app.workers.pipeline_tasks import resolve_pipeline_template
     return {
         "run_id": run.run_id,
         "source_id": str(run.source_id),
         "source_type": run.source_type,
         "source_title": source_title,
+        "pipeline_template": run.pipeline_template or resolve_pipeline_template(run.source_type),
         "status": run.status,
         "current_step": run.current_step,
         "total_steps": run.total_steps,
@@ -407,6 +492,11 @@ async def upsert_rule(
 ):
     """清洗/校验规则配置（可版本化）：同名+同类型+同租户规则配置变化时 version +1"""
     _require_governance_role(current_user)
+    # Task 3：按 rule_type 做最小 schema 校验，缺必需键返回可读 4xx（detail 含缺失键）
+    try:
+        _validate_rule_config(data.rule_type, data.config or {})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     scope = _tenant_scope(current_user)
     existing = (await db.execute(
         select(GovernanceRule).where(
@@ -731,6 +821,35 @@ def _unresolved_doc_issues(dimensions: dict | None) -> list[dict]:
     return out
 
 
+def _merge_preserved_issue_status(old_dimensions: dict | None, new_dimensions: dict | None) -> dict:
+    """重算后合并保留旧问题项的已处置状态（按 (dim, rule, description) 匹配）
+
+    旧结果中已处置（status 非空）的问题项状态（status/resolved_at/resolved_by）带到
+    新结果对应 issue；新结果里该 issue 匹配消失则忽略；新结果不可变则原样返回。
+    返回的是深拷贝的新 dimensions，不修改入参。
+    """
+    new_dims = deepcopy(new_dimensions or {})
+    for dim_key, old_dim in (old_dimensions or {}).items():
+        if not isinstance(old_dim, dict):
+            continue
+        new_dim = new_dims.get(dim_key)
+        if not isinstance(new_dim, dict):
+            continue
+        for old_issue in old_dim.get("issues") or []:
+            if not isinstance(old_issue, dict) or not old_issue.get("status"):
+                continue
+            key_rule = old_issue.get("rule")
+            key_desc = old_issue.get("description")
+            for new_issue in new_dim.get("issues") or []:
+                if not isinstance(new_issue, dict) or new_issue.get("status"):
+                    continue
+                if new_issue.get("rule") == key_rule and new_issue.get("description") == key_desc:
+                    new_issue["status"] = old_issue.get("status")
+                    new_issue["resolved_at"] = old_issue.get("resolved_at")
+                    new_issue["resolved_by"] = old_issue.get("resolved_by")
+    return new_dims
+
+
 class ReviewQueueActionItem(BaseModel):
     """队列项处置入参（id 为复合 ID：qa:{id} / graph:{id} / docissue:{kid}:{dim}:{idx}）"""
     id: str
@@ -955,6 +1074,8 @@ async def list_governance_documents(
     ),
     grade: str | None = Query(None, description="质量分档：high/medium/low/pending"),
     kb_id: uuid.UUID | None = Query(None),
+    item_id: uuid.UUID | None = Query(None, description="按知识条目 ID 精确过滤（两级筛选）"),
+    item_keyword: str | None = Query(None, description="按知识条目标题关键词过滤"),
     only_failed: bool = Query(False, description="仅不合格（总分 < 合格阈值）"),
     keyword: str | None = Query(None, description="标题关键词"),
     page: int = Query(1, ge=1),
@@ -998,6 +1119,10 @@ async def list_governance_documents(
         conditions.append(KnowledgeBase.tenant_id == scope)
     if kb_id is not None:
         conditions.append(KnowledgeItem.kb_id == kb_id)
+    if item_id is not None:
+        conditions.append(KnowledgeItem.id == item_id)
+    if item_keyword and item_keyword.strip():
+        conditions.append(KnowledgeItem.title.ilike(f"%{item_keyword.strip()}%"))
     if lifecycle_stage:
         conditions.append(KnowledgeItem.lifecycle_stage.in_(stage_filter_values(lifecycle_stage)))
     if review_status:
@@ -1157,10 +1282,13 @@ async def governance_document_actions(
         item = row[0]
         try:
             if data.action == "reprocess":
+                from app.workers.pipeline_tasks import PIPELINE_TEMPLATES, resolve_pipeline_template
+                template_key = resolve_pipeline_template("document")
                 run_id = f"pl-{uuid.uuid4().hex[:16]}"
                 db.add(PipelineRun(
                     run_id=run_id, source_id=item.id, source_type="document",
-                    status="pending", total_steps=6,
+                    pipeline_template=template_key, status="pending",
+                    total_steps=len(PIPELINE_TEMPLATES[template_key]),
                 ))
                 item.lifecycle_stage = STAGE_PROCESSING
                 await db.flush()
@@ -1204,6 +1332,7 @@ async def governance_document_detail(
     from app.models.knowledge import KnowledgeBase, KnowledgeItem
     from app.services.document_lifecycle import (
         check_lifecycle_rule_violations,
+        is_vectorized,
         load_doc_lifecycle_rules,
         normalize_review_status,
         normalize_stage,
@@ -1224,6 +1353,34 @@ async def governance_document_detail(
     dq = (await db.execute(
         select(DocumentQuality).where(DocumentQuality.knowledge_id == knowledge_id)
     )).scalar_one_or_none()
+
+    # 陈旧数据自愈：存量 issue 判定「未向量化」，但条目实际上已向量化 → 重算，
+    # 写回前合并保留旧已处置 issue 的状态（不丢失历史处置记录）。
+    if dq is not None:
+        _stale_dirty = False
+        for _dim_key, _dim in (dq.dimensions or {}).items():
+            if not isinstance(_dim, dict):
+                continue
+            for _iss in _dim.get("issues") or []:
+                if not isinstance(_iss, dict):
+                    continue
+                if str(_iss.get("rule") or "") == "vectorized" or (
+                    "未向量化" in str(_iss.get("description") or "")
+                ):
+                    _stale_dirty = True
+                    break
+            if _stale_dirty:
+                break
+        if _stale_dirty and is_vectorized(item):
+            _old_dims = dq.dimensions or {}
+            from app.services.doc_quality import evaluate_document_quality_async
+            await evaluate_document_quality_async(knowledge_id, db=db)
+            dq = (await db.execute(
+                select(DocumentQuality).where(DocumentQuality.knowledge_id == knowledge_id)
+            )).scalar_one_or_none()
+            if dq is not None:
+                dq.dimensions = _merge_preserved_issue_status(_old_dims, dq.dimensions or {})
+
     dimensions = {}
     for dim_key, dim in ((dq.dimensions if dq is not None else {}) or {}).items():
         if not isinstance(dim, dict):
@@ -1247,6 +1404,25 @@ async def governance_document_detail(
         .order_by(ReviewActionRecord.created_at.desc())
     )).scalars().all()
 
+    # 加工方式：普通切片数（source_type!='qa'）+ QA 对数（轻量 count 查询）
+    from app.models.knowledge import DocumentChunk
+    chunk_count = (await db.execute(
+        select(func.count()).select_from(DocumentChunk).where(
+            DocumentChunk.knowledge_id == knowledge_id,
+            DocumentChunk.chunk_meta.op('->>')('source_type') != 'qa',
+        )
+    )).scalar() or 0
+    qa_pair_count = (await db.execute(
+        select(func.count()).select_from(QAPair).where(
+            QAPair.knowledge_id == knowledge_id,
+        )
+    )).scalar() or 0
+    process_methods = []
+    if chunk_count > 0:
+        process_methods.append("fulltext_chunking")
+    if qa_pair_count > 0:
+        process_methods.append("qa_generation")
+
     stage = normalize_stage(item.lifecycle_stage)
     rules = load_doc_lifecycle_rules(db, scope)
     return {
@@ -1266,6 +1442,9 @@ async def governance_document_detail(
             "total_score": dq.total_score if dq is not None else None,
             "grade": dq.grade if dq is not None and dq.grade else "pending",
             "issue_count": dq.issue_count if dq is not None else 0,
+            "process_methods": process_methods,
+            "chunk_count": chunk_count,
+            "qa_pair_count": qa_pair_count,
             "dimensions": dimensions,
             "issues": issues,
             "violations": check_lifecycle_rule_violations([item], rules),
@@ -1591,16 +1770,131 @@ async def connector_registry(
     }
 
 
+# ==================== QA 治理统计 ====================
+
+@router.get("/qa/stats", response_model=dict)
+async def qa_stats(
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """QA 治理统计（信息架构重构 3.4 统计条）：总数 / 待确认 / 低置信 / 已通过 / 来源分布
+
+    - 低置信：status=pending_review 且 quality_score < 租户 low_confidence_threshold（或无分数）
+    - 来源分布按 qa_type 归类：智能生成(factual/reasoning/procedural/auto) /
+      手动导入(manual) / 图谱(graph_confirm)；qa_type 为空不入分布
+    - 租户隔离：super_admin(scope=None) 全量；其他角色按知识库租户过滤
+    """
+    _require_governance_role(current_user)
+    from app.models.knowledge import KnowledgeBase
+    from app.services.thresholds import get_thresholds_async
+
+    scope = _tenant_scope(current_user)
+    th = await get_thresholds_async(db, scope)
+    low_th = float(th["low_confidence_threshold"])
+
+    count_base = (
+        select(func.count())
+        .select_from(QAPair)
+        .join(KnowledgeItem, QAPair.knowledge_id == KnowledgeItem.id)
+        .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
+    )
+    if scope is not None:
+        count_base = count_base.where(KnowledgeBase.tenant_id == scope)
+
+    async def _count(*conds) -> int:
+        q = count_base
+        if conds:
+            q = q.where(*conds)
+        return (await db.execute(q)).scalar_one() or 0
+
+    total = await _count()
+    pending = await _count(QAPair.status == "pending_review")
+    approved = await _count(QAPair.status == "approved")
+    low_confidence = await _count(
+        QAPair.status == "pending_review",
+        or_(QAPair.quality_score.is_(None), QAPair.quality_score < low_th),
+    )
+    by_source = {
+        "auto": await _count(QAPair.qa_type.in_(("auto", "factual", "reasoning", "procedural"))),
+        "manual": await _count(QAPair.qa_type == "manual"),
+        "graph": await _count(QAPair.qa_type == "graph_confirm"),
+    }
+    return {
+        "success": True,
+        "data": {
+            "total": total,
+            "pending_review": pending,
+            "low_confidence": low_confidence,
+            "approved": approved,
+            "low_confidence_threshold": low_th,
+            "by_source": by_source,
+        },
+    }
+
+
 # ==================== 血缘 / 质量看板 ====================
 
 @router.get("/lineage", response_model=dict)
 async def get_lineage(
-    asset_id: uuid.UUID = Query(...),
+    asset_id: uuid.UUID | None = Query(None, description="资产 ID（KnowledgeItem.id）"),
+    run_id: str | None = Query(None, description="按血缘 run_id 反查该批次产出的资产血缘链"),
+    title: str | None = Query(None, description="按资产标题 ILIKE 模糊检索（返回候选列表）"),
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """血缘追溯：文件/同步记录 → 版本 → 段落哈希 → 质量分（按 run 回溯链）"""
+    """血缘追溯：文件/同步记录 → 版本 → 段落哈希 → 质量分（按 run 回溯链）
+
+    信息架构重构 3.10 查询键扩展（三者至少提供一个、互斥）：
+    - asset_id：按资产精确查询（原行为）
+    - run_id：按 LineageRecord.run_id 反查该批次产出的资产，返回其血缘链（附 matched_run_id）
+    - title：按 KnowledgeItem.title 模糊检索；命中唯一时直接返回血缘链，
+      多条命中返回 candidates 候选列表（asset_id/title/version/status）
+    """
     _require_governance_role(current_user)
+    provided = sum(1 for v in (asset_id, run_id, title) if v)
+    if provided == 0:
+        raise HTTPException(status_code=400, detail="asset_id / run_id / title 至少提供一个")
+    if provided > 1:
+        raise HTTPException(status_code=400, detail="asset_id / run_id / title 仅可提供一个查询键")
+
+    # title 模糊检索：命中唯一 → 降级为按资产查询；多条 → 返回候选列表
+    if title:
+        keyword = title.strip()
+        if not keyword:
+            raise HTTPException(status_code=400, detail="title 不能为空")
+        candidates = (await db.execute(
+            select(KnowledgeItem)
+            .where(KnowledgeItem.title.ilike(f"%{keyword}%"))
+            .order_by(KnowledgeItem.updated_at.desc())
+            .limit(20)
+        )).scalars().all()
+        if len(candidates) != 1:
+            return {
+                "success": True,
+                "data": {
+                    "search": "title",
+                    "keyword": keyword,
+                    "candidates": [{
+                        "asset_id": str(c.id),
+                        "title": c.title,
+                        "version": c.version,
+                        "status": c.status,
+                    } for c in candidates],
+                },
+            }
+        asset_id = candidates[0].id
+
+    # run_id 反查：批次 → 资产 → 血缘链
+    if run_id:
+        rec = (await db.execute(
+            select(LineageRecord)
+            .where(LineageRecord.run_id == run_id)
+            .order_by(LineageRecord.created_at.desc())
+        )).scalars().first()
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"未找到 run_id={run_id} 的血缘记录")
+        asset_id = rec.asset_id
+
     item = (await db.execute(
         select(KnowledgeItem).where(KnowledgeItem.id == asset_id)
     )).scalar_one_or_none()
@@ -1611,23 +1905,26 @@ async def get_lineage(
         .where(LineageRecord.asset_id == asset_id)
         .order_by(LineageRecord.created_at.desc())
     )).scalars().all()
+    data = {
+        "asset_id": str(asset_id),
+        "title": item.title,
+        "version": item.version,
+        "status": item.status,
+        "chain": [{
+            "run_id": r.run_id,
+            "source_id": str(r.source_id) if r.source_id else None,
+            "source_type": r.source_type,
+            "version": r.version,
+            "paragraph_hash": r.paragraph_hash,
+            "quality_score": r.quality_score,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        } for r in records],
+    }
+    if run_id:
+        data["matched_run_id"] = run_id
     return {
         "success": True,
-        "data": {
-            "asset_id": str(asset_id),
-            "title": item.title,
-            "version": item.version,
-            "status": item.status,
-            "chain": [{
-                "run_id": r.run_id,
-                "source_id": str(r.source_id) if r.source_id else None,
-                "source_type": r.source_type,
-                "version": r.version,
-                "paragraph_hash": r.paragraph_hash,
-                "quality_score": r.quality_score,
-                "created_at": r.created_at.isoformat() if r.created_at else None,
-            } for r in records],
-        },
+        "data": data,
     }
 
 

@@ -6,7 +6,9 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.knowledge import _user_tenant_filter
 from app.core.database import get_db
+from app.core.security import get_current_user
 from app.models.agent import AgentTemplate
 from app.models.knowledge import KnowledgeBase, KnowledgeItem
 from app.models.skill import Skill
@@ -21,6 +23,7 @@ async def global_search(
     q: str = Query(..., min_length=1, max_length=200, description="搜索关键词"),
     scope: str | None = Query(None, description="限定搜索范围：skills|agents|knowledge|users，逗号分隔"),
     limit: int = Query(5, ge=1, le=20, description="每类结果数量上限"),
+    current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """全局搜索：跨模块搜索技能、Agent、知识条目、用户
@@ -99,10 +102,19 @@ async def global_search(
                     KnowledgeItem.title.ilike(pattern),
                     KnowledgeItem.content.ilike(pattern),
                 ),
+                # 仅返回可检索条目：已审批入库且内容非空（与 knowledge.py 搜索口径一致）
+                KnowledgeItem.status == "approved",
+                KnowledgeItem.content.isnot(None),
+                KnowledgeItem.content != "",
             )
-            .order_by(KnowledgeItem.updated_at.desc())
-            .limit(limit)
         )
+        # S-5: 租户过滤——super_admin 全量（显式切换租户时按其过滤），其他用户仅本租户，无租户时返回空集
+        user_tenant = _user_tenant_filter(current_user)
+        if user_tenant is not None:
+            kb_query = kb_query.where(KnowledgeBase.tenant_id == user_tenant)
+        elif current_user.get("role") != "super_admin":
+            kb_query = kb_query.where(False)
+        kb_query = kb_query.order_by(KnowledgeItem.updated_at.desc()).limit(limit)
         items = (await db.execute(kb_query)).scalars().all()
         result["knowledge"] = [
             {
@@ -129,14 +141,15 @@ async def global_search(
             .limit(limit)
         )
         users = (await db.execute(users_query)).scalars().all()
+        # 安全修复：普通用户搜索结果不暴露 email/role，仅 admin/super_admin 可见
+        privileged = current_user.get("role") in ("super_admin", "admin")
         result["users"] = [
             {
                 "id": str(u.id),
                 "username": u.username,
                 "display_name": u.display_name,
-                "email": u.email,
-                "role": u.role,
                 "type": "user",
+                **({"email": u.email, "role": u.role} if privileged else {}),
             }
             for u in users
         ]

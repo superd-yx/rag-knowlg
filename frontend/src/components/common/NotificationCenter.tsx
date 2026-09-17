@@ -7,6 +7,7 @@ import {
   MailOutlined, InfoCircleOutlined,
 } from '@ant-design/icons';
 import api from '@/services/api';
+import { useRouter } from 'next/navigation';
 
 const { Text } = Typography;
 
@@ -43,6 +44,25 @@ export default function NotificationCenter() {
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(false);
   const pollingRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const router = useRouter();
+
+  // 按通知类型映射跳转目标；无法精确映射的类型沿用对应页面列表，其余仅标记已读
+  const notifPath = (item: Notification): string | null => {
+    const t = item.notification_type;
+    if (t.startsWith('approval')) return '/approval';
+    if (t === 'skill_published' || t === 'skill_unpublished') return '/skill-market';
+    if (t === 'agent_published' || t === 'agent_unpublished') return '/agent-market';
+    return t === 'system_alert' || t === 'system_health' ? '/governance' : null;
+  };
+
+  const handleClickItem = (item: Notification) => {
+    const path = notifPath(item);
+    if (path) {
+      setOpen(false);
+      router.push(path);
+    }
+    if (!item.is_read) handleMarkRead(item.id);
+  };
 
   const fetchNotifications = useCallback(async () => {
     try {
@@ -161,7 +181,7 @@ export default function NotificationCenter() {
                   borderRadius: 6,
                   marginBottom: 4,
                 }}
-                onClick={() => !item.is_read && handleMarkRead(item.id)}
+                onClick={() => handleClickItem(item)}
               >
                 <List.Item.Meta
                   avatar={

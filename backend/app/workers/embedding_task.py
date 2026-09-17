@@ -24,6 +24,7 @@ from app.rag.milvus_client import (
     milvus_client,
     upsert_chunks_to_milvus,
 )
+from app.rag.table_utils import build_table_row_id, split_table_rows
 from app.workers.celery_app import celery_app
 from app.workers.db import sync_session_scope
 
@@ -111,14 +112,27 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
             tenant_id = str(kb.tenant_id) if kb and kb.tenant_id else ""
             chunk_payload = [(c.id, c.content) for c in chunks]
 
+            # 表格切片：额外生成「表头 + 单行」的行级子切片（作为独立条目写入 Milvus/ES）
+            # 元组：(父切片id, 行文本列表, 历史行数)
+            # 历史行数取自父切片 chunk_meta["table_row_count"]，用于内容变短时清理残留
+            table_row_specs: list[tuple[uuid.UUID, list[str], int]] = []
+            for c in chunks:
+                meta = c.chunk_meta or {}
+                if meta.get("source_type") != "table":
+                    continue
+                rows = split_table_rows(c.content or "")
+                if not rows:
+                    continue
+                try:
+                    prev_rows = int(meta.get("table_row_count") or 0)
+                except (TypeError, ValueError):
+                    prev_rows = 0
+                table_row_specs.append((c.id, rows, prev_rows))
+
         # 哈希比对短路：内容未变且已向量化时跳过（审批通过后重复触发场景）
         # content_hash 为空表示尚未解析（无哈希可比对），正常执行
-        if (
-            not force
-            and item.content_hash
-            and item.vector_hash == item.content_hash
-            and item.status in ("indexed", "approved")
-        ):
+        from app.services.document_lifecycle import is_vectorized
+        if not force and is_vectorized(item):
             logger.info(f"内容未变化，跳过重复向量化: {knowledge_id} (reason=content_unchanged)")
             return {"status": "skipped", "reason": "content_unchanged", "knowledge_id": knowledge_id}
 
@@ -128,19 +142,39 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
 
         texts = [c[1] for c in chunk_payload]
 
+        # 行级子切片的合成 ID 与文本（顺序一致，便于按序取 embedding）
+        table_row_payload: list[tuple[str, str]] = [
+            (build_table_row_id(str(pid), i), row_text)
+            for pid, rows, _ in table_row_specs
+            for i, row_text in enumerate(rows, start=1)
+        ]
+        row_texts = [t for _, t in table_row_payload]
+
         # 2. 调用 EmbeddingManager 向量化（async，先 load_model 再 embed_texts）
+        #    父切片文本在前、行级子切片文本在后，故父切片 embedding 索引仍为 0..len-1 不变
         async def _embed():
             await embedding_manager.load_model()
-            return await embedding_manager.embed_texts(texts)
+            return await embedding_manager.embed_texts(texts + row_texts)
 
         embeddings = asyncio.run(_embed())
+        row_embeddings = embeddings[len(chunk_payload):]
 
         # 3. 写入 Milvus 前先按 chunk_id 删除旧向量（幂等：审批通过后再次触发不会产生重复向量）
         chunk_id_strs = [str(c[0]) for c in chunk_payload]
+        # 行级子切片 ID 由「父 ID + 行序号」确定性生成：枚举可能的历史行号一并删除，
+        # 避免重复向量；max(当前行数, 历史行数) 保证内容变短时能清掉多余的历史行级条目
+        table_row_delete_ids: list[str] = [
+            build_table_row_id(str(pid), i)
+            for pid, rows, prev_rows in table_row_specs
+            for i in range(1, max(len(rows), prev_rows) + 1)
+        ]
         # M3: 按条目当前密级路由删除（物理隔离开启时 secret 条目清理 secret 索引）
         secret_collection, secret_index = _secret_index_route(classification)
-        delete_chunks_from_milvus(chunk_id_strs, collection=secret_collection)
-        # ES 用 chunk_id 作 _id，index 是 upsert 天然幂等，无需先删除
+        delete_chunks_from_milvus(chunk_id_strs + table_row_delete_ids, collection=secret_collection)
+        # ES 父切片用 chunk_id 作 _id，index 是 upsert 天然幂等，无需先删除；
+        # 行级子切片需显式删除历史 ID（内容变短时清除多余条目）
+        if table_row_delete_ids:
+            delete_chunks_from_es(table_row_delete_ids, index=secret_index)
 
         # 4. 写入 Milvus（A3: 含 classification/tenant_id 元数据用于权限过滤；
         #    M3: secret 条目在物理隔离开启时写入 secret collection）
@@ -155,6 +189,17 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
             }
             for i in range(len(chunk_payload))
         ]
+        # 行级子切片向量与父切片同时存在（父切片保留原状），继承父切片的权限元数据
+        milvus_rows += [
+            {
+                "chunk_id": table_row_payload[k][0],
+                "embedding": row_embeddings[k],
+                "classification": classification,
+                "tenant_id": tenant_id,
+                "kb_id": str(kb_id) if kb_id else "",
+            }
+            for k in range(len(table_row_payload))
+        ]
         milvus_n = upsert_chunks_to_milvus(milvus_rows, collection=secret_collection)
 
         # 5. 写入 ES（A3: 含 classification/tenant_id 元数据；M3: secret 条目写入 secret index）
@@ -168,6 +213,18 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
                 "tenant_id": tenant_id,
             }
             for i in range(len(chunk_payload))
+        ]
+        # 行级子切片的 ES content 写行文本（表头 + 单行），其余字段继承父切片
+        es_rows += [
+            {
+                "chunk_id": table_row_payload[k][0],
+                "content": table_row_payload[k][1],
+                "item_id": str(item_id),
+                "knowledge_base_id": str(kb_id),
+                "classification": classification,
+                "tenant_id": tenant_id,
+            }
+            for k in range(len(table_row_payload))
         ]
         es_n = index_chunks_to_es(es_rows, index=secret_index)
 
@@ -197,26 +254,57 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
                         )
                     except InvalidTransitionError as e:
                         logger.warning(f"补推进 approved 被拒绝，保留 indexed: {e}")
+            # 阶段推进：向量化完成 → published（旧链路兜底，幂等；失败仅 warning）
+            if item is not None:
+                try:
+                    from app.services.document_lifecycle import advance_lifecycle_to
+                    advance_lifecycle_to(item, "published")
+                except Exception as e:  # noe BLE001
+                    logger.warning(f"阶段置 published 失败: {item_id}, {e}")
             # 三写一致性：向量化成功后记录本次向量化的内容哈希，
             # 下次触发时 content_hash == vector_hash 直接跳过，避免重复向量化
             if item is not None and item.content_hash:
                 item.vector_hash = item.content_hash
             # P0-02: 向量化成功后清除生命周期跳过/过期标记（条目已重新可检索）
+            # A3: 记账实际向量化切片数与时间（vectorized_chunk_count / total_chunks / indexed_at UTC iso）
             if item is not None:
                 _meta = dict(item.extra_meta or {})
-                if (
-                    _meta.pop("lifecycle_skip_reason", None) is not None
-                    or _meta.pop("lifecycle_expired", None) is not None
-                ):
-                    item.extra_meta = _meta
+                _meta.pop("lifecycle_skip_reason", None)
+                _meta.pop("lifecycle_expired", None)
+                _meta["vectorized_chunk_count"] = len(chunk_payload)
+                _meta["total_chunks"] = len(chunks)
+                _meta["indexed_at"] = datetime.utcnow().isoformat()
+                item.extra_meta = _meta
+
+            # 记录父表格切片当前行数：下次重新向量化时据此枚举历史行级 ID，
+            # 保证内容变短（行数减少）时也能清掉多余的历史行级条目
+            for pid, rows, prev_rows in table_row_specs:
+                if len(rows) == prev_rows:
+                    continue
+                chunk = db.get(DocumentChunk, pid)
+                if chunk is not None:
+                    meta = dict(chunk.chunk_meta or {})
+                    meta["table_row_count"] = len(rows)
+                    chunk.chunk_meta = meta
+
+        # 向量化完成、vector_hash 已提交后，防御性刷新文档质量：
+        # 消除「切片已向量化但仍提示未向量化（embedding_id 空）」的陈旧 issue
+        # （老质量行在 validate 后未随向量化完成重算）。失败仅 warning，不阻断主流程。
+        try:
+            from app.services.doc_quality import evaluate_document_quality_sync
+            evaluate_document_quality_sync(item_id)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[embed_chunks] 向量化后刷新文档质量失败: {item_id}, {e}")
 
         logger.info(
             f"向量化完成: {knowledge_id}, 切片数: {len(chunk_payload)}, "
+            f"表格行级子切片: {len(table_row_payload)}, "
             f"Milvus: {milvus_n}, ES: {es_n}"
         )
         return {
             "status": "success",
             "chunk_count": len(chunk_payload),
+            "table_row_count": len(table_row_payload),
             "milvus_count": milvus_n,
             "es_count": es_n,
         }

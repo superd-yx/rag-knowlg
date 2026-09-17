@@ -1,6 +1,8 @@
 'use client';
 
 import React from 'react';
+import { useRouter } from 'next/navigation';
+import { LinkOutlined } from '@ant-design/icons';
 import type {
   DocumentActionType,
   DocumentGovernanceDetail,
@@ -8,6 +10,7 @@ import type {
 } from '@/types';
 import {
   DOCUMENT_ACTION_LABELS,
+  DOCUMENT_PROCESS_METHOD_LABELS,
   LIFECYCLE_STAGE_LABELS,
   QUALITY_GRADE_LABELS,
   REVIEW_STATUS_LABELS,
@@ -118,6 +121,7 @@ export default function DocumentQualityPanel({
   passThreshold,
   footer,
 }: DocumentQualityPanelProps) {
+  const router = useRouter();
   const score = detail.total_score == null ? null : Number(detail.total_score);
   const scoreColor =
     score == null
@@ -218,6 +222,24 @@ export default function DocumentQualityPanel({
           <span className={`tag-pill ${gradeTone(detail.grade)}`}>
             {QUALITY_GRADE_LABELS[detail.grade] || detail.grade}
           </span>
+          {Array.isArray(detail.process_methods) && detail.process_methods.length > 0 && (
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 'var(--space-2)',
+                flexWrap: 'wrap',
+              }}
+            >
+              {detail.process_methods.map((m) => (
+                <span key={m} className="tag-pill default">
+                  {m === 'qa_generation'
+                    ? `${DOCUMENT_PROCESS_METHOD_LABELS[m]} · ${detail.qa_pair_count ?? 0}对`
+                    : `${DOCUMENT_PROCESS_METHOD_LABELS[m]} · ${detail.chunk_count ?? 0}切片`}
+                </span>
+              ))}
+            </span>
+          )}
           <span style={{ fontSize: 'var(--text-sm)', color: 'var(--text-tertiary)' }}>
             问题项 {detail.issue_count} 项
           </span>
@@ -405,6 +427,17 @@ export default function DocumentQualityPanel({
                   >
                     {fmtTime(c.created_at, 'YYYY-MM-DD HH:mm:ss')}
                   </span>
+                  <button
+                    className="btn-text"
+                    style={{ marginLeft: 'auto' }}
+                    onClick={() =>
+                      router.push(
+                        `/governance/lineage-trace?asset_id=${detail.knowledge_id}&run_id=${c.run_id}`,
+                      )
+                    }
+                  >
+                    <LinkOutlined /> 在血缘视图查看
+                  </button>
                 </div>
                 <div
                   className="mono"

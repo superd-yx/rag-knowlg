@@ -307,6 +307,7 @@ def _generate_ticket_id(request_id: str, created_at: datetime | None) -> str:
 _PRIORITY_BY_TYPE = {
     'knowledge_deletion': 'high',
     'qa_deletion': 'high',
+    'kb_deletion': 'high',
     'knowledge_item': 'medium',
     'qa_pairs': 'medium',
     'document_access': 'low',
@@ -314,7 +315,7 @@ _PRIORITY_BY_TYPE = {
 _PRIORITY_ORDER = {'high': 0, 'medium': 1, 'low': 2}
 # 优先级 → 可过滤的编译器类型集合（删除类=high 等）
 _PRIORITY_TYPES = {
-    'high': {'knowledge_deletion', 'qa_deletion'},
+    'high': {'knowledge_deletion', 'qa_deletion', 'kb_deletion'},
     'medium': {'knowledge_item', 'qa_pairs'},
     'low': {'document_access'},
 }
@@ -471,6 +472,80 @@ def _find_first_manual_step(steps: list) -> int:
     return -1
 
 
+async def _resolve_fallback_assignees(
+    db: AsyncSession, tenant_id: uuid.UUID | None
+) -> tuple[uuid.UUID | None, list[uuid.UUID]]:
+    """审批处理人指派兜底：正常解析不到审批人时，取租户/全局的 approver，其次 admin。
+
+    回退候选顺序：
+      1) 租户内 role='approver' 且 status='active'（tenant_id 非空时限定同租户）
+      2) 租户内 role in ('admin','super_admin','tenant_admin') 且 status='active'
+      3) 均无 → (None, [])（不抛异常，仅 logger.warning）
+    """
+    def _query(roles: list[str]):
+        q = select(User).where(User.role.in_(roles), User.status == "active")
+        if tenant_id is not None:
+            q = q.where(User.tenant_id == tenant_id)
+        return q
+
+    try:
+        users = (await db.execute(_query(["approver"]))).scalars().all()
+        if not users:
+            users = (await db.execute(_query(["admin", "super_admin", "tenant_admin"]))).scalars().all()
+        if not users:
+            logger.warning(f"[approval] 无可指派审批人（approver/admin 均空，tenant_id={tenant_id}）")
+            return None, []
+        user_ids = [u.id for u in users]
+        return user_ids[0], user_ids
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[approval] 兜底指派审批人失败: {e}")
+        return None, []
+
+
+async def init_request_assignees(
+    db: AsyncSession, approval_req, tenant_id: uuid.UUID | None = None
+) -> None:
+    """审批请求创建后初始化当前处理人与审批人池（治理整改：修复「待审批不可见」）
+
+    定位 workflow 首个 manual 步骤（跳过 auto），解析该步审批人并回填：
+    `approval_req.current_assignee_id` + `approval_assignees`（ApprovalAssignee 行）。
+    - 正常解析（approver_ids / step.role）得不到任何可指派用户时，走兜底回退
+      （租户 approver → admin），杜绝审批悬空 current_assignee_id=None。
+    - 无 workflow / 无 steps / 无 manual 步骤时静默跳过（不抛异常）。
+    幂等：直接追加 ApprovalAssignee，调用方负责确保已 flush 出 request_id。
+    """
+    try:
+        if not approval_req.workflow_id:
+            return
+        wf_result = await db.execute(
+            select(ApprovalWorkflow).where(ApprovalWorkflow.id == approval_req.workflow_id)
+        )
+        wf = wf_result.scalar_one_or_none()
+        workflow_steps = list(wf.steps) if (wf and wf.steps) else []
+        if not workflow_steps:
+            return
+        first_manual = _find_first_manual_step(workflow_steps)
+        if first_manual < 0:
+            return  # 无 manual 步骤则无需指派审批人
+        step = first_manual
+        current_assignee_id, user_ids = await _resolve_next_assignees(
+            db, workflow_steps, step, tenant_id
+        )
+        # 兜底回退：正常解析无审批人时改取租户 approver/admin，避免审批悬空
+        if not current_assignee_id:
+            current_assignee_id, user_ids = await _resolve_fallback_assignees(db, tenant_id)
+        approval_req.current_step = step
+        approval_req.current_assignee_id = current_assignee_id
+        for uid in user_ids:
+            db.add(ApprovalAssignee(
+                request_id=approval_req.id,
+                step=step,
+                user_id=uid,
+            ))
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[approval] 初始化审批指派失败（不阻断上传）: {e}")
+
+
 @router.get("/pending", response_model=ApiResponse)
 async def list_pending_approvals(
     page: int = Query(1, ge=1),
@@ -515,15 +590,17 @@ async def list_pending_approvals(
         KnowledgeItem.title.label("knowledge_title"),
         # 需求1：随查询带出条目加工状态，供响应 item_status 使用（避免循环内逐条查库）
         KnowledgeItem.status.label("knowledge_status"),
+        KnowledgeBase.name.label("kb_name"),
         ApprovalWorkflow.steps.label("workflow_steps"),
         ApprovalWorkflow.name.label("workflow_name"),
         KnowledgeBase.tenant_id.label("kb_tenant_id"),
     ).join(
         submitter, ApprovalRequest.submitter_id == submitter.id
-    ).join(
+    # kb_deletion 请求无 knowledge_id（知识库级删除），经 kb_id 关联知识库，故均用外连接
+    ).outerjoin(
         KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
-    ).join(
-        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    ).outerjoin(
+        KnowledgeBase, or_(KnowledgeItem.kb_id == KnowledgeBase.id, ApprovalRequest.kb_id == KnowledgeBase.id)
     ).outerjoin(
         ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
     ).outerjoin(
@@ -623,7 +700,8 @@ async def list_pending_approvals(
     for row in rows:
         req = row[0]
         submitter_name = f"{row.submitter_display} {row.submitter_username}" if row.submitter_display else row.submitter_username
-        knowledge_title = row.knowledge_title
+        # kb_deletion 类型无条目标题，回退显示知识库名称
+        knowledge_title = row.knowledge_title or (row.kb_name if req.request_type == "kb_deletion" else None)
 
         # 获取当前步骤名称
         steps = row.workflow_steps or []
@@ -660,7 +738,7 @@ async def list_pending_approvals(
             "id": str(req.id),
             "ticket_id": _generate_ticket_id(str(req.id), req.created_at),
             "workflow_id": str(req.workflow_id),
-            "knowledge_id": str(req.knowledge_id),
+            "knowledge_id": str(req.knowledge_id) if req.knowledge_id else None,
             "submitter_id": str(req.submitter_id),
             "status": req.status,
             "current_step": req.current_step,
@@ -735,15 +813,17 @@ async def list_approval_history(
         KnowledgeItem.title.label("knowledge_title"),
         # 需求1：随查询带出条目加工状态，供响应 item_status 使用（避免循环内逐条查库）
         KnowledgeItem.status.label("knowledge_status"),
+        KnowledgeBase.name.label("kb_name"),
         ApprovalWorkflow.steps.label("workflow_steps"),
         ApprovalWorkflow.name.label("workflow_name"),
         KnowledgeBase.tenant_id.label("kb_tenant_id"),
     ).join(
         submitter, ApprovalRequest.submitter_id == submitter.id
-    ).join(
+    # kb_deletion 请求无 knowledge_id（知识库级删除），经 kb_id 关联知识库，故均用外连接
+    ).outerjoin(
         KnowledgeItem, ApprovalRequest.knowledge_id == KnowledgeItem.id
-    ).join(
-        KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
+    ).outerjoin(
+        KnowledgeBase, or_(KnowledgeItem.kb_id == KnowledgeBase.id, ApprovalRequest.kb_id == KnowledgeBase.id)
     ).outerjoin(
         ApprovalWorkflow, ApprovalRequest.workflow_id == ApprovalWorkflow.id
     ).outerjoin(
@@ -816,7 +896,8 @@ async def list_approval_history(
     for row in rows:
         req = row[0]
         submitter_name = f"{row.submitter_display} {row.submitter_username}" if row.submitter_display else row.submitter_username
-        knowledge_title = row.knowledge_title
+        # kb_deletion 类型无条目标题，回退显示知识库名称
+        knowledge_title = row.knowledge_title or (row.kb_name if req.request_type == "kb_deletion" else None)
 
         # 获取当前步骤名称
         steps = row.workflow_steps or []
@@ -853,7 +934,7 @@ async def list_approval_history(
             "id": str(req.id),
             "ticket_id": _generate_ticket_id(str(req.id), req.created_at),
             "workflow_id": str(req.workflow_id),
-            "knowledge_id": str(req.knowledge_id),
+            "knowledge_id": str(req.knowledge_id) if req.knowledge_id else None,
             "submitter_id": str(req.submitter_id),
             "status": req.status,
             "current_step": req.current_step,
@@ -964,6 +1045,34 @@ async def get_request_knowledge_item(
     approval_req = result.scalar_one_or_none()
     if not approval_req:
         raise HTTPException(status_code=404, detail="审批请求不存在")
+
+    # kb_deletion：审批对象为知识库本身（无 knowledge_id），返回知识库信息作为审批上下文
+    if approval_req.request_type == "kb_deletion":
+        kb = (await db.execute(
+            select(KnowledgeBase).where(KnowledgeBase.id == approval_req.kb_id)
+        )).scalar_one_or_none()
+        if not kb:
+            raise HTTPException(status_code=404, detail="审批请求不存在")
+        _check_tenant_access(kb.tenant_id, current_user)
+        # 权限隔离：审批内容仅限全局 admin / 提交人 / 当前审批处理人 / 该 KB 成员（item=None 仅作占位）
+        if not await _check_approval_preview_permission(db, approval_req, None, kb, current_user):
+            raise HTTPException(status_code=403, detail="无权限查看该审批内容")
+        item_count = (await db.execute(
+            select(func.count()).select_from(KnowledgeItem).where(KnowledgeItem.kb_id == kb.id)
+        )).scalar() or 0
+        return ApiResponse(data={
+            "request_type": approval_req.request_type,
+            "knowledge_base": {
+                "id": str(kb.id),
+                "name": kb.name,
+                "description": kb.description,
+                "status": kb.status,
+                "max_classification": kb.max_classification,
+                "allow_secret_preview": kb.allow_secret_preview,
+                "allow_secret_download": kb.allow_secret_download,
+                "item_count": item_count,
+            },
+        })
 
     # 查询知识条目 + 知识库名（qa_pairs / qa_deletion 也需要所属条目作为上下文）
     item_result = await db.execute(
@@ -1121,12 +1230,20 @@ async def approve_request(
     _orig_status = approval_req.status
 
     # S-5: 校验审批请求对应知识条目所属知识库的租户归属
-    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
-    item = item_result.scalar_one_or_none()
-    if not item:
-        raise HTTPException(status_code=404, detail="审批请求不存在")
-    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
-    kb = kb_result.scalar_one_or_none()
+    # kb_deletion 请求无 knowledge_id，直接按 kb_id 定位知识库
+    if approval_req.request_type == "kb_deletion":
+        item = None
+        kb_result = await db.execute(
+            select(KnowledgeBase).where(KnowledgeBase.id == approval_req.kb_id)
+        )
+        kb = kb_result.scalar_one_or_none()
+    else:
+        item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
+        item = item_result.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="审批请求不存在")
+        kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+        kb = kb_result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="审批请求不存在")
     _check_tenant_access(kb.tenant_id, current_user)
@@ -1316,6 +1433,14 @@ async def approve_request(
                 logger.warning(f"触发图谱节点删除失败（不阻塞）: {e}")
             await db.delete(item)
             msg = "审批已通过（流程完成），知识条目已删除"
+        elif approval_req.request_type == "kb_deletion":
+            # 知识库删除审批通过：物理删除知识库及其全部关联数据
+            # （条目/QA/切片/向量/审批请求/成员/组绑定，参照 knowledge.py 的 _physically_delete_knowledge_base）
+            # 先解除当前审批请求与知识库的外键引用（保留审批历史与本次通过记录），再执行删除
+            approval_req.kb_id = None
+            from app.api.v1.knowledge import _physically_delete_knowledge_base
+            await _physically_delete_knowledge_base(db, kb.id)
+            msg = "审批已通过（流程完成），知识库已删除"
         else:
             # 知识条目审批：更新 KnowledgeItem 状态
             # M1: 密级降级审批（auto_check_result.classification_downgrade=True）——
@@ -1402,7 +1527,7 @@ async def approve_request(
 
     # 通知提交人审批进展
     ticket_id = _generate_ticket_id(str(approval_req.id), approval_req.created_at)
-    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除"}.get(approval_req.request_type, approval_req.request_type)
+    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除", "kb_deletion": "知识库删除"}.get(approval_req.request_type, approval_req.request_type)
     if dual_control_pending:
         # M2: 第一人复核通过 → 通知提交人等待其余审批人
         await _create_notification(
@@ -1457,12 +1582,20 @@ async def reject_request(
         raise HTTPException(status_code=400, detail="该审批已处理")
 
     # S-5: 校验审批请求对应知识条目所属知识库的租户归属
-    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
-    item = item_result.scalar_one_or_none()
-    if not item:
-        raise HTTPException(status_code=404, detail="审批请求不存在")
-    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
-    kb = kb_result.scalar_one_or_none()
+    # kb_deletion 请求无 knowledge_id，直接按 kb_id 定位知识库
+    if approval_req.request_type == "kb_deletion":
+        item = None
+        kb_result = await db.execute(
+            select(KnowledgeBase).where(KnowledgeBase.id == approval_req.kb_id)
+        )
+        kb = kb_result.scalar_one_or_none()
+    else:
+        item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
+        item = item_result.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="审批请求不存在")
+        kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+        kb = kb_result.scalar_one_or_none()
     if not kb:
         raise HTTPException(status_code=404, detail="审批请求不存在")
     _check_tenant_access(kb.tenant_id, current_user)
@@ -1510,6 +1643,10 @@ async def reject_request(
             item.status = transition_status(item.status, "approved")
         except InvalidTransitionError as e:
             raise HTTPException(status_code=409, detail=f"知识条目状态不允许恢复: {e}")
+    elif approval_req.request_type == "kb_deletion":
+        # 知识库删除审批驳回：恢复知识库状态为 active
+        if kb is not None and kb.status == "pending_deletion":
+            kb.status = "active"
     else:
         # 知识条目审批：更新 KnowledgeItem 状态
         try:
@@ -1519,7 +1656,7 @@ async def reject_request(
 
     # 通知提交人审批被驳回
     ticket_id = _generate_ticket_id(str(approval_req.id), approval_req.created_at)
-    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除"}.get(approval_req.request_type, approval_req.request_type)
+    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除", "kb_deletion": "知识库删除"}.get(approval_req.request_type, approval_req.request_type)
     await _create_notification(
         db, approval_req.submitter_id,
         "审批已驳回",
@@ -1662,14 +1799,23 @@ async def delegate_approval(
         raise HTTPException(status_code=400, detail="该审批已处理")
 
     # S-5: 校验租户归属
-    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
-    item = item_result.scalar_one_or_none()
-    if not item:
-        raise HTTPException(status_code=404, detail="审批请求不存在")
-    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
-    kb = kb_result.scalar_one_or_none()
-    if not kb:
-        raise HTTPException(status_code=404, detail="审批请求不存在")
+    if approval_req.request_type == "kb_deletion":
+        # kb_deletion 请求无 knowledge_id，经 kb_id 定位知识库
+        kb_result = await db.execute(
+            select(KnowledgeBase).where(KnowledgeBase.id == approval_req.kb_id)
+        )
+        kb = kb_result.scalar_one_or_none()
+        if not kb:
+            raise HTTPException(status_code=404, detail="审批请求不存在")
+    else:
+        item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
+        item = item_result.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="审批请求不存在")
+        kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+        kb = kb_result.scalar_one_or_none()
+        if not kb:
+            raise HTTPException(status_code=404, detail="审批请求不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
     # 校验当前用户权限
@@ -1717,7 +1863,7 @@ async def delegate_approval(
 
     # 通知新审批人收到转审任务
     ticket_id = _generate_ticket_id(str(approval_req.id), approval_req.created_at)
-    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除"}.get(approval_req.request_type, approval_req.request_type)
+    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除", "kb_deletion": "知识库删除"}.get(approval_req.request_type, approval_req.request_type)
     await _create_notification(
         db, delegate_to_id,
         "收到转审任务",
@@ -1795,9 +1941,135 @@ async def withdraw_request(
                 wd_item.status = transition_status(wd_item.status, "approved")
             except Exception:
                 pass  # 状态恢复失败不阻塞撤回
+    elif approval_req.request_type == "kb_deletion":
+        # 删除审批撤回：恢复知识库状态为 active
+        wd_kb = (await db.execute(
+            select(KnowledgeBase).where(KnowledgeBase.id == approval_req.kb_id)
+        )).scalar_one_or_none()
+        if wd_kb is not None and wd_kb.status == "pending_deletion":
+            wd_kb.status = "active"
 
     await db.flush()
     return ApiResponse(message="审批已撤回")
+
+
+@router.post("/{request_id}/resubmit", response_model=ApiResponse)
+async def resubmit_request(
+    request_id: uuid.UUID,
+    data: WithdrawRequest,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """重新提交被驳回的审批电子流（仅提交人或 super_admin 可操作，仅 rejected 状态可重提）
+
+    复用同一 ApprovalRequest：重置 status=pending、current_step 回到首个 manual 步骤、
+    重指派 current_assignee_id + approval_assignees、清除完成时间，并按请求类型恢复关联对象
+    （knowledge_item / knowledge_deletion → 条目回 pending_review；qa_pairs / qa_deletion → QA 回待确认）。
+    reject 时留下的同意/驳回历史（ApprovalRecord）保留，便于审计留痕。
+    """
+    result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
+    approval_req = result.scalar_one_or_none()
+    if not approval_req:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    if approval_req.status != "rejected":
+        raise HTTPException(status_code=400, detail="仅被驳回的审批可重新提交")
+    if (approval_req.submitter_id != uuid.UUID(current_user["user_id"])
+            and current_user.get("role") != "super_admin"):
+        raise HTTPException(status_code=403, detail="仅提交人可重新提交审批请求")
+
+    # 定位首个 manual 步骤（跳过 auto），重指派
+    workflow_steps: list = []
+    if approval_req.workflow_id:
+        wf_result = await db.execute(
+            select(ApprovalWorkflow).where(ApprovalWorkflow.id == approval_req.workflow_id)
+        )
+        wf = wf_result.scalar_one_or_none()
+        workflow_steps = list(wf.steps) if (wf and wf.steps) else []
+    initial_step = 0
+    if workflow_steps:
+        fm = _find_first_manual_step(workflow_steps)
+        if fm >= 0:
+            initial_step = fm
+
+    approval_req.status = "pending"
+    approval_req.current_step = initial_step
+    approval_req.completed_at = None
+    approval_req.current_assignee_id = None
+
+    tenant_id = None
+    item = None
+    resubmit_kb = None
+    if approval_req.request_type == "kb_deletion":
+        # kb_deletion：知识库级删除请求，经 kb_id 定位知识库（供租户/状态恢复使用）
+        resubmit_kb = (await db.execute(
+            select(KnowledgeBase).where(KnowledgeBase.id == approval_req.kb_id)
+        )).scalar_one_or_none()
+        if resubmit_kb is not None:
+            tenant_id = resubmit_kb.tenant_id
+    elif approval_req.knowledge_id:
+        item_result = await db.execute(
+            select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id)
+        )
+        item = item_result.scalar_one_or_none()
+        if item is not None:
+            kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+            kb = kb_result.scalar_one_or_none()
+            if kb is not None:
+                tenant_id = kb.tenant_id
+
+    # 重指派：清空旧 assignees，写入首个 manual 步骤审批人
+    if workflow_steps:
+        current_assignee_id, user_ids = await _resolve_next_assignees(
+            db, workflow_steps, initial_step, tenant_id
+        )
+        approval_req.current_assignee_id = current_assignee_id
+        await _rebuild_assignees(db, request_id, initial_step, user_ids)
+    else:
+        await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == request_id))
+
+    # 按类型恢复关联对象状态（reject 时置为 rejected/待删，此处回退为待审批）
+    if approval_req.request_type == "knowledge_item":
+        if item is not None and item.status == "rejected":
+            try:
+                item.status = transition_status(item.status, "pending_review")
+            except InvalidTransitionError:
+                pass
+    elif approval_req.request_type == "knowledge_deletion":
+        if item is not None and item.status in ("pending", "rejected", "pending_deletion"):
+            try:
+                item.status = transition_status(item.status, "pending_review")
+            except InvalidTransitionError:
+                pass
+    elif approval_req.request_type == "kb_deletion":
+        # 知识库删除审批重新提交：知识库状态回待删除（pending_deletion），等待再次审批
+        if resubmit_kb is not None and resubmit_kb.status == "active":
+            resubmit_kb.status = "pending_deletion"
+    elif approval_req.request_type in ("qa_pairs", "qa_deletion"):
+        qa_result = await db.execute(
+            select(QAPair).where(QAPair.approval_request_id == request_id)
+        )
+        for qa in qa_result.scalars().all():
+            # 重新提交：QA 回待确认（删除类同样回待确认，供重新审批删除）
+            qa.status = "pending_review"
+            if approval_req.request_type == "qa_deletion":
+                # 删除类撤销删除标记后重新挂回本请求，等待再次审批
+                qa.approval_request_id = request_id
+
+    record = ApprovalRecord(
+        request_id=request_id,
+        approver_id=uuid.UUID(current_user["user_id"]),
+        step=initial_step,
+        action="resubmit",
+        comment=data.comment or "提交人重新提交审批",
+    )
+    db.add(record)
+    await db.flush()
+    return ApiResponse(message="审批已重新提交", data={
+        "request_id": str(approval_req.id),
+        "status": approval_req.status,
+        "current_step": approval_req.current_step,
+        "current_assignee_id": str(approval_req.current_assignee_id) if approval_req.current_assignee_id else None,
+    })
 
 
 @router.get("/{request_id}/records", response_model=ApiResponse)
@@ -2106,14 +2378,23 @@ async def remind_approval(
         raise HTTPException(status_code=404, detail="审批请求不存在")
 
     # S-5: 通过知识条目→知识库校验租户归属
-    item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
-    item = item_result.scalar_one_or_none()
-    if not item:
-        raise HTTPException(status_code=404, detail="审批请求不存在")
-    kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
-    kb = kb_result.scalar_one_or_none()
-    if not kb:
-        raise HTTPException(status_code=404, detail="审批请求不存在")
+    if approval_req.request_type == "kb_deletion":
+        # kb_deletion 请求无 knowledge_id，经 kb_id 定位知识库
+        kb_result = await db.execute(
+            select(KnowledgeBase).where(KnowledgeBase.id == approval_req.kb_id)
+        )
+        kb = kb_result.scalar_one_or_none()
+        if not kb:
+            raise HTTPException(status_code=404, detail="审批请求不存在")
+    else:
+        item_result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id))
+        item = item_result.scalar_one_or_none()
+        if not item:
+            raise HTTPException(status_code=404, detail="审批请求不存在")
+        kb_result = await db.execute(select(KnowledgeBase).where(KnowledgeBase.id == item.kb_id))
+        kb = kb_result.scalar_one_or_none()
+        if not kb:
+            raise HTTPException(status_code=404, detail="审批请求不存在")
     _check_tenant_access(kb.tenant_id, current_user)
 
     # 状态必须待审批
@@ -2151,7 +2432,7 @@ async def remind_approval(
             notify_user_ids.add(uid)
 
     ticket_id = _generate_ticket_id(str(approval_req.id), approval_req.created_at)
-    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除"}.get(approval_req.request_type, approval_req.request_type)
+    type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除", "kb_deletion": "知识库删除"}.get(approval_req.request_type, approval_req.request_type)
     for uid in notify_user_ids:
         await _create_notification(
             db, uid, "审批催办提醒",
@@ -2624,6 +2905,10 @@ async def batch_approval_action(
         if req.status != "pending":
             errors.append({"id": str(req.id), "error": "该审批已处理"})
             continue
+        # kb_deletion（知识库删除）需走单条审批完成物理删除，批量接口跳过
+        if req.request_type == "kb_deletion":
+            errors.append({"id": str(req.id), "error": "知识库删除审批请使用单条审批接口"})
+            continue
         # Check permission
         if not await _check_approver_permission(db, req, current_user):
             errors.append({"id": str(req.id), "error": "无权操作"})
@@ -2671,7 +2956,7 @@ async def batch_approval_action(
 
         # Notify
         ticket_id = _generate_ticket_id(str(req.id), req.created_at)
-        type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除"}.get(req.request_type, req.request_type)
+        type_label = {"knowledge_item": "知识条目", "qa_pairs": "QA对批量", "qa_deletion": "QA对删除", "document_access": "文档访问", "batch_upload": "批量上传", "knowledge_deletion": "知识删除", "kb_deletion": "知识库删除"}.get(req.request_type, req.request_type)
         await _create_notification(
             db, req.submitter_id,
             f"审批已{'通过' if data.action == 'approve' else '驳回'}",

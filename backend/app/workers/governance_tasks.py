@@ -5,7 +5,7 @@
 - connector.sync：连接器手动/定时同步（离线入库快照）
 - connector.schedule_check：Celery beat 每分钟扫描 connector.schedule 触发到期同步
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.core.logging import logger
 from app.workers.celery_app import celery_app
@@ -109,4 +109,72 @@ from app.workers.pipeline_tasks import (  # noqa: E402,F401
     resume_pipeline_run,
     resume_pipeline_task,
 )
+
+
+# ==================== 停滞流水线巡检（reaper） ====================
+# 每 5 分钟扫描卡在 pending 且超过 30min 未进入 running 的批次：
+#   - 未重投过 → 调 governance.force_re_dispatch 重投一次，并在 result_summary 打 stuck_redispatch 标记；
+#   - 重投后仍停滞 → 置 failed，回填错误，记录告警。
+# force_re_dispatch 由并行治理任务在 app.services.governance 新增，此处函数内惰性 import，
+# 避免并行期间模块顶层 import 失败。
+STUCK_REAPER_TIMEOUT_MIN = 30
+STUCK_REDISPATCH_MARK = "stuck_redispatch"
+
+
+@celery_app.task(name="pipeline.stuck_reaper")
+def pipeline_stuck_reaper():
+    """停滞流水线巡检：pending 超时未运行 → 重投一次，仍停滞 → 置 failed。"""
+    try:
+        from app.models.pipeline import PipelineRun
+        from app.workers.db import sync_session_scope
+
+        cutoff = datetime.now(timezone.utc) - timedelta(minutes=STUCK_REAPER_TIMEOUT_MIN)
+        respawned, exhausted = 0, 0
+
+        with sync_session_scope() as db:
+            runs = (
+                db.query(PipelineRun)
+                .filter(
+                    PipelineRun.status == "pending",
+                    PipelineRun.current_step.is_(None),
+                    PipelineRun.created_at < cutoff,
+                )
+                .all()
+            )
+
+            for run in runs:
+                summary = dict(run.result_summary or {})
+                already = summary.get(STUCK_REDISPATCH_MARK, False)
+
+                if not already:
+                    # 惰性 import：force_re_dispatch 由并行治理任务的整改新增
+                    from app.services.governance import force_re_dispatch
+
+                    force_re_dispatch(run.source_id)
+                    summary[STUCK_REDISPATCH_MARK] = True
+                    run.result_summary = summary
+                    respawned += 1
+                    logger.warning(
+                        f"[stuck-reaper] pending 超时批次重投 source_id={run.source_id} run_id={run.run_id}"
+                    )
+                else:
+                    # 已重投仍停滞 → 置 failed（failed 非终态，仍可手动续跑）
+                    run.status = "failed"
+                    run.error = "stuck re-dispatch exhausted"
+                    run.finished_at = datetime.now(timezone.utc)
+                    exhausted += 1
+                    # TODO(告警接入)：无现成 audit/notification 通道，先落日志留待接入
+                    logger.error(
+                        f"[stuck-reaper] 重投后仍停滞，置 failed run_id={run.run_id} "
+                        f"source_id={run.source_id}"
+                    )
+        logger.info(
+            f"[stuck-reaper] 巡检完成：停滞 {len(runs) if 'runs' in locals() else 0} 个，"
+            f"重投 {respawned} 个，置 failed {exhausted} 个"
+        )
+        return {"status": "success", "respawned": respawned, "exhausted": exhausted}
+    except Exception as e:
+        # 任何异常不阻断 beat 轮训
+        logger.warning(f"[stuck-reaper] 巡检异常（跳过本轮）：{e}")
+        return {"status": "error", "error": str(e)}
 

@@ -134,6 +134,23 @@ def _guess_device_name(ua: str) -> str:
     return f"{browser} · {os}"
 
 
+async def _resolve_default_tenant_id(db: AsyncSession) -> uuid.UUID | None:
+    """服务端决定新注册用户的归属租户：优先启用状态且 code='default' 的租户，
+    否则取最早创建的启用租户；系统无启用租户时返回 None（用户暂不归属租户）。"""
+    default_tenant = (await db.execute(
+        select(Tenant).where(Tenant.status == "active", Tenant.code == "default")
+    )).scalar_one_or_none()
+    if default_tenant:
+        return default_tenant.id
+    first = (await db.execute(
+        select(Tenant).where(Tenant.status == "active").order_by(Tenant.created_at.asc()).limit(1)
+    )).scalars().first()
+    if first:
+        return first.id
+    logger.info("[注册] 系统无启用租户，新注册用户暂不归属租户")
+    return None
+
+
 @router.post("/register", response_model=ApiResponse)
 async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
     """用户注册"""
@@ -143,16 +160,19 @@ async def register(user_data: UserCreate, db: AsyncSession = Depends(get_db)):
 
     validate_password_strength(user_data.password)  # S-9: 密码强度校验
 
+    # 安全修复：注册接口忽略客户端传入的 role/tenant_id（防止自注册提权为 super_admin
+    # 或注入他人租户），角色强制为 viewer，租户由服务端默认租户机制决定。
     user = User(
         username=user_data.username,
         hashed_password=hash_password(user_data.password),
         email=user_data.email,
-        role=user_data.role,
+        role="viewer",
+        tenant_id=await _resolve_default_tenant_id(db),
     )
     db.add(user)
     await db.flush()
 
-    return ApiResponse(message="注册成功", data={"user_id": str(user.id)})
+    return ApiResponse(message="注册成功", data={"user_id": str(user.id), "role": "viewer"})
 
 
 @router.post("/login", response_model=ApiResponse)

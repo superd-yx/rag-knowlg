@@ -38,14 +38,14 @@ async def seed_tenant_kb(test_db) -> uuid.UUID:
     return kb.id
 
 
-async def seed_knowledge_item(test_db, kb_id, title="治理测试条目", content="测试内容") -> uuid.UUID:
+async def seed_knowledge_item(test_db, kb_id, title="治理测试条目", content="测试内容", status="draft") -> uuid.UUID:
     """种子 KnowledgeItem，返回 item_id"""
     item = KnowledgeItem(
         kb_id=kb_id,
         title=title,
         content=content,
         content_type="manual",
-        status="draft",
+        status=status,
     )
     test_db.add(item)
     await test_db.flush()

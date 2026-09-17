@@ -4,7 +4,7 @@
 """
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -117,7 +117,7 @@ async def mark_notification_read(
     current_user: dict = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """标记单条通知为已读"""
+    """标记单条通知为已读（仅可操作自己的通知：owner 校验——查询强制 user_id 归属）"""
     user_id = uuid.UUID(current_user["user_id"])
     result = await db.execute(
         select(ApprovalNotification).where(
@@ -127,7 +127,8 @@ async def mark_notification_read(
     )
     notification = result.scalar_one_or_none()
     if not notification:
-        return ApiResponse(code=404, message="通知不存在")
+        # 不存在或非本人通知：统一 404，不泄露他人通知是否存在
+        raise HTTPException(status_code=404, detail="通知不存在")
     notification.is_read = True
     await db.commit()
     return ApiResponse(message="已标记为已读")

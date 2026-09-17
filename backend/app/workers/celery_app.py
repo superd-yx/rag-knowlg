@@ -9,7 +9,7 @@ from app.core.config import settings
 celery_app = Celery(
     "rag_knowlg",
     broker=settings.REDIS_URL,
-    backend=settings.REDIS_URL,
+    backend=settings.CELERY_RESULT_BACKEND,
     include=[
         "app.workers.document_parser",
         "app.workers.embedding_task",
@@ -29,6 +29,17 @@ celery_app = Celery(
 )
 
 celery_app.conf.update(
+    # === 可靠任务发布：broker 连接/发布失败自动重试，避免任务静默丢失 ===
+    broker_connection_retry=True,
+    broker_connection_retry_on_startup=True,
+    task_publish_retry=True,
+    task_publish_retry_policy={
+        "max_retries": 5,
+        "interval_start": 1,
+        "interval_step": 2,
+        "interval_max": 30,
+    },
+    task_always_eager=False,  # 保持非 eager，生产走真实 worker
     task_serializer="json",
     accept_content=["json"],
     result_serializer="json",
@@ -202,6 +213,18 @@ celery_app.conf.update(
         "doc-lifecycle-sweep-expired": {
             "task": "doc_lifecycle.sweep_expired",
             "schedule": crontab(hour=6, minute=30),  # 每日 06:30
+            "options": {"queue": "analytics"},
+        },
+        # === 治理整改：QA 对过期扫描（每日 06:30，与文档过期错峰同刻可接受） ===
+        "qa-expire-scan": {
+            "task": "expire_qa_pairs",
+            "schedule": crontab(hour=6, minute=30),  # 每日 06:30
+            "options": {"queue": "analytics"},
+        },
+        # === P1-13: 停滞流水线巡检（每 5 分钟扫描 pending 超 30min 的批次并重投） ===
+        "pipeline-stuck-reaper": {
+            "task": "pipeline.stuck_reaper",
+            "schedule": crontab(minute="*/5"),
             "options": {"queue": "analytics"},
         },
     },

@@ -1182,6 +1182,8 @@ html.theme-transition *::after {
   border: 1px solid var(--border-default, #e8e6e1);
   border-radius: var(--radius-md, 8px);
   padding: var(--space-2, 8px) var(--space-3, 12px);
+  height: 40px;
+  box-sizing: border-box;
   width: 240px;
   transition: border-color .2s, box-shadow .2s;
 }

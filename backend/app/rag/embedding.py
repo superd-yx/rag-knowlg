@@ -25,15 +25,19 @@ class EmbeddingManager:
                 self._model = await asyncio.to_thread(
                     SentenceTransformer, self.model_name, device=self.device
                 )
+                # BGE-M3 fp32 权重约 2.2GB，CPU worker 内存受限（mem_limit 2-3g），
+                # 转 fp16 后常驻内存减半，避免向量化时 OOM 被 SIGKILL。
+                self._model.half()
+                logger.info("嵌入模型已转换为 fp16 精度")
             except Exception as e:
                 logger.warning(f"嵌入模型加载失败: {e}，将使用模拟模式")
                 self._model = None
 
-    async def embed_texts(self, texts: list[str], batch_size: int = 32) -> list[list[float]]:
+    async def embed_texts(self, texts: list[str], batch_size: int = 16) -> list[list[float]]:
         """批量文本向量化
 
         B5: 显式分批处理，避免大文档（100+ chunk）一次性传入 model.encode 导致 OOM。
-        batch_size=32 在 BGE-M3 CPU 模式下内存占用约 500MB，兼顾吞吐与稳定性。
+        batch_size=16 在 BGE-M3 fp16 CPU 模式下内存占用约 250MB，兼顾吞吐与稳定性。
         """
         # 懒加载：API 进程未在启动时预热也能在首次调用时加载模型
         if self._model is None:

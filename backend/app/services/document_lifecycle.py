@@ -135,6 +135,26 @@ def _attr(obj, name: str, default=None):
     return getattr(obj, name, default)
 
 
+def is_vectorized(item) -> bool:
+    """条目级「向量化完成」判定（统一入口，供 embed 短路 / 质量可检索性复用）
+
+    判定：`item.vector_hash` 已存在且等于 `item.content_hash`，且条目状态已进入
+    发布态（indexed/approved）——内容不变时不会因「已向量化」被重复向量化。
+
+    相比按 `DocumentChunk.embedding_id` 判空逐切片统计，「条目级」判定不依赖
+    embedding_id 的写入时机，避免消除 embedding_id 判空误报。仅读对象字段，
+    无 DB 依赖，不产生循环 import。
+    """
+    vector_hash = _attr(item, "vector_hash")
+    content_hash = _attr(item, "content_hash")
+    status = str(_attr(item, "status") or "").strip().lower()
+    return bool(
+        vector_hash
+        and vector_hash == content_hash
+        and status in ("indexed", "approved")
+    )
+
+
 def stage_label(stage: str) -> str:
     """阶段中文标签（未知值原样返回）"""
     return STAGE_LABELS.get(normalize_stage(stage), str(stage))
@@ -275,6 +295,57 @@ def transition_stage(item, target_stage, actor_id=None, db=None) -> dict:
     _write_lifecycle_audit(item, current, target, actor_id, db)
     return {"knowledge_id": str(kid) if kid else None, "before": current,
             "after": target, "transitioned": True}
+
+
+def advance_lifecycle_to(item, target_stage, actor_id=None, db=None):
+    """沿合法流转图多跳推进到目标阶段（admission→processing→published 等）
+
+    与 transition_stage 单跳不同：本函数从当前阶段沿 _ALLOWED_TRANSITIONS
+    一步或多步推进到 target。未知阶段/非法流转不抛出，仅记录 warning。
+    """
+    current = normalize_stage(_attr(item, "lifecycle_stage"))
+    target = normalize_stage(target_stage)
+    if target not in LIFECYCLE_STAGES:
+        logger.warning(f"[lifecycle] advance_lifecycle_to 目标阶段未知，跳过: {target_stage}")
+        return {"knowledge_id": str(_attr(item, "id")) if _attr(item, "id") else None,
+                "before": current, "after": current, "transitioned": False}
+    if target == current:
+        return {"knowledge_id": str(_attr(item, "id")) if _attr(item, "id") else None,
+                "before": current, "after": current, "transitioned": False}
+    # BFS 求最短合法路径：current → ... → target
+    from collections import deque
+    prev = {current: None}
+    q = deque([current])
+    path = None
+    while q:
+        node = q.popleft()
+        if node == target:
+            path = []
+            while node is not None:
+                path.append(node)
+                node = prev[node]
+            path.reverse()
+            break
+        for nxt in _ALLOWED_TRANSITIONS.get(node, set()):
+            if nxt in prev:
+                continue
+            prev[nxt] = node
+            q.append(nxt)
+    if not path:
+        logger.warning(f"[lifecycle] 非法/无路径流转，跳过: {current} → {target}")
+        return {"knowledge_id": str(_attr(item, "id")) if _attr(item, "id") else None,
+                "before": current, "after": current, "transitioned": False}
+    steps = list(path)
+    last = current
+    for s in steps[1:]:
+        try:
+            transition_stage(item, s, actor_id=actor_id, db=db)
+            last = s
+        except InvalidStageTransition as e:
+            logger.warning(f"[lifecycle] 多跳推进中途失败（保留已推进阶段）: {e}")
+            break
+    return {"knowledge_id": str(_attr(item, "id")) if _attr(item, "id") else None,
+            "before": current, "after": last, "transitioned": last != current}
 
 
 def _write_lifecycle_audit(item, before: str, after: str, actor_id, db=None) -> None:
@@ -604,6 +675,83 @@ def check_lifecycle_rule_violations(items, rules) -> list[dict]:
                         "reason": f"有效期限 {span} 天超过上限 {max_valid} 天",
                     })
     return violations
+
+
+# ==================== QA 生命周期（Task 9 / Task 10） ====================
+
+# QA 对 status → 生命周期阶段（权威值，与 _STATUS_STAGE_MAP 语义对齐）
+_QA_STATUS_STAGE_MAP: dict[str, str] = {
+    "pending_review": STAGE_PROCESSING,
+    "approved": STAGE_PUBLISHED,
+    "published": STAGE_PUBLISHED,
+    "rejected": STAGE_RETIRED,
+}
+
+# QA 合法流转图（归档/下线 = retired；复核 reviewing → retired 归档成立）
+_QA_ALLOWED_TRANSITIONS: dict[str, set[str]] = {
+    STAGE_ADMISSION: {STAGE_PROCESSING, STAGE_RETIRED},
+    STAGE_PROCESSING: {STAGE_PUBLISHED, STAGE_RETIRED},
+    STAGE_PUBLISHED: {STAGE_REVIEWING, STAGE_RETIRED},
+    STAGE_REVIEWING: {STAGE_PUBLISHED, STAGE_RETIRED},  # 复核 → 归档(retired)
+    STAGE_EXPIRED: {STAGE_PUBLISHED, STAGE_RETIRED},
+    STAGE_RETIRED: set(),  # 终态
+}
+
+
+def qa_stage_from_status(status) -> str:
+    """QA 对现有 status → 生命周期阶段（未知值回退 admission）"""
+    if not status:
+        return STAGE_ONBOARDING
+    return _QA_STATUS_STAGE_MAP.get(str(status).strip().lower(), STAGE_ONBOARDING)
+
+
+def qa_transition_stage(qa, target_stage, actor_id=None, db=None) -> dict:
+    """QA 对阶段流转（含合法性校验 + 审计，最小实现）
+
+    Args:
+        qa: QAPair（本函数只做属性赋值，由调用方 flush/commit）
+        target_stage: 目标阶段（canonical 或历史别名 archived→retired）
+        actor_id: 操作人
+        db: 可选会话；None 时用独立同步会话写审计
+    """
+    current = normalize_stage(getattr(qa, "lifecycle_stage", None))
+    target = normalize_stage(target_stage)
+    if target not in LIFECYCLE_STAGES:
+        raise InvalidStageTransition(f"未知生命周期阶段: {target_stage}")
+    qaid = getattr(qa, "id", None)
+    if target == current:
+        return {"qa_id": str(qaid) if qaid else None, "before": current,
+                "after": target, "transitioned": False}
+    if target not in _QA_ALLOWED_TRANSITIONS.get(current, set()):
+        raise InvalidStageTransition(f"非法 QA 生命周期流转: {current} → {target}")
+    qa.lifecycle_stage = target
+    _write_qa_lifecycle_audit(qa, current, target, actor_id, db)
+    return {"qa_id": str(qaid) if qaid else None, "before": current,
+            "after": target, "transitioned": True}
+
+
+def _write_qa_lifecycle_audit(qa, before: str, after: str, actor_id, db=None) -> None:
+    """写 QA 阶段流转审计（失败静默，不阻断业务）"""
+    try:
+        from app.models.analytics import AuditLog
+        log = AuditLog(
+            user_id=_to_uuid(actor_id),
+            tenant_id=None,
+            action="lifecycle_transition",
+            resource_type="qa_pair",
+            resource_id=_to_uuid(getattr(qa, "id", None)),
+            detail={"lifecycle_stage": after, "from": before, "to": after},
+            before_value={"lifecycle_stage": before},
+            after_value={"lifecycle_stage": after},
+        )
+        if db is not None:
+            db.add(log)
+            return
+        from app.workers.db import sync_session_scope
+        with sync_session_scope() as s:
+            s.add(log)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[lifecycle] QA 阶段流转审计写入失败（静默）qa={getattr(qa, 'id', None)}: {e}")
 
 
 # ==================== 统计 ====================

@@ -86,19 +86,26 @@ def test_fallback_response_with_context(generator_instance):
     assert "这是第二条文档的内容" not in resp
 
 
-async def test_build_prompt_respects_top_k_limit(generator_instance):
-    """prompt 只保留 RAG_FINAL_TOP_K 条参考文档（默认 3）"""
+async def test_build_prompt_respects_top_k_limit(generator_instance, monkeypatch):
+    """prompt 只注入 token 预算内的文档，超预算的低相关文档被裁剪
+
+    [Task 7] 固定 3/5/7 条 + 固定字符截断改为按 LLM 上下文 token 预算注入。
+    """
+    from app.core.config import settings
+    # 每条 "文档内容 N" 6 字符 → 估算 4 token；预算 8 token 仅够前 2 条
+    monkeypatch.setattr(settings, "RAG_CONTEXT_TOKEN_BUDGET", 8)
     # 构造 5 条 context
     context = [
         {"content": f"文档内容 {i}", "relevance_score": 0.9 - i * 0.1}
         for i in range(5)
     ]
     prompt = await generator_instance._build_prompt("测试", context)
-    # 应包含前 3 条文档
+    # 预算内的高相关文档应注入
     assert "文档内容 0" in prompt
     assert "文档内容 1" in prompt
-    assert "文档内容 2" in prompt
-    # 不应包含第 4/5 条（用"文档内容"前缀避免与"[参考文档 3]"标签子串冲突）
+    # 超出预算的低相关文档不应注入
+    # （用"文档内容"前缀避免与"[参考文档 N]"标签子串冲突）
+    assert "文档内容 2" not in prompt
     assert "文档内容 3" not in prompt
     assert "文档内容 4" not in prompt
 
@@ -138,9 +145,12 @@ async def test_prompt_no_history_no_restate_warning(generator_instance):
 
 
 async def test_prompt_attachment_section_prioritized(generator_instance):
-    """附件段标注"主要参考来源"，优先级高于 RAG 文档
+    """附件段标注"主要参考来源"，且在截断安全位置上比参考文档更靠近 prompt 尾部
 
     修复背景：附件是用户主动上传，意图更明确，应作为主要参考来源。
+    位置要求：实测确认 Ollama 在 prompt 超出 num_ctx 时从**开头**截断、保留尾部，
+    因此附件段被刻意排在「参考文档」静态标题之后、「用户【新问题】」之前——
+    相比参考文档更靠近 prompt 尾部，从头截断时更晚被丢弃（截断安全）。
     """
     context = [{"content": "RAG检索结果", "relevance_score": 0.85}]
     attachments = ["附件内容：合同条款明细"]
@@ -148,11 +158,13 @@ async def test_prompt_attachment_section_prioritized(generator_instance):
     # 附件段应标注"主要参考来源"
     assert "主要参考来源" in prompt
     assert "附件内容" in prompt
-    # 附件段应在参考文档之前（位置优先）
-    att_pos = prompt.find("主要参考来源")
+    # 位置断言：附件段位于「参考文档」静态标题之后、「用户【新问题】」之前
     doc_pos = prompt.find("参考文档")
-    assert att_pos != -1 and doc_pos != -1
-    assert att_pos < doc_pos, "附件段应在参考文档之前"
+    att_pos = prompt.find("主要参考来源")
+    question_pos = prompt.find("用户【新问题】")
+    assert att_pos != -1 and doc_pos != -1 and question_pos != -1
+    assert doc_pos < att_pos, "附件段应在参考文档之后（更靠近 prompt 尾部，截断时更晚丢弃）"
+    assert att_pos < question_pos, "附件段应在用户【新问题】之前"
 
 
 async def test_prompt_attachment_emphasizes_priority_instruction(generator_instance):
