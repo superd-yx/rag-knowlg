@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -1431,6 +1431,13 @@ async def approve_request(
                 delete_graph_task.delay(str(item.id))
             except Exception as e:
                 logger.warning(f"触发图谱节点删除失败（不阻塞）: {e}")
+            # 先解除该条目全部审批请求的外键引用（含本次删除请求自身；保留审批历史与审计），
+            # 再物理删除条目，避免 approval_requests.knowledge_id 外键冲突（与 kb_deletion 分支一致）
+            await db.execute(
+                update(ApprovalRequest)
+                .where(ApprovalRequest.knowledge_id == item.id)
+                .values(knowledge_id=None)
+            )
             await db.delete(item)
             msg = "审批已通过（流程完成），知识条目已删除"
         elif approval_req.request_type == "kb_deletion":
