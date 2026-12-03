@@ -2,10 +2,11 @@
 # -*- coding: utf-8 -*-
 """清洗存量文档质量脏数据（Task 6 配套脚本）
 
-脏数据定义：DocumentQuality.dimensions 仍残留「未向量化」issue，但对应 KnowledgeItem
-实际上已向量化（is_vectorized 为真）。这类 issue 是旧流水线在 validate 之后、向量化完成
-之前即落库的 DocumentQuality 遗留（向量化完成后未重算），需重算并在写回时合并保留已处置
-issue 的状态（status/resolved_at/resolved_by），避免误报的同时不丢失历史处置记录。
+脏数据定义：DocumentQuality.dimensions 仍残留「未向量化（vectorized）/无切片（chunk_count）/
+切片数过低（min_chunk_count）」issue，但对应 KnowledgeItem 实际上已向量化或已有切片
+（is_vectorized 为真 或 document_chunks 已有行）。这类 issue 是旧流水线在 validate 之后、
+向量化/切片完成之前即落库的 DocumentQuality 遗留（后续步骤完成后未重算），需重算并在写回时
+合并保留已处置 issue 的状态（status/resolved_at/resolved_by），避免误报的同时不丢失历史处置记录。
 
 用法：
     python scripts/cleanup_stale_doc_quality.py                 # dry-run：只巡检不写库
@@ -50,6 +51,10 @@ def _merge_preserved_issue_status(old_dimensions, new_dimensions):
     return new_dims
 
 
+_STALE_RULES = ("vectorized", "chunk_count", "min_chunk_count")
+_STALE_KEYWORDS = ("未向量化", "无切片", "切片数过低")
+
+
 def _has_stale_issue(dq) -> bool:
     dims = getattr(dq, "dimensions", None) or {}
     for _dim in dims.values():
@@ -58,11 +63,17 @@ def _has_stale_issue(dq) -> bool:
         for _iss in _dim.get("issues") or []:
             if not isinstance(_iss, dict):
                 continue
-            if str(_iss.get("rule") or "") == "vectorized" or (
-                "未向量化" in str(_iss.get("description") or "")
+            if str(_iss.get("rule") or "") in _STALE_RULES or any(
+                kw in str(_iss.get("description") or "") for kw in _STALE_KEYWORDS
             ):
                 return True
     return False
+
+
+def _chunk_count(db, kid) -> int:
+    """条目当前实际切片数（document_chunks 行数）"""
+    from app.models.knowledge import DocumentChunk
+    return db.query(DocumentChunk).filter(DocumentChunk.knowledge_id == kid).count()
 
 
 def _collect_dirty(db, only_id):
@@ -80,7 +91,7 @@ def _collect_dirty(db, only_id):
         q = q.filter(KnowledgeItem.id == _to_uuid(only_id))
     dirty = []
     for item, dq in q.all():
-        if _has_stale_issue(dq) and is_vectorized(item):
+        if _has_stale_issue(dq) and (is_vectorized(item) or _chunk_count(db, item.id) > 0):
             dirty.append((item, dq))
     return dirty
 
@@ -110,17 +121,15 @@ def main():
         except Exception:  # noqa: BLE001
             pass
 
-    from app.services.document_lifecycle import is_vectorized
     from app.workers.db import sync_session_scope
 
     with sync_session_scope() as db:
+        # _collect_dirty 已按「已向量化 或 已有切片」过滤，此处不再重复收紧
         dirty = _collect_dirty(db, args.knowledge_id)
         print(f"脏数据条数: {len(dirty)}")
 
         processed = []  # (kid, before_issue_count, after_issue_count)
         for item, dq in dirty:
-            if not is_vectorized(item):
-                continue
             kid = item.id
             before = int(getattr(dq, "issue_count", 0) or 0)
             old_dims = getattr(dq, "dimensions", None) or {}

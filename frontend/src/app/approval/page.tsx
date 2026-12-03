@@ -361,6 +361,30 @@ export default function ApprovalPage() {
     });
   };
 
+  // ===== 恢复已删除数据（SubTask 8.5：仅知识删除 / QA对删除审批历史） =====
+  const handleRestoreDeletion = (record: ApprovalRequest) => {
+    const isDeletion =
+      record.request_type === 'knowledge_deletion' || record.request_type === 'qa_deletion';
+    if (!isDeletion) return;
+    Modal.confirm({
+      title: '确认恢复',
+      content:
+        '该数据已删除，可在 30 天后悔期内恢复；超过 30 天将无法恢复，确认恢复？',
+      okText: '确认恢复',
+      okType: 'primary',
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await approvalApi.restoreDeletion(record.id);
+          message.success('恢复成功');
+          loadHistory();
+        } catch (err: any) {
+          message.error(err?.response?.data?.detail || '恢复失败');
+        }
+      },
+    });
+  };
+
   // ===== 催单 =====
   const handleRemind = (record: ApprovalRequest) => {
     Modal.confirm({
@@ -1040,7 +1064,7 @@ export default function ApprovalPage() {
                 <Button className="filter-btn" icon={<DownloadOutlined />} onClick={exportHistoryCsv}>导出 CSV</Button>
               </div>
             </div>
-            <ApprovalTable dataSource={history} onDetail={handleHistoryDetail} onWithdraw={handleWithdraw} onRowClick={handleHistoryDetail} onRetry={handleRetryReprocess} />
+            <ApprovalTable dataSource={history} onDetail={handleHistoryDetail} onWithdraw={handleWithdraw} onRowClick={handleHistoryDetail} onRetry={handleRetryReprocess} onRestore={handleRestoreDeletion} />
           </div>
         </Tabs.TabPane>
         <Tabs.TabPane tab="审批统计" key="stats">

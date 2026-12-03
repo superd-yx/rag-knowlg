@@ -858,7 +858,7 @@ class ReviewQueueActionItem(BaseModel):
 
 
 class ReviewQueueActionsRequest(BaseModel):
-    action: str = Field(..., pattern="^(approve|reject|edit_approve)$", description="批量处置动作")
+    action: str = Field(..., pattern="^(approve|reject|edit_approve|mark_document_issue)$", description="批量处置动作")
     items: list[ReviewQueueActionItem] = Field(..., min_length=1, description="待处置队列项")
     note: str | None = Field(None, description="处置备注（写入留痕）")
 
@@ -873,6 +873,8 @@ async def get_review_queue(
     start: datetime | None = Query(None, description="入队时间下界"),
     end: datetime | None = Query(None, description="入队时间上界"),
     to_approval: bool | None = Query(None, description="是否已转审批：true 仅已转审批 / false 仅未转审批 / 缺省不过滤"),
+    review_tag: str | None = Query(None, description="按用户标记过滤：needs_review/qa_error/doc_issue"),
+    lifecycle_stage: str | None = Query(None, description="按生命周期权威阶段过滤（含 expired/retired/reviewing 等）"),
     order: str = Query("enqueued_desc", pattern="^(enqueued_desc|confidence_asc)$"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
@@ -892,7 +894,7 @@ async def get_review_queue(
         db, scope, thresholds,
         source_type=normalized_type, kb_id=kb_id, knowledge_id=knowledge_id,
         conf_min=conf_min, conf_max=conf_max, start=start, end=end,
-        to_approval=to_approval,
+        to_approval=to_approval, review_tag=review_tag, lifecycle_stage=lifecycle_stage,
         order=order, page=page, page_size=page_size,
     )
     return {"success": True, "data": data}
@@ -1117,6 +1119,8 @@ async def list_governance_documents(
     conditions = []
     if scope is not None:
         conditions.append(KnowledgeBase.tenant_id == scope)
+    # P0 软删条目不进入文档治理列表
+    conditions.append(KnowledgeItem.deleted_at.is_(None))
     if kb_id is not None:
         conditions.append(KnowledgeItem.kb_id == kb_id)
     if item_id is not None:
@@ -1156,6 +1160,7 @@ async def list_governance_documents(
         stage = normalize_stage(item.lifecycle_stage)
         total_score = dq.total_score if dq is not None else None
         violations = check_lifecycle_rule_violations([item], rules)
+        _meta = item.extra_meta if isinstance(item.extra_meta, dict) else {}
         items.append({
             "knowledge_id": str(item.id),
             "title": item.title,
@@ -1167,6 +1172,9 @@ async def list_governance_documents(
             "lifecycle_stage_label": stage_label(stage),
             "review_status": item.review_status,
             "review_status_label": review_status_label(normalize_review_status(item.review_status)),
+            "review_tag": _meta.get("review_tag"),
+            "negative_count": _meta.get("negative_count") or 0,
+            "negative_feedback_suggestions": _meta.get("negative_feedback_suggestions") or [],
             "issue_count": dq.issue_count if dq is not None else 0,
             "issue_tags": [
                 {"dimension": i["dimension"], "severity": i["severity"], "description": i["description"]}
@@ -1354,8 +1362,10 @@ async def governance_document_detail(
         select(DocumentQuality).where(DocumentQuality.knowledge_id == knowledge_id)
     )).scalar_one_or_none()
 
-    # 陈旧数据自愈：存量 issue 判定「未向量化」，但条目实际上已向量化 → 重算，
-    # 写回前合并保留旧已处置 issue 的状态（不丢失历史处置记录）。
+    # 陈旧数据自愈：存量 issue 判定「未向量化 / 无切片 / 切片数过低」，但条目当前
+    # 已向量化或已有切片 → 重算（写回前合并保留旧已处置 issue 的状态，不丢失历史处置记录）。
+    _STALE_RULES = ("vectorized", "chunk_count", "min_chunk_count")
+    _STALE_KEYWORDS = ("未向量化", "无切片", "切片数过低")
     if dq is not None:
         _stale_dirty = False
         for _dim_key, _dim in (dq.dimensions or {}).items():
@@ -1364,22 +1374,29 @@ async def governance_document_detail(
             for _iss in _dim.get("issues") or []:
                 if not isinstance(_iss, dict):
                     continue
-                if str(_iss.get("rule") or "") == "vectorized" or (
-                    "未向量化" in str(_iss.get("description") or "")
+                if str(_iss.get("rule") or "") in _STALE_RULES or any(
+                    kw in str(_iss.get("description") or "") for kw in _STALE_KEYWORDS
                 ):
                     _stale_dirty = True
                     break
             if _stale_dirty:
                 break
-        if _stale_dirty and is_vectorized(item):
-            _old_dims = dq.dimensions or {}
-            from app.services.doc_quality import evaluate_document_quality_async
-            await evaluate_document_quality_async(knowledge_id, db=db)
-            dq = (await db.execute(
-                select(DocumentQuality).where(DocumentQuality.knowledge_id == knowledge_id)
-            )).scalar_one_or_none()
-            if dq is not None:
-                dq.dimensions = _merge_preserved_issue_status(_old_dims, dq.dimensions or {})
+        if _stale_dirty:
+            from app.models.knowledge import DocumentChunk
+            _chunk_cnt = (await db.execute(
+                select(func.count()).select_from(DocumentChunk).where(
+                    DocumentChunk.knowledge_id == knowledge_id
+                )
+            )).scalar() or 0
+            if is_vectorized(item) or _chunk_cnt > 0:
+                _old_dims = dq.dimensions or {}
+                from app.services.doc_quality import evaluate_document_quality_async
+                await evaluate_document_quality_async(knowledge_id, db=db)
+                dq = (await db.execute(
+                    select(DocumentQuality).where(DocumentQuality.knowledge_id == knowledge_id)
+                )).scalar_one_or_none()
+                if dq is not None:
+                    dq.dimensions = _merge_preserved_issue_status(_old_dims, dq.dimensions or {})
 
     dimensions = {}
     for dim_key, dim in ((dq.dimensions if dq is not None else {}) or {}).items():
@@ -1439,6 +1456,9 @@ async def governance_document_detail(
             "lifecycle_stage_label": stage_label(stage),
             "review_status": item.review_status,
             "review_status_label": review_status_label(normalize_review_status(item.review_status)),
+            "review_tag": (item.extra_meta or {}).get("review_tag"),
+            "negative_count": (item.extra_meta or {}).get("negative_count") or 0,
+            "negative_feedback_suggestions": (item.extra_meta or {}).get("negative_feedback_suggestions") or [],
             "total_score": dq.total_score if dq is not None else None,
             "grade": dq.grade if dq is not None and dq.grade else "pending",
             "issue_count": dq.issue_count if dq is not None else 0,

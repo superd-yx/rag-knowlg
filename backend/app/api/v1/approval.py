@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -301,6 +301,72 @@ def _generate_ticket_id(request_id: str, created_at: datetime | None) -> str:
     ts = created_at.strftime('%Y%m%d%H%M%S') if created_at else '00000000000000'
     hash_part = hashlib.md5(str(request_id).encode()).hexdigest()[:6].upper()
     return f'APR{ts}{hash_part}'
+
+
+# ==================== Task7：软删除后悔期（30 天）====================
+_SOFT_DELETE_RETENTION_DAYS = 30
+
+
+def _deletion_retention_left(deleted_at: datetime | None) -> int:
+    """计算软删数据剩余可恢复天数（<0 表示已过后悔期）"""
+    if deleted_at is None:
+        return -1
+    elapsed = max(0, (datetime.utcnow() - deleted_at).total_seconds())
+    remain = int(_SOFT_DELETE_RETENTION_DAYS - elapsed / 86400)
+    return max(0, remain)
+
+
+async def _write_lifecycle_restore_audit(
+    db: AsyncSession,
+    resource_type: str,
+    resource_id: uuid.UUID,
+    approval_req: ApprovalRequest,
+    current_user: dict,
+    detail: dict,
+) -> None:
+    """写恢复审计（action=lifecycle_restore，失败静默不阻断）"""
+    try:
+        from app.models.analytics import AuditLog
+        db.add(AuditLog(
+            user_id=uuid.UUID(current_user["user_id"]),
+            tenant_id=None,
+            action="lifecycle_restore",
+            resource_type=resource_type,
+            resource_id=resource_id,
+            detail={
+                "approval_request_id": str(approval_req.id),
+                "request_type": approval_req.request_type,
+                **detail,
+            },
+        ))
+        await db.flush()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[Task7] 恢复审计写入失败（静默）: {e}")
+
+
+async def _check_restore_permission(
+    db: AsyncSession, approval_req: ApprovalRequest, current_user: dict
+) -> None:
+    """恢复权限校验：super_admin/admin 放行；否则提交人本人 或 目标条目所属 KB 的 kb_admin。
+
+    与审批历史查看（_check_approval_preview_permission）口径一致：提交人/审批处理人/知识库管理员可见并
+    可操作恢复；租户归属通过目标条目所属知识库隐式约束（kb_admin 必须是该库成员，跨租户不可见）。
+    """
+    if current_user.get("role") in ("super_admin", "admin"):
+        return
+    user_id = uuid.UUID(current_user["user_id"])
+    if approval_req.submitter_id == user_id:
+        return
+    if approval_req.knowledge_id is not None:
+        item = (await db.execute(
+            select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id)
+        )).scalar_one_or_none()
+        if item is not None:
+            from app.api.v1.knowledge import _check_kb_member
+            member = await _check_kb_member(db, item.kb_id, current_user)
+            if member is not None and member.role == "kb_admin":
+                return
+    raise HTTPException(status_code=403, detail="无权限恢复该删除数据")
 
 
 # 审批类型 → 优先级（对齐前端 APPROVAL_TYPE_META：删除类高、发布/QA类中、权限类低）
@@ -1292,8 +1358,12 @@ async def approve_request(
             if approved_qa_ids:
                 _trigger_qa_vectorization(approval_req.knowledge_id, approved_qa_ids)
         elif approval_req.request_type == "qa_deletion":
-            # QA 删除审批通过：批量删除所有关联的 pending_deletion 状态 QA 对
-            # 仅删除 QA 对本身，不删除关联的知识条目
+            # QA 删除审批通过：批量软删除所有关联的 pending_deletion 状态 QA 对
+            # 仅软删除 QA 对本身，不删除关联的知识条目。
+            # 软删（Task7）：置 deleted_at=now + status=deleted + lifecycle_stage=retired，
+            # 保留 approval_request_id（restore 接口据此定位被删 QA）与 knowledge_id。
+            # 向量切片暂不删除（30 天后悔期内可恢复；期间前台账单查询用 deleted_at IS NULL 隐藏）。
+            now_u = datetime.utcnow()
             qa_result = await db.execute(
                 select(QAPair).where(
                     QAPair.approval_request_id == request_id,
@@ -1302,9 +1372,11 @@ async def approve_request(
             )
             deleted_qa_count = 0
             for qa_to_delete in qa_result.scalars().all():
-                await db.delete(qa_to_delete)
+                qa_to_delete.deleted_at = now_u
+                qa_to_delete.status = "deleted"
+                qa_to_delete.lifecycle_stage = "retired"
                 deleted_qa_count += 1
-            msg = f"审批已通过（流程完成），已删除 {deleted_qa_count} 个问答对"
+            msg = f"审批已通过（流程完成），已软删除 {deleted_qa_count} 个问答对（30 天内可恢复）"
         elif approval_req.request_type == "document_access":
             # 模块 A：文档访问审批通过，生成 30 分钟有效的 DocumentAccessToken
             # M2: 双人复核——secret 审批需 required_approvals 人复核，第一人通过仅进入 partially_approved 中间态，
@@ -1424,22 +1496,23 @@ async def approve_request(
                     msg = "访问审批已通过，已发放 30 分钟访问令牌"
                 # 不修改 item.status（与 knowledge_item 类型不同）
         elif approval_req.request_type == "knowledge_deletion":
-            # 知识条目删除审批通过：物理删除知识条目
-            # 先清理图谱节点
-            try:
-                from app.workers.graph_builder import delete_graph_task
-                delete_graph_task.delay(str(item.id))
-            except Exception as e:
-                logger.warning(f"触发图谱节点删除失败（不阻塞）: {e}")
-            # 先解除该条目全部审批请求的外键引用（含本次删除请求自身；保留审批历史与审计），
-            # 再物理删除条目，避免 approval_requests.knowledge_id 外键冲突（与 kb_deletion 分支一致）
-            await db.execute(
-                update(ApprovalRequest)
-                .where(ApprovalRequest.knowledge_id == item.id)
-                .values(knowledge_id=None)
+            # 知识条目删除审批通过：硬删改为软删（Task7）
+            # 软删：置 deleted_at=now + status=deleted + lifecycle_stage=retired + vector_hash=None，
+            # 不再物理删除条目，从而：
+            #   1) 其它 ApprovalRequest 的 knowledge_id 外键仍指向该存在行，无需解除（保留外键，
+            #      restore 也依赖本请求的 knowledge_id 定位被删条目）；
+            #   2) 30 天后悔期内可经 restore 完整恢复。
+            # 图谱节点保留不删（恢复时重建），避免后悔期内无图谱上下文可恢复。
+            now_u = datetime.utcnow()
+            item.deleted_at = now_u
+            item.status = "deleted"
+            item.lifecycle_stage = "retired"
+            item.vector_hash = None  # 恢复时触发重新向量化
+            logger.info(
+                f"[Task7] 知识条目已软删除（30 天可恢复）: item={item.id}, "
+                f"request={request_id}, deleted_at={now_u.isoformat()}"
             )
-            await db.delete(item)
-            msg = "审批已通过（流程完成），知识条目已删除"
+            msg = "审批已通过（流程完成），知识条目已软删除（30 天内可恢复）"
         elif approval_req.request_type == "kb_deletion":
             # 知识库删除审批通过：物理删除知识库及其全部关联数据
             # （条目/QA/切片/向量/审批请求/成员/组绑定，参照 knowledge.py 的 _physically_delete_knowledge_base）
@@ -1674,6 +1747,107 @@ async def reject_request(
 
     await db.flush()
     return ApiResponse(message="审批已驳回")
+
+
+@router.post("/{request_id}/restore", response_model=ApiResponse)
+async def restore_deletion(
+    request_id: uuid.UUID,
+    current_user: dict = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """恢复已软删除的数据（Task7：30 天后悔期内）
+
+    仅对删除类审批请求（qa_deletion / knowledge_deletion）生效：
+    - 校验目标数据已软删（deleted_at 非空）且未超 30 天后悔期；
+    - 恢复：清 deleted_at、状态回 approved、lifecycle_stage='published'、
+      补 effective_at/next_review_at、置 vector_hash=None 触发重向量化，
+      知识条目恢复时重建图谱，QA 恢复时重建向量切片。
+    - 审批请求本身可已是终态 approved（删除审批通过后才发生软删），本接口不依赖请求仍 pending，
+      仅以 request 作为定位软删数据的凭证。
+
+    校验：deleted_at 为空 → 400「该数据未删除」；now - deleted_at >= 30 天 → 409「已超过可恢复期」。
+    权限：super_admin / admin、提交人、目标条目所属 KB 的 kb_admin（若条目已被物理清除，提交人仍可管）。
+    """
+    result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == request_id))
+    approval_req = result.scalar_one_or_none()
+    if not approval_req:
+        raise HTTPException(status_code=404, detail="审批请求不存在")
+    if approval_req.request_type not in ("qa_deletion", "knowledge_deletion"):
+        raise HTTPException(status_code=400, detail="仅删除类审批请求支持恢复")
+
+    now = datetime.utcnow()
+    retention = timedelta(days=_SOFT_DELETE_RETENTION_DAYS)
+
+    def _guard(deleted_at: datetime | None) -> int:
+        """返回剩余可恢复天数；不满足时抛异常"""
+        if deleted_at is None:
+            raise HTTPException(status_code=400, detail="该数据未删除")
+        if now - deleted_at >= retention:
+            raise HTTPException(status_code=409, detail="已超过 30 天可恢复期，数据已被物理清除")
+        return _deletion_retention_left(deleted_at)
+
+    await _check_restore_permission(db, approval_req, current_user)
+
+    from app.core.config import settings
+
+    if approval_req.request_type == "qa_deletion":
+        qa_result = await db.execute(
+            select(QAPair).where(QAPair.approval_request_id == request_id)
+        )
+        qas = qa_result.scalars().all()
+        if not qas:
+            raise HTTPException(status_code=404, detail="未找到待恢复的问答对")
+        restored = []
+        for qa in qas:
+            remain = _guard(qa.deleted_at)
+            qa.deleted_at = None
+            qa.status = "approved"
+            qa.lifecycle_stage = "published"
+            if qa.effective_at is None:
+                qa.effective_at = now
+            interval_days = qa.review_interval_days or getattr(settings, "REVIEW_INTERVAL_DAYS", 90)
+            qa.next_review_at = now + timedelta(days=interval_days)
+            await _write_lifecycle_restore_audit(
+                db, "qa_pair", qa.id, approval_req, current_user,
+                {"qa_id": str(qa.id), "knowledge_id": str(qa.knowledge_id), "remain_days": remain},
+            )
+            restored.append({"qa_id": str(qa.id), "remain_days": remain})
+        # 触发 QA 向量切片重建（恢复后被召回）
+        if restored:
+            _trigger_qa_vectorization(
+                approval_req.knowledge_id,
+                [uuid.UUID(r["qa_id"]) for r in restored],
+            )
+        msg = f"已恢复 {len(restored)} 个问答对"
+        return ApiResponse(message=msg, data={"restored_count": len(restored), "items": restored})
+
+    # knowledge_deletion
+    if approval_req.knowledge_id is None:
+        raise HTTPException(status_code=400, detail="该审批请求未关联知识条目")
+    item = (await db.execute(
+        select(KnowledgeItem).where(KnowledgeItem.id == approval_req.knowledge_id)
+    )).scalar_one_or_none()
+    if not item:
+        raise HTTPException(status_code=404, detail="未找到待恢复的知识条目")
+    remain = _guard(item.deleted_at)
+    item.deleted_at = None
+    item.status = "approved"
+    item.lifecycle_stage = "published"
+    if item.effective_at is None:
+        item.effective_at = now
+    interval_days = item.review_interval_days or getattr(settings, "REVIEW_INTERVAL_DAYS", 90)
+    item.next_review_at = now + timedelta(days=interval_days)
+    item.vector_hash = None  # 触发重向量化
+    # 重建图谱（软删时节点保留；此处幂等重建，保证上下文一致）
+    _trigger_graph_build(item.id, item.title, getattr(item, "tags", None) or [])
+    # 触发文档切片向量化重建（恢复后被召回）
+    _trigger_chunks_vectorization(item.id)
+    await _write_lifecycle_restore_audit(
+        db, "knowledge_item", item.id, approval_req, current_user,
+        {"item_id": str(item.id), "kb_id": str(item.kb_id), "remain_days": remain},
+    )
+    msg = "已恢复知识条目"
+    return ApiResponse(message=msg, data={"knowledge_item_id": str(item.id), "remain_days": remain})
 
 
 class PartialQAActionRequest(BaseModel):
@@ -2783,6 +2957,43 @@ async def mark_all_notifications_read(
     return ApiResponse(message="已全部标记为已读")
 
 
+async def _select_workflow_by_classification(
+    db: AsyncSession, classification: str | None
+) -> ApprovalWorkflow | None:
+    """按密级档位选取审批工作流（批准级数随密级分级，spec Task 6）。
+
+    档位判定：
+    - 非高密（public/internal）→ 两级审批
+    - 高密（confidential/secret）→ 三级审批
+
+    匹配约定：通过 workflow.name 关键字匹配（见 scripts/seed_data.py 的预设）：
+    - 高密三级：name 含 "高密" 或 "三级"
+    - 非高密两级：name 含 "普通" 或 "低密" 或 "两级"
+    注意：非高密档 name 避免用 "非高密"（其含子串 "高密"，会被高密档误匹配）。
+    不走数据库列，避免新增迁移。
+
+    兜底：未匹配到对应档位的 active workflow 时，回退第一个 active workflow
+    （保持与旧逻辑 `select(...).where(status=='active').limit(1)` 兼容，不抛错）。
+    """
+    if classification in ("confidential", "secret"):
+        keywords = ("高密", "三级")
+    else:
+        keywords = ("普通", "低密", "两级")
+
+    result = await db.execute(
+        select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active")
+    )
+    workflows = list(result.scalars().all())
+
+    for wf in workflows:
+        name = (wf.name or "").lower()
+        if any(k in name for k in keywords):
+            return wf
+
+    # 兜底：第一个 active workflow
+    return workflows[0] if workflows else None
+
+
 @router.post("/submit/{knowledge_id}", response_model=ApiResponse)
 async def submit_for_approval(
     knowledge_id: uuid.UUID,
@@ -2809,9 +3020,8 @@ async def submit_for_approval(
     if item.status not in ("draft", "rejected"):
         raise HTTPException(status_code=400, detail="当前状态不允许提交审批")
 
-    # 获取默认审批流
-    wf_result = await db.execute(select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1))
-    workflow = wf_result.scalar_one_or_none()
+    # 获取按密级档位匹配的审批流（非高密两级 / 高密三级），未匹配则回退第一个 active
+    workflow = await _select_workflow_by_classification(db, item.classification)
 
     # 自动审核
     auto_check = await auto_check_item(item)

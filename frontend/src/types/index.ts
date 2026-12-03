@@ -1096,7 +1096,7 @@ export interface GraphPathData {
 export type ReviewQueueSourceType = 'qa' | 'graph' | 'docissue';
 
 /** 队列项处置动作 */
-export type ReviewQueueAction = 'approve' | 'reject' | 'edit_approve';
+export type ReviewQueueAction = 'approve' | 'reject' | 'edit_approve' | 'mark_document_issue';
 
 /** 置信度维度拆解（对齐后端 pipeline.confidence_breakdown） */
 export interface ReviewConfidenceBreakdown {
@@ -1114,6 +1114,19 @@ export interface ReviewQueueEvidence {
   /** 文档问题项：命中规则名 */
   rule?: string | null;
 }
+
+/** 负反馈建议（点踩反馈，含反馈者身份与意见） */
+export interface FeedbackSuggestion {
+  feedback_id?: string;
+  comment?: string;
+  user_id?: string | null;
+  user_name?: string | null;
+  employee_no?: string | null;
+  created_at?: string | null;
+}
+
+/** 复核标签（needs_review=待复核 / qa_error=QA错误 / doc_issue=文档问题；保留字符串扩展） */
+export type ReviewTag = 'needs_review' | 'qa_error' | 'doc_issue' | (string & {});
 
 /** 统一确认队列项（qa / graph / docissue 三类共用结构） */
 export interface ReviewQueueItem {
@@ -1138,6 +1151,16 @@ export interface ReviewQueueItem {
   approval_request_id?: string | null;
   /** 文档问题项严重级 */
   severity?: 'high' | 'medium' | 'low' | null;
+  /** 复核标签 */
+  review_tag?: ReviewTag | null;
+  /** 生命周期阶段（expired/retired/reviewing 等） */
+  lifecycle_stage?: string | null;
+  /** 初始归属（问题根源） */
+  initial_attribution?: string | null;
+  /** 累积负反馈（点踩）次数 */
+  negative_count?: number;
+  /** 负反馈建议明细（反馈者姓名工号 + 意见） */
+  negative_feedback_suggestions?: FeedbackSuggestion[];
 }
 
 /** GET /governance/review-queue 响应 data */
@@ -1307,6 +1330,12 @@ export interface DocumentGovernanceRow {
   passed: boolean;
   is_violation: boolean;
   violations: DocumentLifecycleViolation[];
+  /** 复核标签 */
+  review_tag?: ReviewTag | null;
+  /** 累积负反馈（点踩）次数 */
+  negative_count?: number;
+  /** 负反馈建议明细 */
+  negative_feedback_suggestions?: FeedbackSuggestion[];
 }
 
 /** 文档处置历史（详情 actions） */
@@ -1349,6 +1378,12 @@ export interface DocumentGovernanceDetail {
   chunk_count?: number;
   /** 智能QA对数 */
   qa_pair_count?: number;
+  /** 复核标签 */
+  review_tag?: ReviewTag | null;
+  /** 累积负反馈（点踩）次数 */
+  negative_count?: number;
+  /** 负反馈建议明细（含 QA 转来的 doc_issue 反馈） */
+  negative_feedback_suggestions?: FeedbackSuggestion[];
 }
 
 /** 文档加工方式类型 */
@@ -1738,6 +1773,14 @@ export const REVIEW_ACTION_LABELS: Record<ReviewQueueAction, string> = {
   approve: '确认通过',
   reject: '驳回',
   edit_approve: '编辑后通过',
+  mark_document_issue: '标记文档问题',
+};
+
+/** 复核标签展示文案 */
+export const REVIEW_TAG_LABELS: Record<string, string> = {
+  needs_review: '待复核',
+  qa_error: 'QA错误',
+  doc_issue: '文档问题',
 };
 
 export const DOCUMENT_ACTION_LABELS: Record<DocumentActionType, string> = {

@@ -10,6 +10,8 @@ import {
   Modal,
   Popconfirm,
   Select,
+  Spin,
+  Tag,
   Tooltip,
   message,
 } from 'antd';
@@ -37,6 +39,7 @@ import {
   LIFECYCLE_STAGE_LABELS,
   QUALITY_GRADE_LABELS,
   REVIEW_STATUS_LABELS,
+  REVIEW_TAG_LABELS,
 } from '@/types';
 import DocumentQualityPanel from './DocumentQualityPanel';
 import {
@@ -64,6 +67,14 @@ const REVIEW_FILTER_OPTIONS = [
   { value: 'ok', label: REVIEW_STATUS_LABELS.ok },
   { value: 'due', label: REVIEW_STATUS_LABELS.due },
   { value: 'overdue', label: REVIEW_STATUS_LABELS.overdue },
+];
+
+/** 复核标签筛选项（可选） */
+const REVIEW_TAG_FILTER_OPTIONS = [
+  { value: '', label: '全部' },
+  { value: 'needs_review', label: REVIEW_TAG_LABELS.needs_review },
+  { value: 'qa_error', label: REVIEW_TAG_LABELS.qa_error },
+  { value: 'doc_issue', label: REVIEW_TAG_LABELS.doc_issue },
 ];
 
 const GRADE_FILTER_OPTIONS = [
@@ -167,6 +178,7 @@ export default function DocumentGovernancePage() {
   // ===== 筛选 =====
   const [stage, setStage] = useState('');
   const [reviewStatus, setReviewStatus] = useState('');
+  const [reviewTag, setReviewTag] = useState('');
   const [grade, setGrade] = useState('');
   const [onlyFailed, setOnlyFailed] = useState(false);
   const [kbId, setKbId] = useState('');
@@ -209,6 +221,13 @@ export default function DocumentGovernancePage() {
   const [renewExpireAt, setRenewExpireAt] = useState<dayjs.Dayjs | null>(null);
   const [renewReason, setRenewReason] = useState('');
   const [renewSaving, setRenewSaving] = useState(false);
+  // 续期目标当前生命周期信息（SubTask 8.4）
+  const [renewLifecycle, setRenewLifecycle] = useState<{
+    effective_at?: string | null;
+    expire_at?: string | null;
+    review_interval_days?: number | null;
+  } | null>(null);
+  const [renewLifecycleLoading, setRenewLifecycleLoading] = useState(false);
 
   const handleApiError = useCallback((err: unknown, fallback: string) => {
     const info = describeError(err, fallback);
@@ -298,6 +317,7 @@ export default function DocumentGovernancePage() {
         page_size: pageSize,
         lifecycle_stage: stage || undefined,
         review_status: reviewStatus || undefined,
+        review_tag: reviewTag || undefined,
         grade: grade || undefined,
         kb_id: kbId || undefined,
         item_id: itemId || undefined,
@@ -323,7 +343,7 @@ export default function DocumentGovernancePage() {
     } finally {
       setListLoading(false);
     }
-  }, [page, pageSize, stage, reviewStatus, grade, kbId, itemId, onlyFailed, appliedKeyword]);
+  }, [page, pageSize, stage, reviewStatus, reviewTag, grade, kbId, itemId, onlyFailed, appliedKeyword]);
 
   // ===== 详情 =====
   const fetchDetail = useCallback(
@@ -379,6 +399,7 @@ export default function DocumentGovernancePage() {
   const resetFilters = () => {
     setStage('');
     setReviewStatus('');
+    setReviewTag('');
     setGrade('');
     setOnlyFailed(false);
     setKbId('');
@@ -390,7 +411,7 @@ export default function DocumentGovernancePage() {
   };
 
   const filtersActive = Boolean(
-    stage || reviewStatus || grade || onlyFailed || kbId || itemId || appliedKeyword,
+    stage || reviewStatus || reviewTag || grade || onlyFailed || kbId || itemId || appliedKeyword,
   );
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -472,10 +493,32 @@ export default function DocumentGovernancePage() {
   // 治理整改 Task 11：文档续期（单条目）
   const openDocRenew = (ids: string[]) => {
     if (readOnly || ids.length !== 1) return;
-    setRenewTargetId(ids[0]);
+    const id = ids[0];
+    setRenewTargetId(id);
     setRenewExpireAt(null);
     setRenewReason('');
+    setRenewLifecycle(null);
+    setRenewLifecycleLoading(true);
     setRenewOpen(true);
+    // SubTask 8.4：拉取续期目标当前生命周期字段（列表行仅有 lifecycle_stage，expire_at 等需详情接口）
+    knowledgeApi
+      .getItem(id)
+      .then((res) => {
+        const data = res.data?.data as
+          | { effective_at?: string | null; expire_at?: string | null; review_interval_days?: number | null }
+          | undefined;
+        if (data) {
+          setRenewLifecycle({
+            effective_at: data.effective_at,
+            expire_at: data.expire_at,
+            review_interval_days: data.review_interval_days,
+          });
+        }
+      })
+      .catch(() => {
+        /* 拉取不到生命周期信息不阻断续期，仅展示降级 */
+      })
+      .finally(() => setRenewLifecycleLoading(false));
   };
   const handleDocRenewSave = async () => {
     if (!renewTargetId) return;
@@ -820,6 +863,15 @@ export default function DocumentGovernancePage() {
               resetPage();
             }}
           />
+          <ChipGroup
+            label="复核标签"
+            options={REVIEW_TAG_FILTER_OPTIONS}
+            value={reviewTag}
+            onChange={(v) => {
+              setReviewTag(v);
+              resetPage();
+            }}
+          />
           <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-4)', flexWrap: 'wrap' }}>
             <ChipGroup
               label="质量分档"
@@ -1097,6 +1149,11 @@ export default function DocumentGovernancePage() {
                               row.review_status}
                           </span>
                         )}
+                        {row.review_tag && (
+                          <span className="tag-pill warning">
+                            {REVIEW_TAG_LABELS[row.review_tag] || row.review_tag}
+                          </span>
+                        )}
                         <span className={`tag-pill ${gradeTone(row.grade)}`}>
                           {QUALITY_GRADE_LABELS[row.grade] || row.grade}
                         </span>
@@ -1308,6 +1365,64 @@ export default function DocumentGovernancePage() {
         width={520}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
+          {/* SubTask 8.4：当前生命周期展示 */}
+          {(() => {
+            const row = renewTargetId ? rows.find((r) => r.knowledge_id === renewTargetId) : undefined;
+            const stageLabel =
+              row?.lifecycle_stage_label ||
+              (row?.lifecycle_stage && LIFECYCLE_STAGE_LABELS[row.lifecycle_stage]) ||
+              row?.lifecycle_stage ||
+              '—';
+            const expire = renewLifecycle?.expire_at ? dayjs(renewLifecycle.expire_at) : null;
+            const expired = expire ? expire.isBefore(dayjs()) : false;
+            const remainingDays = expire && !expired ? Math.max(0, Math.ceil(expire.diff(dayjs(), 'day', true))) : null;
+            return (
+              <div
+                style={{
+                  padding: 'var(--space-3) var(--space-4)',
+                  border: '1px solid var(--line-default, #e8e8e8)',
+                  borderRadius: 8,
+                  background: 'var(--surface-muted, #fafafa)',
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: 'var(--text-xs)',
+                    color: 'var(--text-tertiary)',
+                    marginBottom: 'var(--space-2)',
+                  }}
+                >
+                  当前生命周期
+                </div>
+                {renewLifecycleLoading ? (
+                  <Spin size="small" />
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 'var(--text-base)' }}>
+                      <span style={{ color: 'var(--text-secondary)' }}>有效性：</span>
+                      {renewLifecycle && !expire ? (
+                        <span style={{ color: 'var(--text-primary)' }}>长期有效</span>
+                      ) : expired ? (
+                        <Tag color="red" bordered={false}>已过期</Tag>
+                      ) : (
+                        <span style={{ color: 'var(--text-primary)' }}>
+                          当前有效期剩余 <strong style={{ color: '#d46b08' }}>{remainingDays} 天</strong>
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-secondary)' }}>
+                      生命周期阶段：{stageLabel}
+                    </div>
+                    <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-tertiary)' }}>
+                      生效时间：{renewLifecycle?.effective_at ? dayjs(renewLifecycle.effective_at).format('YYYY-MM-DD') : '—'}
+                      {'　·　'}失效时间：{expire ? expire.format('YYYY-MM-DD') : '长期有效'}
+                      {'　·　'}复核周期：{renewLifecycle?.review_interval_days != null ? `${renewLifecycle.review_interval_days} 天` : '—'}
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
           <div>
             <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-tertiary)', marginBottom: 'var(--space-1)' }}>
               新的失效时间

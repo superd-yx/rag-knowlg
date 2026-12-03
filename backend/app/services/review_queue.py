@@ -21,6 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import logger
 
+# mark_document_issue 语义：统一确认「该问题根源在文档」，据此转交文档治理侧
+# （reprocess/return_revision）处置。标记的 review_tag 取值：needs_review 视为弱标签，
+# 若原值不在「强标签」集合（qa_error/doc_issue）内则覆盖为 doc_issue。
+_STRONG_REVIEW_TAGS = {"qa_error", "doc_issue"}
+
 
 def _to_uuid(value):
     if value is None:
@@ -106,6 +111,8 @@ async def list_review_queue(
     start: datetime | None = None,
     end: datetime | None = None,
     to_approval: bool | None = None,
+    review_tag: str | None = None,
+    lifecycle_stage: str | None = None,
     order: str = "enqueued_desc",
     page: int = 1,
     page_size: int = 20,
@@ -114,11 +121,29 @@ async def list_review_queue(
 
     order: enqueued_desc（默认）| confidence_asc（低置信度优先，升序、无分数在前）
     to_approval: True 仅已转审批 / False 仅未转审批 / None 不过滤（缺省保持原行为）
+    review_tag: 按用户标记过滤（needs_review/qa_error/doc_issue），读各队列项对应用户
+                extra_meta.review_tag；None 不过滤。
+    lifecycle_stage: 按生命周期权威阶段过滤（admission/processing/published/reviewing/
+                expired/retired，兼容历史别名），QA/图谱取 QAPair.lifecycle_stage、
+                文档问题项取 KnowledgeItem.lifecycle_stage；None 不过滤。
     """
     from app.models.governance import DocumentQuality
     from app.models.knowledge import KnowledgeBase, KnowledgeItem, QAPair
+    from app.services.document_lifecycle import normalize_stage, stage_filter_values
 
     want_types = [source_type] if source_type in ("qa", "graph", "docissue") else ["qa", "graph", "docissue"]
+    # 生命周期过滤的查询匹配值（权威阶段 + 历史别名），规范化为去重列表
+    lifecycle_values = (
+        list(dict.fromkeys(stage_filter_values(lifecycle_stage)))
+        if lifecycle_stage else None
+    )
+    # 各队列项对应用户负反馈聚合读取（demo 查询阶段先按 extra_meta 现成值带出）
+    def _pair_meta(pair):
+        m = pair.extra_meta if isinstance(pair.extra_meta, dict) else {}
+        return m
+    def _item_meta(item):
+        m = item.extra_meta if isinstance(item.extra_meta, dict) else {}
+        return m
 
     # ---- QA / 图谱确认项（QAPair pending_review）----
     qa_items: list[dict] = []
@@ -130,6 +155,10 @@ async def list_review_queue(
             .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
             .where(QAPair.status == "pending_review")
         )
+        # P0 软删项不进入队列：QAPair 与关联 KnowledgeItem 均须未软删除
+        q = q.where(QAPair.deleted_at.is_(None), KnowledgeItem.deleted_at.is_(None))
+        if lifecycle_values:
+            q = q.where(QAPair.lifecycle_stage.in_(lifecycle_values))
         if "qa" not in want_types:
             q = q.where(QAPair.qa_type == "graph_confirm")
         elif "graph" not in want_types:
@@ -180,6 +209,7 @@ async def list_review_queue(
         if chunk:
             content = chunk.get("content") or ""
             snippet = content[:300]
+        pm = _pair_meta(pair)
         queue.append({
             "id": f"{item_type}:{pair.id}",
             "item_type": item_type,
@@ -188,11 +218,16 @@ async def list_review_queue(
             "knowledge_id": str(pair.knowledge_id),
             "knowledge_title": item.title,
             "kb_id": str(item.kb_id),
+            "lifecycle_stage": normalize_stage(pair.lifecycle_stage),
             "confidence": pair.quality_score,
             "confidence_breakdown": breakdown,
             "question": pair.question,
             "answer": pair.answer,
             "qa_type": pair.qa_type,
+            "review_tag": pm.get("review_tag"),
+            "initial_attribution": pm.get("initial_attribution"),
+            "negative_count": pm.get("negative_count") or 0,
+            "negative_feedback_suggestions": pm.get("negative_feedback_suggestions") or [],
             "evidence": {
                 "chunk_id": str(pair.source_chunk_id) if pair.source_chunk_id else None,
                 "chunk_index": (chunk or {}).get("chunk_index"),
@@ -212,6 +247,10 @@ async def list_review_queue(
             .join(KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id)
             .where(DocumentQuality.issue_count > 0)
         )
+        # 软删条目不进队列；文档问题项阶段取 KnowledgeItem.lifecycle_stage
+        dq_q = dq_q.where(KnowledgeItem.deleted_at.is_(None))
+        if lifecycle_values:
+            dq_q = dq_q.where(KnowledgeItem.lifecycle_stage.in_(lifecycle_values))
         if kb_id is not None:
             dq_q = dq_q.where(KnowledgeItem.kb_id == _to_uuid(kb_id))
         if knowledge_id is not None:
@@ -233,6 +272,7 @@ async def list_review_queue(
                     continue
                 if conf_max is not None and sev_conf > conf_max:
                     continue
+                im = _item_meta(item)
                 queue.append({
                     "id": f"docissue:{dq.knowledge_id}:{issue['_dim']}:{issue['_idx']}",
                     "item_type": "docissue",
@@ -241,11 +281,16 @@ async def list_review_queue(
                     "knowledge_id": str(dq.knowledge_id),
                     "knowledge_title": item.title,
                     "kb_id": str(item.kb_id),
+                    "lifecycle_stage": normalize_stage(item.lifecycle_stage),
                     "confidence": sev_conf,
                     "confidence_breakdown": None,
                     "question": str(issue.get("description") or issue.get("message") or "文档质量问题"),
                     "answer": f"维度 {issue.get('dimension') or issue['_dim']}，扣分 {issue.get('deduction', '-')}，定位：{issue.get('location') or '整篇'}",
                     "qa_type": "document_issue",
+                    "review_tag": im.get("review_tag"),
+                    "initial_attribution": im.get("initial_attribution"),
+                    "negative_count": im.get("negative_count") or 0,
+                    "negative_feedback_suggestions": im.get("negative_feedback_suggestions") or [],
                     "evidence": {
                         "chunk_id": None,
                         "chunk_index": issue.get("paragraph_index"),
@@ -267,6 +312,11 @@ async def list_review_queue(
             it for it in queue
             if (bool(it.get("to_approval")) or bool(it.get("approval_request_id"))) == to_approval
         ]
+
+    # ---- 按 review_tag 过滤（读各队列项对应用户 extra_meta.review_tag）----
+    if review_tag:
+        tag = str(review_tag).strip()
+        queue = [it for it in queue if (it.get("review_tag") or "") == tag]
 
     if order == "confidence_asc":
         queue.sort(key=lambda x: (x["confidence"] is None, x["confidence"] if x["confidence"] is not None else 0.0))
@@ -311,6 +361,78 @@ async def _mark_issue(db: AsyncSession, knowledge_id, dim: str, idx: int, status
     return True
 
 
+async def _advance_qa_approval_for_governance(
+    db: AsyncSession,
+    request_id,
+    qa_pairs: list,
+    action: str,
+    actor_id=None,
+    note: str | None = None,
+) -> bool:
+    """治理确认时，把已挂审批流的 QA 处置回写到审批流（复用审批链路语义）
+
+    语义对齐 approval.py 的 partial_qa_action 核心回写：
+    - 更新 ApprovalRequest.auto_check_result.qa_count = 剩余 pending_review 数
+    - 若无剩余 pending_review QA → 请求置 approved + completed_at，清空 assignee
+    - 写一条 ApprovalRecord 留痕
+
+    审批人校验决策：治理域视为「受信操作」。调用方（review-queue/actions）已由
+    governance._require_governance_role 校验治理角色（super_admin/admin/tenant_admin），
+    而 _check_approver_permission 按审批指派人匹配，治理角色未必命中指派；
+
+    故此处跳过审批人权限校验，但仍完整写 ApprovalRecord 留痕，并仅在
+    request.status == pending 且 request_type == qa_pairs 时推进，避免重复确认；
+    对已结束/非 qa_pairs 的请求视为僵尸审批，仅告警不破坏其现状。
+
+    说明：向量化不在此处触发，由 apply_queue_actions 末段统一经 enqueue_qa_embed_fn 触发，
+    避免与审批链 _trigger_qa_vectorization 重复派发同一批 QA。
+    """
+    from sqlalchemy import delete, func
+
+    from app.models.approval import ApprovalAssignee, ApprovalRecord, ApprovalRequest
+    from app.models.knowledge import QAPair
+
+    req = (await db.execute(
+        select(ApprovalRequest).where(ApprovalRequest.id == _to_uuid(request_id))
+    )).scalar_one_or_none()
+    if req is None:
+        logger.warning(f"[review-queue] 关联审批请求不存在 request_id={request_id}")
+        return False
+    if req.status != "pending" or req.request_type != "qa_pairs":
+        logger.warning(
+            f"[review-queue] 审批请求状态不可推进（status={req.status}, type={req.request_type}），"
+            f"视为僵尸审批不重复回写 request_id={request_id}"
+        )
+        return False
+
+    # 剩余未处置 QA 数（含本批次后续可能已置状态的，按当前 pending_review 现值）
+    remaining = (await db.execute(
+        select(func.count()).select_from(QAPair).where(
+            QAPair.approval_request_id == req.id,
+            QAPair.status == "pending_review",
+        )
+    )).scalar() or 0
+    existing = req.auto_check_result or {}
+    req.auto_check_result = {**existing, "qa_count": remaining}
+    if remaining == 0:
+        req.status = "approved"
+        req.completed_at = datetime.utcnow()
+        req.current_assignee_id = None
+        await db.execute(delete(ApprovalAssignee).where(ApprovalAssignee.request_id == req.id))
+
+    if actor_id is None:
+        logger.warning(f"[review-queue] 缺少 actor_id，无法写 ApprovalRecord request_id={req.id}")
+        return False
+    db.add(ApprovalRecord(
+        request_id=req.id,
+        approver_id=_to_uuid(actor_id),
+        step=req.current_step,
+        action="approve" if action in ("approve", "edit_approve") else "reject",
+        comment=f"[治理域确认] {action}：{note or ''}".strip(),
+    ))
+    return True
+
+
 async def apply_queue_actions(
     db: AsyncSession,
     scope,
@@ -332,7 +454,7 @@ async def apply_queue_actions(
     from app.models.pipeline import PipelineRun
     from app.services.review_actions import record_review_action_async
 
-    if action not in ("approve", "reject", "edit_approve"):
+    if action not in ("approve", "reject", "edit_approve", "mark_document_issue"):
         raise ValueError(f"不支持的动作: {action}")
 
     # 解析目标
@@ -370,11 +492,34 @@ async def apply_queue_actions(
     graph_write_count = 0
     touched_runs: set[str] = set()
     seen_qa: set = set()
+    # request_id → 本批次已处置的 QAPair 列表（已挂审批流，需收束回写审批状态）
+    approval_pairs: dict = {}
     for pair, item in pairs_by_id.values():
         qid = str(pair.id)
         item_type = "graph" if pair.qa_type == "graph_confirm" else "qa"
         edit_diff = None
-        if action == "edit_approve":
+        if action == "mark_document_issue":
+            # 语义：统一确认「该问题根源在文档」→ 转文档治理（reprocess/return_revision）。
+            # 只打标记，不改变 QA status、不删除 QA：仍留在队列，由文档治理侧闭环处置。
+            pair_meta = dict(pair.extra_meta if isinstance(pair.extra_meta, dict) else {})
+            old_attr = pair_meta.get("initial_attribution")
+            old_tag = pair_meta.get("review_tag")
+            if not old_attr:
+                pair_meta["initial_attribution"] = "doc_issue"
+            if str(old_tag or "") not in _STRONG_REVIEW_TAGS:
+                pair_meta["review_tag"] = "doc_issue"
+            pair.extra_meta = pair_meta
+
+            # 同步写进所属 KnowledgeItem.extra_meta，供文档治理列表可见
+            item_meta = dict(item.extra_meta if isinstance(item.extra_meta, dict) else {})
+            item_meta["review_tag"] = "doc_issue"
+            item.extra_meta = item_meta
+
+            edit_diff = {"mark_document_issue": {
+                "initial_attribution": old_attr or "doc_issue",
+                "review_tag": old_tag if str(old_tag or "") in _STRONG_REVIEW_TAGS else "doc_issue",
+            }}
+        elif action == "edit_approve":
             e = edits.get(f"{item_type}:{qid}") or {}
             new_q = (e.get("question") or "").strip()
             new_a = (e.get("answer") or "").strip()
@@ -398,8 +543,15 @@ async def apply_queue_actions(
                     logger.warning(f"[review-queue] 图谱确认写入失败 qa_id={pair.id}: {e}")
             if item_type == "qa":
                 approved_qa_ids.append(qid)
-        else:
+        elif action == "reject":
             pair.status = "rejected"
+        # action == mark_document_issue：不改变 QA 状态（保留待处置，转文档治理）
+
+        # 已挂审批流 → 不直接改状态（上面按审批语义赋值仅作为待推进结果），
+        # 收集到 approval_pairs 由下方统一回写 ApprovalRequest 状态 + ApprovalRecord。
+        # mark_document_issue 不改 QA 状态，不推进审批流。
+        if pair.approval_request_id and action != "mark_document_issue":
+            approval_pairs.setdefault(pair.approval_request_id, []).append(pair)
 
         if pair.source_run_id:
             touched_runs.add(pair.source_run_id)
@@ -416,13 +568,28 @@ async def apply_queue_actions(
         results.append({"id": f"{item_type}:{qid}", "success": True})
         seen_qa.add(pair.id)
 
+    # 治理确认收束审批流：对已挂审批流 QA 回写 ApprovalRequest 状态 + ApprovalRecord
+    # （仅影响 qa/graph 中 approval_request_id 非空的 QA；docissue 与未挂审批的项不受影响）
+    for request_id, qa_list in approval_pairs.items():
+        await _advance_qa_approval_for_governance(
+            db, request_id, qa_list,
+            action, actor_id=actor_id, note=note,
+        )
+
     # 未命中/越权的 QA 目标 → 失败
     for uid in qa_ids:
         if uid not in seen_qa:
             results.append({"id": f"qa:{uid}", "success": False, "error": "队列项不存在或无权处置"})
 
-    # 文档问题项处置
+    # 文档问题项处置（mark_document_issue 仅适用于 QA 转文档治理，文档问题项本就属文档侧）
     for kid, dim, idx in docissue_ids:
+        if action == "mark_document_issue":
+            results.append({
+                "id": f"docissue:{kid}:{dim}:{idx}",
+                "success": False,
+                "error": "mark_document_issue 仅适用于 QA/图谱确认项，文档问题项请用 approve/reject 处置",
+            })
+            continue
         status = "resolved" if action in ("approve", "edit_approve") else "ignored"
         ok = await _mark_issue(db, kid, dim, idx, status)
         results.append({

@@ -11,8 +11,9 @@ import {
 } from '@ant-design/icons';
 import { governanceApi, knowledgeApi } from '@/services/api';
 import type {
-  QaStats, ReviewActionRecord, ReviewQueueItem, ReviewConfidenceBreakdown,
+  QaStats, ReviewActionRecord, ReviewQueueItem, ReviewConfidenceBreakdown, ReviewQueueAction,
 } from '@/types';
+import { REVIEW_TAG_LABELS } from '@/types';
 import { fmtTime } from '@/lib/time';
 import dayjs from 'dayjs';
 import ConfidenceBreakdown from '@/app/governance/processing-review/ConfidenceBreakdown';
@@ -31,6 +32,30 @@ const QA_LIFECYCLE_META: Record<string, { label: string; tone: string }> = {
 const qaLifecycleTag = (stage?: string | null) => {
   const st = stage || '';
   return QA_LIFECYCLE_META[st] ? <span className={`status-tag ${QA_LIFECYCLE_META[st].tone}`}>{QA_LIFECYCLE_META[st].label}</span> : null;
+};
+
+/** 复核标签筛选项 */
+const REVIEW_TAG_OPTIONS = [
+  { value: '', label: '全部复核标签' },
+  { value: 'needs_review', label: '待复核' },
+  { value: 'qa_error', label: 'QA错误' },
+  { value: 'doc_issue', label: '文档问题' },
+];
+
+/** 生命周期阶段筛选项（新增"已过期"；spec 要求 QA 治理页支持） */
+const LIFECYCLE_PHASE_OPTIONS = [
+  { value: '', label: '全部阶段' },
+  { value: 'reviewing', label: '复核' },
+  { value: 'expired', label: '已过期' },
+  { value: 'retired', label: '淘汰' },
+];
+
+/** 处置动作完成文案 */
+const ACTION_DONE_LABEL: Record<ReviewQueueAction, string> = {
+  approve: '确认通过',
+  reject: '驳回',
+  edit_approve: '编辑后通过',
+  mark_document_issue: '标记为文档问题',
 };
 
 /** 低置信阈值读取失败时的安全默认值 */
@@ -114,6 +139,8 @@ export default function QaGovernancePage() {
   const [statusFilter, setStatusFilter] = useState('');
   const [qaTypeFilter, setQaTypeFilter] = useState('');
   const [gradeFilter, setGradeFilter] = useState('');
+  const [reviewTagFilter, setReviewTagFilter] = useState('');
+  const [lifecycleStageFilter, setLifecycleStageFilter] = useState('');
   const [lowConfidenceOnly, setLowConfidenceOnly] = useState(false);
   const [thresholdWarning, setThresholdWarning] = useState('');
 
@@ -136,6 +163,7 @@ export default function QaGovernancePage() {
 
   // 编辑弹窗
   const [editOpen, setEditOpen] = useState(false);
+  const [editMode, setEditMode] = useState<'edit' | 'edit_approve'>('edit');
   const [editQuestion, setEditQuestion] = useState('');
   const [editAnswer, setEditAnswer] = useState('');
   const [editSaving, setEditSaving] = useState(false);
@@ -214,6 +242,8 @@ export default function QaGovernancePage() {
         if (gradeFilter === 'low') params.max_quality_score = threshold ?? LOW_CONF_FALLBACK;
         else if (gradeFilter === 'pass') params.min_quality_score = threshold ?? LOW_CONF_FALLBACK;
       }
+      if (reviewTagFilter) params.review_tag = reviewTagFilter;
+      if (lifecycleStageFilter) params.lifecycle_stage = lifecycleStageFilter;
       if (selectedBaseId) params.kb_id = selectedBaseId;
       if (selectedItemId) params.knowledge_id = selectedItemId;
       const q = (opts?.q ?? keyword).trim();
@@ -232,7 +262,7 @@ export default function QaGovernancePage() {
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, lowConfidenceOnly, statusFilter, qaTypeFilter, gradeFilter, selectedBaseId, selectedItemId, keyword, threshold]);
+  }, [page, pageSize, lowConfidenceOnly, statusFilter, qaTypeFilter, gradeFilter, reviewTagFilter, lifecycleStageFilter, selectedBaseId, selectedItemId, keyword, threshold]);
 
   useEffect(() => { loadList({ resetPage: true }); }, [loadList]);
 
@@ -254,8 +284,8 @@ export default function QaGovernancePage() {
     if (activeId) loadHistory(activeId);
   }, [activeId, loadHistory]);
 
-  // 基础动作：确认 / 驳回（映射 id → qa:{id}）
-  const runAction = async (action: 'approve' | 'reject', ids: string[]) => {
+  // 基础动作：确认 / 驳回 / 编辑后通过 / 标记文档问题（映射 id → qa:{id}）
+  const runAction = async (action: ReviewQueueAction, ids: string[]) => {
     if (ids.length === 0) return;
     setActionLoading(true);
     try {
@@ -269,7 +299,7 @@ export default function QaGovernancePage() {
       if (failed > 0) {
         message.warning(`已处理 ${processed - failed} 条，${failed} 条失败`);
       } else {
-        message.success(`已${action === 'approve' ? '确认通过' : '驳回'} ${processed} 条`);
+        message.success(`已${ACTION_DONE_LABEL[action]} ${processed} 条`);
       }
       loadList();
       loadStats();
@@ -300,8 +330,9 @@ export default function QaGovernancePage() {
   };
 
   // 详情内编辑
-  const openEdit = () => {
+  const openEdit = (mode: 'edit' | 'edit_approve' = 'edit') => {
     if (!activeItem) return;
+    setEditMode(mode);
     setEditQuestion(activeItem.question ?? '');
     setEditAnswer(activeItem.answer ?? '');
     setEditOpen(true);
@@ -310,11 +341,20 @@ export default function QaGovernancePage() {
     if (!activeItem) return;
     setEditSaving(true);
     try {
-      await knowledgeApi.updateQAPair(activeItem.id, {
-        question: editQuestion,
-        answer: editAnswer,
-      });
-      message.success('编辑已保存');
+      if (editMode === 'edit_approve') {
+        // 编辑后通过：就地编辑 + 直接通过（复用 review-queue actions）
+        await governanceApi.actOnReviewQueue({
+          action: 'edit_approve',
+          items: [{ id: `qa:${activeItem.id}`, question: editQuestion, answer: editAnswer }],
+        });
+        message.success('已编辑并确认通过');
+      } else {
+        await knowledgeApi.updateQAPair(activeItem.id, {
+          question: editQuestion,
+          answer: editAnswer,
+        });
+        message.success('编辑已保存');
+      }
       setEditOpen(false);
       loadList();
     } catch {
@@ -464,6 +504,18 @@ export default function QaGovernancePage() {
             value={gradeFilter}
             onChange={(v) => { setGradeFilter(v); setPage(1); }}
             options={GRADE_OPTIONS}
+          />
+          <Select
+            style={{ width: 150 }}
+            value={reviewTagFilter}
+            onChange={(v) => { setReviewTagFilter(v); setPage(1); }}
+            options={REVIEW_TAG_OPTIONS}
+          />
+          <Select
+            style={{ width: 140 }}
+            value={lifecycleStageFilter}
+            onChange={(v) => { setLifecycleStageFilter(v); setPage(1); }}
+            options={LIFECYCLE_PHASE_OPTIONS}
           />
           <Space size={6}>
             <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' }}>仅低置信</span>
@@ -662,6 +714,40 @@ export default function QaGovernancePage() {
                   )}
                 </div>
 
+                {/* 负反馈建议（复核标签 / 反馈者工号 / 建议） */}
+                {(activeItem.review_tag || activeItem.negative_count || (activeItem.negative_feedback_suggestions?.length ?? 0) > 0) && (
+                  <div className="history-section">
+                    <div className="history-section-title">
+                      负反馈建议{activeItem.negative_count ? `（${activeItem.negative_count}）` : ''}
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)', fontSize: 'var(--text-sm)' }}>
+                      {activeItem.review_tag && (
+                        <div>
+                          复核标签：
+                          <span className="tag-pill warning">{REVIEW_TAG_LABELS[activeItem.review_tag] || activeItem.review_tag}</span>
+                        </div>
+                      )}
+                      {(activeItem.initial_attribution as string | undefined) && (
+                        <div>问题根源归属：{activeItem.initial_attribution}</div>
+                      )}
+                      {Array.isArray(activeItem.negative_feedback_suggestions) &&
+                        activeItem.negative_feedback_suggestions.map((fb: any, idx: number) => {
+                          const dest = fb as { feedback_id?: string; user_name?: string; employee_no?: string; comment?: string; created_at?: string };
+                          return (
+                            <div key={dest.feedback_id ?? idx} style={{ padding: 'var(--space-2) var(--space-3)', borderRadius: 8, background: 'var(--bg-subtle, #f5f5f5)', border: '1px solid var(--border-subtle, #f0f0f0)' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)', flexWrap: 'wrap', fontSize: 'var(--text-xs)' }}>
+                                <span className="tag-pill info">{dest.user_name || '匿名'}</span>
+                                {dest.employee_no && <span className="mono">工号 {dest.employee_no}</span>}
+                                {dest.created_at && <span className="muted">{fmtTime(dest.created_at)}</span>}
+                              </div>
+                              {dest.comment && <div style={{ marginTop: 'var(--space-1)', color: 'var(--text-secondary)' }}>{dest.comment}</div>}
+                            </div>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
+
                 {/* 关联知识 / 来源批次 */}
                 <div className="history-section">
                   <div className="history-section-title">来源</div>
@@ -736,8 +822,12 @@ export default function QaGovernancePage() {
                   <Button icon={<WarningOutlined />} onClick={() => { setLowConfidenceOnly(true); setPage(1); }}>
                     低置信快捷
                   </Button>
-                  <Button icon={<EditOutlined />} onClick={openEdit}>编辑</Button>
+                  <Button icon={<EditOutlined />} onClick={() => openEdit('edit')}>编辑</Button>
+                  <Button icon={<EditOutlined />} onClick={() => openEdit('edit_approve')} disabled={actionLoading}>编辑后通过</Button>
                   <Button icon={<FundOutlined />} onClick={openRenew}>续期</Button>
+                  <Popconfirm title="标记为文档问题？" description="标记为该问题根源在文档，将转交文档治理。" onConfirm={() => runAction('mark_document_issue', [activeItem.id])}>
+                    <Button icon={<WarningOutlined />} disabled={actionLoading}>标记文档问题</Button>
+                  </Popconfirm>
                   <Popconfirm title="确认驳回该 QA 对？" onConfirm={() => runAction('reject', [activeItem.id])}>
                     <Button danger icon={<CloseOutlined />} disabled={actionLoading}>驳回</Button>
                   </Popconfirm>
@@ -757,12 +847,12 @@ export default function QaGovernancePage() {
 
       {/* 编辑弹窗 */}
       <Modal
-        title="编辑 QA 对"
+        title={editMode === 'edit_approve' ? '编辑后通过 QA 对' : '编辑 QA 对'}
         open={editOpen}
         onCancel={() => setEditOpen(false)}
         onOk={handleEditSave}
         confirmLoading={editSaving}
-        okText="保存"
+        okText={editMode === 'edit_approve' ? '保存并确认通过' : '保存'}
         width={680}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>

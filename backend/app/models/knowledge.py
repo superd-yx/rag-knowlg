@@ -109,6 +109,8 @@ class KnowledgeItem(Base):
     review_status: Mapped[str] = mapped_column(
         String(20), default="none", nullable=False, index=True
     )
+    # P0: 软删除标记——非空表示该条目已软删除，查询/召回需过滤 deleted_at IS NULL
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     updated_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
     approved_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"), nullable=True)
@@ -192,6 +194,8 @@ class QAPair(Base):
     review_status: Mapped[str] = mapped_column(
         String(20), default="none", nullable=False, index=True
     )
+    # P0: 软删除标记——非空表示该 QA 对已软删除，查询需过滤 deleted_at IS NULL
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     knowledge_item: Mapped["KnowledgeItem"] = relationship(back_populates="qa_pairs")
 

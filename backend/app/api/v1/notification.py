@@ -29,6 +29,11 @@ NOTIFICATION_TYPE_LABELS = {
     "agent_unpublished": "Agent下架",
     "system_alert": "系统告警",
     "system_health": "系统健康",
+    # Task5：到期/过期通知
+    "doc_due": "条目即将到期",
+    "doc_expired": "条目已过期",
+    "qa_due": "问答即将到期",
+    "qa_expired": "问答已过期",
 }
 
 

@@ -134,6 +134,12 @@ def embed_chunks_task(knowledge_id: str, chunk_ids: list = None, force: bool = F
         from app.services.document_lifecycle import is_vectorized
         if not force and is_vectorized(item):
             logger.info(f"内容未变化，跳过重复向量化: {knowledge_id} (reason=content_unchanged)")
+            # 跳过分支补一次质量刷新：愈合 validate 阶段 0 切片等陈旧快照（失败仅告警）
+            try:
+                from app.services.doc_quality import evaluate_document_quality_sync
+                evaluate_document_quality_sync(item_id)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[embed_chunks] 跳过分支质量刷新失败: {item_id}, {e}")
             return {"status": "skipped", "reason": "content_unchanged", "knowledge_id": knowledge_id}
 
         if not chunk_payload:

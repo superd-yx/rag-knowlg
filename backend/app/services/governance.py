@@ -349,6 +349,14 @@ def publish(asset_id, run_id: str | None = None, classification: str | None = No
             "content_hash": content_hash_v,
         }
 
+        # 权威质量快照：切片/内容落库后立即重算文档质量（防 validate 阶段 0 切片导致的
+        # 「无切片/切片数过低」陈旧误报；失败仅告警，不阻断发布）
+        try:
+            from app.services.doc_quality import evaluate_document_quality_sync
+            evaluate_document_quality_sync(str(asset_uuid), run_id=run_id, db=db)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("[governance.publish] 发布后质量评估失败（不阻断发布） : {}", e)
+
     # 治理整改（审批后发布）：需审批的条目在审批通过前不派发向量化，
     # 由「审批通过」分支（approval._trigger_chunks_vectorization）触发 embed_chunks_task。
     needs_approval = _approval_required(final_meta["classification"], quality)

@@ -231,3 +231,25 @@ async def test_quality_dashboard_api(gov_admin_client, test_db):
     assert data["buckets"]["low_lt_0_6"] == 1
     assert data["buckets"]["none"] == 1
     assert data["avg_quality_score"] is not None
+
+
+def test_publish_evaluates_quality_after_chunk_write(fake_session):
+    """publish 切片落库后立即评估质量：快照不含「无切片/切片数过低」陈旧误报"""
+    from app.models.governance import DocumentQuality
+    from app.services.governance import publish
+
+    item = _make_item(content="测试内容段落。" * 40)
+    fake_session.add(item)
+
+    publish(str(item.id), dispatch=False)
+
+    dq = next(o for o in fake_session.objects if isinstance(o, DocumentQuality))
+    rules = {
+        i.get("rule")
+        for dim in (dq.dimensions or {}).values()
+        if isinstance(dim, dict)
+        for i in dim.get("issues") or []
+    }
+    assert "chunk_count" not in rules
+    assert "min_chunk_count" not in rules
+    assert dq.evaluated_at is not None

@@ -356,10 +356,15 @@ class QAPairBatchImport(BaseModel):
 
 
 class QAPairUpdate(BaseModel):
+    """问答对编辑入参
+
+    仅允许编辑内容字段（question/answer/qa_type）。status 为内部流程状态
+    （审批/治理），不允许通过公开编辑接口直接改动，故已从该 schema 移除，
+    封堵通过 PUT /qa-pairs/{qa_id} 直改状态的旁路后门。
+    """
     question: str | None = None
     answer: str | None = None
     qa_type: str | None = None
-    status: str | None = None
 
 
 # ========== 治理整改 Task 11：续期（双线共用入参） ==========

@@ -11,7 +11,7 @@ from datetime import datetime
 
 from app.core.logging import logger
 
-VALID_ACTIONS = {"approve", "reject", "edit_approve", "to_approval"}
+VALID_ACTIONS = {"approve", "reject", "edit_approve", "to_approval", "attributed", "mark_document_issue"}
 VALID_ITEM_TYPES = {"qa", "document_issue", "graph", "conflict"}
 
 

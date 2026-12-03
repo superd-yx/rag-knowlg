@@ -89,3 +89,34 @@ async def test_process_methods_none(gov_admin_client, test_db):
     assert data["process_methods"] == []
     assert data["chunk_count"] == 0
     assert data["qa_pair_count"] == 0
+
+
+async def test_detail_self_heals_stale_chunk_count_issue(gov_admin_client, test_db):
+    """快照含「无切片」陈旧项但实际已有切片 → 详情接口重算消除"""
+    from app.models.governance import DocumentQuality
+
+    kb_id = await seed_tenant_kb(test_db)
+    item_id = await seed_knowledge_item(
+        test_db, kb_id, status="approved", content="测试内容段落。" * 30
+    )
+    test_db.add(DocumentChunk(knowledge_id=item_id, chunk_index=0, content="切片内容一。" * 10))
+    test_db.add(DocumentChunk(knowledge_id=item_id, chunk_index=1, content="切片内容二。" * 10))
+    test_db.add(DocumentQuality(
+        knowledge_id=item_id, total_score=0.5, grade="medium", issue_count=1,
+        dimensions={
+            "retrievability": {
+                "score": 0.0, "weight": 0.2, "label": "可检索性",
+                "issues": [{
+                    "dimension": "retrievability", "idx": 0, "severity": "high",
+                    "description": "无切片（未生成 DocumentChunk）", "deduction": 1.0,
+                    "location": "document_chunks", "rule": "chunk_count",
+                }],
+            }
+        },
+    ))
+    await test_db.flush()
+
+    resp = await gov_admin_client.get(f"/api/v1/governance/documents/{item_id}")
+    assert resp.status_code == 200
+    issues = resp.json()["data"]["issues"]
+    assert not any("无切片" in i.get("description", "") for i in issues)

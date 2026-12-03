@@ -42,6 +42,8 @@ def _item(**overrides):
         next_review_at=NOW + timedelta(days=90),
         review_interval_days=90,
         status="indexed",
+        content_hash="content-hash-1",
+        vector_hash="content-hash-1",
     )
     base.update(overrides)
     return SimpleNamespace(**base)

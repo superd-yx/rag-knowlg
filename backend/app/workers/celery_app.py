@@ -22,9 +22,11 @@ celery_app = Celery(
         "app.workers.approval_timeout",
         "app.workers.backup_task",
         "app.workers.expiry_task",
+        "app.workers.soft_delete_cleanup",
         "app.workers.pipeline_tasks",
         "app.workers.governance_tasks",
         "app.workers.doc_governance_tasks",
+        "app.workers.lifecycle_notify",
     ],
 )
 
@@ -105,6 +107,10 @@ celery_app.conf.update(
         "doc_quality.evaluate": {"queue": "document"},
         "doc_lifecycle.sweep_review": {"queue": "analytics"},
         "doc_lifecycle.sweep_expired": {"queue": "analytics"},
+        # Task5: 到期/过期通知推送（每日扫描，只提示不清理）
+        "lifecycle_notify.sweep": {"queue": "analytics"},
+        # Task7: 软删数据物理清除（30 天后悔期已过）
+        "cleanup_soft_deleted": {"queue": "analytics"},
     },
     # celery-beat 定时任务（Asia/Shanghai 时区）
     beat_schedule={
@@ -221,10 +227,22 @@ celery_app.conf.update(
             "schedule": crontab(hour=6, minute=30),  # 每日 06:30
             "options": {"queue": "analytics"},
         },
+        # === Task5: 到期/过期通知推送（每日 07:00，错开过期清理/复核扫描） ===
+        "lifecycle-notify-sweep": {
+            "task": "lifecycle_notify.sweep",
+            "schedule": crontab(hour=7, minute=0),  # 每日 07:00
+            "options": {"queue": "analytics"},
+        },
         # === P1-13: 停滞流水线巡检（每 5 分钟扫描 pending 超 30min 的批次并重投） ===
         "pipeline-stuck-reaper": {
             "task": "pipeline.stuck_reaper",
             "schedule": crontab(minute="*/5"),
+            "options": {"queue": "analytics"},
+        },
+        # === Task7: 软删数据物理清除（每日 07:30，错开各清理/复核扫描） ===
+        "soft-delete-cleanup": {
+            "task": "cleanup_soft_deleted",
+            "schedule": crontab(hour=7, minute=30),  # 每日 07:30
             "options": {"queue": "analytics"},
         },
     },

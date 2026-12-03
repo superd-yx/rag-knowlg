@@ -1,0 +1,6 @@
+// 录制检索/回答（golden）：模拟"检索命中正确章节 + 模型答对"的期望行为
+// CI 离线/replay 模式跑该文件，断言指标与门禁全部通过。
+{"query": "德马吉 DMU 50 五轴万能加工中心参数基准", "answer": "德马吉 DMU 50 主轴最高转速为 18000 r/min，主轴锥度 SK40，X/Y/Z 轴行程为 500/450/400 mm。", "context": [{"title": "德马吉 DMU 50 五轴万能加工中心", "section_path": "设备参数 > 主轴 / 行程", "content": "[表格] 参数项 | 数值 | 单位\n主轴最高转速 | 18000 | r/min\n主轴锥度 | SK40 | -\nX 轴行程 | 500 | mm\nY 轴行程 | 450 | mm\nZ 轴行程 | 400 | mm [/表格]"}]}
+{"query": "德马吉 DMU 50 的主轴最高转速是多少", "answer": "德马吉 DMU 50 主轴最高转速为 18000 r/min。", "context": [{"title": "德马吉 DMU 50 五轴万能加工中心", "section_path": "设备参数 > 主轴", "content": "主轴最高转速 18000 r/min，主轴锥度 SK40。"}]}
+{"query": "德马吉 DMU 50 的 X/Y/Z 轴行程分别是多少", "answer": "德马吉 DMU 50 的 X/Y/Z 轴行程为 500/450/400 mm。", "context": [{"title": "德马吉 DMU 50 五轴万能加工中心", "section_path": "设备参数 > 行程", "content": "X 轴行程 500 mm，Y 轴行程 450 mm，Z 轴行程 400 mm。"}]}
+{"query": "德马吉 DMU 50 加工工艺卡的切削参数是什么", "answer": "德马吉 DMU 50 工艺卡切削参数：主轴转速 8000 r/min，定位精度 0.15 mm，刀具直径 φ28.00 mm。", "context": [{"title": "德马吉 DMU 50 五轴万能加工中心", "section_path": "加工工艺卡", "content": "加工工艺卡：主轴转速 8000 r/min，定位精度 0.15 mm，刀具直径 φ28.00 mm。"}]}

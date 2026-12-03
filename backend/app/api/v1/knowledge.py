@@ -1138,6 +1138,9 @@ async def list_knowledge_items(
     count_base = select(func.count()).select_from(KnowledgeItem).join(
         KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
     )
+    # Task7: 前台列表隐藏软删条目
+    query = query.where(KnowledgeItem.deleted_at.is_(None))
+    count_base = count_base.where(KnowledgeItem.deleted_at.is_(None))
     if kb_id:
         query = query.where(KnowledgeItem.kb_id == kb_id)
         count_base = count_base.where(KnowledgeItem.kb_id == kb_id)
@@ -1352,7 +1355,13 @@ async def get_knowledge_item(
     db: AsyncSession = Depends(get_db),
 ):
     """获取知识条目详情"""
-    result = await db.execute(select(KnowledgeItem).where(KnowledgeItem.id == item_id))
+    result = await db.execute(
+        select(KnowledgeItem).where(
+            KnowledgeItem.id == item_id,
+            # Task7: 前台详情隐藏软删条目
+            KnowledgeItem.deleted_at.is_(None),
+        )
+    )
     item = result.scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="知识条目不存在")
@@ -3380,6 +3389,9 @@ async def list_qa_pairs(
     ).join(
         KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
     )
+    # Task7: 前台 QA 列表隐藏软删 QA 对及其所属软删条目
+    query = query.where(QAPair.deleted_at.is_(None), KnowledgeItem.deleted_at.is_(None))
+    count_base = count_base.where(QAPair.deleted_at.is_(None), KnowledgeItem.deleted_at.is_(None))
     if knowledge_id:
         query = query.where(QAPair.knowledge_id == knowledge_id)
         count_base = count_base.where(QAPair.knowledge_id == knowledge_id)
@@ -3427,6 +3439,12 @@ async def list_qa_pairs(
         d["knowledge_title"] = item_title
         d["kb_id"] = str(item_kb_id)
         d["source_run_id"] = qa.source_run_id
+        # 治理整改：透出负反馈/复核标签（数据存于 QAPair.extra_meta，供 QA 治理详情展示）
+        _em = qa.extra_meta or {}
+        d["review_tag"] = _em.get("review_tag")
+        d["negative_count"] = _em.get("negative_count") or 0
+        d["negative_feedback_suggestions"] = _em.get("negative_feedback_suggestions") or []
+        d["initial_attribution"] = _em.get("initial_attribution") or None
         if not await _can_view_item_content(
             db,
             item_kb_id,
@@ -3913,11 +3931,16 @@ async def _get_or_create_qa_approval_request(
         await db.flush()
         return approval_req
 
-    # 创建新的 qa_pairs 类型审批请求
-    wf_result = await db.execute(
-        select(ApprovalWorkflow).where(ApprovalWorkflow.status == "active").limit(1)
+    # 创建新的 qa_pairs 类型审批请求（按密级档位选取审批流：非高密两级 / 高密三级）
+    from app.api.v1.approval import _select_workflow_by_classification
+
+    cls_result = await db.execute(
+        select(KnowledgeItem).where(KnowledgeItem.id == knowledge_id)
     )
-    workflow = wf_result.scalar_one_or_none()
+    kn_item = cls_result.scalar_one_or_none()
+    workflow = await _select_workflow_by_classification(
+        db, kn_item.classification if kn_item else None
+    )
     approval_req = ApprovalRequest(
         workflow_id=workflow.id if workflow else None,
         knowledge_id=knowledge_id,
@@ -4027,24 +4050,18 @@ async def update_qa_pair(
     if not await _can_modify_qa_pair(db, qa, item, current_user):
         raise HTTPException(status_code=403, detail="无权限编辑该问答对")
 
+    # 封堵直改后门（统一复核状态机 Task 2.2）：本公开编辑端点不再接受 status，
+    # 仅编辑内容字段 question/answer/qa_type。status 为内部流程状态，只能经由
+    # 审批链（partial-qa）或治理确认队列（review_queue）推进，不能通过 PUT 直改。
     if data.question is not None:
         qa.question = data.question
     if data.answer is not None:
         qa.answer = data.answer
     if data.qa_type is not None:
         qa.qa_type = data.qa_type
-    if data.status is not None:
-        qa.status = data.status
-    # 治理整改 Task 9/10：status 变化时同步 QA 生命周期阶段（approved→published、rejected→retired）
-    from app.services.document_lifecycle import qa_stage_from_status
-    qa.lifecycle_stage = qa_stage_from_status(qa.status)
 
     await db.commit()
-
-    # P1-06 知识加工确认工作台：工作台"确认"操作把 QA 对置为 approved，
-    # 此处触发该 QA 对向量化（复用审批通过链路 embed_qa_pairs_task，幂等）
-    if qa.status == "approved":
-        _trigger_qa_vectorization_on_approve(qa)
+    # 状态不再本端点内变更，故不再在这里触发向量化（向量化统一由审批/治理合法链路触发）
     return ApiResponse(message="问答对更新成功")
 
 
@@ -4342,6 +4359,9 @@ async def search_qa_pairs(
     ).join(
         KnowledgeBase, KnowledgeItem.kb_id == KnowledgeBase.id
     )
+    # Task7: 前台 QA 检索隐藏软删 QA 对及其所属软删条目
+    query = query.where(QAPair.deleted_at.is_(None), KnowledgeItem.deleted_at.is_(None))
+    count_base = count_base.where(QAPair.deleted_at.is_(None), KnowledgeItem.deleted_at.is_(None))
     if status:
         query = query.where(QAPair.status == status)
         count_base = count_base.where(QAPair.status == status)
@@ -4382,6 +4402,12 @@ async def search_qa_pairs(
         d["knowledge_title"] = item_title
         d["kb_id"] = str(item_kb_id)
         d["source_run_id"] = qa.source_run_id
+        # 治理整改：透出负反馈/复核标签（供 QA 治理详情展示）
+        _em = qa.extra_meta or {}
+        d["review_tag"] = _em.get("review_tag")
+        d["negative_count"] = _em.get("negative_count") or 0
+        d["negative_feedback_suggestions"] = _em.get("negative_feedback_suggestions") or []
+        d["initial_attribution"] = _em.get("initial_attribution") or None
         if not await _can_view_item_content(
             db,
             item_kb_id,
@@ -4517,6 +4543,8 @@ async def search_knowledge(
         KnowledgeItem.content != '',
         # 仅允许搜索已审批入库的知识条目，未审核的不显示在搜索列表里
         KnowledgeItem.status == 'approved',
+        # Task7: 前台搜索隐藏软删条目
+        KnowledgeItem.deleted_at.is_(None),
     )
     if kb_id:
         query = query.where(KnowledgeItem.kb_id == kb_id)

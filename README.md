@@ -144,6 +144,12 @@
 
 - **JWT + RBAC**：7 角色（super\_admin/admin/knowledge\_manager/approver/editor/viewer/api\_user）× 15 权限码
 
+- **注册注入防护**：注册接口对 role/tenant 字段校验清洗，阻断客户端越权提权为任意角色 / 租户
+
+- **全局搜索鉴权**：全局搜索强制登录鉴权 + 租户数据隔离 + 敏感字段脱敏，防止跨租户数据与用户信息泄露
+
+- **接口权限收紧**：KB 字段更新、API 凭证管理、通知接口按最小权限收紧；删除仅限 kb\_admin 及以上，高密级删除转审批
+
 - **多认证方式**：MFA（TOTP）/ SSO（SAML）/ LDAP/AD，登录锁定（5 次失败锁 15 分钟）
 
 - **字段级加密**：AES-256-GCM 加密敏感字段，失败降级
@@ -169,6 +175,18 @@
 - **治理成效度量**：加工自动化率、低置信拦截率、人工确认节省工时、文档质量合格率、复核及时率、过期文档占比、反馈回流闭环率、处置平均时效，共 8 项指标统一口径输出
 
 - **图谱探查**：按跳距分层的邻域可视化、实体详情、路径高亮、图谱健康度、低置信关系一键转确认队列
+
+- **QA 质量硬门禁（faithfulness）**：生成答案按忠实度门禁分层——<0.4 直接丢弃、0.4~0.7 压分并转待人工确认、≥0.7 正常放行；答案自动标注来源知识条目（knowledge\_title/kb\_id/source\_run\_id），仅对新建生成生效
+
+- **QA 可配置质量评估**：qa\_quality 规则支持低置信阈值 / 达标阈值 / 答案最短长度 / 问题最长长度 / 去重归一键 / 答案须含来源切片 / 类别过滤，违规自动扣分并触发待确认
+
+- **内容安全前置扫描**：上传 / 导入入口对内容文本做轻量扫描（敏感词 / 乱码 / 超短无效 / 疑似重复），命中即拒绝入库或转人工复核，防止污染向量库
+
+- **负面反馈联动**：用户点踩自动标记关联知识条目待复核（needs\_review + review\_status=pending），人工可回退 / 下架污染内容
+
+- **文档质量自愈**：向量化完成后自动重算 DocumentQuality，陈旧质量数据巡检清理（scripts/cleanup\_stale\_doc\_quality.py）
+
+- **删除审批门禁**：知识删除仅限 kb\_admin 及以上；高密级删除自动转审批（新增 kb\_deletion 审批类型）；未审批条目不可生成 QA 或派发加工
 
 > 详细的功能介绍、使用方式与设计取舍见 [docs/治理工作台使用说明.md](docs/治理工作台使用说明.md)
 
@@ -291,7 +309,7 @@ rag-knowlg/
 │   │   │   ├── database.py     # 数据库连接
 │   │   │   ├── security.py     # 安全认证（JWT/RBAC/MFA/SSO/LDAP）
 │   │   │   └── data_security.py # 数据安全（加密/脱敏/审计）
-│   │   ├── models/             # 数据模型（user/knowledge/chat/approval/audit/ops/agent/skill）
+│   │   ├── models/             # 数据模型（user/knowledge/chat/approval/audit/ops/agent/skill/pipeline/qa/governance）
 │   │   ├── schemas/            # Pydantic 校验
 │   │   ├── middleware/         # 中间件（审计/认证/限流）
 │   │   ├── rag/                # RAG 引擎
@@ -303,13 +321,27 @@ rag-knowlg/
 │   │   │   ├── embedding.py    # BGE-M3 嵌入
 │   │   │   ├── reranker.py     # BGE-Reranker 重排
 │   │   │   ├── query_rewrite.py # 查询改写
-│   │   │   └── qa_generator.py # QA 对生成（7 Extractor + LLM）
+│   │   │   ├── qa_generator.py # QA 对生成（7 Extractor + LLM + 忠实度门禁）
+│   │   │   ├── pipeline/       # 加工流水线（validate/cleaner/extractor/qa_gen/conflict_detector/run_state/confidence）
+│   │   │   ├── attr_normalizer.py / device_spec_extractor.py / table_utils.py  # 属性归一化/设备规格抽取/表格工具
+│   │   │   ├── evaluation.py   # 评测（eval_accuracy 准确率评测）
+│   │   │   └── vision.py / ocr.py / text_to_sql.py / external_adapter.py  # 多模态/数据源集成
+│   │   ├── services/           # 业务服务
+│   │   │   ├── governance.py / review_queue.py / review_actions.py  # 治理工作台服务
+│   │   │   ├── document_lifecycle.py / doc_quality.py / qa_quality.py  # 文档生命周期/质量评估
+│   │   │   ├── content_scanner.py  # 内容安全前置扫描（敏感词/乱码/重复）
+│   │   │   ├── evidence.py / lineage.py / approval_fallback.py  # 证据链/血缘/审批兜底
+│   │   │   ├── classifier.py / audit_classification.py  # 分类分级/审计分类
+│   │   │   └── permission_cache.py / output_protection.py / vault.py  # 权限缓存/输出保护/密件
 │   │   └── workers/            # Celery 异步任务（document/embedding/analytics + 定时任务）
 │   │       ├── backup_task.py  # 备份/恢复任务（PG + MinIO + 派生数据重建）
 │   │       ├── graph_builder.py # 知识图谱构建/全量重建
 │   │       ├── agent_scheduler.py # Agent 定时调度
+│   │       ├── feedback_task.py # 负面反馈联动待复核
+│   │       ├── expiry_task.py  # 生命周期到期/逾期扫描
+│   │       ├── pipeline_tasks.py / governance_tasks.py / doc_governance_tasks.py  # 加工流水线与治理任务
 │   │       └── ...             # 审批超时/审计/热门问题/指标采集等
-│   ├── migrations/             # Alembic 数据库迁移（35 个版本）
+│   ├── migrations/             # Alembic 数据库迁移（77 个版本）
 │   ├── scripts/                # 运维脚本（ES IK 重建/向量化/审计种子数据）
 │   └── tests/                  # 测试（unit/integration/benchmark/api）
 ├── frontend/                   # 前端服务
@@ -321,6 +353,7 @@ rag-knowlg/
 │       │   ├── agent-market/   # Agent 市场（模板/执行/调度/任务类型）
 │       │   ├── approval/       # 审批工作台
 │       │   ├── analytics/      # 数据看板
+│       │   ├── governance/     # 数据治理工作台（文档/QA/流水线/加工确认/图谱探查/血缘/规则/连接器/审计/成效）
 │       │   ├── admin/          # 系统管理
 │       │   ├── security/       # 安全中心
 │       │   ├── settings/       # 个人设置

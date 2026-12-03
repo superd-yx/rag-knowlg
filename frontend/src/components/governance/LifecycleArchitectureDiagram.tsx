@@ -27,35 +27,35 @@ const COLUMNS = [
 
 /* 知识文档线：各阶段标记 */
 const DOC_LINE: Record<string, { label: string; tone?: 'info' | 'ok' }> = {
-  admission: { label: '上传/创建即纳入治理（draft/pending/uploaded/new），未审批内容不进入检索；解析→清洗→切片→校验在审批前完成' },
-  processing: { label: 'parsed/cleaning/chunked/embedding，doc_quality / doc_lifecycle 规则评估分档', tone: 'ok' },
-  gate: { label: '准入/发布审批——高风险（高密级/低质量/冲突）审批通过后才向量化·发布；常规自动发布', tone: 'info' },
-  published: { label: 'approved/indexed，可检索召回' },
-  reviewing: { label: 'due/overdue 进入，mark_reviewed 通过回 published', tone: 'info' },
-  expired: { label: '已过失效日期（可 renew 续期回 published）' },
-  retired: { label: 'retired 终态，不再召回，全程审计留痕（历史「归档 archived」为其别名）', tone: 'ok' },
+  admission: { label: '上传/创建即纳入治理，未审批的内容不进入检索；解析、清洗、切片、校验在审批前完成' },
+  processing: { label: '系统自动解析、清洗、切片、向量化，并按质量/生命周期规则评估分档', tone: 'ok' },
+  gate: { label: '审批闸门——高风险（涉密/低质量/资料冲突）人工审批通过后才生效；常规资料自动生效', tone: 'info' },
+  published: { label: '审批通过，正式生效，可被检索召回' },
+  reviewing: { label: '到期/已到期进入复核；复核通过重新发布', tone: 'info' },
+  expired: { label: '超过失效日期自动下线（可续期恢复生效）' },
+  retired: { label: '终态，不再召回，全程留痕（「归档 archived」为其别名）', tone: 'ok' },
 };
 
 /* QA 线：各阶段标记 */
 const QA_LINE: Record<string, { label: string; tone?: 'info' | 'ok' }> = {
-  admission: { label: 'QA 生成（自动打分），pending_review 待确认，未确认不进入检索' },
+  admission: { label: '问答自动生成并打分，待确认；未确认不进入检索' },
   processing: { label: '质检评估（低置信/图谱分流进加工确认队列）', tone: 'ok' },
-  gate: { label: '加工确认/审核——确认通过（approved）后才触发向量化·发布', tone: 'info' },
-  published: { label: '确认通过（approved）→ 触发 QA 向量化 → 可检索' },
-  reviewing: { label: 'renew / 过期旁路', tone: 'info' },
+  gate: { label: '加工确认/审核——人工确认通过后才向量化·发布', tone: 'info' },
+  published: { label: '确认通过（审批通过）→ 向量化 → 可被检索问答' },
+  reviewing: { label: '续期 / 过期旁路', tone: 'info' },
   expired: { label: '已过期' },
   retired: { label: '驳回/归档终态（不再召回/审核）', tone: 'ok' },
 };
 
 /* 治理贯穿行：各阶段标记 */
 const GOVERNANCE_LINE: Record<string, string> = {
-  admission: '上传/生成接入，审计留痕起点',
-  processing: 'doc_quality / doc_lifecycle 规则评估分档',
-  gate: '审批闸门——解析/加工在审批前，准入（发布）与向量化在审批通过后',
+  admission: '接入即开始留痕（审计起点）',
+  processing: '按质量/生命周期规则评估分档',
+  gate: '审批闸门：加工在审批前，正式生效在审批通过后',
   published: '分档分级发布',
-  reviewing: '周期性复核（due/overdue 扫描）+ 续期回路',
+  reviewing: '周期复查（到期/已到期扫描）+ 可续期',
   expired: '过期旁路',
-  retired: '全程审计留痕',
+  retired: '全程留痕',
 };
 
 /**
@@ -123,10 +123,17 @@ export default function LifecycleArchitectureDiagram() {
           {COLUMNS.map((c) => {
             const cell = DOC_LINE[c.key];
             return (
-              <div key={c.key} style={{ padding: 4 }}>
+              <div key={c.key} style={{ padding: 4, height: '100%' }}>
                 <div
-                  className={cell.tone === 'ok' ? 'pill-status success' : cell.tone === 'info' ? 'pill-status info' : 'tag-pill'}
-                  style={{ width: '100%', textAlign: 'center', margin: 0, whiteSpace: 'normal' }}
+                  style={{
+                    width: '100%', height: '100%', textAlign: 'center', boxSizing: 'border-box',
+                    padding: '5px 6px', borderRadius: 'var(--radius-sm, 6px)',
+                    fontSize: 'var(--text-xs, 12px)', lineHeight: 1.45, whiteSpace: 'normal', wordBreak: 'break-word',
+                    color: cell.tone === 'ok' ? 'var(--status-success, #2d6a4f)'
+                        : cell.tone === 'info' ? 'var(--status-info, #2d4a7e)' : 'var(--text-secondary, #5a5a6e)',
+                    background: cell.tone === 'ok' ? 'var(--status-success-bg, #e8f5ee)'
+                        : cell.tone === 'info' ? 'var(--status-info-bg, #e8eef5)' : 'var(--bg-subtle, #f5f4f1)',
+                  }}
                 >
                   {cell.label}
                 </div>
@@ -146,10 +153,17 @@ export default function LifecycleArchitectureDiagram() {
           {COLUMNS.map((c) => {
             const cell = QA_LINE[c.key];
             return (
-              <div key={c.key} style={{ padding: 4 }}>
+              <div key={c.key} style={{ padding: 4, height: '100%' }}>
                 <div
-                  className={cell.tone === 'ok' ? 'pill-status success' : cell.tone === 'info' ? 'pill-status info' : 'tag-pill'}
-                  style={{ width: '100%', textAlign: 'center', margin: 0, whiteSpace: 'normal' }}
+                  style={{
+                    width: '100%', height: '100%', textAlign: 'center', boxSizing: 'border-box',
+                    padding: '5px 6px', borderRadius: 'var(--radius-sm, 6px)',
+                    fontSize: 'var(--text-xs, 12px)', lineHeight: 1.45, whiteSpace: 'normal', wordBreak: 'break-word',
+                    color: cell.tone === 'ok' ? 'var(--status-success, #2d6a4f)'
+                        : cell.tone === 'info' ? 'var(--status-info, #2d4a7e)' : 'var(--text-secondary, #5a5a6e)',
+                    background: cell.tone === 'ok' ? 'var(--status-success-bg, #e8f5ee)'
+                        : cell.tone === 'info' ? 'var(--status-info-bg, #e8eef5)' : 'var(--bg-subtle, #f5f4f1)',
+                  }}
                 >
                   {cell.label}
                 </div>
@@ -158,7 +172,7 @@ export default function LifecycleArchitectureDiagram() {
           })}
         </div>
         <div style={{ marginTop: 'var(--space-3)', fontSize: 'var(--text-xs)', color: 'var(--text-tertiary)' }}>
-          说明：① 准入 = 审批通过后，以待审核语义呈现：未审批内容不进入检索，审批通过后进入发布；② 审批按风险分级：高风险（高密级/低质量/冲突）人工审批、常规自动发布；③ 生命周期阶段为 6 态，与后端一致；④ 过期 → 续期(renew) → 重新发布恢复召回；⑤ 淘汰（retired）为唯一终态（archived 为其别名）。
+          说明：① 资料未审批通过前不进入检索/问答，审批通过后正式生效；② 按风险分级审批：涉密/低质量/资料冲突走人工审批，常规资料自动生效；③ 生效后有时间期限，到点复查，可续期恢复或下线；④ 下线（淘汰）为终点，全程可追溯。
         </div>
       </div>
     </div>

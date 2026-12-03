@@ -87,6 +87,8 @@ export interface ApprovalTableProps {
   onRetry?: (record: ApprovalRequest) => void;
   // 重新提交：被驳回的审批电子流由提交人重提（修改后直接提交，复用同一请求）
   onResubmit?: (record: ApprovalRequest) => void;
+  // 恢复已删除数据（仅 knowledge_deletion / qa_deletion 审批历史显示）
+  onRestore?: (record: ApprovalRequest) => void;
 }
 
 /**
@@ -96,7 +98,7 @@ export interface ApprovalTableProps {
  * - 预览文件按钮：始终显示（只要传入 onPreview）
  * - 通过/驳回按钮：仅当当前登录用户是该请求的当前处理人时显示
  */
-export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview, onDetail, onWithdraw, onRemind, onRowClick, onRetry, onResubmit }: ApprovalTableProps) {
+export default function ApprovalTable({ dataSource, loading, showActions = false, onAction, onPreview, onDetail, onWithdraw, onRemind, onRowClick, onRetry, onResubmit, onRestore }: ApprovalTableProps) {
   // 处理人显示：彩色字母头像 + 姓名（对齐设计稿 .applicant-cell）
   const renderSubmitter = (name?: string) => {
     if (!name) return '-';
@@ -264,6 +266,16 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
             重新提交
           </Button>
         )}
+        {onRestore && (record.request_type === 'knowledge_deletion' || record.request_type === 'qa_deletion') && (
+          <Button
+            size="small"
+            className="op-btn-withdraw"
+            icon={<RedoOutlined />}
+            onClick={(e) => { e.stopPropagation?.(); onRestore(record); }}
+          >
+            恢复
+          </Button>
+        )}
       </Space>
     ),
   });
@@ -275,6 +287,7 @@ export default function ApprovalTable({ dataSource, loading, showActions = false
       rowKey="id"
       loading={loading}
       pagination={{ pageSize: 20 }}
+      scroll={{ x: 1370 }}
       onRow={(record) => ({
         onClick: () => onRowClick?.(record),
         style: { cursor: onRowClick ? 'pointer' : 'default' },

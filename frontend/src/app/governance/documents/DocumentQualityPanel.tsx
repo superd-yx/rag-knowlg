@@ -14,6 +14,7 @@ import {
   LIFECYCLE_STAGE_LABELS,
   QUALITY_GRADE_LABELS,
   REVIEW_STATUS_LABELS,
+  REVIEW_TAG_LABELS,
 } from '@/types';
 import { fmtTime } from '@/lib/time';
 import DocumentLifecycleTrack, {
@@ -191,6 +192,11 @@ export default function DocumentQualityPanel({
                 detail.review_status}
             </span>
           )}
+          {detail.review_tag && (
+            <span className="tag-pill warning">
+              {REVIEW_TAG_LABELS[detail.review_tag] || detail.review_tag}
+            </span>
+          )}
           {detail.classification && (
             <span className="tag-pill default">密级 {detail.classification}</span>
           )}
@@ -337,7 +343,62 @@ export default function DocumentQualityPanel({
         )}
       </Section>
 
-      {/* 4. 生命周期轨道 */}
+      {/* 4. 负反馈建议（反馈者姓名工号 + 建议；含 QA 转来的 doc_issue） */}
+      {(detail.negative_count || (detail.negative_feedback_suggestions?.length ?? 0) > 0) && (
+        <Section title={`负反馈建议${detail.negative_count ? `（${detail.negative_count}）` : ''}`}>
+          {Array.isArray(detail.negative_feedback_suggestions) &&
+          detail.negative_feedback_suggestions.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
+              {detail.negative_feedback_suggestions.map((fb, idx) => (
+                <div
+                  key={fb.feedback_id || idx}
+                  style={{
+                    padding: 'var(--space-2) var(--space-3)',
+                    borderRadius: 'var(--radius-md)',
+                    background: 'var(--bg-subtle)',
+                    border: '1px solid var(--border-subtle)',
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 'var(--space-2)',
+                      flexWrap: 'wrap',
+                      fontSize: 'var(--text-xs)',
+                    }}
+                  >
+                    <span className="tag-pill info">{fb.user_name || '匿名'}</span>
+                    {fb.employee_no && <span className="mono">工号 {fb.employee_no}</span>}
+                    {fb.created_at && (
+                      <span style={{ color: 'var(--text-tertiary)' }}>
+                        {fmtTime(fb.created_at, 'YYYY-MM-DD HH:mm:ss')}
+                      </span>
+                    )}
+                  </div>
+                  {fb.comment && (
+                    <div
+                      style={{
+                        marginTop: 'var(--space-1)',
+                        fontSize: 'var(--text-base)',
+                        color: 'var(--text-secondary)',
+                      }}
+                    >
+                      {fb.comment}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-secondary)' }}>
+              暂无负反馈建议明细
+            </div>
+          )}
+        </Section>
+      )}
+
+      {/* 5. 生命周期轨道 */}
       <Section title="生命周期轨道">
         <DocumentLifecycleTrack
           stage={detail.lifecycle_stage}

@@ -238,10 +238,12 @@ MANUFACTURING_KNOWLEDGE = [
 
 
 def create_approval_workflow_data():
-    """审批工作流预设数据"""
+    """审批工作流预设数据（按密级档位分两级/三级，名称关键字与 approval.py 的
+    _select_workflow_by_classification 匹配约定一致）"""
     return [
+        # 高密档（confidential/secret）→ 三级审批
         {
-            "name": "知识条目审批流程",
+            "name": "知识条目审批流程-高密三级",
             "steps": [
                 {"step": 1, "name": "自动审核", "type": "auto"},
                 {"step": 2, "name": "知识管理员初审", "type": "manual", "role": "knowledge_manager"},
@@ -253,11 +255,55 @@ def create_approval_workflow_data():
                 "sensitive_word_check": True,
             },
         },
+        # 非高密档（public/internal）→ 两级审批（注意 name 避免含 "高密" 子串）
+        {
+            "name": "知识条目审批流程-普通两级",
+            "steps": [
+                {"step": 1, "name": "自动审核", "type": "auto"},
+                {"step": 2, "name": "知识库管理员审核", "type": "manual", "role": "knowledge_manager"},
+            ],
+            "auto_rules": {
+                "min_content_length": 50,
+                "require_title": True,
+                "sensitive_word_check": True,
+            },
+        },
     ]
+
+
+async def ensure_classified_workflows():
+    """增量补齐密级分档审批工作流（幂等，独立于 admin 是否存在）。
+
+    新部署的 seed_data 已含两套 workflow；对存量数据（admin 已存在导致 seed 早退）
+    也保证补上，使审批级数按密级区分可用（spec Task 6 配套）。
+    按 name 查重，已存在则跳过。
+    """
+    async with async_session_factory() as db:
+        ten = (await db.execute(select(Tenant))).scalars().first()
+        tenant_id = ten.id if ten else uuid.uuid4()
+        for spec in create_approval_workflow_data():
+            exists = (await db.execute(
+                select(ApprovalWorkflow.id).where(ApprovalWorkflow.name == spec["name"])
+            )).scalar_one_or_none()
+            if exists:
+                continue
+            db.add(ApprovalWorkflow(
+                id=uuid.uuid4(),
+                tenant_id=tenant_id,
+                name=spec["name"],
+                steps=[dict(s) for s in spec["steps"]],
+                auto_rules=dict(spec.get("auto_rules") or {}),
+                status="active",
+            ))
+            print(f"  补充分级工作流: {spec['name']}")
+        await db.commit()
 
 
 async def seed_data():
     print("开始初始化种子数据...")
+
+    # 幂等增量：无论是否首次初始化，都确保密级分档工作流存在（不依赖 admin）
+    await ensure_classified_workflows()
 
     async with async_session_factory() as db:
         # 检查是否已初始化
@@ -383,8 +429,8 @@ async def seed_data():
             kb.chunk_count = (kb.chunk_count or 0) + chunk_index
             print(f"  创建知识条目: {data['title']} (切片: {chunk_index}个)")
 
-        # 5. 创建审批工作流
-        for wf_data in create_approval_workflow_data():
+        # 5. 创建审批工作流（多套，每条给独立 id；第一条沿用 workflow_id 供后续审批请求引用）
+        for idx, wf_data in enumerate(create_approval_workflow_data()):
             # 为 manual 步骤动态填充 approver_ids（引用已创建用户 id；应用层仍可按 role 兜底）
             steps = [dict(s) for s in wf_data["steps"]]
             for step in steps:
@@ -395,8 +441,9 @@ async def seed_data():
                     role_users = role_result.scalars().all()
                     step["approver_ids"] = [str(u.id) for u in role_users]
 
+            wf_id = workflow_id if idx == 0 else uuid.uuid4()
             workflow = ApprovalWorkflow(
-                id=workflow_id,
+                id=wf_id,
                 tenant_id=tenant_id,
                 name=wf_data["name"],
                 steps=steps,
@@ -404,7 +451,7 @@ async def seed_data():
                 status="active",
             )
             db.add(workflow)
-        print("  创建审批工作流: 知识条目审批流程")
+        print("  创建审批工作流: 高密三级 / 普通两级")
 
         # 6. 创建审批请求（将第一条知识条目提交审批）
         result = await db.execute(select(KnowledgeItem).limit(1).order_by(KnowledgeItem.created_at))

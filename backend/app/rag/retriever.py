@@ -632,6 +632,14 @@ class HybridRetriever:
                     )
                 )
                 expired_qa_ids = {str(r[0]) for r in rows.all()}
+                # Task7: 同时过滤已软删的 QA 对（召回不再见被删数据）
+                soft_deleted_rows = await session.execute(
+                    select(QAPair.id).where(
+                        QAPair.id.in_([uuid.UUID(v) for v in qa_id_strs]),
+                        QAPair.deleted_at.isnot(None),
+                    )
+                )
+                expired_qa_ids |= {str(r[0]) for r in soft_deleted_rows.all()}
         except Exception as e:  # noqa: BLE001
             logger.warning(f"Task9 QA 时效过滤查询失败（跳过过滤）: {e}")
             return results

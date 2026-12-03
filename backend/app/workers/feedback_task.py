@@ -188,6 +188,12 @@ def _classify_batch(db, batch_size: int = 200) -> int:
         try:
             if _is_negative(fb):
                 run_mark_related_assets_needs_review(db, fb)
+                # spec Task 3: 负面反馈三元归因（忠实度+来源类型+次数），落到 QA 对 + 知识条目
+                from app.services.feedback_attribution import attribute_negative_feedback
+
+                attr_result = asyncio.run(attribute_negative_feedback(db, fb))
+                if attr_result:
+                    db.flush()
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[feedback] 负面反馈联动处理失败 id={fb.id}: {e}")
         count += 1

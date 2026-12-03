@@ -227,9 +227,9 @@ export const knowledgeApi = {
   batchDeleteQAPairs: (ids: string[]) => api.post('/knowledge/qa-pairs/batch-delete', { ids }),
   searchQAPairs: (keyword: string, params?: any) =>
     api.get('/knowledge/qa-pairs/search', { params: { keyword, ...params } }),
-  // P1-06 知识加工确认工作台：确认（approved）后由后端触发向量化；驳回（rejected）
-  approveQAPair: (id: string) => api.put(`/knowledge/qa-pairs/${id}`, { status: 'approved' }),
-  rejectQAPair: (id: string) => api.put(`/knowledge/qa-pairs/${id}`, { status: 'rejected' }),
+  // P1-06 知识加工确认工作台：确认/驳回不再走 PUT 直改状态（已封堵后端直改后门），
+  // 一律引导至治理域「加工确认」队列处置（approve/reject 由审批/治理合法链路推进）。
+  // remove approveQAPair / rejectQAPair：请前往 governance/review-queue 处置。
   // P1-06 知识加工流水线进度
   listPipelineRuns: (params?: any) => api.get('/knowledge/pipeline-runs', { params }),
   search: (keyword: string, params?: any) => api.post('/knowledge/search', null, { params: { keyword, ...params } }),
@@ -318,6 +318,9 @@ export const approvalApi = {
   // 重新提交被驳回的审批电子流（复用同一请求，重置回待审批）
   resubmit: (requestId: string, comment?: string) =>
     api.post(`/approval/${requestId}/resubmit`, { comment }),
+  // 恢复已删除项（还原删除的审批关联对象）
+  restoreDeletion: (requestId: string, comment?: string) =>
+    api.post(`/approval/${requestId}/restore`, { comment }),
   // 新增：统计
   getStats: () => api.get('/approval/stats'),
   // 新增：统计增强（月度总量+环比、通过率/驳回率、近 N 天趋势、类型分布）——对齐设计稿独立统计 Tab
@@ -599,12 +602,14 @@ export const governanceApi = {
     end?: string;
     to_approval?: boolean;
     order?: 'enqueued_desc' | 'confidence_asc';
+    review_tag?: string;
+    lifecycle_stage?: string;
     page?: number;
     page_size?: number;
   }) => api.get('/governance/review-queue', { params }),
-  // 批量处置确认队列（approve/reject/edit_approve，逐条返回成败）
+  // 批量处置确认队列（approve/reject/edit_approve/mark_document_issue，逐条返回成败）
   actOnReviewQueue: (data: {
-    action: 'approve' | 'reject' | 'edit_approve';
+    action: 'approve' | 'reject' | 'edit_approve' | 'mark_document_issue';
     items: Array<{ id: string; question?: string; answer?: string }>;
     note?: string;
   }) => api.post('/governance/review-queue/actions', data),
@@ -622,6 +627,7 @@ export const governanceApi = {
   listDocuments: (params?: {
     lifecycle_stage?: string;
     review_status?: string;
+    review_tag?: string;
     grade?: string;
     kb_id?: string;
     item_id?: string;
